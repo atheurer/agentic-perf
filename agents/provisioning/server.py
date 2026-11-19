@@ -113,24 +113,34 @@ def _summarize(results: dict[str, dict]) -> dict:
     success = sum(
         1
         for r in results.values()
-        if r.get("status") in ("success", "ok", "already_installed", "ready")
-        or r.get("state")
-        in (
-            "ok",
-            "installed",
-            "already_installed",
-            "already_default",
-            "verified",
-            "already_verified",
+        # Skipped hosts are their own bucket below; a future result that
+        # carries `status: skipped` plus an installed/verified marker must
+        # not be double-counted here.
+        if r.get("status") != "skipped"
+        and (
+            r.get("status") in ("success", "ok", "already_installed", "ready")
+            or r.get("state")
+            in (
+                "ok",
+                "installed",
+                "already_installed",
+                "already_default",
+                "verified",
+                "already_verified",
+            )
+            or r.get("all_met") is True
+            or r.get("installed") is True
+            or r.get("verified") is True
         )
-        or r.get("all_met") is True
-        or r.get("installed") is True
-        or r.get("verified") is True
     )
-    failed = total - success
+    # Expected skips (e.g. controller_only_install scoping) are their own
+    # bucket; counting them as failures makes a correct call read as broken.
+    skipped = sum(1 for r in results.values() if r.get("status") == "skipped")
+    failed = total - success - skipped
+    summary = f"{total} host(s): {success} success, {skipped} skipped, {failed} failed"
     return {
         "results": results,
-        "summary": f"{total} host(s): {success} success, {failed} failed",
+        "summary": summary,
     }
 
 
@@ -185,13 +195,24 @@ def _filter_controller_only(
     ``status: skipped`` entry so the caller can merge them into the
     final result dict.
     """
+    if not isinstance(controller_host, str):
+        return hosts, {}
+    # Normalize before exact comparison — a whitespace-padded controller
+    # address would otherwise inject a bogus target instead of matching.
+    controller_host = controller_host.strip()
     if not provisioning.get("controller_only_install", True) or not controller_host:
         return hosts, {}
 
-    filtered = [h for h in hosts if h == controller_host]
+    filtered = [h for h in hosts if str(h).strip() == controller_host]
+    if not filtered:
+        # controller_host is authoritative: when the caller scopes to a
+        # dedicated controller but omits it from the host list, inject it
+        # rather than skipping every host and doing nothing. The caller's
+        # non-controller hosts are still reported as skipped below.
+        filtered = [controller_host]
     skipped: dict[str, dict] = {}
     for h in hosts:
-        if h != controller_host:
+        if str(h).strip() != controller_host:
             skipped[h] = {
                 "host": h,
                 "harness": harness_name,
@@ -1347,14 +1368,25 @@ async def ensure_prerequisites(
     if endpoint_type not in {"remotehosts", "kube"}:
         return json.dumps({"error": "endpoint_type must be 'remotehosts' or 'kube'."})
     extras = extra_packages or []
+    # Normalize before exact comparison — whitespace-padded controller
+    # addresses would otherwise target a bogus host.
+    controller = str(controller_host or "").strip()
+    targets = [h for h in hosts if str(h).strip()]
+    if controller and controller not in targets:
+        # #1402: harness prerequisites live in controller scope
+        # (prompts/crucible.md) — omitting the controller from `hosts`
+        # must not silently install them on nobody. Inject it. Base host
+        # packages (nmap-ncat) and extra_packages still run on every
+        # listed host, so unlike the install tools nothing is skipped.
+        targets = [controller] + targets
 
     async def _run_one(host: str) -> dict:
-        is_controller = host == controller_host
+        is_controller = host == controller
         return await _ensure_prerequisites_one(
             host, is_controller, extras, endpoint_type
         )
 
-    results = await _gather_for_hosts(hosts, _run_one)
+    results = await _gather_for_hosts(targets, _run_one)
     return json.dumps(_summarize(results))
 
 
@@ -4363,7 +4395,7 @@ async def ensure_harness_installed(
     install_path: str = "",
     controller_host: str = "",
 ) -> str:
-    """Check if harness is installed on each host, install where missing, and verify all installations. Combines check_existing_install + install_harness + verify_harness_install into one batched call. Returns per-host status: already_installed, success, or failure details."""
+    """Check if harness is installed on each host, install where missing, and verify all installations. Combines check_existing_install + install_harness + verify_harness_install into one batched call. Returns per-host status: already_installed, success, skipped (non-controller hosts under controller_only_install), or failure details."""
     await _ensure_init()
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
