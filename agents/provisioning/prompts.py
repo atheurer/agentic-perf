@@ -146,7 +146,12 @@ installs the harness when it is missing, then verifies it, in one batched call.
       verification.
    f. Call verify_host_tuning and include its results in your
       submission. Pass `mtu` and `ip` in `expected` when those values
-      were requested. If verification shows any requested setting did
+      were requested. Pass `irq_cpus` with the CPU set/range the
+      ticket declared (e.g. "192-207") whenever IRQ pinning was
+      requested; never pass only the `assignments` that pin_irq
+      returned as the expectation, because that validates the tool
+      against its own output and cannot catch a pin applied outside
+      the contract. If verification shows any requested setting did
       NOT take effect, do NOT report provisioning_complete=true —
       call request_clarification instead.
 
