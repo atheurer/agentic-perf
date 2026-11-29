@@ -530,14 +530,14 @@ def drain_abandoned_spools(
     sweeper as well as a supervisor that reaps MCP subprocesses.
 
     Frames are acknowledged in ONE batch per spool (the offset of the last
-    delivered frame) rather than per event (#1380): each acknowledge() both
-    re-validates the ack boundary from the start of the spool and fsyncs
-    the ack file and its directory, so per-event acks made a large backlog
-    cost events x directory-fsync single-threaded — 90% of a core pinned
-    for minutes with no visible progress. Delivery stays at-least-once:
-    undelivered frames are never acknowledged, so a crash between delivery
-    and the batch ack merely redelivers them on the next sweep (consumers
-    are already required to be idempotent).
+    delivered frame) rather than per event (#1380): each acknowledge()
+    writes the ack file atomically (temp file + fsync + rename) and
+    fsyncs its directory, so per-event acks cost two fsyncs and a rename
+    per frame; batching collapses that to one such write per spool.
+    Delivery stays at-least-once: undelivered frames are never
+    acknowledged, so a crash between delivery and the batch ack merely
+    redelivers them on the next sweep (consumers are already required to
+    be idempotent).
     """
     root = Path(directory)
     if not root.exists():
@@ -565,8 +565,11 @@ def drain_abandoned_spools(
             except SpoolCorruption:
                 # pending() already quarantined the corrupt spool (renamed
                 # it and left an empty replacement); acknowledging the
-                # delivered prefix would target the wrong file. Let the
-                # corruption reach the outer handler with no ack.
+                # delivered prefix would target the wrong file. The prefix
+                # did reach the store and is preserved in the quarantined
+                # file, so the drained count must still include it. Let
+                # the corruption reach the outer handler with no ack.
+                count += delivered
                 raise
             except Exception:
                 # Delivery failed mid-spool: acknowledge only the delivered
