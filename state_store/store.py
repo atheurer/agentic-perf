@@ -2420,7 +2420,6 @@ class TicketStore:
         same-decision replay with a different reason must not be told its
         request succeeded when the recorded history says otherwise.
         """
-        import hashlib
 
         material = {
             "decision": request.decision,
