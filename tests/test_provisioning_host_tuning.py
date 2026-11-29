@@ -589,6 +589,110 @@ class TestPinIrq:
         assert result["assignments"] == []
         assert any("verify failed" in e for e in result["errors"])
 
+    @pytest.mark.asyncio
+    async def test_inactive_irqbalance_is_success(self):
+        """Issue #1449: irqbalance already being inactive is a no-op, not an
+        error. The ban step has nothing to override the pin, so pin_irq must
+        still report success."""
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="42\n"),
+                "smp_affinity_list": SSHResult(stdout="194", exit_code=0),
+                "base64": SSHResult(stdout="IRQBALANCE_INACTIVE"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1", interface="eno16695np0", cpus=[194]
+        )
+        assert result["status"] == "ok"
+        assert result["errors"] == []
+        assert result["irqbalance"]["status"] == "not_running"
+        assert "inactive" in result["irqbalance"]["note"]
+
+    @pytest.mark.asyncio
+    async def test_echoes_requested_and_applied_cpus(self):
+        async def tracking_run(host, command, timeout=300):
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n408\n409\n")
+            if "base64" in command:
+                return SSHResult(stdout="407 408 409")
+            if "smp_affinity_list" in command and "cat" in command:
+                for irq, cpu in ((407, 192), (408, 193), (409, 192)):
+                    if f"/proc/irq/{irq}/" in command:
+                        return SSHResult(stdout=str(cpu))
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1", interface="eno16695np0", cpus=[192, 193]
+        )
+        assert result["status"] == "ok"
+        assert result["requested_cpus"] == [192, 193]
+        assert result["applied_cpus"] == [192, 193]
+
+    @pytest.mark.asyncio
+    async def test_errors_when_requested_cpu_set_not_fully_applied(self):
+        """Issue #1449: an explicit CPU list is a contract. If the device
+        exposes fewer IRQs than requested CPUs, the applied set cannot equal
+        the request and pin_irq must report an error instead of silently
+        pinning a subset."""
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="407\n408\n"),
+                "smp_affinity_list": SSHResult(stdout="192", exit_code=0),
+                "base64": SSHResult(stdout="407 408"),
+            }
+        )
+
+        async def tracking_run(host, command, timeout=300):
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n408\n")
+            if "base64" in command:
+                return SSHResult(stdout="407 408")
+            if "smp_affinity_list" in command and "cat" in command:
+                cpu = 192 if "/proc/irq/407/" in command else 193
+                return SSHResult(stdout=str(cpu))
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1", interface="eno16695np0", cpus=[192, 193, 194]
+        )
+        assert result["status"] == "error"
+        assert result["applied_cpus"] == [192, 193]
+        assert any("does not equal requested" in e for e in result["errors"])
+        assert any("194" in e for e in result["errors"])
+
+    @pytest.mark.asyncio
+    async def test_errors_when_live_affinity_widens_beyond_requested(self):
+        """Issue #1449: a live affinity mask that includes CPUs outside the
+        requested list must fail pin_irq, not be accepted because the intended
+        CPU is present in the mask."""
+
+        async def tracking_run(host, command, timeout=300):
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if "base64" in command:
+                return SSHResult(stdout="407")
+            if "smp_affinity_list" in command and "cat" in command:
+                # Kernel kept a wider mask than the single requested CPU.
+                return SSHResult(stdout="193-255")
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1", interface="eno16695np0", cpus=[193]
+        )
+        assert result["status"] == "error"
+        assert result["assignments"] == []
+        assert any("widened" in e and "194" in e for e in result["errors"])
+
 
 # ---------------------------------------------------------------------------
 # reset_irq_pinning
@@ -916,6 +1020,137 @@ class TestVerifyHostTuning:
         )
         assert result["all_ok"] is False
         assert result["checks"]["irqbalance"]["active"] is True
+
+    @pytest.mark.asyncio
+    async def test_irq_outside_declared_cpu_range_fails(self):
+        """Issue #1449: verification must compare live IRQ affinity against the
+        declared CPU contract and name the offending IRQ/CPU. Validating only
+        pin_irq's own assignments is self-consistent and cannot catch a pin
+        applied outside the ticket's range."""
+
+        async def tracking_run(host, command, timeout=300):
+            if "/proc/interrupts" in command:
+                return SSHResult(stdout=PROC_INTERRUPTS_TWO_QUEUES)
+            if "smp_affinity_list" in command and "cat" in command:
+                if "/proc/irq/42/" in command:
+                    return SSHResult(stdout="193")
+                return SSHResult(stdout="224")
+            if "is-active" in command:
+                return SSHResult(stdout="inactive")
+            if "ethtool -l" in command:
+                return SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)
+            if "tcp_congestion_control" in command:
+                return SSHResult(stdout="bbr")
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"irq_cpus": "192-199"},
+        )
+        assert result["all_ok"] is False
+        irq_check = result["checks"]["irq"]
+        assert irq_check["ok"] is False
+        assert irq_check["declared_cpus"] == list(range(192, 200))
+        assert irq_check["out_of_range"] == [
+            {"irq": 43, "actual": "224", "outside_cpus": [224]}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_declared_cpu_range_accepts_multi_cpu_affinity(self):
+        async def tracking_run(host, command, timeout=300):
+            if "/proc/interrupts" in command:
+                return SSHResult(stdout=PROC_INTERRUPTS_TWO_QUEUES)
+            if "smp_affinity_list" in command and "cat" in command:
+                if "/proc/irq/42/" in command:
+                    return SSHResult(stdout="192-193")
+                return SSHResult(stdout="207")
+            if "is-active" in command:
+                return SSHResult(stdout="inactive")
+            if "ethtool -l" in command:
+                return SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)
+            if "tcp_congestion_control" in command:
+                return SSHResult(stdout="bbr")
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"irq_cpus": [192, "193-194", "200-207"]},
+        )
+        assert result["all_ok"] is True
+        assert result["checks"]["irq"]["out_of_range"] == []
+
+    @pytest.mark.asyncio
+    async def test_invalid_declared_cpu_contract_fails_closed(self):
+        ssh = MockSSHExecutor(
+            results={
+                "/proc/interrupts": SSHResult(stdout=PROC_INTERRUPTS_ONE_QUEUE),
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "is-active irqbalance": SSHResult(stdout="inactive"),
+                "smp_affinity_list": SSHResult(stdout="194"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"irq_cpus": {"nope": True}},
+        )
+        assert result["all_ok"] is False
+        assert "contract_error" in result["checks"]["irq"]
+        assert result["checks"]["irq"]["ok"] is False
+
+    @pytest.mark.asyncio
+    async def test_tune_hosts_verifies_against_declared_irq_cpus(self):
+        """Issue #1449: tune_hosts must build the IRQ expectation from the
+        declared `irq_cpus`, not from pin_irq's own assignments."""
+        affinity_reads = 0
+
+        async def tracking_run(host, command, timeout=300):
+            nonlocal affinity_reads
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if "base64" in command:
+                return SSHResult(stdout="407")
+            if "smp_affinity_list" in command and "cat" in command:
+                affinity_reads += 1
+                # Pin readback is correct; verification later sees drift.
+                return SSHResult(stdout="193" if affinity_reads == 1 else "255")
+            if "is-active" in command:
+                return SSHResult(stdout="inactive")
+            if "ethtool -l" in command:
+                return SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)
+            if "tcp_congestion_control" in command:
+                return SSHResult(stdout="bbr")
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_hosts"](
+            targets=[
+                {
+                    "host": "10.0.0.1",
+                    "interface": "eno16695np0",
+                    "irq_cpus": [193],
+                }
+            ]
+        )
+
+        host_result = result["results"]["10.0.0.1"]
+        assert host_result["status"] == "error"
+        verify = host_result["steps"][-1]["verify"]
+        assert verify["checks"]["irq"]["declared_cpus"] == [193]
+        assert verify["checks"]["irq"]["out_of_range"] == [
+            {"irq": 407, "actual": "255", "outside_cpus": [255]}
+        ]
 
     @pytest.mark.asyncio
     async def test_no_expected_values_runs_without_error(self):

@@ -2333,6 +2333,41 @@ def _parse_cpu_range(text: str) -> list[int]:
     return cpus
 
 
+def _parse_affinity_list(text: str) -> list[int]:
+    """Parse a live smp_affinity_list value into the CPUs it permits."""
+    try:
+        return _parse_cpu_range(text)
+    except ValueError:
+        return []
+
+
+def _normalize_cpu_contract(value: object) -> list[int]:
+    """Normalize a declared CPU contract to a sorted CPU list.
+
+    Accepts a cpulist string ("192-207"), a list of ints, or a list mixing
+    ints and range strings. Raising on a malformed contract is deliberate:
+    silently ignoring it would turn verification into a no-op.
+    """
+    if isinstance(value, str):
+        items: list[object] = [value]
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        raise ValueError(f"unsupported irq_cpus value: {value!r}")
+
+    cpus: set[int] = set()
+    for item in items:
+        if isinstance(item, bool):
+            raise ValueError(f"unsupported irq_cpus value: {item!r}")
+        if isinstance(item, int):
+            cpus.add(item)
+        elif isinstance(item, str):
+            cpus.update(_parse_cpu_range(item))
+        else:
+            raise ValueError(f"unsupported irq_cpus value: {item!r}")
+    return sorted(cpus)
+
+
 async def _discover_irqs(
     host: str,
     interface: str = "",
@@ -2482,6 +2517,13 @@ async def _pin_irq_one(
             "errors": cpu_errors,
         }
 
+    # Only an explicit CPU list is a contract we can hold pin_irq to exactly.
+    # NUMA/auto modes resolve a range from host topology, and a device may
+    # expose fewer IRQs than the range has CPUs, so requiring full coverage
+    # there would reject legitimate pins.
+    requested_cpus = sorted(set(cpus)) if cpus else None
+    allowed_cpus = set(requested_cpus) if requested_cpus is not None else None
+
     # Apply irqbalance ban/disable BEFORE writing affinities. On a busy host
     # irqbalance fires every 10 seconds; writing 64 IRQs one-by-one takes
     # ~25 seconds of sequential SSH ops, so irqbalance races against the writes
@@ -2513,7 +2555,11 @@ async def _pin_irq_one(
                 ["pgrep", "irqbalance"], capture_output=True, text=True
             ).stdout.strip()
             if not pid:
-                raise SystemExit("irqbalance not running")
+                # irqbalance being inactive is not a failure: there is nothing
+                # that can override the pin. Report it distinctly so callers
+                # do not treat a no-op as an error.
+                print("IRQBALANCE_INACTIVE")
+                raise SystemExit(0)
             sock = "/run/irqbalance/irqbalance" + pid + ".sock"
             new_irqs = {irq_set_literal}
             def rpc(msg):
@@ -2537,6 +2583,9 @@ async def _pin_irq_one(
         if r4.exit_code != 0:
             errors.append(f"irqbalance ban_irq failed: {r4.stdout.strip()}")
             ib_result["status"] = "error"
+        elif r4.stdout.strip() == "IRQBALANCE_INACTIVE":
+            ib_result["status"] = "not_running"
+            ib_result["note"] = "irqbalance is inactive; nothing to ban"
         else:
             ib_result["banned_interrupts"] = r4.stdout.strip()
             ib_result["status"] = "banned"
@@ -2561,16 +2610,39 @@ async def _pin_irq_one(
         # appears (managed IRQs on some drivers silently ignore the write).
         rv = await _ssh.run(host, f"cat /proc/irq/{irq}/smp_affinity_list 2>&1")
         actual = rv.stdout.strip()
-        if str(cpu) not in actual.split(","):
+        actual_cpus = _parse_affinity_list(actual)
+        if cpu not in actual_cpus:
             errors.append(
                 f"smp_affinity_list verify failed for IRQ {irq}: "
                 f"wrote {cpu}, got '{actual}'"
             )
+        elif allowed_cpus is not None:
+            outside = sorted(c for c in actual_cpus if c not in allowed_cpus)
+            if outside:
+                errors.append(
+                    f"smp_affinity_list widened for IRQ {irq}: wrote {cpu}, "
+                    f"live mask '{actual}' includes CPU(s) {outside} outside "
+                    f"requested {requested_cpus}"
+                )
+            else:
+                applied.append(f"IRQ {irq} → CPU {cpu}")
+                assignments.append({"irq": irq, "cpu": cpu})
         else:
             applied.append(f"IRQ {irq} → CPU {cpu}")
             assignments.append({"irq": irq, "cpu": cpu})
 
-    used_cpus = sorted({a["cpu"] for a in assignments})
+    applied_cpus = sorted({a["cpu"] for a in assignments})
+    if requested_cpus is not None:
+        uncovered = sorted(set(requested_cpus) - set(applied_cpus))
+        if uncovered:
+            errors.append(
+                f"Applied IRQ CPU set {applied_cpus} does not equal requested "
+                f"{requested_cpus} (unused CPU(s): {uncovered}"
+                f"; device exposes {len(irq_numbers)} IRQ(s) for"
+                f" {len(requested_cpus)} CPU(s))"
+            )
+
+    used_cpus = applied_cpus
 
     if irqbalance_mode == "ban_cpu":
         # Bans the union of all CPUs actually used for this device's IRQs
@@ -2608,6 +2680,8 @@ async def _pin_irq_one(
         "irq_numbers": irq_numbers,
         "cpus": cpu_list,
         "target_mode": target_mode,
+        "requested_cpus": requested_cpus,
+        "applied_cpus": applied_cpus,
         "assignments": assignments,
         "irqbalance": ib_result,
         "status": "error" if errors else "ok",
@@ -2642,6 +2716,12 @@ async def pin_irq(
       auto-detection — use this to intentionally pin to a non-local node).
     - neither: auto-detects the device's own local NUMA node and
       round-robins across its CPUs.
+
+    With an explicit `cpus` list the applied CPU set must equal the requested
+    set. The result echoes both (`requested_cpus`, `applied_cpus`) and the
+    call returns status=error if a live affinity includes a CPU outside the
+    list or if not every requested CPU is used. An inactive irqbalance is
+    reported as `not_running`, not as an error.
 
     irqbalance_mode: 'ban_irq' (default) adds the pinned IRQs to
     IRQBALANCE_BANNED_INTERRUPTS so irqbalance keeps running for other IRQs
@@ -2891,27 +2971,68 @@ async def _verify_host_tuning_one(
 
     irq_check: dict = {"irq_numbers": irq_numbers}
     expected_assignments = exp.get("irq_assignments")
+    declared_cpus_raw = exp.get("irq_cpus")
+    declared_cpus: list[int] | None = None
+    irq_ok = True
+    if declared_cpus_raw is not None:
+        try:
+            declared_cpus = _normalize_cpu_contract(declared_cpus_raw)
+        except ValueError as exc:
+            irq_check["contract_error"] = str(exc)
+            irq_ok = False
     if irq_numbers:
-        affinities: dict[int, str] = {}
+        raw_affinities: dict[int, str] = {}
+        affinities: dict[int, list[int]] = {}
         for irq in irq_numbers:
             ra = await _ssh.run(host, f"cat /proc/irq/{irq}/smp_affinity_list 2>&1")
-            affinities[irq] = ra.stdout.strip()
-        irq_check["cpu_affinity"] = affinities
+            raw_affinities[irq] = ra.stdout.strip()
+            affinities[irq] = _parse_affinity_list(raw_affinities[irq])
+        irq_check["cpu_affinity"] = raw_affinities
+        if declared_cpus is not None:
+            allowed = set(declared_cpus)
+            irq_check["declared_cpus"] = declared_cpus
+            out_of_range = []
+            for irq, actual_cpus in affinities.items():
+                outside = sorted(c for c in actual_cpus if c not in allowed)
+                # An unparseable/empty affinity is just as bad as a widened
+                # one: the IRQ is not provably inside the declared contract.
+                if not actual_cpus or outside:
+                    out_of_range.append(
+                        {
+                            "irq": irq,
+                            "actual": raw_affinities[irq],
+                            "outside_cpus": outside,
+                        }
+                    )
+            irq_check["out_of_range"] = out_of_range
+            irq_ok = irq_ok and not out_of_range
         if expected_assignments:
             mismatches = []
             for a in expected_assignments:
                 irq = a.get("irq")
                 exp_cpu = a.get("cpu")
-                actual = affinities.get(irq, "")
-                if str(exp_cpu) not in actual.split(","):
+                if exp_cpu not in affinities.get(irq, []):
                     mismatches.append(
-                        {"irq": irq, "expected_cpu": exp_cpu, "actual": actual}
+                        {
+                            "irq": irq,
+                            "expected_cpu": exp_cpu,
+                            "actual": raw_affinities.get(irq, ""),
+                        }
                     )
             irq_check["expected_assignments"] = expected_assignments
             irq_check["mismatches"] = mismatches
-            irq_ok = not mismatches
-            irq_check["ok"] = irq_ok
-            all_ok = all_ok and irq_ok
+            irq_ok = irq_ok and not mismatches
+    elif expected_assignments:
+        # Expected a pin, but the device exposes no IRQs to check against.
+        irq_check["mismatches"] = [
+            {"expected_cpu": a.get("cpu"), "actual": "no IRQs discovered"}
+            for a in expected_assignments
+        ]
+        irq_ok = False
+
+    if declared_cpus_raw is not None or expected_assignments:
+        irq_check["ok"] = irq_ok
+        all_ok = all_ok and irq_ok
     checks["irq"] = irq_check
 
     # irqbalance status
@@ -2943,10 +3064,17 @@ async def verify_host_tuning(
 ) -> str:
     """Verify that host tuning and interface settings match expected values. Re-reads sysctl, live MTU/IP, ethtool channel count, IRQ CPU affinity, and irqbalance status. Returns pass/fail per parameter with actual values. Pass mtu and ip in expected when the ticket requires them. Call after tuning to confirm settings applied, and after benchmarks to detect drift (e.g. irqbalance overriding a pin mid-run).
 
-    For IRQ verification, pass `expected["irq_assignments"]` as the exact
-    `assignments` list returned by pin_irq (e.g. [{"irq": 407, "cpu": 2},
-    ...]) — every IRQ in the list is checked against its assigned CPU, not
-    just the first one."""
+    Pass `expected["irq_cpus"]` with the CPU set/range the ticket declared
+    (e.g. "192-207" or [192, ..., 207]). Every discovered IRQ's live affinity
+    is then checked against that contract, and any IRQ touching a CPU outside
+    it is listed under `checks["irq"]["out_of_range"]` with `all_ok=false`.
+    Do not substitute the `assignments` that pin_irq returned as the
+    expectation: that validates the tool against its own output and cannot
+    catch a pin applied outside the contract.
+
+    `expected["irq_assignments"]` is still supported for an exact per-IRQ
+    check (e.g. [{"irq": 407, "cpu": 2}, ...]); each entry is checked against
+    its assigned CPU. Pass both when you have the declared range."""
     await _ensure_init()
     return json.dumps(await _verify_host_tuning_one(host, interface, expected))
 
@@ -3043,6 +3171,14 @@ async def tune_hosts(targets: list[dict]) -> str:
             expected["mtu"] = t["mtu"]
         if t.get("expected_ip") is not None:
             expected["ip"] = t["expected_ip"]
+        # Verify against the declared CPU contract, not only against what
+        # pin_irq says it did. `irq_result["assignments"]` alone is
+        # self-validating and cannot catch a pin that landed outside the
+        # requested range.
+        if t.get("irq_cpus") is not None:
+            expected["irq_cpus"] = t["irq_cpus"]
+        elif pin_irq_result and pin_irq_result.get("cpus"):
+            expected["irq_cpus"] = pin_irq_result["cpus"]
         if pin_irq_result and pin_irq_result.get("assignments"):
             expected["irq_assignments"] = pin_irq_result["assignments"]
         if expected:
