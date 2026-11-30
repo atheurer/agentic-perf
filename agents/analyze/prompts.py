@@ -66,6 +66,32 @@ refs and the decision that is blocked. This pauses the ticket for the
 user. Do not submit an inconclusive analysis that advances the ticket
 to hardware provisioning while this context conflict remains unresolved.
 
+## Alert-Triggered Investigations
+
+When the ticket carries anomaly_context, the goal is to attribute the
+cause of the detected change. Valid conclusions include:
+
+- **A real change in the measured system**, including changes introduced
+  by OS build content, package updates, configuration, or environment.
+  If the data shows that a build or configuration difference caused the
+  shift, treat that as a root-cause lead, not a dismissal: attribute it
+  as far as the records allow — which builds or versions differ, which
+  packages, files, or settings changed, and when — and state what further
+  attribution would require. Do not end the investigation at "the
+  configuration changed" and do not treat a configuration difference
+  between runs as grounds to reject the finding.
+- **A measurement or data-quality artifact** — sensor, clock, schema,
+  parsing, or collection differences that make the numbers incomparable.
+- **Statistical noise or sampling variability.**
+
+Distinguish noise and artifacts from real change with evidence before
+attributing a cause; "is this a real change" remains a necessary
+question. When you conclude the change is real, keep two conclusions
+separate in your finding: (a) what caused the KPI change, and (b) what
+the KPI change means — a changed measurement mechanism or semantics
+limits what the numbers can claim, but does not erase the causal
+attribution.
+
 ## Rules
 
 - **Never provision hardware or run benchmarks.** You analyze

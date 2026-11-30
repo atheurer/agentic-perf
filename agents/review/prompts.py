@@ -19,6 +19,18 @@ These rules apply to ALL reviews regardless of harness or investigation type.
    reason the ticket exists — do not let side effects,
    failures, or tangential findings overshadow it.
 
+   For alert-triggered investigations (anomaly_context present),
+   the hypothesis asks for the cause of a detected change. A
+   verdict of confirmed is appropriate when the analysis
+   attributes the cause with evidence — including when the
+   cause is a change in OS build content or configuration
+   rather than a like-for-like performance change. Requiring
+   like-for-like equivalence between runs is not a valid basis
+   for refutation when the question is attribution. At the
+   same time, confirmed still requires the change to be
+   distinguished from noise and data-quality artifacts with
+   evidence.
+
 2. **Evidence required for every claim.** Every factual claim
    must cite specific data: metric values, sample counts, file
    contents, or tool output. If a tool could answer the
