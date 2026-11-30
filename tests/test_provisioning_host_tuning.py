@@ -41,6 +41,18 @@ Current hardware settings:
 Combined:    4
 """
 
+ETHTOOL_L_RX_TX_ONLY = """\
+Channel parameters for eno16695np0:
+Pre-set maximums:
+RX:          8
+TX:          8
+Other:       1
+Current hardware settings:
+RX:          4
+TX:          4
+Other:       1
+"""
+
 
 def make_handlers(ssh: MockSSHExecutor):
     return make_provisioning_handlers(ssh)
@@ -99,6 +111,24 @@ class TestTuneNic:
         )
         assert result["status"] == "ok"
         assert any("ring" in a for a in result["applied"])
+
+    @pytest.mark.asyncio
+    async def test_negative_ring_buffer_rejected_before_write(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -G": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            ring_rx=-1,
+        )
+        assert result["status"] == "error"
+        assert any("non-negative" in e for e in result["errors"])
+        assert not any("ethtool -G" in c["command"] for c in ssh.calls)
 
     @pytest.mark.asyncio
     async def test_sets_offloads(self):
@@ -805,6 +835,24 @@ class TestVerifyHostTuning:
         assert result["checks"]["qdisc"]["ok"] is True
         assert result["checks"]["channels"]["ok"] is True
         assert result["checks"]["irq"]["ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_channels_rx_tx_summed_when_no_combined(self):
+        """Drivers exposing RX/TX instead of Combined are compared by sum."""
+        ssh = MockSSHExecutor(
+            results={
+                "tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2"),
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_RX_TX_ONLY),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"channels": 8},
+        )
+        assert result["checks"]["channels"]["actual"] == 8
+        assert result["checks"]["channels"]["ok"] is True
 
     @pytest.mark.asyncio
     async def test_irq_mismatch_detected(self):

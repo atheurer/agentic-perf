@@ -1727,7 +1727,9 @@ async def _tune_nic_one(
                 errors.append(f"ethtool -c read-back failed: {rb.stdout.strip()}")
             else:
                 coalesce_before = parse_ethtool_coalesce(rb.stdout)
-                rc = await _ssh.run(host, f"ethtool -C {quoted} {' '.join(parts)} 2>&1")
+                rc = await _ssh.run(
+                    host, f"ethtool -C {quoted} {shlex.join(parts)} 2>&1"
+                )
                 if rc.exit_code == 0:
                     applied.append(f"coalesce: {' '.join(parts)}")
                 else:
@@ -1748,6 +1750,8 @@ async def _tune_nic_one(
                 continue
             if isinstance(value, bool) or not isinstance(value, int):
                 errors.append(f"ring {name} must be an integer, got {value!r}")
+            elif value < 0:
+                errors.append(f"ring {name} must be non-negative, got {value}")
             else:
                 parts.append(f"{name} {value}")
         if parts and not errors:
@@ -3457,7 +3461,8 @@ async def _reset_irq_pinning_one(
     default_mask = rd.stdout.strip() or "ffffffff"
     for irq in irq_numbers:
         r2 = await _ssh.run(
-            host, f"echo {default_mask} > /proc/irq/{irq}/smp_affinity 2>&1"
+            host,
+            f"echo {shlex.quote(default_mask)} > /proc/irq/{irq}/smp_affinity 2>&1",
         )
         if r2.exit_code == 0:
             applied.append(f"IRQ {irq} affinity restored to default ({default_mask})")
@@ -3684,16 +3689,13 @@ async def _verify_host_tuning_one(
 
     # NIC channel count
     r = await _ssh.run(host, f"ethtool -l {shlex.quote(interface)} 2>&1")
-    actual_channels: int | None = None
-    sections = r.stdout.split("Current hardware settings:")
-    if len(sections) == 2:
-        for line in sections[1].splitlines():
-            if line.strip().startswith("Combined:"):
-                try:
-                    actual_channels = int(line.split()[-1])
-                except ValueError:
-                    pass
-                break
+    channel_info = parse_ethtool_channels(r.stdout)
+    actual_channels: int | None = channel_info.get("combined", {}).get("current")
+    if actual_channels is None:
+        rx_channels = channel_info.get("rx", {}).get("current")
+        tx_channels = channel_info.get("tx", {}).get("current")
+        if rx_channels is not None and tx_channels is not None:
+            actual_channels = rx_channels + tx_channels
     expected_channels = exp.get("channels")
     ch_ok = (expected_channels is None) or (actual_channels == expected_channels)
     all_ok = all_ok and ch_ok
@@ -4097,7 +4099,7 @@ async def _nm_find_connection(host: str, interface: str) -> str:
     r = await _ssh.run(
         host,
         f"nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null"
-        f" | grep ':{interface}$' | cut -d: -f1",
+        f" | grep -E {shlex.quote(':' + re.escape(interface) + '$')} | cut -d: -f1",
     )
     name = r.stdout.strip()
     return name if name else interface
@@ -4106,14 +4108,15 @@ async def _nm_find_connection(host: str, interface: str) -> str:
 async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
     conn = await _nm_find_connection(host, interface)
     r_before = await _ssh.run(
-        host, f"ip link show {interface} 2>/dev/null | grep -o 'mtu [0-9]*'"
+        host,
+        f"ip link show {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
     )
     before_mtu = r_before.stdout.strip()
 
     r = await _ssh.run(
         host,
-        f"nmcli connection modify '{conn}' 802-3-ethernet.mtu {mtu} 2>&1"
-        f" && nmcli connection up '{conn}' 2>&1",
+        f"nmcli connection modify {shlex.quote(conn)} 802-3-ethernet.mtu {mtu} 2>&1"
+        f" && nmcli connection up {shlex.quote(conn)} 2>&1",
     )
     if r.exit_code != 0:
         return {
@@ -4124,7 +4127,8 @@ async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
         }
 
     r_after = await _ssh.run(
-        host, f"ip link show {interface} 2>/dev/null | grep -o 'mtu [0-9]*'"
+        host,
+        f"ip link show {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
     )
     after_mtu = r_after.stdout.strip()
     actual = int(after_mtu.split()[-1]) if after_mtu else None
@@ -4159,13 +4163,19 @@ async def nm_set_ip(
     await _ensure_init()
     conn = await _nm_find_connection(host, interface)
     cmds = [
-        f"nmcli connection modify '{conn}' ipv4.method manual ipv4.addresses '{ip_cidr}'",
+        f"nmcli connection modify {shlex.quote(conn)} ipv4.method manual "
+        f"ipv4.addresses {shlex.quote(ip_cidr)}",
     ]
     if gateway:
-        cmds.append(f"nmcli connection modify '{conn}' ipv4.gateway '{gateway}'")
+        cmds.append(
+            f"nmcli connection modify {shlex.quote(conn)} "
+            f"ipv4.gateway {shlex.quote(gateway)}"
+        )
     if dns:
-        cmds.append(f"nmcli connection modify '{conn}' ipv4.dns '{dns}'")
-    cmds.append(f"nmcli connection up '{conn}'")
+        cmds.append(
+            f"nmcli connection modify {shlex.quote(conn)} ipv4.dns {shlex.quote(dns)}"
+        )
+    cmds.append(f"nmcli connection up {shlex.quote(conn)}")
 
     errors = []
     for cmd in cmds:
@@ -4174,7 +4184,7 @@ async def nm_set_ip(
             errors.append(r.stdout.strip())
 
     r_verify = await _ssh.run(
-        host, f"ip addr show {interface} 2>/dev/null | grep 'inet '"
+        host, f"ip addr show {shlex.quote(interface)} 2>/dev/null | grep 'inet '"
     )
     return json.dumps(
         {
@@ -4197,8 +4207,9 @@ async def nm_set_dhcp(host: str, interface: str, user: str = "root") -> str:
     conn = await _nm_find_connection(host, interface)
     r = await _ssh.run(
         host,
-        f"nmcli connection modify '{conn}' ipv4.method auto ipv4.addresses '' ipv4.gateway '' 2>&1"
-        f" && nmcli connection up '{conn}' 2>&1",
+        f"nmcli connection modify {shlex.quote(conn)} ipv4.method auto "
+        f"ipv4.addresses '' ipv4.gateway '' 2>&1"
+        f" && nmcli connection up {shlex.quote(conn)} 2>&1",
     )
     return json.dumps(
         {
@@ -4218,13 +4229,13 @@ async def nm_show_connection(host: str, interface: str, user: str = "root") -> s
     conn = await _nm_find_connection(host, interface)
     r = await _ssh.run(
         host,
-        f"nmcli connection show '{conn}' 2>/dev/null"
+        f"nmcli connection show {shlex.quote(conn)} 2>/dev/null"
         f" | grep -E 'ipv4\\.method|ipv4\\.addresses|802-3-ethernet\\.mtu|GENERAL\\.STATE'",
     )
     live = await _ssh.run(
         host,
-        f"ip link show {interface} 2>/dev/null | grep -o 'mtu [0-9]*';"
-        f" ip addr show {interface} 2>/dev/null | grep 'inet '",
+        f"ip link show {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*';"
+        f" ip addr show {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
     )
     return json.dumps(
         {
@@ -4250,7 +4261,7 @@ async def nm_verify_interface(
     checks: dict[str, dict] = {}
     all_ok = True
 
-    r_link = await _ssh.run(host, f"ip link show {interface} 2>/dev/null")
+    r_link = await _ssh.run(host, f"ip link show {shlex.quote(interface)} 2>/dev/null")
     link_output = r_link.stdout
 
     m = re.search(r"mtu (\d+)", link_output)
@@ -4260,7 +4271,7 @@ async def nm_verify_interface(
     checks["mtu"] = {"actual": actual_mtu, "expected": expected_mtu, "ok": mtu_ok}
 
     r_addr = await _ssh.run(
-        host, f"ip addr show {interface} 2>/dev/null | grep 'inet '"
+        host, f"ip addr show {shlex.quote(interface)} 2>/dev/null | grep 'inet '"
     )
     actual_interfaces = [
         fields[1]
