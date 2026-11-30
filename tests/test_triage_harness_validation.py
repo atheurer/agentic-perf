@@ -184,6 +184,8 @@ async def test_user_quads_assignment_directive_survives_triage():
             "directives": {"quads": assignment},
         },
         _make_provider(),
+        # The host-verbatim gate requires user provenance for named hosts.
+        description="Use f14-h01-000-r650.example.com as the target.",
         custom_fields={
             "resource_provider": "user_provided",
             "directives": {"quads": assignment},
