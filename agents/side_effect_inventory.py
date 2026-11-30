@@ -46,6 +46,7 @@ INVENTORIED_SIDE_EFFECTS = (
         "filesystem",
     ),
     ("agents/benchmark/harnesses/boot_time.py", "_drain_stream", "filesystem"),
+    ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"),
     ("agents/benchmark/server.py", "_prepare_operation_result", "filesystem"),
     ("agents/benchmark/server.py", "_persist_validated_runfile", "mutating_http_state"),
     (
@@ -1245,6 +1246,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/benchmark/server.py:execute_benchmark",
+        "2027-12-31",
+    ),
+    ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:_endpoint_failure_diagnostics",
         "2027-12-31",
     ),
     ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"): (
