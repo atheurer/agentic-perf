@@ -81,11 +81,14 @@ nm_set_ip(host, interface="eno16695np0",
 ```
 nm_set_dhcp(host, interface="eno16695np0")
 ```
-Confirm `ipv4.method: auto` with `nm_show_connection` and record the observed
-live address. `nm_verify_interface` checks link state, but does not by itself
-prove that a DHCP lease was acquired. `nm_show_connection` also does not expose
-lease metadata, so do not treat any live address as lease proof; request
-clarification when lease verification is required.
+Then verify the lease with `nm_verify_interface(host, interface=...,
+expected_dhcp=true)`. It requires an active NetworkManager connection
+(resolved by UUID) with `ipv4.method: auto`, an acquired DHCP4 lease
+(nmcli `DHCP4.OPTION`), and a dynamic live address (finite `valid_lft`) —
+so an UP interface with no address, or a stale permanent address, can
+never pass. This is the lease proof: do not treat any live address from
+`nm_show_connection` as evidence of a lease, and do not request
+clarification when lease verification is required — the tool answers it.
 
 ### Private test network pattern
 
