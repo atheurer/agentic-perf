@@ -1732,15 +1732,15 @@ async def _tune_nic_one(
                 )
                 if rc.exit_code == 0:
                     applied.append(f"coalesce: {' '.join(parts)}")
+                    ra = await _ssh.run(host, f"ethtool -c {quoted} 2>&1")
+                    if ra.exit_code == 0:
+                        coalesce_after = parse_ethtool_coalesce(ra.stdout)
+                    else:
+                        errors.append(
+                            f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                        )
                 else:
                     errors.append(f"ethtool -C failed: {rc.stdout.strip()}")
-                ra = await _ssh.run(host, f"ethtool -c {quoted} 2>&1")
-                if ra.exit_code == 0:
-                    coalesce_after = parse_ethtool_coalesce(ra.stdout)
-                else:
-                    errors.append(
-                        f"ethtool -c after-state read failed: {ra.stdout.strip()}"
-                    )
 
     # Ring buffers
     if ring_rx is not None or ring_tx is not None:
@@ -2726,7 +2726,8 @@ async def _tune_tcp_one(
             tc_result = {
                 "interface": interface,
                 "qdisc": qdisc,
-                "ok": qdisc in qdisc_effective,
+                "ok": bool(qdisc_effective)
+                and all(kind == qdisc for kind in qdisc_effective),
                 "effective": qdisc_effective,
                 "output": rv2.stdout.strip(),
             }
@@ -2888,7 +2889,10 @@ async def _discover_irqs(
         )
         return sorted({int(v["irq"]) for v in vectors}), resolved_pci
 
-    device_path = _device_path(interface, pci)
+    try:
+        device_path = _device_path(interface, pci)
+    except ValueError:
+        return [], pci
     resolved_pci = pci
 
     if device_path and not resolved_pci:
@@ -2943,7 +2947,10 @@ async def _irq_name_table(
     Filter and trim on the host with awk: keep only device lines and emit just
     ``irq<TAB>chip<TAB>name``. That keeps the payload bounded by queue count.
     """
-    device_path = _device_path(interface, pci)
+    try:
+        device_path = _device_path(interface, pci)
+    except ValueError:
+        return pci, []
     resolved_pci = pci
     if device_path and not resolved_pci:
         rp = await _ssh.run(
@@ -3005,7 +3012,10 @@ async def _resolve_target_cpus(
         node = numa_node
         mode = f"numa_node:{node}"
     else:
-        device_path = _device_path(interface, pci)
+        try:
+            device_path = _device_path(interface, pci)
+        except ValueError as exc:
+            return [], "", [str(exc)]
         if not device_path:
             return [], "", ["Cannot auto-detect NUMA node without interface or pci"]
         rn = await _ssh.run(host, f"cat {shlex.quote(device_path + '/numa_node')} 2>&1")
@@ -3173,7 +3183,8 @@ async def _pin_irq_one(
         # raw large hex number is silently rejected. smp_affinity_list accepts
         # a plain integer regardless of CPU count — confirmed live on 768-CPU host.
         r2 = await _ssh.run(
-            host, f"echo {cpu} > /proc/irq/{irq}/smp_affinity_list 2>&1"
+            host,
+            f"echo {shlex.quote(str(cpu))} > /proc/irq/{int(irq)}/smp_affinity_list 2>&1",
         )
         if r2.exit_code != 0:
             errors.append(
@@ -3182,7 +3193,7 @@ async def _pin_irq_one(
             continue
         # Verify the write actually landed — read back and confirm the CPU
         # appears (managed IRQs on some drivers silently ignore the write).
-        rv = await _ssh.run(host, f"cat /proc/irq/{irq}/smp_affinity_list 2>&1")
+        rv = await _ssh.run(host, f"cat /proc/irq/{int(irq)}/smp_affinity_list 2>&1")
         actual = rv.stdout.strip()
         actual_cpus = _parse_affinity_list(actual)
         if cpu not in actual_cpus:
@@ -3338,7 +3349,7 @@ async def _get_irq_affinity_one(
         }
 
     irq_ids = sorted({int(v["irq"]) for v in vectors})
-    loop = " ".join(str(i) for i in irq_ids)
+    loop = " ".join(shlex.quote(str(i)) for i in irq_ids)
     command = (
         f"for n in {loop}; do "
         "a=$(cat /proc/irq/$n/smp_affinity_list 2>/dev/null); "
@@ -3840,7 +3851,9 @@ async def _verify_host_tuning_one(
         raw_affinities: dict[int, str] = {}
         affinities: dict[int, list[int]] = {}
         for irq in irq_numbers:
-            ra = await _ssh.run(host, f"cat /proc/irq/{irq}/smp_affinity_list 2>&1")
+            ra = await _ssh.run(
+                host, f"cat /proc/irq/{int(irq)}/smp_affinity_list 2>&1"
+            )
             raw_affinities[irq] = ra.stdout.strip()
             affinities[irq] = _parse_affinity_list(raw_affinities[irq])
         irq_check["cpu_affinity"] = raw_affinities

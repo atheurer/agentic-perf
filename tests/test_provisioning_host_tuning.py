@@ -1302,6 +1302,16 @@ qdisc fq_codel 0: parent 8001:2
 
 class TestGetIrqAffinity:
     @pytest.mark.asyncio
+    async def test_invalid_interface_rejected_without_crash(self):
+        ssh = MockSSHExecutor()
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1", interface="../../etc"
+        )
+        assert result["status"] == "error"
+        assert result["vectors"] == []
+
+    @pytest.mark.asyncio
     async def test_mlx5_name_to_irq_to_cpu_table(self):
         ssh = MockSSHExecutor(
             results={
