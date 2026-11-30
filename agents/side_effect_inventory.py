@@ -160,6 +160,11 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/provisioning/agent.py", "_apply_system_config", "filesystem"),
     ("agents/provisioning/agent.py", "_ssh_run", "subprocess"),
     ("agents/provisioning/server.py", "_check_existing_install_one", "ssh"),
+    (
+        "agents/provisioning/server.py",
+        "_record_harness_install_provenance",
+        "mutating_http_state",
+    ),
     ("agents/provisioning/server.py", "_check_host_prerequisites_one", "ssh"),
     ("agents/provisioning/server.py", "_configure_flow_steering_one", "ssh"),
     ("agents/provisioning/server.py", "_discover_crucible_token_files", "ssh"),
@@ -213,6 +218,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/resource/agent.py", "_auto_reservation_selection", "cloud_resource"),
     ("agents/resource/agent.py", "_ssh_cleanup_provider", "cloud_resource"),
     ("agents/resource/agent.py", "_duration_requirement_changed", "cloud_resource"),
+    ("agents/resource/agent.py", "_harness_removal_allowed", "cloud_resource"),
     ("agents/resource/agent.py", "_explicit_provider_selection", "cloud_resource"),
     ("agents/resource/agent.py", "_jumpstarter_selector_changed", "cloud_resource"),
     ("agents/resource/agent.py", "__init__", "cloud_resource"),
@@ -893,6 +899,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("state_store/api/tickets.py", "create_ticket", "mutating_http_state"),
     ("state_store/api/tickets.py", "extend_iterations", "mutating_http_state"),
     ("state_store/api/tickets.py", "kernel_control", "mutating_http_state"),
+    ("state_store/api/tickets.py", "record_harness_installs", "mutating_http_state"),
     ("state_store/api/tickets.py", "release_claim", "mutating_http_state"),
     ("state_store/api/tickets.py", "renew_claim", "mutating_http_state"),
     ("state_store/api/tickets.py", "update_fields", "mutating_http_state"),
@@ -1724,6 +1731,16 @@ INVENTORY_DISPOSITIONS = {
         "agents/provisioning/server.py:_check_existing_install_one",
         "2027-12-31",
     ),
+    (
+        "agents/provisioning/server.py",
+        "_record_harness_install_provenance",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_record_harness_install_provenance",
+        "2027-12-31",
+    ),
     ("agents/provisioning/server.py", "_check_host_prerequisites_one", "ssh"): (
         "audited",
         "observability-maintainers",
@@ -2040,6 +2057,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/resource/agent.py:_auto_reservation_selection",
+        "2027-12-31",
+    ),
+    ("agents/resource/agent.py", "_harness_removal_allowed", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/agent.py:_harness_removal_allowed",
         "2027-12-31",
     ),
     ("agents/resource/agent.py", "_ssh_cleanup_provider", "cloud_resource"): (
@@ -4842,6 +4865,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "state_store/api/tickets.py:kernel_control",
+        "2027-12-31",
+    ),
+    ("state_store/api/tickets.py", "record_harness_installs", "mutating_http_state"): (
+        "audited",
+        "observability-maintainers",
+        "state_store/api/tickets.py:record_harness_installs",
         "2027-12-31",
     ),
     ("state_store/api/tickets.py", "release_claim", "mutating_http_state"): (
