@@ -29,9 +29,15 @@ management and is NOT a substitute for `fq` with BBR.
 
 **Critical gotcha:** `sysctl -w net.core.default_qdisc=fq` only affects
 interfaces created AFTER the change. For a NIC that is already up (e.g.
-`eno16695np0`), you must also run `tc qdisc replace dev <interface> root fq`
-to change the qdisc on the live interface. Always pass `interface` to
-`tune_tcp` — it handles both the sysctl and the `tc` command.
+`eno16695np0`), the live interface's qdisc must also be replaced — but
+never run `tc qdisc replace dev <interface> root fq` yourself: on a
+multiqueue NIC that destroys the `mq` root and every per-queue leaf,
+replacing the queueing and locking model with a single queue (#1370).
+Always pass `interface` to `tune_tcp` — it sets the sysctl and applies
+the qdisc to the live interface, preserving the `mq` root and replacing
+each per-queue leaf (pass `preserve_multiqueue=false` only when a
+single-queue root is explicitly intended). `verify_host_tuning` checks
+the per-queue leaves on multiqueue devices.
 
 Always set both together, with the interface:
 ```python
