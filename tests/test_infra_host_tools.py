@@ -137,6 +137,35 @@ class TestGetEthtoolInfo:
         assert patch_ssh.calls == []
 
     @pytest.mark.asyncio
+    async def test_channels_mode(self, patch_ssh):
+        patch_ssh._results["ethtool -l"] = SSHResult(
+            exit_code=0,
+            stdout=(
+                "Pre-set maximums:\nCombined: 16\n"
+                "Current hardware settings:\nCombined: 4\n"
+            ),
+        )
+        result = await srv.get_ethtool_info("10.0.0.1", "eth0", mode="channels")
+        data = json.loads(result)
+        assert data["data"]["combined"] == {"current": 4, "max": 16}
+        assert any("ethtool -l" in c["command"] for c in patch_ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_coalesce_mode(self, patch_ssh):
+        patch_ssh._results["ethtool -c"] = SSHResult(
+            exit_code=0,
+            stdout=(
+                "Coalesce parameters for eth0:\n"
+                "Adaptive RX: off  TX: off\nrx-usecs: 8\nrx-frames: n/a\n"
+            ),
+        )
+        result = await srv.get_ethtool_info("10.0.0.1", "eth0", mode="coalesce")
+        data = json.loads(result)
+        assert data["data"]["values"]["rx_usecs"] == 8
+        assert data["data"]["values"]["adaptive_rx"] == "off"
+        assert data["data"]["not_applicable"] == ["rx_frames"]
+
+    @pytest.mark.asyncio
     async def test_features_no_raw_field(self, patch_ssh):
         """Features output should not include the redundant 'raw' field."""
         patch_ssh._results["ethtool -k"] = SSHResult(
