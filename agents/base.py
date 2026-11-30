@@ -30,6 +30,8 @@ from providers.llm.base import (
     ToolDefinition,
     ToolResult,
 )
+from providers.llm.moderated import ModeratedLLMProvider
+from providers.moderation import ModerationBlockedError, ModerationDecision
 from providers.tracing import (
     ActionType,
     LifecycleState,
@@ -248,6 +250,15 @@ class AgentBase(ABC):
     # to the ticket scratchpad workspace to optimize LLM tokens.
     DEFAULT_TOOL_SPILL_THRESHOLD = 4096
 
+    @property
+    def llm(self) -> LLMProvider:
+        return self._llm
+
+    @llm.setter
+    def llm(self, llm_provider: LLMProvider) -> None:
+        self._llm = llm_provider
+        self._attach_moderation_audit()
+
     def __init__(
         self,
         agent_name: str,
@@ -291,6 +302,34 @@ class AgentBase(ABC):
         self.trace_context = None
         self._trace = TraceRecorder()
         self._trace_terminal_state = LifecycleState.COMPLETED
+        self._attach_moderation_audit()
+
+    def set_llm_provider(self, llm_provider: LLMProvider) -> None:
+        self.llm = llm_provider
+
+    def _attach_moderation_audit(self) -> None:
+        if not isinstance(self.llm, ModeratedLLMProvider):
+            return
+        self.llm.set_audit_callback(self._record_moderation_audit)
+
+    def _record_moderation_audit(self, decision: ModerationDecision) -> None:
+        ticket_id = self._current_ticket_id or "unknown"
+        if self._events is None:
+            logger.warning(
+                "content_filtered",
+                extra={
+                    "event_type": "content_filtered",
+                    "ticket_id": ticket_id,
+                    **decision.audit_data(),
+                },
+            )
+            return
+        self._events.emit(
+            ticket_id,
+            self.agent_name,
+            "content_filtered",
+            decision.audit_data(),
+        )
 
     def _install_mcp_tools(self, mcp_tools: list[ToolDefinition]) -> None:
         """Merge fresh MCP tools while preserving immutable local tool definitions."""
@@ -1901,6 +1940,11 @@ class AgentBase(ABC):
             # emitting an error event, since this is expected/intentional.
             logger.info(f"[{self.agent_name}] Stopped cleanly after HITL timeout: {e}")
             return
+        except ModerationBlockedError as exc:
+            await self._handle_moderation_block(
+                ticket_id, ticket.get("status", ""), exc
+            )
+            return
         except Exception as e:
             self._emit(ticket_id, "agent_error", {"reason": str(e)})
             raise
@@ -1910,6 +1954,80 @@ class AgentBase(ABC):
 
         self._emit(ticket_id, "agent_finished")
         logger.info(f"[{self.agent_name}] Finished on ticket {ticket_id}")
+
+    async def _handle_moderation_block(
+        self,
+        ticket_id: str,
+        current_status: str,
+        error: ModerationBlockedError,
+    ) -> None:
+        decision = error.decision
+        if not decision.audit_recorded:
+            self._emit_moderation_audit_failure(ticket_id, decision)
+        comment = (
+            f"**Agent {self.agent_name} stopped safely.** The request or response "
+            "failed content moderation and was not displayed or executed."
+        )
+        try:
+            await self._add_comment(ticket_id, comment)
+            if self._can_pause_for_guidance(current_status):
+                await self._transition_ticket(
+                    ticket_id,
+                    "awaiting_customer_guidance",
+                    comment=(
+                        f"{self.agent_name} stopped because content failed moderation"
+                    ),
+                )
+            else:
+                await self._abort_unpausable(
+                    ticket_id,
+                    current_status,
+                    "content_moderation",
+                )
+        except Exception:
+            logger.exception(
+                "[%s] Could not complete moderation pause for %s",
+                self.agent_name,
+                ticket_id,
+            )
+
+    def _emit_moderation_audit_failure(
+        self,
+        ticket_id: str,
+        decision: ModerationDecision,
+    ) -> None:
+        data = decision.audit_data()
+        if self._events is None:
+            logger.error(
+                "moderation_audit_failed",
+                extra={
+                    "event_type": "moderation_audit_failed",
+                    "ticket_id": ticket_id,
+                    "direction": data["direction"],
+                    "scope": data["scope"],
+                },
+            )
+            return
+        try:
+            self._emit(
+                ticket_id,
+                "moderation_audit_failed",
+                {
+                    "direction": data["direction"],
+                    "scope": data["scope"],
+                    "failure_reason": "audit_failed",
+                },
+            )
+        except Exception:
+            logger.error(
+                "moderation_audit_failed",
+                extra={
+                    "event_type": "moderation_audit_failed",
+                    "ticket_id": ticket_id,
+                    "direction": data["direction"],
+                    "scope": data["scope"],
+                },
+            )
 
     @abstractmethod
     def _system_prompt(self, ticket: dict[str, Any]) -> str: ...

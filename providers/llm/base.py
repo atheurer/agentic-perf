@@ -117,6 +117,12 @@ class LLMProvider(ABC):
             return self.max_tokens
         return DEFAULT_LLM_MAX_TOKENS
 
+    def safety_profile(self) -> dict[str, Any]:
+        return {
+            "provider_native_filtering": "unknown",
+            "configurable": False,
+        }
+
     @abstractmethod
     async def complete(
         self,

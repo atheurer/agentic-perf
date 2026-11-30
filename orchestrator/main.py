@@ -324,6 +324,7 @@ def _make_llm_provider(
         base_url=config._openai_base_url,
         api=api or getattr(config, "llm_api", "chat_completions"),
         gemini_api_key=config._gemini_api_key,
+        moderation={"enabled": config.moderation_enabled},
     )
 
 
@@ -4055,6 +4056,20 @@ async def _poll_loop_after_lease(
         llm.reasoning_effort = config.llm_reasoning_effort
     llm.max_tokens = config.llm_max_tokens
     llm_factory = _make_llm_factory(config)
+    if not config.moderation_enabled:
+        logger.warning("Content moderation explicitly disabled by configuration")
+    else:
+        logger.info("Content moderation enabled and fail-closed")
+    safety_profile_factory = getattr(llm, "safety_profile", None)
+    safety_profile = (
+        safety_profile_factory()
+        if callable(safety_profile_factory)
+        else {
+            "provider_native_filtering": "unknown",
+            "configurable": False,
+        }
+    )
+    logger.info("Resolved LLM safety profile: %s", safety_profile)
 
     record_orchestrator_status("validating_models")
     await _validate_models(config, secrets)

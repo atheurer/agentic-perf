@@ -319,6 +319,13 @@ def _initialize_runtime(app: FastAPI, port: int, cfg: dict) -> None:
     record_store_status("mounting_routers")
     mount_routers(app, auth, rate_limit_dep)
 
+    moderation_cfg = cfg.get("moderation", {})
+    if not isinstance(moderation_cfg, dict):
+        raise ValueError("moderation must be an object")
+    moderation_enabled = moderation_cfg.get("enabled", True)
+    if not isinstance(moderation_enabled, bool):
+        raise ValueError("moderation.enabled must be a boolean")
+
     chat_cfg = cfg.get("chat", {})
     if chat_cfg.get("enabled", False):
         try:
@@ -326,6 +333,8 @@ def _initialize_runtime(app: FastAPI, port: int, cfg: dict) -> None:
             from providers.llm.factory import create_llm_provider
 
             llm_cfg = cfg.get("llm", {})
+            if not moderation_enabled:
+                logger.warning("Content moderation explicitly disabled for chat")
             chat_model_cfg = cfg.get("agent_models", {}).get("chat", {})
             provider = llm_cfg.get("provider", "")
             model = chat_model_cfg.get("model", llm_cfg.get("model", ""))
@@ -337,6 +346,7 @@ def _initialize_runtime(app: FastAPI, port: int, cfg: dict) -> None:
                     backend=llm_cfg.get("backend", ""),
                     project_id=llm_cfg.get("project_id", ""),
                     region=llm_cfg.get("region", ""),
+                    moderation={"enabled": moderation_enabled},
                 )
                 if max_tokens := chat_model_cfg.get("max_tokens"):
                     chat_llm.max_tokens = int(max_tokens)
@@ -347,7 +357,9 @@ def _initialize_runtime(app: FastAPI, port: int, cfg: dict) -> None:
                     store_url=f"http://localhost:{port}",
                     max_tool_rounds=int(chat_model_cfg.get("max_tool_rounds", 10)),
                     audit_token=token,
+                    moderation_enabled=moderation_enabled,
                 )
+                logger.info("Chat LLM safety profile: %s", chat_llm.safety_profile())
                 logger.info("Chat agent enabled (model=%s)", model)
             else:
                 logger.warning("Chat enabled but no LLM provider/model configured")

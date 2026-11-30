@@ -121,6 +121,13 @@ class MockLLMProvider(LLMProvider):
         self._call_count = 0
         self._agent_name = agent_name
 
+    def safety_profile(self) -> dict[str, Any]:
+        return {
+            "provider": "mock",
+            "provider_native_filtering": "none",
+            "configurable": False,
+        }
+
     async def complete(
         self,
         system_prompt: str,

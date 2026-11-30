@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from paths import CONFIG_PATH, get_instance_name, resolve_state_store
+from providers.moderation import MODERATION_CATEGORIES
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,13 @@ class OrchestratorConfig:
         cfg = raw_config if raw_config is not None else _load_config_file()
         self.raw = cfg  # Full config for subsystem access
         llm_cfg = cfg.get("llm", {})
+        moderation_cfg = cfg.get("moderation", {})
+        if not isinstance(moderation_cfg, dict):
+            raise ValueError("moderation must be an object")
+        moderation_enabled = moderation_cfg.get("enabled", True)
+        if not isinstance(moderation_enabled, bool):
+            raise ValueError("moderation.enabled must be a boolean")
+        self.moderation_enabled = moderation_enabled
 
         resolved_store_url, resolved_store_port = resolve_state_store(cfg)
         self.state_store_url = state_store_url or resolved_store_url
@@ -878,6 +886,11 @@ def build_redacted_config(
             "model_timeouts": safe_model_timeouts,
             "max_tokens": config.llm_max_tokens,
             "reasoning_effort": config.llm_reasoning_effort,
+        },
+        "moderation": {
+            "enabled": config.moderation_enabled,
+            "fail_closed": True,
+            "categories": list(MODERATION_CATEGORIES),
         },
         "orchestrator": {
             "poll_interval": config.poll_interval,

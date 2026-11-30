@@ -602,6 +602,22 @@ class TestResponseParsing:
 class TestLLMFactory:
     """Test that the factory creates GeminiLLMProvider."""
 
+    def test_safety_settings_block_medium_harm_categories(self) -> None:
+        from google.genai import types
+
+        settings = GeminiLLMProvider._safety_settings()
+
+        assert {setting.category for setting in settings} == {
+            types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+            types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+            types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+            types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        }
+        assert all(
+            setting.threshold == types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE
+            for setting in settings
+        )
+
     def test_gemini_provider(self):
         from providers.llm.factory import create_llm_provider
         from providers.llm.gemini import GeminiLLMProvider
@@ -609,7 +625,7 @@ class TestLLMFactory:
         provider = create_llm_provider(
             "gemini", model="gemini-2.5-flash", api_key="test-key"
         )
-        assert isinstance(provider, GeminiLLMProvider)
+        assert isinstance(provider.provider, GeminiLLMProvider)
 
     def test_google_alias(self):
         from providers.llm.factory import create_llm_provider
@@ -618,4 +634,4 @@ class TestLLMFactory:
         provider = create_llm_provider(
             "google", model="gemini-2.5-pro", api_key="test-key"
         )
-        assert isinstance(provider, GeminiLLMProvider)
+        assert isinstance(provider.provider, GeminiLLMProvider)

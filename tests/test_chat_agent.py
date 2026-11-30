@@ -1802,7 +1802,7 @@ class TestChatAPI:
         assert agent._sent_response_deliveries == {"alice": "request-A"}
         response = await agent.handle_message("alice", "retry", "token")
         assert "before retrying" in response
-        agent._llm.complete.assert_not_awaited()
+        agent._llm.provider.complete.assert_not_awaited()
         assert agent.mark_response_delivery_complete("alice", "request-B") is False
         assert agent.is_session_indeterminate("alice")
         assert agent.mark_response_delivery_complete("alice", "request-A") is True
