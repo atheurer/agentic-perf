@@ -71,7 +71,10 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
-from providers.skills.crucible import crucible_runfile_contract_errors
+from providers.skills.crucible import (
+    crucible_failure_probe,
+    crucible_runfile_contract_errors,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -538,6 +541,58 @@ _initialized = False
 _crucible_mcp: CrucibleMCPAdapter | None = None
 
 
+async def _endpoint_failure_diagnostics(run_file: dict[str, Any]) -> dict[str, Any]:
+    """Run harness-declared read-only probes on endpoint hosts (#1359).
+
+    When a crucible run fails, the harness may declare read-only probe
+    commands (providers/skills/crucible.py::crucible_failure_probe) whose
+    output distinguishes the real failure mode — e.g. a leftover uperf
+    server holding the data port — from the generic client-connection
+    symptom. Bounded: SSH-reachable hosts only, at most three hosts, ten
+    seconds per command, marked non-mutating, output capped per host.
+    Probe failures are non-fatal and reported as such.
+    """
+    probe = crucible_failure_probe(run_file)
+    if probe is None or _ssh is None:
+        return {}
+    fields = _ticket.get("custom_fields", {}) if _ticket else {}
+    hw = fields.get("ssh_hardware_ips") or fields.get("assigned_hardware_ips") or {}
+    hosts: list[str] = []
+    controller = hw.get("controller")
+    if isinstance(controller, str) and controller:
+        hosts.append(controller)
+    targets = hw.get("targets")
+    if isinstance(targets, list):
+        hosts.extend(str(target) for target in targets if target)
+    hosts = list(dict.fromkeys(hosts))[:3]
+    if not hosts:
+        return {}
+    results: dict[str, str] = {}
+    for host in hosts:
+        lines: list[str] = []
+        for command in probe["commands"]:
+            try:
+                result = await _ssh.run(
+                    host,
+                    command,
+                    timeout=10,
+                    mutating=False,
+                )
+                output = (result.stdout or "").strip()
+                # Cap per command: diagnostics, not a firehose.
+                lines.append(output[:2000] if output else "(no output)")
+            except Exception as exc:
+                lines.append(f"(probe failed: {exc})")
+        results[host] = "\n".join(lines)[:4000]
+    return {
+        "failure_diagnostics": {
+            "name": probe["name"],
+            "guidance": probe["guidance"],
+            "hosts": results,
+        }
+    }
+
+
 def _truncated_output_guidance(
     stdout: str,
     stderr: str,
@@ -860,9 +915,10 @@ class _BenchmarkOperation:
             "complete": "complete",
             "fail": "fail",
             "indeterminate": "mark_indeterminate",
+            "release": "release",
         }[action]
         call_kwargs = {"descriptor": kwargs.get("descriptor", {})}
-        if action in {"prepared", "side-effect-started"}:
+        if action in {"prepared", "side-effect-started", "release"}:
             call_kwargs = {}
         elif action == "external-id":
             call_kwargs = {"external_ids": kwargs.get("external_ids", {})}
@@ -882,6 +938,16 @@ class _BenchmarkOperation:
                 self._local.close()
         finally:
             self._closed = True
+
+    async def release(self, operation: dict[str, Any]) -> None:
+        """Relinquish a pre-side-effect lease without terminalizing (#1357).
+
+        Stops lease renewal first — a renewal racing the release would
+        either fail on the released record or resurrect the lease.
+        """
+        await self._await_renewal_resolution()
+        await self.stop_renewal()
+        await self.transition("release", operation)
 
     async def terminalize(
         self,
@@ -1393,7 +1459,7 @@ async def get_execution_config(harness_name: str) -> str:
 
 @mcp.tool()
 async def get_runfile_schema(harness: str = "crucible") -> str:
-    """Get the JSON schema that defines the structure of a valid run-file. Use this to understand what top-level keys, benchmark objects, endpoint structures, and mv-params formats are allowed. The schema enforces additionalProperties: false, so only documented keys are permitted."""
+    """Get the JSON schema that defines the structure of a valid run-file. For Crucible, the gateway serves the structural reference as the `docs/run-files` context ref and enforces the installed schema through validation."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
@@ -1403,8 +1469,9 @@ async def get_runfile_schema(harness: str = "crucible") -> str:
                 "harness": "crucible",
                 "message": (
                     "The Crucible run-file schema is controller-sourced context. "
-                    'Use get_skill_context(subject="harness/crucible", operation="bootstrap" or '
-                    '"read") to retrieve it.'
+                    "Read get_skill_context(subject='harness/crucible', "
+                    "operation='read', ref='docs/run-files') for the structural "
+                    "reference, and use validate_benchmark for schema enforcement."
                 ),
             }
         )
@@ -1425,7 +1492,7 @@ async def get_runfile_schema(harness: str = "crucible") -> str:
 
 @mcp.tool()
 async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str:
-    """Get the parameter definitions (multiplex.json) for a specific benchmark. Returns presets (named parameter sets like 'basic', 'default') and validations (regex patterns for allowed values per argument). Use this to understand what mv-params arguments are valid and what values they accept."""
+    """Get the parameter definitions for a specific benchmark. For Crucible, use the gateway ref `benchmark/<name>`, which returns parameter validation rules, CDM/output metadata, and the benchmark description."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
@@ -1436,8 +1503,11 @@ async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str
                 "harness": "crucible",
                 "message": (
                     "Crucible benchmark metadata is controller-sourced context. "
-                    "Use get_skill_context(subject='harness/crucible') to read multiplex.json "
-                    "and related files."
+                    "Read get_skill_context(subject='harness/crucible', "
+                    "operation='read', ref='benchmark/<name>') for the description, "
+                    "CDM/output metadata, and parameter_validation rules. Named "
+                    "presets are not exposed; parameters that are omitted keep "
+                    "their preset defaults automatically."
                 ),
             }
         )
@@ -1698,8 +1768,10 @@ async def get_tool_params(tool: str, harness: str = "crucible") -> str:
                 "harness": "crucible",
                 "message": (
                     "Crucible tool metadata is controller-sourced context. "
-                    "Use get_skill_context(subject='harness/crucible') to read the tool "
-                    "metadata and parameter files."
+                    "Read get_skill_context(subject='harness/crucible', "
+                    "operation='read', ref='tools/<tool>') for the tool metadata, "
+                    "and docs/tool-collection for the default tools and their "
+                    "common arguments."
                 ),
             }
         )
@@ -1755,8 +1827,10 @@ async def get_example_runfile(
                 "harness": "crucible",
                 "endpoint_type": ep_type,
                 "message": (
-                    "Crucible examples are controller-sourced context. Use "
-                    "get_skill_context(subject='harness/crucible') to discover and read them."
+                    "Crucible example run-files are not served over MCP. Read "
+                    "get_skill_context(subject='harness/crucible', "
+                    "operation='read', ref='docs/run-files') for the run-file "
+                    "structure and construct the document from the ticket."
                 ),
             }
         )
@@ -2271,6 +2345,43 @@ def _normalize_plan_mv_params(plan_mv_params):
     return {}
 
 
+def _plan_mv_param_entries(plan_mv_params: Any) -> list[dict[str, Any]]:
+    """Extract (arg, vals, role) entries from either plan mv_params form.
+
+    A plan entry may carry an explicit ``role`` — the user's multiplex
+    role contract (#1385). The same argument may appear twice with
+    different roles (e.g. cpu-pin once for the client and once for the
+    server), so entries are a list, never collapsed by arg. The dict form
+    accepts both ``{arg: vals}`` and ``{arg: {"vals": ..., "role": ...}}``.
+    """
+    entries: list[dict[str, Any]] = []
+    if isinstance(plan_mv_params, list):
+        for entry in plan_mv_params:
+            if isinstance(entry, dict) and entry.get("arg"):
+                role = entry.get("role")
+                entries.append(
+                    {
+                        "arg": str(entry["arg"]),
+                        "vals": entry.get("vals"),
+                        "role": str(role) if isinstance(role, str) and role else None,
+                    }
+                )
+    elif isinstance(plan_mv_params, dict):
+        for arg, value in plan_mv_params.items():
+            if isinstance(value, dict):
+                role = value.get("role")
+                entries.append(
+                    {
+                        "arg": str(arg),
+                        "vals": value.get("vals"),
+                        "role": (str(role) if isinstance(role, str) and role else None),
+                    }
+                )
+            else:
+                entries.append({"arg": str(arg), "vals": value, "role": None})
+    return entries
+
+
 def _check_plan_mv_params(
     ticket: dict[str, Any],
     run_file: dict[str, Any] | None,
@@ -2289,7 +2400,10 @@ def _check_plan_mv_params(
     """
     # Harness-neutral: the run file under execution is passed in
     # directly (from the validation record for crucible, or the
-    # caller-supplied file for generic adapters).
+    # caller-supplied file for generic adapters). Extract the role-
+    # bearing entries BEFORE normalization — normalization collapses to
+    # {arg: vals} and would drop the user's role contract (#1385).
+    plan_entries = _plan_mv_param_entries(plan_mv_params)
     plan_mv_params = _normalize_plan_mv_params(plan_mv_params)
     if not plan_mv_params and not enforce_no_extras:
         return ""
@@ -2312,17 +2426,109 @@ def _check_plan_mv_params(
                 not isinstance(param, dict) or not param.get("arg") for param in params
             ):
                 return "run file contains malformed mv-params"
-            names = [str(param["arg"]) for param in params]
-            if len(names) != len(set(names)):
-                return "run file contains duplicate mv-params"
+            # #1385: the same argument may legitimately appear twice
+            # with different roles (cpu-pin for the client and again for
+            # the server); only duplicate (arg, role) pairs are errors.
+            pairs = [
+                (str(param["arg"]), str(param.get("role") or "")) for param in params
+            ]
+            if len(pairs) != len(set(pairs)):
+                return "run file contains duplicate mv-params (same arg and role)"
             runfile_params = {str(param["arg"]): param.get("vals") for param in params}
-            for key, expected in plan_mv_params.items():
-                expected_vals = expected if isinstance(expected, list) else [expected]
-                actual = runfile_params.get(str(key))
-                if actual != [str(value) for value in expected_vals]:
+
+            def _vals_of(param: dict) -> list:
+                vals = param.get("vals")
+                return vals if isinstance(vals, list) else [vals]
+
+            # #1385: when the plan carries any role for an argument, the
+            # run file's role set for that argument must EQUAL the plan's
+            # role set — a requested server-only param generated with both
+            # server and client entries changes scope while passing an
+            # existence-only check. Plan-side hygiene is enforced too:
+            # duplicate (arg, role) entries and mixed role/roleless entries
+            # for one argument are ambiguous contracts, rejected outright.
+            plan_roles: dict[str, set[str]] = {}
+            for entry in plan_entries:
+                key = entry["arg"]
+                role = entry.get("role")
+                if role is None:
+                    if key in plan_roles:
+                        return (
+                            "plan mv-params mix roleless and role-scoped entries "
+                            f"for {key!r}; give every {key!r} entry a role"
+                        )
+                    continue
+                if role in plan_roles.setdefault(key, set()):
+                    return (
+                        f"plan mv-params contain duplicate entries for "
+                        f"{key!r} with role={role!r}"
+                    )
+                plan_roles[key].add(role)
+                if any(
+                    other.get("arg") == key and other.get("role") is None
+                    for other in plan_entries
+                ):
+                    return (
+                        "plan mv-params mix roleless and role-scoped entries "
+                        f"for {key!r}; give every {key!r} entry a role"
+                    )
+            for key, expected_roles in plan_roles.items():
+                actual_roles = {
+                    str(param.get("role") or "")
+                    for param in params
+                    if str(param["arg"]) == key
+                }
+                if actual_roles != expected_roles:
+                    return (
+                        f"run file mv-params violate the requested role contract: "
+                        f"plan requires {key} with role(s) "
+                        f"{sorted(expected_roles)!r}, run file has "
+                        f"{sorted(actual_roles)!r}"
+                    )
+            for entry in plan_entries:
+                key = entry["arg"]
+                expected_vals = (
+                    entry["vals"]
+                    if isinstance(entry["vals"], list)
+                    else [entry["vals"]]
+                )
+                expected_str = [str(value) for value in expected_vals]
+                # Existence, not a dict lookup: the same arg may appear
+                # twice with different roles and different vals.
+                matching = [
+                    param
+                    for param in params
+                    if str(param["arg"]) == key
+                    and [str(value) for value in _vals_of(param)] == expected_str
+                ]
+                if not matching:
+                    actual = runfile_params.get(key)
                     return (
                         f"run file mv-params does not match the plan: plan requires "
                         f"{key}={expected_vals!r}, run file has {actual!r} (or omits it)"
+                    )
+                expected_role = entry.get("role")
+                if expected_role is None:
+                    continue
+                # The user's role contract is enforced mechanically: the
+                # run-file param for this arg must carry exactly the
+                # requested role — an omitted role falls to the harness's
+                # ambiguous default and silently narrows the requested
+                # scope (PERF-92D9775E).
+                if not any(
+                    str(param.get("role") or "") == expected_role for param in matching
+                ):
+                    actual_roles = sorted(
+                        {
+                            str(param.get("role") or "<omitted>")
+                            for param in params
+                            if str(param["arg"]) == key
+                        }
+                    )
+                    return (
+                        f"run file mv-params violate the requested role contract: "
+                        f"plan requires {key} with role={expected_role!r}, run file "
+                        f"has role(s) {actual_roles!r} for {key}"
                     )
             extras = sorted(set(runfile_params) - {str(key) for key in plan_mv_params})
             if extras and (plan_mv_params or enforce_no_extras):
@@ -3042,6 +3248,17 @@ async def execute_benchmark(
                         "fail",
                         {"outcome": "approval_required", "benchmark_result": rejection},
                     )
+                else:
+                    # Retryable: release the pre-side-effect lease so the
+                    # retry acquires cleanly instead of waiting out the
+                    # TTL against existing_operation (#1357).
+                    try:
+                        await operation_guard.release(operation_record)
+                    except Exception:
+                        logger.exception(
+                            "[benchmark] operation release failed; lease "
+                            "will lapse at TTL"
+                        )
                 await operation_guard.close()
             return json.dumps(rejection)
 
@@ -3085,6 +3302,14 @@ async def execute_benchmark(
         persisted_approval_id = external_ids.get("approval_request_id")
         if persisted_approval_id and persisted_approval_id != approval_request_id:
             if operation_guard and operation_owned:
+                # Deterministic, retryable-with-right-input rejection before
+                # any side effect: release, don't leak the lease (#1357).
+                try:
+                    await operation_guard.release(operation_record)
+                except Exception:
+                    logger.exception(
+                        "[benchmark] operation release failed; lease will lapse at TTL"
+                    )
                 await operation_guard.close()
             return json.dumps(
                 {"status": "rejected", "reason_code": "approval_binding_mismatch"}
@@ -3101,6 +3326,12 @@ async def execute_benchmark(
                 )
             except Exception:
                 logger.exception("[benchmark] approval ID persistence failed")
+                try:
+                    await operation_guard.release(operation_record)
+                except Exception:
+                    logger.exception(
+                        "[benchmark] operation release failed; lease will lapse at TTL"
+                    )
                 await operation_guard.close()
                 return json.dumps(
                     {"status": "rejected", "reason_code": "approval_check_failed"}
@@ -4831,6 +5062,12 @@ async def execute_benchmark(
                     response["run_log"] = (await fetch_logs())[-50_000:]
                 except Exception:
                     response["log_status"] = "unavailable"
+                # #1359: harness-declared endpoint probes turn "client
+                # could not connect" into "port 20000 was held by PID X".
+                try:
+                    response.update(await _endpoint_failure_diagnostics(run_file))
+                except Exception:
+                    logger.exception("endpoint failure diagnostics failed")
                 return await finish_execution(response, "fail")
 
             if state != "completed":

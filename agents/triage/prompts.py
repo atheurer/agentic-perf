@@ -148,6 +148,11 @@ Your job is to analyze a performance test request ticket and:
      packages, include it: kernel_comparison: {..., "repo_url": "<url>"}.
      The kernel install step will configure the repository on the hosts
      automatically; without repo_url the packages must already be available.
+   - The candidate leg's `package` comes verbatim from
+     `kernel_comparison.package` — it is not your choice. Do NOT emit your
+     own kernel-install provision steps in the execution plan when
+     kernel_comparison is set; the plan builder inserts the kernel
+     transition steps deterministically from the directive.
 
    If the user does not mention a directive, omit it — downstream agents will use
    their own defaults. Do NOT invent directives the user didn't ask for.
@@ -331,6 +336,14 @@ The execution_plan is a list of steps. Each step has an agent_type and params:
 
 - **benchmark**: Run a benchmark.
   params: {label, mv_params (run-file parameter overrides)}
+
+  When the user explicitly assigns multiplex roles to parameters ("X and Y are
+  the only shared params", "Z is server-only", "W is client-only"), encode the
+  contract on the mv_params entries as a `role` field (client, server, or all).
+  Emit one entry per (arg, role) — the same arg may appear twice, once per
+  role. The benchmark run file is then validated mechanically against these
+  roles; without them, a role the user requested can be silently dropped from
+  the run file while the approval text still claims it is honored.
 
 - **review**: Analyze and compare benchmark results.
   params: {}
