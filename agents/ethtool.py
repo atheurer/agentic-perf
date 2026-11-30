@@ -618,7 +618,7 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
 
 
 _QDISC_LINE = re.compile(
-    r"^qdisc\s+(\S+)\s+[0-9a-fA-F]+:\s+(root|parent\s+(:\S+))", re.IGNORECASE
+    r"^qdisc\s+(\S+)\s+[0-9a-fA-F]+:\s+(root|parent\s+(\S+))", re.IGNORECASE
 )
 
 

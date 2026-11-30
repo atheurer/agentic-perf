@@ -1646,10 +1646,24 @@ _COALESCE_ARGS = {
 }
 
 
+_COALESCE_TOGGLE_KEYS = {"adaptive_rx", "adaptive_tx", "cqe_mode_rx", "cqe_mode_tx"}
+
+
 def _coalesce_argument(key: str, value: Any) -> str:
+    """Normalize a coalesce value to a safe ethtool token, or raise."""
+    if key in _COALESCE_TOGGLE_KEYS:
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        if isinstance(value, str) and value.strip().lower() in ("on", "off"):
+            return value.strip().lower()
+        raise ValueError(f"{key} must be 'on'/'off' or a boolean, got {value!r}")
     if isinstance(value, bool):
-        value = "on" if value else "off"
-    return str(value)
+        raise ValueError(f"{key} must be an integer, got {value!r}")
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return str(int(value.strip()))
+    raise ValueError(f"{key} must be an integer, got {value!r}")
 
 
 async def _tune_nic_one(
@@ -1663,10 +1677,11 @@ async def _tune_nic_one(
 ) -> dict:
     applied = []
     errors = []
+    quoted = shlex.quote(interface)
 
     if channels is not None:
         # Read current channel count
-        r = await _ssh.run(host, f"ethtool -l {interface} 2>&1")
+        r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1")
         before_channels: int | None = None
         sections = r.stdout.split("Current hardware settings:")
         if len(sections) == 2:
@@ -1680,7 +1695,7 @@ async def _tune_nic_one(
 
         if channels != before_channels:
             r2 = await _ssh.run(
-                host, f"ethtool -L {interface} combined {channels} 2>&1"
+                host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
             )
             if r2.exit_code == 0:
                 applied.append(f"channels: {before_channels} → {channels}")
@@ -1692,22 +1707,33 @@ async def _tune_nic_one(
     coalesce_before = None
     coalesce_after = None
     if coalesce:
-        unknown = sorted(set(coalesce) - set(_COALESCE_ARGS))
-        if unknown:
-            errors.append("ethtool -C unsupported key(s): " + ", ".join(unknown))
-        else:
-            rb = await _ssh.run(host, f"ethtool -c {interface} 2>&1")
-            coalesce_before = parse_ethtool_coalesce(rb.stdout)
-            parts = []
-            for key, value in coalesce.items():
+        parts: list[str] = []
+        for key, value in coalesce.items():
+            if key not in _COALESCE_ARGS:
+                errors.append(f"ethtool -C unsupported key: {key}")
+                continue
+            try:
                 parts.extend([_COALESCE_ARGS[key], _coalesce_argument(key, value)])
-            rc = await _ssh.run(host, f"ethtool -C {interface} {' '.join(parts)} 2>&1")
-            if rc.exit_code == 0:
-                applied.append(f"coalesce: {' '.join(parts)}")
+            except ValueError as exc:
+                errors.append(str(exc))
+        if not errors:
+            rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1")
+            if rb.exit_code != 0:
+                errors.append(f"ethtool -c read-back failed: {rb.stdout.strip()}")
             else:
-                errors.append(f"ethtool -C failed: {rc.stdout.strip()}")
-            ra = await _ssh.run(host, f"ethtool -c {interface} 2>&1")
-            coalesce_after = parse_ethtool_coalesce(ra.stdout)
+                coalesce_before = parse_ethtool_coalesce(rb.stdout)
+                rc = await _ssh.run(host, f"ethtool -C {quoted} {' '.join(parts)} 2>&1")
+                if rc.exit_code == 0:
+                    applied.append(f"coalesce: {' '.join(parts)}")
+                else:
+                    errors.append(f"ethtool -C failed: {rc.stdout.strip()}")
+                ra = await _ssh.run(host, f"ethtool -c {quoted} 2>&1")
+                if ra.exit_code == 0:
+                    coalesce_after = parse_ethtool_coalesce(ra.stdout)
+                else:
+                    errors.append(
+                        f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                    )
 
     # Ring buffers
     if ring_rx is not None or ring_tx is not None:
@@ -1716,7 +1742,7 @@ async def _tune_nic_one(
             parts.append(f"rx {ring_rx}")
         if ring_tx is not None:
             parts.append(f"tx {ring_tx}")
-        r3 = await _ssh.run(host, f"ethtool -G {interface} {' '.join(parts)} 2>&1")
+        r3 = await _ssh.run(host, f"ethtool -G {quoted} {' '.join(parts)} 2>&1")
         if r3.exit_code == 0:
             applied.append(f"ring buffers: {' '.join(parts)}")
         else:
@@ -1724,7 +1750,11 @@ async def _tune_nic_one(
 
     # Offloads
     for flag, value in (offloads or {}).items():
-        r4 = await _ssh.run(host, f"ethtool -K {interface} {flag} {value} 2>&1")
+        r4 = await _ssh.run(
+            host,
+            f"ethtool -K {quoted} {shlex.quote(str(flag))} "
+            f"{shlex.quote(str(value))} 2>&1",
+        )
         if r4.exit_code == 0:
             applied.append(f"offload {flag}={value}")
         else:
@@ -1747,7 +1777,7 @@ async def _tune_nic_one(
 async def tune_nic(
     host: str,
     interface: str,
-    channels: int = 1,
+    channels: int | None = None,
     ring_rx: int | None = None,
     ring_tx: int | None = None,
     offloads: dict | None = None,
@@ -1756,6 +1786,9 @@ async def tune_nic(
     ssh_key_path: str = "",
 ) -> str:
     """Apply ethtool NIC settings on a host for benchmark preparation. Sets queue/channel count and optionally ring buffer sizes, offloads, and interrupt coalescing. MUST be called before pin_irq — changing channel count alters which IRQ numbers the NIC has. Returns before/after state for each setting.
+
+    Omit `channels` to leave the queue count unchanged. Set it explicitly from
+    the ticket; never rely on a default that could shrink a live NIC.
 
     `coalesce` is passed to `ethtool -C` using snake_case keys: adaptive_rx,
     adaptive_tx, rx_usecs, rx_frames, tx_usecs, tx_frames, rx_usecs_irq,
@@ -1830,9 +1863,11 @@ async def configure_xps(
     is done server-side, then read back and decoded. Call after tune_nic
     (queues must exist) and before any traffic.
 
-    `mapping` is a list of `{"queue": N, "cpus": [int, ...]}`. Queues not listed
-    are cleared (mask "0"), so pass the complete mapping; pass `mapping=[]` to
-    clear all steering. CPUs >= the host's possible CPU count are rejected.
+    `mapping` is required and is a list of `{"queue": N, "cpus": [int, ...]}`.
+    Queues not listed are cleared (mask "0"), so pass the complete mapping;
+    pass `mapping=[]` to clear all steering. An invalid request never writes
+    (it is rejected before the first sysfs write). CPUs >= the host's possible
+    CPU count are rejected.
     Masks that target CPUs outside the device's NUMA node are warned about, and
     when `workload_cpus` is supplied, a mapping where no queue mask covers any
     workload CPU (XPS configured but inert) is warned about.
@@ -1860,13 +1895,22 @@ async def _configure_xps_one(
             "warnings": warnings,
             "queues": [],
         }
+    if mapping is None:
+        return {
+            "host": host,
+            "interface": interface,
+            "status": "error",
+            "errors": ["mapping is required; pass [] to clear all XPS masks"],
+            "warnings": warnings,
+            "queues": [],
+        }
 
     possible = await _possible_cpu_count(host)
     if not possible:
         errors.append("could not determine host possible CPU count")
 
     entries: list[tuple[int, str, list[int]]] = []
-    for item in mapping or []:
+    for item in mapping:
         if not isinstance(item, dict):
             errors.append(f"mapping entry must be an object, got {item!r}")
             continue
@@ -1940,6 +1984,20 @@ async def _configure_xps_one(
                     f"queue {queue} targets CPU(s) {outside} outside device "
                     f"NUMA node {device_node}"
                 )
+
+    # Fail closed: never clear or partially write masks when the request did
+    # not validate. Omission is destructive ("unlisted queues are cleared").
+    if errors:
+        return {
+            "host": host,
+            "interface": interface,
+            "possible_cpus": possible,
+            "device_numa_node": device_node,
+            "status": "error",
+            "errors": errors,
+            "warnings": warnings,
+            "queues": [],
+        }
 
     mask_by_queue = {queue: mask for queue, mask, _cpus in entries}
     quoted = shlex.quote(interface)
@@ -2027,12 +2085,16 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         errors.append(f"ethtool -c failed: {r.stdout.strip()}")
 
     r = await _ssh.run(host, f"tc qdisc show dev {quoted} 2>&1")
+    if r.exit_code != 0:
+        errors.append(f"tc qdisc show failed: {r.stdout.strip()}")
     qdisc = parse_tc_qdisc(r.stdout)
     qdisc["effective"] = effective_qdisc_kinds(qdisc)
     result["qdisc"] = qdisc
 
     possible = await _possible_cpu_count(host)
     result["possible_cpus"] = possible
+    if possible is None:
+        errors.append("could not determine host possible CPU count")
     result["xps"] = await _read_xps(host, interface, possible)
 
     r = await _ssh.run(host, f"cat /sys/class/net/{quoted}/mtu 2>/dev/null")
@@ -2040,18 +2102,25 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         result["mtu"] = int(r.stdout.strip())
     except ValueError:
         result["mtu"] = None
+        errors.append("could not read interface MTU")
 
     r = await _ssh.run(
         host,
         f"basename $(readlink -f /sys/class/net/{quoted}/device/driver) 2>/dev/null",
     )
     result["driver"] = r.stdout.strip() or None
+    if result["driver"] is None:
+        errors.append("could not resolve driver for interface")
     r = await _ssh.run(
         host, f"basename $(readlink -f /sys/class/net/{quoted}/device) 2>/dev/null"
     )
     result["pci"] = r.stdout.strip() or None
+    if result["pci"] is None:
+        errors.append("could not resolve PCI address for interface")
 
     r = await _ssh.run(host, f"ip -o addr show dev {quoted} 2>/dev/null")
+    if r.exit_code != 0:
+        errors.append(f"ip addr show failed: {r.stdout.strip()}")
     addresses = []
     for line in r.stdout.splitlines():
         fields = line.split()
@@ -2715,6 +2784,17 @@ def _parse_affinity_list(text: str) -> list[int]:
         return []
 
 
+def _validate_name_pattern(pattern: str) -> str | None:
+    """Return an error message for an invalid vector-name regex, else None."""
+    if not pattern:
+        return None
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        return f"Invalid name_pattern {pattern!r}: {exc}"
+    return None
+
+
 def _normalize_cpu_contract(value: object) -> list[int]:
     """Normalize a declared CPU contract to a sorted CPU list.
 
@@ -2830,24 +2910,35 @@ async def _irq_name_table(
     device_path = _device_path(interface, pci)
     resolved_pci = pci
     if device_path and not resolved_pci:
-        rp = await _ssh.run(host, f"basename $(readlink -f {device_path}) 2>&1")
+        rp = await _ssh.run(
+            host, f"basename $(readlink -f {shlex.quote(device_path)}) 2>&1"
+        )
         candidate = rp.stdout.strip()
         if candidate and "/" not in candidate:
             resolved_pci = candidate
 
-    filters = [value for value in (resolved_pci, interface, name_pattern) if value]
-    if not filters:
-        return resolved_pci, []
-    pattern = "|".join(filters)
-    program = (
-        'NR>1 { if ($0 !~ pat) next; irq=$1; sub(/:$/,"",irq); '
+    # Scope to the device's own lines when a device was named. Applying the
+    # name regex on the host would mix regex dialects and could pull in another
+    # NIC's vectors; filter it in Python after the bounded device read instead.
+    device_filters = [value for value in (resolved_pci, interface) if value]
+    pattern = "|".join(device_filters)
+    body = (
+        'irq=$1; sub(/:$/,"",irq); '
         "i=2; while (i<=NF && $i ~ /^[0-9]+$/) i++; "
         'print irq "\\t" $i "\\t" $NF; }'
     )
-    command = (
-        f"awk -v pat={shlex.quote(pattern)} {shlex.quote(program)} "
-        "/proc/interrupts 2>&1"
-    )
+    if pattern:
+        program = f"NR>1 {{ if ($0 !~ pat) next; {body}"
+        command = (
+            f"awk -v pat={shlex.quote(pattern)} {shlex.quote(program)} "
+            "/proc/interrupts 2>&1"
+        )
+    elif name_pattern:
+        # No device asked for: scan all vectors (trimmed, so still bounded by
+        # IRQ count rather than CPU count) and filter with Python's regex.
+        command = f"awk {shlex.quote('NR>1 { ' + body)} /proc/interrupts 2>&1"
+    else:
+        return resolved_pci, []
     result = await _ssh.run(host, command)
     vectors = parse_irq_name_lines(result.stdout)
     if name_pattern:
@@ -2924,6 +3015,9 @@ async def _pin_irq_one(
                 "(or name_pattern to select a vector by name)"
             ],
         }
+    pattern_error = _validate_name_pattern(name_pattern)
+    if pattern_error:
+        return {"host": host, "status": "error", "errors": [pattern_error]}
 
     irq_names: dict[int, str] = {}
     if name_pattern:
@@ -3182,16 +3276,14 @@ async def _get_irq_affinity_one(
             "errors": ["provide interface, pci, or name_pattern"],
             "vectors": [],
         }
-    if name_pattern:
-        try:
-            re.compile(name_pattern)
-        except re.error as exc:
-            return {
-                "host": host,
-                "status": "error",
-                "errors": [f"Invalid name_pattern {name_pattern!r}: {exc}"],
-                "vectors": [],
-            }
+    pattern_error = _validate_name_pattern(name_pattern)
+    if pattern_error:
+        return {
+            "host": host,
+            "status": "error",
+            "errors": [pattern_error],
+            "vectors": [],
+        }
 
     resolved_pci, vectors = await _irq_name_table(
         host, interface=interface, pci=pci, name_pattern=name_pattern
@@ -3481,6 +3573,7 @@ async def _verify_host_tuning_one(
         "actual": actual_qdisc,
         "effective": effective,
         "leaves": qdisc_parsed["leaves"],
+        "leaf_count": len(qdisc_parsed["leaves"]),
         "leaf_kinds": qdisc_parsed["leaf_kinds"],
         "expected": expected_qdisc,
         "ok": qdisc_ok,
@@ -3519,7 +3612,6 @@ async def _verify_host_tuning_one(
     if expected_xps is not None:
         possible = await _possible_cpu_count(host)
         xps_actual = await _read_xps(host, interface, possible)
-        by_queue = {item["queue"]: item["cpus"] for item in xps_actual}
         if isinstance(expected_xps, dict):
             wanted = [
                 {"queue": int(q), "cpus": list(cpus)}
@@ -3527,14 +3619,28 @@ async def _verify_host_tuning_one(
             ]
         else:
             wanted = expected_xps
+        wanted_by_queue = {
+            int(item.get("queue")): sorted(set(int(c) for c in item.get("cpus", [])))
+            for item in wanted
+        }
         xps_mismatches = []
-        for item in wanted:
-            queue = int(item.get("queue"))
-            cpus = sorted(set(int(c) for c in item.get("cpus", [])))
-            actual_cpus = by_queue.get(queue)
-            if actual_cpus != cpus:
+        seen_queues = set()
+        for item in xps_actual:
+            queue = item["queue"]
+            seen_queues.add(queue)
+            expected_cpus = wanted_by_queue.get(queue, [])
+            if item["cpus"] != expected_cpus:
                 xps_mismatches.append(
-                    {"queue": queue, "expected": cpus, "actual": actual_cpus}
+                    {
+                        "queue": queue,
+                        "expected": expected_cpus,
+                        "actual": item["cpus"],
+                    }
+                )
+        for queue, expected_cpus in wanted_by_queue.items():
+            if queue not in seen_queues:
+                xps_mismatches.append(
+                    {"queue": queue, "expected": expected_cpus, "actual": None}
                 )
         xps_ok = not xps_mismatches
         all_ok = all_ok and xps_ok
@@ -3542,6 +3648,7 @@ async def _verify_host_tuning_one(
             "expected": wanted,
             "actual": xps_actual,
             "mismatches": xps_mismatches,
+            "unlisted_queues_expect_empty": True,
             "ok": xps_ok,
         }
 
@@ -3640,13 +3747,29 @@ async def _verify_host_tuning_one(
     # IRQ affinity — verify every assigned IRQ, not just one. `msi_irqs`
     # discovery (via _discover_irqs) works for drivers that don't put the
     # interface name in /proc/interrupts (e.g. mlx5).
-    irq_numbers, _resolved_pci = await _discover_irqs(host, interface=interface)
+    irq_name_pattern = exp.get("irq_name_pattern") or ""
+    pattern_error = _validate_name_pattern(irq_name_pattern)
+    if irq_name_pattern and not pattern_error:
+        irq_numbers, _resolved_pci = await _discover_irqs(
+            host, interface=interface, name_pattern=irq_name_pattern
+        )
+    else:
+        irq_numbers, _resolved_pci = await _discover_irqs(host, interface=interface)
     _resolved_pci, irq_vectors = await _irq_name_table(
-        host, interface=interface, pci=_resolved_pci
+        host,
+        interface=interface,
+        pci=_resolved_pci,
+        name_pattern=irq_name_pattern,
     )
     irq_names = {int(vector["irq"]): vector["name"] for vector in irq_vectors}
 
+    irq_ok = True
     irq_check: dict = {"irq_numbers": irq_numbers}
+    if irq_name_pattern:
+        irq_check["name_pattern"] = irq_name_pattern
+    if pattern_error:
+        irq_check["contract_error"] = pattern_error
+        irq_ok = False
     if irq_names:
         irq_check["vectors"] = [
             {"name": name, "irq": irq} for irq, name in sorted(irq_names.items())
@@ -3654,12 +3777,16 @@ async def _verify_host_tuning_one(
     expected_assignments = exp.get("irq_assignments")
     declared_cpus_raw = exp.get("irq_cpus")
     declared_cpus: list[int] | None = None
-    irq_ok = True
     if declared_cpus_raw is not None:
         try:
             declared_cpus = _normalize_cpu_contract(declared_cpus_raw)
         except ValueError as exc:
             irq_check["contract_error"] = str(exc)
+            irq_ok = False
+        if not irq_numbers:
+            irq_check["error"] = (
+                "declared irq_cpus but no IRQs were discovered for the device"
+            )
             irq_ok = False
     if irq_numbers:
         raw_affinities: dict[int, str] = {}
@@ -3896,6 +4023,10 @@ async def tune_hosts(targets: list[dict]) -> str:
             expected["irq_cpus"] = pin_irq_result["cpus"]
         if pin_irq_result and pin_irq_result.get("assignments"):
             expected["irq_assignments"] = pin_irq_result["assignments"]
+        if t.get("irq_name_pattern"):
+            # Scope irq_cpus/assignments verification to the named vectors;
+            # other device vectors were intentionally left alone.
+            expected["irq_name_pattern"] = t["irq_name_pattern"]
         if expected:
             r = await _verify_host_tuning_one(
                 host=h, interface=iface, expected=expected
