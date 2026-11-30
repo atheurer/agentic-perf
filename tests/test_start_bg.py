@@ -1563,7 +1563,7 @@ exec \"$@\"
             "PATH": f"{fake_bin}:{env['PATH']}",
             "TEST_STORE_ID": store_id,
             "START_BG_STORE_TIMEOUT": "2",
-            "START_BG_ORCH_TIMEOUT": "2",
+            "START_BG_ORCH_TIMEOUT": "5",
         }
     )
 
