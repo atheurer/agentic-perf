@@ -1298,7 +1298,8 @@ class TestGetIrqAffinity:
         assert result["count"] == 1
         awk_cmd = next(c["command"] for c in ssh.calls if "awk -v pat=" in c["command"])
         assert "mlx5_comp" not in awk_cmd
-        assert "0001:3f:00.0" in awk_cmd
+        assert "0001:3f:00" in awk_cmd
+        assert "eno16695np0" in awk_cmd
 
     @pytest.mark.asyncio
     async def test_name_pattern_only_scans_all_trimmed_lines(self):

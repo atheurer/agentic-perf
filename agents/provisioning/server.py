@@ -1660,9 +1660,14 @@ def _coalesce_argument(key: str, value: Any) -> str:
     if isinstance(value, bool):
         raise ValueError(f"{key} must be an integer, got {value!r}")
     if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"{key} must be non-negative, got {value}")
         return str(value)
     if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-        return str(int(value.strip()))
+        number = int(value.strip())
+        if number < 0:
+            raise ValueError(f"{key} must be non-negative, got {number}")
+        return str(number)
     raise ValueError(f"{key} must be an integer, got {value!r}")
 
 
@@ -1738,15 +1743,19 @@ async def _tune_nic_one(
     # Ring buffers
     if ring_rx is not None or ring_tx is not None:
         parts = []
-        if ring_rx is not None:
-            parts.append(f"rx {ring_rx}")
-        if ring_tx is not None:
-            parts.append(f"tx {ring_tx}")
-        r3 = await _ssh.run(host, f"ethtool -G {quoted} {' '.join(parts)} 2>&1")
-        if r3.exit_code == 0:
-            applied.append(f"ring buffers: {' '.join(parts)}")
-        else:
-            errors.append(f"ethtool -G failed: {r3.stdout.strip()}")
+        for name, value in (("rx", ring_rx), ("tx", ring_tx)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                errors.append(f"ring {name} must be an integer, got {value!r}")
+            else:
+                parts.append(f"{name} {value}")
+        if parts and not errors:
+            r3 = await _ssh.run(host, f"ethtool -G {quoted} {' '.join(parts)} 2>&1")
+            if r3.exit_code == 0:
+                applied.append(f"ring buffers: {' '.join(parts)}")
+            else:
+                errors.append(f"ethtool -G failed: {r3.stdout.strip()}")
 
     # Offloads
     for flag, value in (offloads or {}).items():
@@ -2683,14 +2692,15 @@ async def _tune_tcp_one(
         sysctls.update({str(k): str(v) for k, v in extra_sysctls.items()})
 
     for key, value in sysctls.items():
-        rb = await _ssh.run(host, f"sysctl -n {key} 2>&1")
+        quoted_key = shlex.quote(key)
+        rb = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1")
         before = rb.stdout.strip()
-        rw = await _ssh.run(host, f"sysctl -w {key}={value} 2>&1")
+        rw = await _ssh.run(host, f"sysctl -w {shlex.quote(f'{key}={value}')} 2>&1")
         if rw.exit_code != 0:
             errors.append(f"{key}: {rw.stdout.strip()}")
             results[key] = {"before": before, "requested": value, "ok": False}
             continue
-        rv = await _ssh.run(host, f"sysctl -n {key} 2>&1")
+        rv = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1")
         after = rv.stdout.strip()
         results[key] = {"before": before, "after": after, "ok": after == value}
 
@@ -2699,9 +2709,13 @@ async def _tune_tcp_one(
     # tc qdisc is required to change the qdisc on an interface already up.
     tc_result: dict = {}
     if qdisc and interface:
-        rt = await _ssh.run(host, f"tc qdisc replace dev {interface} root {qdisc} 2>&1")
+        quoted_iface = shlex.quote(interface)
+        rt = await _ssh.run(
+            host,
+            f"tc qdisc replace dev {quoted_iface} root {shlex.quote(qdisc)} 2>&1",
+        )
         if rt.exit_code == 0:
-            rv2 = await _ssh.run(host, f"tc qdisc show dev {interface} 2>&1")
+            rv2 = await _ssh.run(host, f"tc qdisc show dev {quoted_iface} 2>&1")
             tc_result = {
                 "interface": interface,
                 "qdisc": qdisc,
@@ -2858,14 +2872,16 @@ async def _discover_irqs(
     resolved_pci = pci
 
     if device_path and not resolved_pci:
-        rp = await _ssh.run(host, f"basename $(readlink -f {device_path}) 2>&1")
+        rp = await _ssh.run(
+            host, f"basename $(readlink -f {shlex.quote(device_path)}) 2>&1"
+        )
         candidate = rp.stdout.strip()
         if candidate and "/" not in candidate:
             resolved_pci = candidate
 
     irq_numbers: list[int] = []
     if device_path:
-        rm = await _ssh.run(host, f"ls {device_path}/msi_irqs/ 2>&1")
+        rm = await _ssh.run(host, f"ls {shlex.quote(device_path + '/msi_irqs/')} 2>&1")
         candidates = sorted(int(tok) for tok in rm.stdout.split() if tok.isdigit())
         if candidates:
             # msi_irqs/ lists ALL allocated MSI-X vectors, including inactive
@@ -2921,7 +2937,7 @@ async def _irq_name_table(
     # name regex on the host would mix regex dialects and could pull in another
     # NIC's vectors; filter it in Python after the bounded device read instead.
     device_filters = [value for value in (resolved_pci, interface) if value]
-    pattern = "|".join(device_filters)
+    pattern = "|".join(re.escape(value) for value in device_filters)
     body = (
         'irq=$1; sub(/:$/,"",irq); '
         "i=2; while (i<=NF && $i ~ /^[0-9]+$/) i++; "
@@ -2972,7 +2988,7 @@ async def _resolve_target_cpus(
         device_path = _device_path(interface, pci)
         if not device_path:
             return [], "", ["Cannot auto-detect NUMA node without interface or pci"]
-        rn = await _ssh.run(host, f"cat {device_path}/numa_node 2>&1")
+        rn = await _ssh.run(host, f"cat {shlex.quote(device_path + '/numa_node')} 2>&1")
         try:
             node = int(rn.stdout.strip())
         except ValueError:
@@ -2983,7 +2999,9 @@ async def _resolve_target_cpus(
             node = 0
         mode = f"numa_node:{node} (auto-detected local node)"
 
-    rc = await _ssh.run(host, f"cat /sys/devices/system/node/node{node}/cpulist 2>&1")
+    rc = await _ssh.run(
+        host, f"cat /sys/devices/system/node/node{int(node)}/cpulist 2>&1"
+    )
     try:
         cpu_list = _parse_cpu_range(rc.stdout)
     except ValueError:
@@ -3585,27 +3603,39 @@ async def _verify_host_tuning_one(
     expected_coalesce = exp.get("coalesce")
     if expected_coalesce is not None:
         r_c = await _ssh.run(host, f"ethtool -c {shlex.quote(interface)} 2>&1")
-        coalesce_actual = parse_ethtool_coalesce(r_c.stdout)
-        values = coalesce_actual["values"]
-        mismatches = []
-        not_applicable = []
-        for key, want in expected_coalesce.items():
-            have = values.get(key)
-            if have == "n/a":
-                not_applicable.append(key)
-                continue
-            want_value = ("on" if want else "off") if isinstance(want, bool) else want
-            if have != want_value:
-                mismatches.append({"key": key, "expected": want_value, "actual": have})
-        coalesce_ok = not mismatches
-        all_ok = all_ok and coalesce_ok
-        checks["coalesce"] = {
-            "expected": expected_coalesce,
-            "actual": {key: values.get(key) for key in expected_coalesce},
-            "mismatches": mismatches,
-            "not_applicable": not_applicable,
-            "ok": coalesce_ok,
-        }
+        if r_c.exit_code != 0:
+            checks["coalesce"] = {
+                "expected": expected_coalesce,
+                "error": f"ethtool -c failed: {r_c.stdout.strip()}",
+                "ok": False,
+            }
+            all_ok = False
+        else:
+            coalesce_actual = parse_ethtool_coalesce(r_c.stdout)
+            values = coalesce_actual["values"]
+            mismatches = []
+            not_applicable = []
+            for key, want in expected_coalesce.items():
+                have = values.get(key)
+                if have == "n/a":
+                    not_applicable.append(key)
+                    continue
+                want_value = (
+                    ("on" if want else "off") if isinstance(want, bool) else want
+                )
+                if have != want_value:
+                    mismatches.append(
+                        {"key": key, "expected": want_value, "actual": have}
+                    )
+            coalesce_ok = not mismatches
+            all_ok = all_ok and coalesce_ok
+            checks["coalesce"] = {
+                "expected": expected_coalesce,
+                "actual": {key: values.get(key) for key in expected_coalesce},
+                "mismatches": mismatches,
+                "not_applicable": not_applicable,
+                "ok": coalesce_ok,
+            }
 
     # TX packet steering (XPS): compare decoded CPU lists per queue.
     expected_xps = exp.get("xps")
@@ -3653,7 +3683,7 @@ async def _verify_host_tuning_one(
         }
 
     # NIC channel count
-    r = await _ssh.run(host, f"ethtool -l {interface} 2>&1")
+    r = await _ssh.run(host, f"ethtool -l {shlex.quote(interface)} 2>&1")
     actual_channels: int | None = None
     sections = r.stdout.split("Current hardware settings:")
     if len(sections) == 2:

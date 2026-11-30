@@ -715,6 +715,8 @@ def encode_cpu_mask(cpus: list[int], possible: int) -> str:
         if cpu < 0 or cpu >= possible:
             raise ValueError(f"CPU {cpu} outside possible range 0..{possible - 1}")
         value |= 1 << cpu
+    if value == 0:
+        return "0"
     groups = (possible + 31) // 32
     parts = [
         f"{(value >> (32 * group)) & 0xFFFFFFFF:08x}"
