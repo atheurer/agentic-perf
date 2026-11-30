@@ -24,6 +24,16 @@ from tests.conftest import (
     make_provisioning_handlers,
 )
 
+# Bind mounts covering /opt/crucible (the install tree) and not, for
+# mocking `podman inspect --format '{{json .Mounts}}'`.
+CRUCIBLE_MOUNTS_COVERING = (
+    '[{"Type": "bind", "Source": "/opt/crucible", "Destination": "/opt/crucible"}]'
+)
+CRUCIBLE_MOUNTS_UNRELATED = (
+    '[{"Type": "bind", "Source": "/var/run", "Destination": "/var/run"}]'
+)
+
+
 ZATHRAS_PRIVATE_CONFIG = {
     "constraints": {
         "supported_os": ["rhel8", "rhel9", "centos"],
@@ -1692,13 +1702,30 @@ async def test_verify_crucible_detects_stale_bind_mount_without_restarting(
     from agents.provisioning import server
 
     monkeypatch.setattr(server, "_ssh", mock_ssh)
-    mock_ssh._results = {
-        "/opt/crucible/bin/crucible help": SSHResult(stdout="crucible help"),
-        "if [ -r": SSHResult(stdout="available=1\nbytes=1234\n"),
-        "/root/.crucible/identity": SSHResult(stdout="identity=1"),
-        "podman ps": SSHResult(stdout="crucible-image-sourcing-x86_64\n"),
-        "podman exec": SSHResult(exit_code=1, stdout="", stderr=""),
-    }
+
+    commands: list[str] = []
+
+    async def run(host, command, timeout=300):
+        commands.append(command)
+        if "podman ps" in command:
+            return SSHResult(stdout="crucible-image-sourcing-x86_64\n")
+        if "podman inspect" in command:
+            return SSHResult(stdout=CRUCIBLE_MOUNTS_COVERING)
+        if command.endswith(" true"):
+            # The exec sanity probe succeeds: the container is alive, so a
+            # failed install-tree probe is a genuine stale bind mount.
+            return SSHResult(exit_code=0, stdout="")
+        if "podman exec" in command:
+            return SSHResult(exit_code=1, stdout="", stderr="")
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
 
     result = await _verify_harness_install_one(
         "controller",
@@ -1711,12 +1738,16 @@ async def test_verify_crucible_detects_stale_bind_mount_without_restarting(
     # The stale container fails verification with a named warning.
     assert result["verified"] is False
     assert result["containers"] == [
-        {"name": "crucible-image-sourcing-x86_64", "state": "stale_bind_mount"}
+        {
+            "id": "crucible-image-sourcing-x86_64",
+            "name": "crucible-image-sourcing-x86_64",
+            "state": "stale_bind_mount",
+        }
     ]
     assert "stale bind mount" in result["message"]
     assert "crucible-image-sourcing-x86_64" in result["message"]
     # Read-only: no restart was issued.
-    assert not any("restart" in call["command"] for call in mock_ssh.calls)
+    assert not any("podman restart" in command for command in commands)
 
 
 @pytest.mark.asyncio
@@ -1729,6 +1760,7 @@ async def test_verify_crucible_healthy_containers_pass(mock_ssh, monkeypatch):
         "if [ -r": SSHResult(stdout="available=1\nbytes=1234\n"),
         "/root/.crucible/identity": SSHResult(stdout="identity=1"),
         "podman ps": SSHResult(stdout="crucible-cdm\ncrucible-valkey\n"),
+        "podman inspect": SSHResult(stdout=CRUCIBLE_MOUNTS_COVERING),
         "podman exec": SSHResult(exit_code=0, stdout=""),
     }
 
@@ -1775,12 +1807,17 @@ async def test_install_path_restarts_stale_containers(mock_ssh, monkeypatch):
         if "podman restart" in command:
             restarted["done"] = True
             return SSHResult(exit_code=0, stdout="")
+        if command.endswith(" true"):
+            # Exec sanity probe: the container is alive.
+            return SSHResult(exit_code=0, stdout="")
         if "podman exec" in command:
             return SSHResult(
                 exit_code=0 if restarted["done"] else 1, stdout="", stderr=""
             )
         if "podman ps" in command:
             return SSHResult(stdout="crucible-image-sourcing-x86_64\n")
+        if "podman inspect" in command:
+            return SSHResult(stdout=CRUCIBLE_MOUNTS_COVERING)
         if "crucible help" in command:
             return SSHResult(stdout="crucible help")
         if "if [ -r" in command:
@@ -1896,3 +1933,580 @@ async def test_verify_crucible_fails_closed_when_containers_exceed_cap(
 
     assert result["verified"] is False
     assert "inspection cap" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_install_path_container_inventory_failure_keeps_result(
+    mock_ssh, monkeypatch
+):
+    """B2: an inventory failure during the post-install restart must not
+    raise out of _ensure_harness_one — the successful install result is
+    kept and the failure recorded for the caller."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def fake_install(
+        host, harness_name, private_config, provisioning, constraints, branch=""
+    ):
+        return {
+            "host": host,
+            "harness": harness_name,
+            "status": "success",
+            "install_path": "/opt/crucible",
+            "message": "installed",
+        }
+
+    async def fake_check(host, harness_name, provisioning, install_path=""):
+        return {"host": host, "installed": False}
+
+    monkeypatch.setattr(server, "_install_harness_one", fake_install)
+    monkeypatch.setattr(server, "_check_existing_install_one", fake_check)
+
+    async def run(host, command, timeout=300):
+        if "podman ps" in command:
+            return SSHResult(
+                exit_code=1, stdout="", stderr="cannot connect to podman socket"
+            )
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    result = await server._ensure_harness_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG,
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+        CRUCIBLE_PRIVATE_CONFIG.get("constraints", {}),
+    )
+
+    # The install result survives; the restart failure is recorded.
+    assert result["status"] == "install_succeeded_verify_failed"
+    assert "podman socket" in result["restart_errors"]["inventory"]
+    # No container was restarted: the inventory never existed.
+    assert "restarted_containers" not in result
+
+
+@pytest.mark.asyncio
+async def test_batch_install_container_inventory_failure_keeps_other_hosts(
+    mock_ssh, monkeypatch
+):
+    """B2: in install_harness, one host's inventory failure must not abort
+    the batch — every host keeps its install result."""
+    import json
+
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def fake_install(
+        host, harness_name, private_config, provisioning, constraints, branch=""
+    ):
+        return {
+            "host": host,
+            "harness": harness_name,
+            "status": "success",
+            "install_path": "/opt/crucible",
+            "message": "installed",
+        }
+
+    async def fake_gather(hosts, fn, *args, **kwargs):
+        return {host: await fn(host, *args, **kwargs) for host in hosts}
+
+    monkeypatch.setattr(server, "_install_harness_one", fake_install)
+    monkeypatch.setattr(server, "_gather_for_hosts", fake_gather)
+
+    async def fake_init() -> None:
+        return None
+
+    monkeypatch.setattr(server, "_ensure_init", fake_init)
+
+    class FakeSkillProvider:
+        async def get_all_private_config(self, harness_name: str) -> dict:
+            return CRUCIBLE_PRIVATE_CONFIG
+
+    monkeypatch.setattr(server, "_skill_provider", FakeSkillProvider())
+    monkeypatch.setattr(server, "_ticket", {"custom_fields": {}})
+
+    async def run(host, command, timeout=300):
+        if "podman ps" in command:
+            if host == "bad-host":
+                return SSHResult(
+                    exit_code=1, stdout="", stderr="cannot connect to podman socket"
+                )
+            return SSHResult(stdout="", exit_code=0)
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    summary = json.loads(
+        await server.install_harness(
+            ["good-host", "bad-host"],
+            "crucible",
+        )
+    )
+
+    assert summary["summary"] == "2 host(s): 2 success, 0 skipped, 0 failed"
+    by_host = {r["host"]: r for r in summary["results"].values()}
+    assert "podman socket" in by_host["bad-host"]["restart_errors"]["inventory"]
+    assert "restart_errors" not in by_host["good-host"]
+    assert "restart_error" not in by_host["good-host"]
+
+
+@pytest.mark.asyncio
+async def test_container_dying_mid_inspect_is_uninspectable_not_stale(
+    mock_ssh, monkeypatch
+):
+    """N1: a non-zero podman exec that also fails the trivial exec probe
+    means the container is dying — that must not be diagnosed as a stale
+    bind mount (which would trigger a needless restart)."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def run(host, command, timeout=300):
+        if "podman ps" in command:
+            return SSHResult(stdout="crucible-cdm\trunning\n")
+        if "podman exec" in command:
+            # Both the probe and the sanity exec fail: no shell inside.
+            return SSHResult(exit_code=126, stdout="", stderr="permission denied")
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    result = await _verify_harness_install_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+    )
+
+    # Unknown state fails verification closed, but is not called stale.
+    assert result["verified"] is False
+    assert result["containers"] == [
+        {"id": "crucible-cdm", "name": "crucible-cdm", "state": "uninspectable"}
+    ]
+    assert "could not be inspected" in result["message"]
+    assert "stale bind mount" not in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_stopped_container_reported_without_failing_verification(
+    mock_ssh, monkeypatch
+):
+    """N3: a stopped container cannot be exec-probed; it is reported as
+    ``stopped`` instead of being silently absent from the inventory."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    commands: list[str] = []
+
+    async def run(host, command, timeout=300):
+        commands.append(command)
+        if "podman ps" in command:
+            return SSHResult(stdout="crucible-cdm\texited\ncrucible-valkey\trunning\n")
+        if "podman inspect" in command:
+            return SSHResult(stdout=CRUCIBLE_MOUNTS_COVERING)
+        if command.endswith(" true"):
+            return SSHResult(exit_code=0, stdout="")
+        if "podman exec" in command:
+            return SSHResult(exit_code=0, stdout="")
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    result = await _verify_harness_install_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+    )
+
+    states = {c["name"]: c["state"] for c in result["containers"]}
+    assert states == {"crucible-cdm": "stopped", "crucible-valkey": "healthy"}
+    assert result["verified"] is True
+    # A stopped container is never probed or restarted from verification.
+    assert not any("crucible-cdm" in command for command in commands)
+
+
+@pytest.mark.asyncio
+async def test_install_path_with_space_is_quoted_into_probe(mock_ssh, monkeypatch):
+    """N2: the install path travels as ``$1`` of the probe script, so a
+    path containing a space cannot break out of the quoted sh -c body."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    commands: list[str] = []
+
+    async def run(host, command, timeout=300):
+        commands.append(command)
+        if "podman ps" in command:
+            return SSHResult(stdout="")
+        if "podman inspect" in command:
+            # The mount destination matches the spaced install path.
+            return SSHResult(
+                stdout='[{"Type": "bind", "Destination": "/opt/crucible with space"}]'
+            )
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    containers = [{"name": "crucible-cdm", "ps_state": "running"}]
+    await server._inspect_crucible_containers(
+        "controller", "/opt/crucible with space", containers
+    )
+
+    probes = [command for command in commands if "podman exec" in command]
+    assert len(probes) == 1
+    probe = probes[0]
+    # The path is passed as a positional argument after `--`, never
+    # interpolated into the single-quoted script body.
+    assert "' _ '/opt/crucible with space'" in probe
+    assert 'test -d "$1"' in probe
+    assert 'ls -A "$1"' in probe
+
+
+@pytest.mark.asyncio
+async def test_install_restarts_only_stale_containers(mock_ssh, monkeypatch):
+    """N4: the post-install restart targets only containers whose probe
+    reports a stale bind mount; a healthy container (e.g. an in-flight
+    benchmark-run container that does not mount the install tree) is left
+    running."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def fake_install(
+        host, harness_name, private_config, provisioning, constraints, branch=""
+    ):
+        return {
+            "host": host,
+            "harness": harness_name,
+            "status": "success",
+            "install_path": "/opt/crucible",
+            "message": "installed",
+        }
+
+    async def fake_check(host, harness_name, provisioning, install_path=""):
+        return {"host": host, "installed": False}
+
+    monkeypatch.setattr(server, "_install_harness_one", fake_install)
+    monkeypatch.setattr(server, "_check_existing_install_one", fake_check)
+
+    restarts: list[str] = []
+
+    async def run(host, command, timeout=300):
+        if "podman restart" in command:
+            restarts.append(command)
+            return SSHResult(exit_code=0, stdout="")
+        if "podman ps" in command:
+            # Three fields: immutable ID, name, state.
+            return SSHResult(
+                stdout="id-cdm\tcrucible-cdm\trunning\n"
+                "id-run\tcrucible-rickshaw-run\trunning\n"
+            )
+        if "podman inspect" in command:
+            if "id-run" in command:
+                # Does not bind-mount anything related to the install tree.
+                return SSHResult(stdout=CRUCIBLE_MOUNTS_UNRELATED)
+            return SSHResult(stdout=CRUCIBLE_MOUNTS_COVERING)
+        if "podman exec" in command:
+            if command.endswith(" true"):
+                return SSHResult(exit_code=0, stdout="")
+            return SSHResult(exit_code=1, stdout="", stderr="")
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    result = await server._ensure_harness_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG,
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+        CRUCIBLE_PRIVATE_CONFIG.get("constraints", {}),
+    )
+
+    assert result["restarted_containers"] == ["crucible-cdm"]
+    # Restart targets the immutable ID, not the recyclable name.
+    assert restarts == ["podman restart id-cdm"]
+
+
+@pytest.mark.asyncio
+async def test_container_image_install_skips_container_restart(mock_ssh, monkeypatch):
+    """N4: container-image installs never replace a host install tree, so
+    no container restart is attempted (the install-path probe does not
+    apply to image-based containers at all)."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def fake_install(
+        host, harness_name, private_config, provisioning, constraints, branch=""
+    ):
+        return {
+            "host": host,
+            "harness": harness_name,
+            "status": "success",
+            "install_path": "(container-based, no install path)",
+            "message": "installed",
+        }
+
+    async def fake_check(host, harness_name, provisioning, install_path=""):
+        return {"host": host, "installed": False}
+
+    monkeypatch.setattr(server, "_install_harness_one", fake_install)
+    monkeypatch.setattr(server, "_check_existing_install_one", fake_check)
+
+    commands: list[str] = []
+
+    async def run(host, command, timeout=300):
+        commands.append(command)
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    provisioning = dict(CRUCIBLE_PRIVATE_CONFIG["provisioning"])
+    provisioning["install_method"] = "container_image"
+
+    result = await server._ensure_harness_one(
+        "controller",
+        "crucible",
+        {**CRUCIBLE_PRIVATE_CONFIG, "provisioning": provisioning},
+        provisioning,
+        CRUCIBLE_PRIVATE_CONFIG.get("constraints", {}),
+    )
+
+    assert result["status"] == "success"
+    assert "restarted_containers" not in result
+    assert not any("podman" in call["command"] for call in mock_ssh.calls)
+
+
+@pytest.mark.asyncio
+async def test_ensure_remediates_stale_containers_on_existing_install(
+    mock_ssh, monkeypatch
+):
+    """B1: with on_existing_install=skip, a stale bind mount is a dead end
+    unless the mutating ensure path restarts the stale containers and
+    re-verifies — the documented remediation for the stale state."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def fake_check(host, harness_name, provisioning, install_path=""):
+        return {"host": host, "installed": True, "version": "1.2.3"}
+
+    monkeypatch.setattr(server, "_check_existing_install_one", fake_check)
+
+    # Stale until the restart, healthy after it.
+    restarted = {"done": False}
+
+    async def run(host, command, timeout=300):
+        if "podman restart" in command:
+            restarted["done"] = True
+            return SSHResult(exit_code=0, stdout="")
+        if "podman ps" in command:
+            return SSHResult(stdout="crucible-cdm\trunning\n")
+        if "podman inspect" in command:
+            return SSHResult(stdout=CRUCIBLE_MOUNTS_COVERING)
+        if command.endswith(" true"):
+            return SSHResult(exit_code=0, stdout="")
+        if "podman exec" in command:
+            return SSHResult(
+                exit_code=0 if restarted["done"] else 1, stdout="", stderr=""
+            )
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    result = await server._ensure_harness_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG,
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+        CRUCIBLE_PRIVATE_CONFIG.get("constraints", {}),
+    )
+
+    assert restarted["done"] is True
+    assert result["status"] == "already_installed"
+    assert result["restarted_containers"] == ["crucible-cdm"]
+    assert result["verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_ensure_reports_restart_failure_on_existing_install(
+    mock_ssh, monkeypatch
+):
+    """A container that cannot be restarted surfaces on the result instead
+    of inflating the restarted count."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def fake_check(host, harness_name, provisioning, install_path=""):
+        return {"host": host, "installed": True, "version": "1.2.3"}
+
+    monkeypatch.setattr(server, "_check_existing_install_one", fake_check)
+
+    async def run(host, command, timeout=300):
+        if "podman restart" in command:
+            return SSHResult(
+                exit_code=1, stdout="", stderr="cannot restart a stopped container"
+            )
+        if "podman ps" in command:
+            return SSHResult(stdout="crucible-cdm\trunning\n")
+        if "podman inspect" in command:
+            return SSHResult(stdout=CRUCIBLE_MOUNTS_COVERING)
+        if command.endswith(" true"):
+            return SSHResult(exit_code=0, stdout="")
+        if "podman exec" in command:
+            return SSHResult(exit_code=1, stdout="", stderr="")
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    result = await server._ensure_harness_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG,
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+        CRUCIBLE_PRIVATE_CONFIG.get("constraints", {}),
+    )
+
+    # The stale container could not be restarted: verification still
+    # fails, and the failure is named rather than counted as restarted.
+    assert result["status"] == "installed_verify_failed"
+    assert result.get("restarted_containers") is None
+    assert result["restart_errors"] == {
+        "crucible-cdm": "podman restart failed (exit 1): "
+        "cannot restart a stopped container"
+    }
+
+
+@pytest.mark.asyncio
+async def test_paused_container_fails_verification_closed(mock_ssh, monkeypatch):
+    """A paused container keeps its mount namespace (and any stale bind
+    mount) and will resume, so it is not waved through as stopped: exec
+    is frozen, the probe is uninspectable, and verification fails
+    closed."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def run(host, command, timeout=300):
+        if "podman ps" in command:
+            return SSHResult(stdout="crucible-cdm\tpaused\n")
+        if "podman inspect" in command:
+            return SSHResult(stdout=CRUCIBLE_MOUNTS_COVERING)
+        if "podman exec" in command:
+            # Exec into a paused container is frozen: both the probe and
+            # the sanity check fail.
+            return SSHResult(exit_code=126, stdout="", stderr="paused")
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    result = await _verify_harness_install_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+    )
+
+    assert result["verified"] is False
+    assert result["containers"] == [
+        {"id": "crucible-cdm", "name": "crucible-cdm", "state": "uninspectable"}
+    ]
+    assert "could not be inspected" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_unmounted_container_passes_verification_without_restart(
+    mock_ssh, monkeypatch
+):
+    """A crucible-* container that does not bind-mount the install tree
+    (e.g. an in-flight benchmark-run container) is reported as
+    ``not_mounted``: it cannot hold a stale mount, so it neither fails
+    verification nor gets restarted by the install path."""
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    commands: list[str] = []
+
+    async def run(host, command, timeout=300):
+        commands.append(command)
+        if "podman ps" in command:
+            return SSHResult(stdout="crucible-rickshaw-run\trunning\n")
+        if "podman inspect" in command:
+            return SSHResult(stdout=CRUCIBLE_MOUNTS_UNRELATED)
+        if "crucible help" in command:
+            return SSHResult(stdout="crucible help")
+        if "if [ -r" in command:
+            return SSHResult(stdout="available=1\nbytes=1234\n")
+        if "/root/.crucible/identity" in command:
+            return SSHResult(stdout="identity=1")
+        return SSHResult(stdout="ok")
+
+    mock_ssh.run = run  # type: ignore[method-assign]
+
+    result = await _verify_harness_install_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+    )
+
+    assert result["verified"] is True
+    assert result["containers"] == [
+        {
+            "id": "crucible-rickshaw-run",
+            "name": "crucible-rickshaw-run",
+            "state": "not_mounted",
+        }
+    ]
+    # No exec probe was issued against the unmounted container.
+    assert not any("podman exec" in command for command in commands)
