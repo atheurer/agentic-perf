@@ -845,6 +845,25 @@ class TestResetIrqPinning:
         assert result["status"] == "error"
 
     @pytest.mark.asyncio
+    async def test_reset_accepts_name_pattern_alone(self):
+        async def tracking_run(host, command, timeout=300):
+            if "awk" in command:
+                return SSHResult(stdout=IRQ_NAME_LINES)
+            if "default_smp_affinity" in command:
+                return SSHResult(stdout="ffffffff")
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", name_pattern="mlx5_comp0@"
+        )
+        assert result["status"] == "ok"
+        assert not any("Must provide" in e for e in result["errors"])
+        assert any("restored to default" in a for a in result["applied"])
+
+    @pytest.mark.asyncio
     async def test_reset_no_irqs_found_returns_error(self):
         ssh = MockSSHExecutor(
             results={

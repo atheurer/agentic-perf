@@ -3473,11 +3473,13 @@ async def _reset_irq_pinning_one(
     errors: list[str] = []
     applied: list[str] = []
 
-    if not interface and not pci and not irqs:
+    if not interface and not pci and not irqs and not name_pattern:
         return {
             "host": host,
             "status": "error",
-            "errors": ["Must provide interface, pci, or irqs to identify the device"],
+            "errors": [
+                "Must provide interface, pci, irqs, or name_pattern to identify the device"
+            ],
         }
 
     irq_numbers, resolved_pci = await _discover_irqs(
