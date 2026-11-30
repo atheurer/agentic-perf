@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from agents.ethtool import encode_cpu_mask
+from agents.provisioning.server import _awk_regex_escape, _device_path
 from tests.conftest import MockSSHExecutor, SSHResult, make_provisioning_handlers
 
 PROC_INTERRUPTS_ONE_QUEUE = """\
@@ -129,6 +130,20 @@ class TestTuneNic:
         assert result["status"] == "error"
         assert any("non-negative" in e for e in result["errors"])
         assert not any("ethtool -G" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_rx_tx_only_channels_idempotent(self):
+        """RX/TX-only drivers are compared by sum and not needlessly reset."""
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_RX_TX_ONLY)}
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1", interface="eno16695np0", channels=8
+        )
+        assert result["status"] == "ok"
+        assert any("already 8" in a for a in result["applied"])
+        assert not any("ethtool -L" in c["command"] for c in ssh.calls)
 
     @pytest.mark.asyncio
     async def test_sets_offloads(self):
@@ -1844,3 +1859,20 @@ class TestVerifyExtended:
         )
         assert result["checks"]["address"]["ok"] is False
         assert result["all_ok"] is False
+
+
+class TestDeviceHelpers:
+    def test_awk_escape_keeps_colons_and_escapes_dots(self):
+        assert _awk_regex_escape("0000:21:00.0") == r"0000:21:00\.0"
+
+    def test_device_path_valid(self):
+        assert _device_path("eno1", "") == "/sys/class/net/eno1/device"
+        assert _device_path("", "0000:21:00.0") == "/sys/bus/pci/devices/0000:21:00.0"
+
+    def test_device_path_rejects_traversal_and_slashes(self):
+        with pytest.raises(ValueError):
+            _device_path("../../etc", "")
+        with pytest.raises(ValueError):
+            _device_path("/abs", "")
+        with pytest.raises(ValueError):
+            _device_path("", "0000:21:00.0/../../x")

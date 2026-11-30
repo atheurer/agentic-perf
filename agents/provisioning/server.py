@@ -1687,16 +1687,13 @@ async def _tune_nic_one(
     if channels is not None:
         # Read current channel count
         r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1")
-        before_channels: int | None = None
-        sections = r.stdout.split("Current hardware settings:")
-        if len(sections) == 2:
-            for line in sections[1].splitlines():
-                if line.strip().startswith("Combined:"):
-                    try:
-                        before_channels = int(line.split()[-1])
-                    except ValueError:
-                        pass
-                    break
+        channel_info = parse_ethtool_channels(r.stdout)
+        before_channels: int | None = channel_info.get("combined", {}).get("current")
+        if before_channels is None:
+            rx_channels = channel_info.get("rx", {}).get("current")
+            tx_channels = channel_info.get("tx", {}).get("current")
+            if rx_channels is not None and tx_channels is not None:
+                before_channels = rx_channels + tx_channels
 
         if channels != before_channels:
             r2 = await _ssh.run(
@@ -2720,10 +2717,13 @@ async def _tune_tcp_one(
         )
         if rt.exit_code == 0:
             rv2 = await _ssh.run(host, f"tc qdisc show dev {quoted_iface} 2>&1")
+            qdisc_parsed = parse_tc_qdisc(rv2.stdout)
+            qdisc_effective = effective_qdisc_kinds(qdisc_parsed)
             tc_result = {
                 "interface": interface,
                 "qdisc": qdisc,
-                "ok": qdisc in rv2.stdout,
+                "ok": qdisc in qdisc_effective,
+                "effective": qdisc_effective,
                 "output": rv2.stdout.strip(),
             }
         else:
@@ -2771,10 +2771,22 @@ async def tune_tcp(
     )
 
 
+_DEVICE_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]+")
+
+
+def _awk_regex_escape(value: str) -> str:
+    """Escape only awk/ERE metacharacters (not ``:`` or ``/``)."""
+    return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", value)
+
+
 def _device_path(interface: str, pci: str) -> str:
     if interface:
+        if not _DEVICE_NAME_RE.fullmatch(interface) or ".." in interface:
+            raise ValueError(f"invalid interface name: {interface!r}")
         return f"/sys/class/net/{interface}/device"
     if pci:
+        if not _DEVICE_NAME_RE.fullmatch(pci) or ".." in pci:
+            raise ValueError(f"invalid PCI address: {pci!r}")
         return f"/sys/bus/pci/devices/{pci}"
     return ""
 
@@ -2941,7 +2953,7 @@ async def _irq_name_table(
     # name regex on the host would mix regex dialects and could pull in another
     # NIC's vectors; filter it in Python after the bounded device read instead.
     device_filters = [value for value in (resolved_pci, interface) if value]
-    pattern = "|".join(re.escape(value) for value in device_filters)
+    pattern = "|".join(_awk_regex_escape(value) for value in device_filters)
     body = (
         'irq=$1; sub(/:$/,"",irq); '
         "i=2; while (i<=NF && $i ~ /^[0-9]+$/) i++; "
