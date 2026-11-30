@@ -232,7 +232,7 @@ async def test_install_harness_records_fresh_install_provenance(handlers, monkey
     assert results["failed-host"]["status"] == "failed"
     assert harness_name == "zathras"
     assert install_path == "/opt/zathras"
-    assert result["summary"] == "2 host(s): 1 success, 1 failed"
+    assert result["summary"] == "2 host(s): 1 success, 0 skipped, 1 failed"
 
 
 @pytest.mark.asyncio
