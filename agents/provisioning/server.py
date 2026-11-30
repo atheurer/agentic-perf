@@ -1759,7 +1759,7 @@ async def _tune_nic_one(
             elif value < 0:
                 errors.append(f"ring {name} must be non-negative, got {value}")
             else:
-                parts.append(f"{name} {value}")
+                parts.extend([name, str(value)])
         if parts and not errors:
             r3 = await _ssh.run(host, f"ethtool -G {quoted} {shlex.join(parts)} 2>&1")
             if r3.exit_code == 0:
@@ -2109,6 +2109,8 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         errors.append(f"tc qdisc show failed: {r.stdout.strip()}")
     qdisc = parse_tc_qdisc(r.stdout)
     qdisc["effective"] = effective_qdisc_kinds(qdisc)
+    if r.exit_code == 0 and not qdisc.get("root") and not qdisc.get("leaf_kinds"):
+        errors.append("tc qdisc output could not be parsed")
     result["qdisc"] = qdisc
 
     possible = await _possible_cpu_count(host)
@@ -3466,6 +3468,7 @@ async def _reset_irq_pinning_one(
     pci: str = "",
     irqs: list[int] | None = None,
     cpus: list[int] | None = None,
+    name_pattern: str = "",
 ) -> dict:
     errors: list[str] = []
     applied: list[str] = []
@@ -3477,7 +3480,9 @@ async def _reset_irq_pinning_one(
             "errors": ["Must provide interface, pci, or irqs to identify the device"],
         }
 
-    irq_numbers, resolved_pci = await _discover_irqs(host, interface, pci, irqs)
+    irq_numbers, resolved_pci = await _discover_irqs(
+        host, interface, pci, irqs, name_pattern=name_pattern
+    )
     if not irq_numbers:
         ident = interface or pci or "device"
         return {
@@ -3495,7 +3500,7 @@ async def _reset_irq_pinning_one(
     for irq in irq_numbers:
         r2 = await _ssh.run(
             host,
-            f"echo {shlex.quote(default_mask)} > /proc/irq/{irq}/smp_affinity 2>&1",
+            f"echo {shlex.quote(default_mask)} > /proc/irq/{int(irq)}/smp_affinity 2>&1",
         )
         if r2.exit_code == 0:
             applied.append(f"IRQ {irq} affinity restored to default ({default_mask})")
@@ -3575,12 +3580,17 @@ async def reset_irq_pinning(
     pci: str = "",
     irqs: list[int] | None = None,
     cpus: list[int] | None = None,
+    name_pattern: str = "",
     user: str = "root",
     ssh_key_path: str = "",
 ) -> str:
     """Undo a previous pin_irq call: restores default smp_affinity for the device's IRQs, removes them from IRQBALANCE_BANNED_INTERRUPTS, and unmasks+restarts irqbalance. Pass `cpus` (the CPU list previously used) to also clear IRQBALANCE_BANNED_CPUS entries for a prior ban_cpu pin. Safe to call unconditionally regardless of which irqbalance_mode was previously used — use this before re-tuning a host that may carry a stale pin from a previous ticket."""
     await _ensure_init()
-    return json.dumps(await _reset_irq_pinning_one(host, interface, pci, irqs, cpus))
+    return json.dumps(
+        await _reset_irq_pinning_one(
+            host, interface, pci, irqs, cpus, name_pattern=name_pattern
+        )
+    )
 
 
 async def _verify_host_tuning_one(

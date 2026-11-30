@@ -112,6 +112,10 @@ class TestTuneNic:
         )
         assert result["status"] == "ok"
         assert any("ring" in a for a in result["applied"])
+        g_cmd = next(c["command"] for c in ssh.calls if "ethtool -G" in c["command"])
+        # ethtool -G needs four separate tokens, not a quoted "rx 4096" pair.
+        assert "rx 4096 tx 4096" in g_cmd
+        assert "'rx 4096'" not in g_cmd
 
     @pytest.mark.asyncio
     async def test_negative_ring_buffer_rejected_before_write(self):
@@ -1761,6 +1765,30 @@ class TestGetNicState:
         assert result["driver"] == "mlx5_core"
         assert result["pci"] == "0001:3f:00.0"
         assert result["addresses"] == [{"family": "inet", "address": "172.16.131.9/24"}]
+
+    @pytest.mark.asyncio
+    async def test_unparsable_qdisc_marks_state_error(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "tc qdisc show": SSHResult(stdout="garbage that is not a qdisc\n"),
+                "for d in": SSHResult(stdout=_xps_readback({0: [192]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "cat /sys/class/net/eno16695np0/mtu": SSHResult(stdout="1500"),
+                "device/driver": SSHResult(stdout="mlx5_core"),
+                "readlink -f /sys/class/net/eno16695np0/device": SSHResult(
+                    stdout="0001:3f:00.0"
+                ),
+                "ip -o addr show": SSHResult(stdout=""),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_nic_state"](
+            host="10.0.0.1", interface="eno16695np0"
+        )
+        assert result["status"] == "error"
+        assert any("could not be parsed" in e for e in result["errors"])
 
 
 # ---------------------------------------------------------------------------
