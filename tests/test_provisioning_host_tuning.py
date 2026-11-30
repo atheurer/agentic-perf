@@ -132,6 +132,17 @@ class TestTuneNic:
         assert not any("ethtool -G" in c["command"] for c in ssh.calls)
 
     @pytest.mark.asyncio
+    async def test_non_positive_channels_rejected(self):
+        ssh = MockSSHExecutor()
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1", interface="eno16695np0", channels=0
+        )
+        assert result["status"] == "error"
+        assert any("channels must be a positive integer" in e for e in result["errors"])
+        assert not any("ethtool -L" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
     async def test_rx_tx_only_channels_idempotent(self):
         """RX/TX-only drivers are compared by sum and not needlessly reset."""
         ssh = MockSSHExecutor(

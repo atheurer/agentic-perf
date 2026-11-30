@@ -1687,6 +1687,12 @@ async def _tune_nic_one(
     errors = []
     quoted = shlex.quote(interface)
 
+    if channels is not None and (
+        isinstance(channels, bool) or not isinstance(channels, int) or channels <= 0
+    ):
+        errors.append(f"channels must be a positive integer, got {channels!r}")
+        channels = None
+
     if channels is not None:
         # Read current channel count
         r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1")
@@ -1841,7 +1847,7 @@ async def _read_xps(host: str, interface: str, possible: int | None) -> list[dic
     r = await _ssh.run(
         host,
         f"for d in /sys/class/net/{quoted}/queues/tx-*; do "
-        'n=${d##*tx-}; printf \'%s\\t%s\\n\' "$n" "$(cat $d/xps_cpus '
+        'n=${d##*tx-}; printf \'%s\\t%s\\n\' "$n" "$(cat "$d"/xps_cpus '
         '2>/dev/null)"; done',
     )
     queues = []
@@ -3352,8 +3358,8 @@ async def _get_irq_affinity_one(
     loop = " ".join(shlex.quote(str(i)) for i in irq_ids)
     command = (
         f"for n in {loop}; do "
-        "a=$(cat /proc/irq/$n/smp_affinity_list 2>/dev/null); "
-        "e=$(cat /proc/irq/$n/effective_affinity_list 2>/dev/null); "
+        'a=$(cat "/proc/irq/$n/smp_affinity_list" 2>/dev/null); '
+        'e=$(cat "/proc/irq/$n/effective_affinity_list" 2>/dev/null); '
         'printf \'%s\\t%s\\t%s\\n\' "$n" "$a" "$e"; done'
     )
     ra = await _ssh.run(host, command)
