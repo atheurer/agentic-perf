@@ -451,7 +451,12 @@ def _user_authored_host_text(ticket: dict[str, Any]) -> str:
     if isinstance(description, str):
         parts.append(description)
     for comment in ticket.get("comments") or []:
-        if not isinstance(comment, dict) or comment.get("author") != "user":
+        if not isinstance(comment, dict):
+            continue
+        # Multi-user deployments store a human reply under her real username
+        # (#1377), so filter on "is this pipeline noise?" rather than on the
+        # literal "user" author.
+        if AgentBase._is_machine_comment_author(comment.get("author")):
             continue
         body = comment.get("body")
         if isinstance(body, str) and body.strip():
@@ -505,13 +510,13 @@ def _verbatim_host_mismatches(
         return []
     if not isinstance(ticket, dict):
         return []
-    description = ticket.get("description")
-    if not isinstance(description, str) or not description.strip():
+    known_text = _user_authored_host_text(ticket)
+    if not known_text.strip():
         # Nothing user-authored to verify against; leave the handoff checks
-        # as the boundary rather than rejecting blindly.
+        # as the boundary rather than rejecting blindly. This also covers a
+        # blank description whose hosts were supplied in a user comment.
         return []
 
-    known_text = _user_authored_host_text(ticket)
     known_lower = known_text.casefold()
     known_hosts = sorted(set(_HOSTNAME_TOKEN_RE.findall(known_text)))
     # The user's exact spellings, for case/trailing-dot corrections.

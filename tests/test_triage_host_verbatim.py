@@ -255,6 +255,59 @@ class TestUserAuthoredTextOnly:
             != []
         )
 
+    def test_real_username_comment_satisfies_the_gate(self):
+        """Multi-user deployments store a human reply under her real username
+        (#1377); it must count as user-authored, not as pipeline noise."""
+        ticket = {
+            "description": "Please run an uperf throughput comparison.",
+            "comments": [
+                {
+                    "id": "c1",
+                    "author": "alice",
+                    "body": "Server: u37-h14-000-r7725.rdu3.labs.example.com",
+                },
+                {
+                    "id": "c2",
+                    "author": "triage-agent",
+                    "body": "Which hosts should I use?",
+                },
+            ],
+        }
+        assert (
+            _verbatim_host_mismatches(
+                [
+                    {
+                        "roles": ["server"],
+                        "host": "u37-h14-000-r7725.rdu3.labs.example.com",
+                    }
+                ],
+                ticket,
+            )
+            == []
+        )
+
+    def test_blank_description_with_comment_host_is_still_gated(self):
+        """A comment-only ticket must not disable the gate: a host named in a
+        user comment is accepted, and a host nobody named is rejected."""
+        ticket = {
+            "description": "",
+            "comments": [
+                {"id": "c1", "author": "user", "body": "Server: 10.0.0.99"},
+            ],
+        }
+        assert (
+            _verbatim_host_mismatches(
+                [{"roles": ["server"], "host": "10.0.0.99"}], ticket
+            )
+            == []
+        )
+        assert (
+            _verbatim_host_mismatches(
+                [{"roles": ["server"], "host": "10.0.0.100"}], ticket
+            )
+            != []
+        )
+
     @pytest.mark.asyncio
     async def test_comment_host_accepted_end_to_end(self):
         agent = _agent(description="Please run an uperf throughput comparison.")
