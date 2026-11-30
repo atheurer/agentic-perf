@@ -506,6 +506,8 @@ class AgentBase(ABC):
                 outcome=(
                     OperationOutcome.CANCELLED
                     if self._trace_terminal_state == LifecycleState.CANCELLED
+                    else OperationOutcome.INDETERMINATE
+                    if self._trace_terminal_state == LifecycleState.PAUSED
                     else OperationOutcome.FAILURE
                     if self._trace_terminal_state
                     in {LifecycleState.ABORTED, LifecycleState.FAILED}
@@ -1964,10 +1966,12 @@ class AgentBase(ABC):
         decision = error.decision
         if not decision.audit_recorded:
             self._emit_moderation_audit_failure(ticket_id, decision)
+        terminal_event: str | None = None
         comment = (
             f"**Agent {self.agent_name} stopped safely.** The request or response "
             "failed content moderation and was not displayed or executed."
         )
+        terminal_data = {"reason": "content_moderation", **decision.audit_data()}
         try:
             await self._add_comment(ticket_id, comment)
             if self._can_pause_for_guidance(current_status):
@@ -1978,18 +1982,33 @@ class AgentBase(ABC):
                         f"{self.agent_name} stopped because content failed moderation"
                     ),
                 )
+                terminal_event = "agent_stopped"
+                self._trace_terminal_state = LifecycleState.PAUSED
             else:
+                terminal_event = "agent_aborted"
+                self._trace_terminal_state = LifecycleState.ABORTED
                 await self._abort_unpausable(
                     ticket_id,
                     current_status,
                     "content_moderation",
                 )
+        except AgentAbortedError:
+            if terminal_event is None:
+                terminal_event = "agent_aborted"
+                self._trace_terminal_state = LifecycleState.ABORTED
+            raise
         except Exception:
+            if terminal_event is None:
+                terminal_event = "agent_error"
+                self._trace_terminal_state = LifecycleState.FAILED
             logger.exception(
                 "[%s] Could not complete moderation pause for %s",
                 self.agent_name,
                 ticket_id,
             )
+        finally:
+            if terminal_event is not None:
+                self._emit(ticket_id, terminal_event, terminal_data)
 
     def _emit_moderation_audit_failure(
         self,

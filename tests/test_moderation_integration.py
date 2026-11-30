@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from agents.base import AgentBase
+from agents.base import AgentAbortedError, AgentBase
 from agents.introspection.agent import IntrospectionAgent
 from orchestrator.config import OrchestratorConfig, build_redacted_config
+from providers.events import TERMINAL_EVENTS
 from providers.llm.base import LLMProvider, LLMResponse
 from providers.llm.claude import ClaudeLLMProvider
 from providers.llm.gemini import GeminiLLMProvider
@@ -21,6 +22,7 @@ from providers.moderation import (
     ModerationBlockedError,
     ModerationDirection,
 )
+from providers.tracing import LifecycleState, OperationOutcome
 
 
 class MinimalAgent(AgentBase):
@@ -44,6 +46,41 @@ class UnusedProvider(LLMProvider):
         timeout: float | None = None,
     ) -> LLMResponse:
         return LLMResponse(text="unused")
+
+
+class HarmfulOutputProvider(LLMProvider):
+    async def complete(
+        self,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[Any] | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> LLMResponse:
+        return LLMResponse(text="Kill yourself")
+
+
+def _moderation_agent(status: str, event_bus: Mock) -> AgentBase:
+    agent = MinimalAgent(
+        agent_name="triage-agent",
+        llm_provider=ModeratedLLMProvider(HarmfulOutputProvider()),
+        state_store_url="http://state-store",
+        event_bus=event_bus,
+    )
+    agent._trace = Mock()
+    agent._get_ticket = AsyncMock(
+        return_value={
+            "id": "TICKET-1",
+            "status": status,
+            "custom_fields": {},
+        }
+    )
+    agent._add_comment = AsyncMock()
+    agent._transition_ticket = AsyncMock()
+    agent._check_interject = AsyncMock(return_value=None)
+    agent._get_previous_iteration_counts = Mock(return_value=(0, 0))
+    agent._trace.start.return_value = (Mock(), Mock())
+    return agent
 
 
 async def test_agent_moderation_pause_emits_metadata_only() -> None:
@@ -70,7 +107,7 @@ async def test_agent_moderation_pause_emits_metadata_only() -> None:
         ModerationBlockedError(decision),
     )
 
-    event_bus.emit.assert_called_once_with(
+    event_bus.emit.assert_any_call(
         "TICKET-1",
         "triage-agent",
         "moderation_audit_failed",
@@ -86,6 +123,47 @@ async def test_agent_moderation_pause_emits_metadata_only() -> None:
         "awaiting_customer_guidance",
         comment="triage-agent stopped because content failed moderation",
     )
+
+
+async def test_moderation_pause_emits_one_terminal_event_and_pauses_trace() -> None:
+    event_bus = Mock()
+    agent = _moderation_agent("triage_pending", event_bus)
+
+    await agent.run("TICKET-1")
+
+    event_types = [call.args[2] for call in event_bus.emit.call_args_list]
+    terminal_events = [
+        event_type for event_type in event_types if event_type in TERMINAL_EVENTS
+    ]
+    assert terminal_events == ["agent_stopped"]
+    assert "agent_finished" not in event_types
+    assert agent._trace_terminal_state == LifecycleState.PAUSED
+
+    await agent.close()
+    close_call = agent._trace.record.call_args
+    assert close_call.args[2] == LifecycleState.PAUSED
+    assert close_call.kwargs["outcome"] == OperationOutcome.INDETERMINATE
+
+
+async def test_moderation_abort_emits_one_terminal_event_and_aborts_trace() -> None:
+    event_bus = Mock()
+    agent = _moderation_agent("closed", event_bus)
+
+    with pytest.raises(AgentAbortedError):
+        await agent.run("TICKET-1")
+
+    event_types = [call.args[2] for call in event_bus.emit.call_args_list]
+    terminal_events = [
+        event_type for event_type in event_types if event_type in TERMINAL_EVENTS
+    ]
+    assert terminal_events == ["agent_aborted"]
+    assert "agent_finished" not in event_types
+    assert agent._trace_terminal_state == LifecycleState.ABORTED
+
+    await agent.close()
+    close_call = agent._trace.record.call_args
+    assert close_call.args[2] == LifecycleState.ABORTED
+    assert close_call.kwargs["outcome"] == OperationOutcome.FAILURE
 
 
 async def test_agent_moderation_audit_is_ticket_scoped() -> None:
