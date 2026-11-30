@@ -2071,12 +2071,21 @@ class AgentBase(ABC):
         """
         if not isinstance(author, str) or not author:
             return True
-        return author.endswith("-agent") or author in {
+        name = author.strip()
+        if name in {
             "orchestrator",
             "system",
             "fleet-coordinator",
             "image-builder",
-        }
+            "benchmark",
+        }:
+            return True
+        # tool_progress and system components post name-scoped comments such as
+        # "resource-agent/setup_ssh" and "system/install_harness"; those are
+        # pipeline noise even though they do not end in "-agent".
+        return (
+            name.endswith("-agent") or "-agent/" in name or name.startswith("system/")
+        )
 
     @classmethod
     def _user_comments(cls, ticket: dict[str, Any]) -> list[dict[str, Any]]:

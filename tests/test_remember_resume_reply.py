@@ -194,3 +194,25 @@ class TestUserCommentsFilter:
             ]
         }
         assert AgentBase._user_comments(ticket) == []
+
+
+def test_machine_comment_author_classification():
+    from agents.base import AgentBase
+
+    machine = [
+        None,
+        "",
+        "resource-agent/setup_ssh",
+        "system/install_harness",
+        "system",
+        "benchmark",
+        "benchmark-agent",
+        "orchestrator",
+        "fleet-coordinator",
+        "image-builder",
+    ]
+    human = ["user", "alice", "bob.smith", "dana-ops"]
+    for author in machine:
+        assert AgentBase._is_machine_comment_author(author) is True, author
+    for author in human:
+        assert AgentBase._is_machine_comment_author(author) is False, author
