@@ -1364,6 +1364,7 @@ async def install_harness(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     constraints = private_config.get("constraints", {})
+    install_path = provisioning.get("install_target_path", f"/opt/{harness_name}")
     filtered, skipped = _filter_controller_only(
         hosts, controller_host, provisioning, harness_name
     )
@@ -1377,6 +1378,7 @@ async def install_harness(
         branch,
     )
     results.update(skipped)
+    await _record_harness_install_provenance(results, harness_name, install_path)
     return json.dumps(_summarize(results))
 
 

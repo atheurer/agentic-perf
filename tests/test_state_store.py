@@ -173,6 +173,35 @@ class TestHarnessInstallProvenance:
         with pytest.raises(ValueError, match="host and harness"):
             store.record_harness_installs(ticket.id, [{"host": "", "harness": "x"}])
 
+    def test_invalid_record_leaves_custom_fields_unchanged(self, store):
+        from state_store.models import CreateTicketRequest
+
+        ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
+        # Seed provenance so a partial write would be observable: the valid
+        # record in the failing batch must not be applied, and the seed must
+        # survive untouched.
+        store.record_harness_installs(
+            ticket.id, [{"host": "10.0.0.9", "harness": "uperf"}]
+        )
+        seeded_ticket = store.get_ticket(ticket.id)
+        fields_before = seeded_ticket.model_copy(deep=True).custom_fields
+        seeded = fields_before["harness_install_provenance"]
+        assert "10.0.0.9" in seeded
+
+        with pytest.raises(ValueError, match="host and harness"):
+            store.record_harness_installs(
+                ticket.id,
+                [
+                    {"host": "10.0.0.1", "harness": "uperf"},
+                    {"host": "", "harness": "uperf"},
+                ],
+            )
+
+        after = store.get_ticket(ticket.id).custom_fields
+        assert after == fields_before
+        assert "10.0.0.1" not in after["harness_install_provenance"]
+        assert "10.0.0.9" in after["harness_install_provenance"]
+
 
 def test_harness_installs_api_service_only_and_records(tmp_path):
     """#1386-adjacent API surface: the provenance endpoint is service-only."""

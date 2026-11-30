@@ -1516,23 +1516,29 @@ class TicketStore:
         with self._lock:
             ticket = self._resolve(ticket_id)
             self._validate_claim_fence(session_id, epoch, ticket_id)
-            provenance = ticket.custom_fields.get(_HARNESS_PROVENANCE_FIELD)
-            if not isinstance(provenance, dict):
-                provenance = {}
+            validated: list[tuple[str, str, str]] = []
             for record in records:
                 host = str(record.get("host") or "").strip()
                 harness = str(record.get("harness") or "").strip()
                 if not host or not harness:
                     raise ValueError("harness install records require host and harness")
+                validated.append((host, harness, str(record.get("install_path") or "")))
+
+            working = ticket.model_copy(deep=True)
+            provenance = working.custom_fields.get(_HARNESS_PROVENANCE_FIELD)
+            if not isinstance(provenance, dict):
+                provenance = {}
+            for host, harness, install_path in validated:
                 provenance[host] = {
                     "harness": harness,
-                    "install_path": str(record.get("install_path") or ""),
+                    "install_path": install_path,
                     "installed_by_ticket": ticket_id,
                     "recorded_at": datetime.now(timezone.utc).isoformat(),
                 }
-            ticket.custom_fields[_HARNESS_PROVENANCE_FIELD] = provenance
-            ticket.updated_at = datetime.now(timezone.utc)
-            self._persist_ticket(ticket)
+            working.custom_fields[_HARNESS_PROVENANCE_FIELD] = provenance
+            working.updated_at = datetime.now(timezone.utc)
+            self._persist_ticket(working, require_durable=True)
+            self._tickets[ticket.id] = working
             self._audit_log(
                 "harness_installs_recorded",
                 ticket_id,
@@ -1541,9 +1547,9 @@ class TicketStore:
             self._trace_mutation(
                 ticket_id,
                 "harness_installs_recorded",
-                attributes={"hosts": sorted(r.get("host", "") for r in records)},
+                attributes={"hosts": sorted(host for host, _, _ in validated)},
             )
-            return ticket.model_copy(deep=True)
+            return working.model_copy(deep=True)
 
     def update_fields(
         self,

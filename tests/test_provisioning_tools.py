@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import subprocess
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -205,6 +205,33 @@ async def test_install_harness_public_install_config(mock_provider):
     flags = config["provisioning"]["install_flags"]
     assert flags["engine-registry"] == "quay.io/crucible/client-server"
     assert flags["engine-auth-file"] == "/root/crucible-client-server-token.json"
+
+
+@pytest.mark.asyncio
+async def test_install_harness_records_fresh_install_provenance(handlers, monkeypatch):
+    """Fresh installs through the primary tool record teardown authorization."""
+    from agents.provisioning import server
+
+    async def install_one(host, *_args, **_kwargs):
+        if host == "fresh-host":
+            return {"host": host, "status": "success"}
+        return {"host": host, "status": "failed", "message": "install failed"}
+
+    record_provenance = AsyncMock()
+    monkeypatch.setattr(server, "_install_harness_one", install_one)
+    monkeypatch.setattr(server, "_record_harness_install_provenance", record_provenance)
+
+    result = await handlers["install_harness"](
+        hosts=["fresh-host", "failed-host"], harness_name="zathras"
+    )
+
+    record_provenance.assert_awaited_once()
+    results, harness_name, install_path = record_provenance.await_args.args
+    assert results["fresh-host"]["status"] == "success"
+    assert results["failed-host"]["status"] == "failed"
+    assert harness_name == "zathras"
+    assert install_path == "/opt/zathras"
+    assert result["summary"] == "2 host(s): 1 success, 1 failed"
 
 
 @pytest.mark.asyncio
