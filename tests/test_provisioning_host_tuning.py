@@ -146,6 +146,38 @@ class TestTuneNic:
         assert not any("ethtool -L" in c["command"] for c in ssh.calls)
 
     @pytest.mark.asyncio
+    async def test_coalesce_double_negative_string_rejected_cleanly(self):
+        """A malformed numeric string raises a handled ValueError, not a crash."""
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)}
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            coalesce={"rx_usecs": "--5"},
+        )
+        assert result["status"] == "error"
+        assert any("rx_usecs" in e for e in result["errors"])
+        assert not any("ethtool -C" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_offloads_skipped_when_earlier_stage_failed(self):
+        """Do not apply later tuning after a prior stage errored."""
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)}
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            ring_rx=-1,
+            offloads={"gro": "on"},
+        )
+        assert result["status"] == "error"
+        assert not any("ethtool -K" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
     async def test_sets_offloads(self):
         ssh = MockSSHExecutor(
             results={

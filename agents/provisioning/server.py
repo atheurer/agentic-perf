@@ -1663,8 +1663,11 @@ def _coalesce_argument(key: str, value: Any) -> str:
         if value < 0:
             raise ValueError(f"{key} must be non-negative, got {value}")
         return str(value)
-    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-        number = int(value.strip())
+    if isinstance(value, str):
+        try:
+            number = int(value.strip())
+        except ValueError:
+            raise ValueError(f"{key} must be an integer, got {value!r}") from None
         if number < 0:
             raise ValueError(f"{key} must be non-negative, got {number}")
         return str(number)
@@ -1758,17 +1761,18 @@ async def _tune_nic_one(
             else:
                 errors.append(f"ethtool -G failed: {r3.stdout.strip()}")
 
-    # Offloads
-    for flag, value in (offloads or {}).items():
-        r4 = await _ssh.run(
-            host,
-            f"ethtool -K {quoted} {shlex.quote(str(flag))} "
-            f"{shlex.quote(str(value))} 2>&1",
-        )
-        if r4.exit_code == 0:
-            applied.append(f"offload {flag}={value}")
-        else:
-            errors.append(f"ethtool -K {flag}={value} failed: {r4.stdout.strip()}")
+    # Offloads (skip if an earlier stage already failed, like coalesce/ring)
+    if not errors:
+        for flag, value in (offloads or {}).items():
+            r4 = await _ssh.run(
+                host,
+                f"ethtool -K {quoted} {shlex.quote(str(flag))} "
+                f"{shlex.quote(str(value))} 2>&1",
+            )
+            if r4.exit_code == 0:
+                applied.append(f"offload {flag}={value}")
+            else:
+                errors.append(f"ethtool -K {flag}={value} failed: {r4.stdout.strip()}")
 
     result = {
         "host": host,
