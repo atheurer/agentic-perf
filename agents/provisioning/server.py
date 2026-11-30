@@ -1755,7 +1755,7 @@ async def _tune_nic_one(
             else:
                 parts.append(f"{name} {value}")
         if parts and not errors:
-            r3 = await _ssh.run(host, f"ethtool -G {quoted} {' '.join(parts)} 2>&1")
+            r3 = await _ssh.run(host, f"ethtool -G {quoted} {shlex.join(parts)} 2>&1")
             if r3.exit_code == 0:
                 applied.append(f"ring buffers: {' '.join(parts)}")
             else:
@@ -2776,7 +2776,7 @@ async def tune_tcp(
     )
 
 
-_DEVICE_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]+")
+_DEVICE_NAME_RE = re.compile(r"[A-Za-z0-9_.:@-]+")
 
 
 def _awk_regex_escape(value: str) -> str:

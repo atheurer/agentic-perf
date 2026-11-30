@@ -1909,6 +1909,7 @@ class TestDeviceHelpers:
 
     def test_device_path_valid(self):
         assert _device_path("eno1", "") == "/sys/class/net/eno1/device"
+        assert _device_path("eth0@if5", "") == "/sys/class/net/eth0@if5/device"
         assert _device_path("", "0000:21:00.0") == "/sys/bus/pci/devices/0000:21:00.0"
 
     def test_device_path_rejects_traversal_and_slashes(self):
