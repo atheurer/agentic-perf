@@ -981,7 +981,7 @@ async def _verify_harness_install_one(
 
     containers: list[dict] | None = None
     container_inventory_error: str | None = None
-    if harness_name == "crucible":
+    if harness_name == "crucible" and not _container_image_install(provisioning):
         # #1356: a bind mount captures the directory inode at container
         # start. When the installer replaces the install tree (rm + clone),
         # running crucible-* containers keep the emptied old inode: every
@@ -990,7 +990,9 @@ async def _verify_harness_install_one(
         # divergence and never restarts anything (remediation belongs to the
         # mutating install path). An inventory that cannot be established
         # fails verification: passing with an unverified container set is
-        # the fail-open disease this check exists to cure.
+        # the fail-open disease this check exists to cure. Container-image
+        # installs have no host install tree, so the bind-mount check does
+        # not apply to them.
         try:
             containers = await _inspect_crucible_containers(host, path)
         except ContainerInspectionError as exc:
@@ -998,11 +1000,24 @@ async def _verify_harness_install_one(
             containers = None
 
     context_ready = context is None or context["ready"]
-    stale_containers = [c for c in (containers or []) if c.get("state") != "healthy"]
+    # A stopped container cannot be probed and is reported without failing
+    # verification; an uninspectable one fails closed because its state is
+    # unknown.
+    failing_containers = [
+        c
+        for c in (containers or [])
+        if c.get("state") not in ("healthy", "stopped", "not_mounted")
+    ]
+    stale_containers = [
+        c for c in failing_containers if c.get("state") == "stale_bind_mount"
+    ]
+    uninspectable_containers = [
+        c for c in failing_containers if c.get("state") == "uninspectable"
+    ]
     verified = (
         harness_verified
         and context_ready
-        and not stale_containers
+        and not failing_containers
         and container_inventory_error is None
     )
     # A changed remote host key (lab reimage) surfaces here as a failed
@@ -1029,7 +1044,15 @@ async def _verify_harness_install_one(
             f" (warning: stale bind mount detected in container(s) {names} — "
             "the container sees an empty or missing install tree while the "
             "host-side path is present; the container predates the current "
-            "install and must be restarted)"
+            "install and must be restarted. ensure_harness_installed "
+            "restarts stale containers on its mutating path; it is the "
+            "sanctioned remediation for this state)"
+        )
+    if harness_name == "crucible" and uninspectable_containers:
+        names = ", ".join(c["name"] for c in uninspectable_containers[:5])
+        message += (
+            f" (warning: container(s) {names} could not be inspected — "
+            "podman exec failed, so the bind-mount state is unknown)"
         )
     if harness_name == "crucible" and verified:
         if identity_ready is False:
@@ -1060,21 +1083,42 @@ async def _verify_harness_install_one(
 
 _MAX_CONTAINER_INSPECT = 16
 
+# Marker subtrees used by the bind-mount staleness probe. A container is
+# healthy when the mounted root is a non-empty directory AND at least one
+# marker exists — multiple markers avoid single-subtree false negatives
+# when an install layout shifts.
+_CRUCIBLE_BIND_MOUNT_MARKERS = (
+    "subprojects/core/toolbox/python",
+    "subprojects",
+)
+
+# `podman ps` states in which the container is not running, so an exec
+# probe cannot be issued against it. A paused container is deliberately
+# NOT here: it keeps its mount namespace (and any stale bind mount) and
+# will resume, so it is probed — and fails closed as uninspectable when
+# exec is frozen — rather than waved through as stopped.
+_CONTAINER_STOPPED_STATES = frozenset({"created", "exited", "dead"})
+
 
 class ContainerInspectionError(Exception):
     """The crucible container inventory could not be established."""
 
 
-async def _list_crucible_containers(host: str) -> list[str]:
-    """Names of running crucible-* containers, fail-closed.
+async def _list_crucible_containers(host: str) -> list[dict]:
+    """Crucible containers from `podman ps -a`, fail-closed.
 
+    Returns one ``{"id", "name", "ps_state"}`` entry per crucible-*
+    container (running or stopped — a stopped container that predates a
+    reinstall carries the same stale bind mount and must at least be
+    reported). The immutable container ID is captured so later restarts
+    target the inspected instance, not whatever currently owns the name.
     Raises ContainerInspectionError when podman cannot be queried or the
     container count exceeds the inspection cap: an unverifiable inventory
     must fail verification, not pass it with an incomplete container set.
     """
     listing = await _ssh.run(
         host,
-        "podman ps --format '{{.Names}}'",
+        "podman ps -a --format '{{.ID}}\t{{.Names}}\t{{.State}}'",
         timeout=30,
     )
     if listing.exit_code != 0:
@@ -1082,88 +1126,181 @@ async def _list_crucible_containers(host: str) -> list[str]:
             f"podman ps failed (exit {listing.exit_code}): "
             f"{(listing.stderr or '').strip()[:200]}"
         )
-    names = [
-        name.strip()
-        for name in (listing.stdout or "").splitlines()
-        if name.strip().startswith("crucible-")
-    ]
-    if len(names) > _MAX_CONTAINER_INSPECT:
+    entries: list[dict] = []
+    for line in (listing.stdout or "").splitlines():
+        line = line.strip()
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            cid, name, state = parts[0], parts[1], parts[2]
+        elif len(parts) == 2:
+            cid, name, state = "", parts[0], parts[1]
+        else:
+            cid, name, state = "", parts[0] or "", "unknown"
+        if not name.startswith("crucible-"):
+            continue
+        entries.append({"id": cid, "name": name, "ps_state": state or "unknown"})
+    if len(entries) > _MAX_CONTAINER_INSPECT:
         raise ContainerInspectionError(
-            f"{len(names)} crucible containers exceed the inspection cap of "
+            f"{len(entries)} crucible containers exceed the inspection cap of "
             f"{_MAX_CONTAINER_INSPECT}; the inventory cannot be verified"
         )
-    return names
+    return entries
+
+
+def _mounts_touch_install(mounts: object, install_path: str) -> bool:
+    """Whether any bind mount relates a container to the install tree.
+
+    Related means the mount destination is the install path, is inside
+    it, or contains it — any of which means the container's view of the
+    install tree comes from that bind mount and can go stale when the
+    tree's inode is replaced.
+    """
+    if not isinstance(mounts, list):
+        return False
+    for mount in mounts:
+        if not isinstance(mount, dict):
+            continue
+        destination = str(mount.get("Destination") or "").rstrip("/")
+        if not destination:
+            continue
+        if (
+            destination == install_path
+            or destination.startswith(f"{install_path}/")
+            or install_path.startswith(f"{destination}/")
+        ):
+            return True
+    return False
 
 
 async def _inspect_crucible_containers(
     host: str,
     install_path: str,
+    containers: list[dict] | None = None,
 ) -> list[dict]:
-    """Read-only in-container check of running crucible service containers.
+    """Read-only in-container check of crucible service containers.
 
-    Returns one entry per running ``crucible-*`` container with its state:
-    ``healthy`` (the in-container install tree is present and non-empty) or
-    ``stale_bind_mount`` (host-side path exists but the container sees an
-    empty or missing tree — the bind mount predates a reinstall). Raises
-    ContainerInspectionError when the inventory itself cannot be
-    established — never a silently truncated or empty container set.
+    Returns one entry per crucible-* container with its state:
+    ``healthy`` (the container bind-mounts the install tree and the
+    in-container tree is present and non-empty), ``stale_bind_mount``
+    (host-side path exists but the container sees an empty or missing
+    tree — the bind mount predates a reinstall), ``not_mounted`` (the
+    container does not bind-mount anything related to the install tree —
+    e.g. a benchmark-run container — and is neither failed nor
+    restarted), ``stopped`` (not running; an exec probe is impossible
+    and the state is untestable until it starts), or
+    ``uninspectable`` (podman exec or mount inspection itself failed —
+    the container may be dying — which must not be diagnosed as a stale
+    mount). Raises ContainerInspectionError when the inventory itself
+    cannot be established — never a silently truncated or empty
+    container set.
     """
-    names = await _list_crucible_containers(host)
+    if containers is None:
+        containers = await _list_crucible_containers(host)
     results: list[dict] = []
-    quoted_path = shlex.quote(install_path)
-    for name in names:
-        quoted_name = shlex.quote(name)
+    marker_tests = " || ".join(
+        f'test -d "$1"/{marker}' for marker in _CRUCIBLE_BIND_MOUNT_MARKERS
+    )
+    for container in containers:
+        name = container["name"]
+        # Prefer the immutable ID: between inspection and restart the name
+        # could be recycled onto a different (healthy) container.
+        handle = container.get("id") or name
+        quoted_handle = shlex.quote(handle)
+        if container.get("ps_state") in _CONTAINER_STOPPED_STATES:
+            results.append({"id": handle, "name": name, "state": "stopped"})
+            continue
+        # Only containers that actually bind-mount the install tree (or a
+        # parent of it) can hold a stale mount. Probing a container that
+        # never mounted the tree would classify it stale by construction —
+        # and restarting it could kill an in-flight benchmark run.
+        mount_result = await _ssh.run(
+            host,
+            f"podman inspect {quoted_handle} --format '{{json .Mounts}}'",
+            timeout=30,
+        )
+        if mount_result.exit_code != 0:
+            results.append({"id": handle, "name": name, "state": "uninspectable"})
+            continue
+        try:
+            mounts = json.loads(mount_result.stdout or "[]")
+        except ValueError:
+            results.append({"id": handle, "name": name, "state": "uninspectable"})
+            continue
+        if not _mounts_touch_install(mounts, install_path):
+            results.append({"id": handle, "name": name, "state": "not_mounted"})
+            continue
         # The stale-bind-mount signature: the bind-mounted root stays a
         # directory, but its contents belong to the replaced inode — the
         # incident (PERF-DBE37C84) showed `ls` inside the container
-        # returning empty while the host path was fully populated. Also
-        # check a subtree that every crucible install carries
-        # (subprojects/core/toolbox/python) — its absence inside a
-        # container that has the install tree mounted is the same disease.
+        # returning empty while the host path was fully populated. The
+        # install path travels as "$1" so spaces and quotes in it cannot
+        # break out of the quoted sh -c script.
         probe = (
-            f"podman exec {quoted_name} sh -c "
-            f"'test -d {quoted_path} "
-            f'&& test -n "$(ls -A {quoted_path})" '
-            f"&& test -d {quoted_path}/subprojects/core/toolbox/python' "
-            "2>/dev/null"
+            f"podman exec {quoted_handle} sh -c "
+            f'\'test -d "$1" && test -n "$(ls -A "$1")" '
+            f"&& ( {marker_tests} )' _ "
+            f"{shlex.quote(install_path)} 2>/dev/null"
         )
         check = await _ssh.run(host, probe, timeout=30)
-        state = "healthy" if check.exit_code == 0 else "stale_bind_mount"
-        results.append({"name": name, "state": state})
+        if check.exit_code == 0:
+            state = "healthy"
+        else:
+            # A non-zero exit may mean the probe failed (stale mount) or
+            # that exec itself is broken (container exiting, no shell). A
+            # trivial exec succeeding rules the latter out; otherwise the
+            # container is uninspectable, not stale — restarting on a false
+            # positive is exactly the needless churn this avoids.
+            sanity = await _ssh.run(
+                host, f"podman exec {quoted_handle} true", timeout=30
+            )
+            state = "stale_bind_mount" if sanity.exit_code == 0 else "uninspectable"
+        results.append({"id": handle, "name": name, "state": state})
     return results
 
 
 async def _restart_crucible_containers(
     host: str,
     install_path: str,
-) -> list[str]:
-    """Restart running crucible containers after an install (mutating).
+    containers: list[dict] | None = None,
+) -> dict:
+    """Restart stale crucible containers after an install (mutating).
 
-    An install that replaces the install tree (rm + clone) invalidates every
-    pre-existing container bind mount by construction — the mounts captured
-    the old directory inode. Called only from the mutating install paths
-    (_ensure_harness_one / install_harness), never from verification.
-    Returns the restarted container names.
+    An install that replaces the install tree (rm + clone) invalidates the
+    bind mounts of containers that captured the old directory inode.
+    Only containers whose probe reports ``stale_bind_mount`` are restarted
+    — a container that still sees a healthy tree (e.g. a benchmark-run
+    container that does not mount the install tree) is left running, so an
+    in-flight run is never killed by a reinstall. Called only from the
+    mutating install paths (_ensure_harness_one / install_harness), never
+    from verification. Returns ``{"restarted": [names], "errors":
+    {name: reason}}``; per-container restart failures are reported, not
+    silently logged.
     """
-    containers = await _inspect_crucible_containers(host, install_path)
+    if containers is None:
+        containers = await _inspect_crucible_containers(host, install_path)
     restarted: list[str] = []
+    errors: dict[str, str] = {}
     for container in containers:
-        quoted_name = shlex.quote(container["name"])
+        if container.get("state") != "stale_bind_mount":
+            if container.get("state") == "uninspectable":
+                errors[container["name"]] = "container could not be inspected"
+            continue
+        # Restart by immutable ID when available: between inspection and
+        # restart the name could be recycled onto a different container.
+        handle = container.get("id") or container["name"]
         result = await _ssh.run(
             host,
-            f"podman restart {quoted_name}",
+            f"podman restart {shlex.quote(handle)}",
             timeout=120,
         )
         if result.exit_code == 0:
             restarted.append(container["name"])
         else:
-            logger.warning(
-                "[provision] Failed to restart stale container %s on %s: %s",
-                container["name"],
-                host,
-                (result.stderr or "")[:200],
+            errors[container["name"]] = (
+                f"podman restart failed (exit {result.exit_code}): "
+                f"{(result.stderr or '').strip()[:200]}"
             )
-    return restarted
+    return {"restarted": restarted, "errors": errors}
 
 
 def _crucible_identity_probe_command(
@@ -1361,6 +1498,31 @@ async def _install_k3s_one(host: str) -> dict:
     }
 
 
+def _container_image_install(provisioning: dict) -> bool:
+    """Whether the harness install is container-image based.
+
+    Container-image installs never replace a host-side install tree, so
+    the bind-mount staleness probe does not apply to them (their
+    containers do not bind-mount an install path; probing would classify
+    everything stale and force needless restarts on every install).
+    """
+    return provisioning.get("install_method") == "container_image"
+
+
+def _attach_restart_outcome(
+    result: dict, restarted: list[str], restart_errors: dict[str, str]
+) -> None:
+    """Record the container-restart outcome on a tool result.
+
+    Per-container restart failures are surfaced on the result instead of
+    being logged away, so "restarted N" can never overstate success.
+    """
+    if restarted:
+        result.setdefault("restarted_containers", []).extend(restarted)
+    if restart_errors:
+        result.setdefault("restart_errors", {}).update(restart_errors)
+
+
 async def _ensure_harness_one(
     host: str,
     harness_name: str,
@@ -1379,8 +1541,39 @@ async def _ensure_harness_one(
             host, harness_name, provisioning, install_path
         )
         if not verify_result.get("verified"):
-            verify_result["status"] = "installed_verify_failed"
-            return verify_result
+            # B1: a stale bind mount is remediable, and remediation is a
+            # mutation — so it lives here on the mutating ensure path, not
+            # in read-only verification. Restart the stale containers once
+            # and re-verify; without this the "skip" policy is a dead end
+            # (every verification reports stale forever while the prompt
+            # forbids retrying install_harness).
+            stale = [
+                c
+                for c in verify_result.get("containers") or []
+                if c.get("state") == "stale_bind_mount"
+            ]
+            if stale and not _container_image_install(provisioning):
+                install_path_resolved = install_path or provisioning.get(
+                    "install_target_path", f"/opt/{harness_name}"
+                )
+                try:
+                    outcome = await _restart_crucible_containers(
+                        host, install_path_resolved, verify_result["containers"]
+                    )
+                    restarted = outcome["restarted"]
+                    restart_errors = outcome["errors"]
+                    verify_result = await _verify_harness_install_one(
+                        host, harness_name, provisioning, install_path
+                    )
+                    _attach_restart_outcome(verify_result, restarted, restart_errors)
+                except ContainerInspectionError as exc:
+                    # An inventory failure must not turn a working install
+                    # into a tool exception; record it and keep the
+                    # (unverified) result for the caller to report.
+                    verify_result["restart_error"] = str(exc)
+            if not verify_result.get("verified"):
+                verify_result["status"] = "installed_verify_failed"
+                return verify_result
         verification_warning = verify_result.get("message", "").partition(
             " (warning: "
         )[2]
@@ -1400,33 +1593,42 @@ async def _ensure_harness_one(
         host, harness_name, private_config, provisioning, constraints, branch
     )
     if install_result.get("status") not in ("success", "ready"):
+        # A failed install never replaced the tree: there is nothing to
+        # remediate, and inspecting/restarting containers now would only
+        # add risk (a misdiagnosis could kill an in-flight run).
         return install_result
 
     # #1356: the install replaced the install-tree inode; any container
     # started before it holds a bind mount to the emptied old directory.
     # Restarting is a side effect, so it lives here — on the mutating
-    # install path — and never in read-only verification.
+    # install path — and never in read-only verification. Container-image
+    # installs never replace a host tree, so there is nothing to restart.
     restarted: list[str] = []
-    if harness_name == "crucible":
+    restart_errors: dict[str, str] = {}
+    if harness_name == "crucible" and not _container_image_install(provisioning):
         install_path_resolved = install_path or provisioning.get(
             "install_target_path", f"/opt/{harness_name}"
         )
-        restarted = await _restart_crucible_containers(host, install_path_resolved)
-        if restarted:
-            install_result.setdefault("restarted_containers", []).extend(restarted)
+        try:
+            outcome = await _restart_crucible_containers(host, install_path_resolved)
+            restarted = outcome["restarted"]
+            restart_errors = outcome["errors"]
+        except ContainerInspectionError as exc:
+            # One host's podman hiccup must not discard the install result
+            # for this (or, in install_harness, every other) host.
+            restart_errors = {"inventory": str(exc)}
 
     verify_result = await _verify_harness_install_one(
         host, harness_name, provisioning, install_path
     )
+    if restarted or restart_errors:
+        _attach_restart_outcome(verify_result, restarted, restart_errors)
     if not verify_result.get("verified"):
         verify_result["status"] = "install_succeeded_verify_failed"
-        if restarted:
-            verify_result.setdefault("restarted_containers", []).extend(restarted)
         return verify_result
 
     verify_result["status"] = "success"
     if restarted:
-        verify_result.setdefault("restarted_containers", []).extend(restarted)
         verify_result["message"] += (
             f" (restarted {len(restarted)} stale container(s) after reinstall)"
         )
@@ -1545,24 +1747,32 @@ async def install_harness(
 
     # #1356: a reinstall replaces the install-tree inode; containers
     # started before it hold stale bind mounts. Restarting is a mutating
-    # side effect and belongs on this mutating path only.
-    if harness_name == "crucible":
+    # side effect and belongs on this mutating path only. Per host: an
+    # inventory failure is recorded on that host's result — one host's
+    # podman hiccup must not abort the batch and discard every other
+    # host's install result.
+    if harness_name == "crucible" and not _container_image_install(provisioning):
         for host, result in list(results.items()):
-            if isinstance(result, dict) and result.get("status") in (
+            if not isinstance(result, dict) or result.get("status") not in (
                 "success",
                 "ready",
             ):
-                path = result.get("install_path") or provisioning.get(
-                    "install_target_path", f"/opt/{harness_name}"
-                )
-                restarted = await _restart_crucible_containers(host, path)
-                if restarted:
-                    result.setdefault("restarted_containers", []).extend(restarted)
-                    result["message"] = (
-                        f"{result.get('message', '')} "
-                        f"(restarted {len(restarted)} stale container(s) "
-                        "after reinstall)"
-                    ).strip()
+                continue
+            path = result.get("install_path") or provisioning.get(
+                "install_target_path", f"/opt/{harness_name}"
+            )
+            try:
+                outcome = await _restart_crucible_containers(host, path)
+            except ContainerInspectionError as exc:
+                _attach_restart_outcome(result, [], {"inventory": str(exc)})
+                continue
+            _attach_restart_outcome(result, outcome["restarted"], outcome["errors"])
+            if outcome["restarted"]:
+                result["message"] = (
+                    f"{result.get('message', '')} "
+                    f"(restarted {len(outcome['restarted'])} stale "
+                    "container(s) after reinstall)"
+                ).strip()
     results.update(skipped)
     return json.dumps(_summarize(results))
 
