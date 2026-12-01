@@ -8,10 +8,99 @@ before burning LLM tokens on a doomed run.
 
 from __future__ import annotations
 
+import difflib
 import logging
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+def _host_identity_key(value: object) -> str:
+    """Return a DNS-, IP-, and case-insensitive key for a host identity."""
+    if not isinstance(value, str):
+        return ""
+    return value.strip().rstrip(".").casefold()
+
+
+def _check_named_host_identities(ticket: dict[str, Any]) -> tuple[bool, str]:
+    """Require user-named hosts to match the hosts allocated for the ticket."""
+    cf = ticket.get("custom_fields", {})
+    required_hosts = cf.get("required_hosts", [])
+    bindings = cf.get("host_bindings", {})
+    if not isinstance(bindings, dict):
+        bindings = {}
+    named_hosts: list[str] = []
+    unresolved_refs: list[str] = []
+    for host in required_hosts:
+        if not isinstance(host, dict):
+            continue
+        ref = host.get("host_ref")
+        if isinstance(ref, str) and ref.strip():
+            binding = bindings.get(ref)
+            canonical = binding.get("host") if isinstance(binding, dict) else None
+            if isinstance(canonical, str) and canonical.strip():
+                named_hosts.append(canonical)
+            else:
+                unresolved_refs.append(ref)
+            continue
+        if isinstance(host.get("host"), str) and host["host"].strip():
+            named_hosts.append(host["host"])
+
+    if unresolved_refs:
+        return (
+            False,
+            "Triage left unresolved host references on required_hosts: "
+            f"{sorted(set(unresolved_refs))}. expected=resolved host_bindings; "
+            f"received={sorted(set(unresolved_refs))}. Re-run triage so code "
+            "can resolve every host_ref from the human-authored candidate table.",
+        )
+    if not named_hosts:
+        return True, ""
+
+    allocation = cf.get("assigned_hardware_ips", {})
+    if not isinstance(allocation, dict):
+        return True, ""
+    assigned: list[str] = []
+    controller = allocation.get("controller")
+    if isinstance(controller, str) and controller.strip():
+        assigned.append(controller)
+    targets = allocation.get("targets", [])
+    if isinstance(targets, list):
+        assigned.extend(
+            target for target in targets if isinstance(target, str) and target.strip()
+        )
+    if not assigned:
+        return True, ""
+
+    assigned_keys = {_host_identity_key(host) for host in assigned}
+    missing = [
+        host for host in named_hosts if _host_identity_key(host) not in assigned_keys
+    ]
+    if not missing:
+        return True, ""
+
+    details = []
+    for host in missing:
+        closest = difflib.get_close_matches(host, sorted(assigned), n=1, cutoff=0.5)
+        detail = f"required_hosts[].host={host!r}"
+        if closest:
+            detail += f" (closest assigned host: {closest[0]!r})"
+        details.append(detail)
+
+    # #1381: these identities were transcribed by the TRIAGE stage from the
+    # human-authored ticket text; the resource agent can only echo what
+    # required_hosts contains. Name the originating stage so the operator
+    # corrects the source, not the echo.
+    return (
+        False,
+        f"Triage submitted host identities that are not among the assigned "
+        f"hosts: {'; '.join(details)}. expected={missing}; "
+        f"received={sorted(set(assigned))}. These strings were transcribed "
+        f"by the triage stage from human-authored ticket text and are "
+        f"re-validated at host-consuming handoffs — correct required_hosts "
+        f"(re-run triage or fix the ticket fields); the resource agent "
+        f"cannot repair them.",
+    )
 
 
 def check_handoff(status: str, ticket: dict[str, Any]) -> tuple[bool, str]:
@@ -22,6 +111,9 @@ def check_handoff(status: str, ticket: dict[str, Any]) -> tuple[bool, str]:
     checker = _CHECKS.get(status)
     if checker is None:
         return True, ""
+    identity_ok, identity_reason = _check_named_host_identities(ticket)
+    if not identity_ok:
+        return False, identity_reason
     return checker(ticket)
 
 
@@ -140,19 +232,6 @@ def _check_awaiting_provision(ticket: dict[str, Any]) -> tuple[bool, str]:
             f"controller for roles {roles}, but only {len(unique_targets)} "
             f"unique target(s) found (controller={controller})",
         )
-
-    named_hosts = [h["host"] for h in required_hosts if h.get("host")]
-    if named_hosts:
-        all_assigned = {controller} if controller else set()
-        all_assigned.update(targets)
-        missing = [h for h in named_hosts if h not in all_assigned]
-        if missing:
-            return (
-                False,
-                f"User-provided host identities not found in "
-                f"assigned_hardware_ips: {missing}. The resource "
-                f"agent must submit these exact strings verbatim.",
-            )
 
     return True, ""
 

@@ -8,6 +8,10 @@ to be consumed.  Each tuple is (relative path, enclosing symbol, category).
 from __future__ import annotations
 
 INVENTORIED_SIDE_EFFECTS = (
+    # Audited: the skill gateway probes the controller over ssh ONLY to decide whether
+    # installed Crucible context should win over upstream context. Read-only, hosts the
+    # ticket already targets, no writes; the result only picks a context source.
+    ("agents/skill_gateway.py", "_controller_has_crucible", "ssh"),
     ("providers/resource/quads.py", "normalize_availability_inputs", "cloud_resource"),
     ("providers/resource/quads.py", "without_os", "cloud_resource"),
     ("agents/platform/agent.py", "_handle_completion", "mcp"),
@@ -46,6 +50,7 @@ INVENTORIED_SIDE_EFFECTS = (
         "filesystem",
     ),
     ("agents/benchmark/harnesses/boot_time.py", "_drain_stream", "filesystem"),
+    ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"),
     ("agents/benchmark/server.py", "_prepare_operation_result", "filesystem"),
     ("agents/benchmark/server.py", "_persist_validated_runfile", "mutating_http_state"),
     (
@@ -159,10 +164,21 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/provisioning/agent.py", "_apply_system_config", "filesystem"),
     ("agents/provisioning/agent.py", "_ssh_run", "subprocess"),
     ("agents/provisioning/server.py", "_check_existing_install_one", "ssh"),
+    (
+        "agents/provisioning/server.py",
+        "_record_harness_install_provenance",
+        "mutating_http_state",
+    ),
     ("agents/provisioning/server.py", "_check_host_prerequisites_one", "ssh"),
     ("agents/provisioning/server.py", "_configure_flow_steering_one", "ssh"),
     ("agents/provisioning/server.py", "_discover_crucible_token_files", "ssh"),
     ("agents/provisioning/server.py", "_discover_irqs", "ssh"),
+    ("agents/provisioning/server.py", "_configure_xps_one", "ssh"),
+    ("agents/provisioning/server.py", "_get_irq_affinity_one", "ssh"),
+    ("agents/provisioning/server.py", "_get_nic_state_one", "ssh"),
+    ("agents/provisioning/server.py", "_irq_name_table", "ssh"),
+    ("agents/provisioning/server.py", "_possible_cpu_count", "ssh"),
+    ("agents/provisioning/server.py", "_read_xps", "ssh"),
     ("agents/provisioning/server.py", "_read_flow_steering_rules_one", "ssh"),
     ("agents/provisioning/server.py", "_ensure_prerequisites_one", "filesystem"),
     ("agents/provisioning/server.py", "_ensure_prerequisites_one", "ssh"),
@@ -212,6 +228,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/resource/agent.py", "_auto_reservation_selection", "cloud_resource"),
     ("agents/resource/agent.py", "_ssh_cleanup_provider", "cloud_resource"),
     ("agents/resource/agent.py", "_duration_requirement_changed", "cloud_resource"),
+    ("agents/resource/agent.py", "_harness_removal_allowed", "cloud_resource"),
     ("agents/resource/agent.py", "_explicit_provider_selection", "cloud_resource"),
     ("agents/resource/agent.py", "_jumpstarter_selector_changed", "cloud_resource"),
     ("agents/resource/agent.py", "__init__", "cloud_resource"),
@@ -702,6 +719,15 @@ INVENTORIED_SIDE_EFFECTS = (
         "validate_reservation_selection",
         "cloud_resource",
     ),
+    ("providers/resource/quads_progress.py", "<module>", "cloud_resource"),
+    ("providers/resource/quads_progress.py", "__call__", "cloud_resource"),
+    ("providers/resource/quads_progress.py", "__init__", "cloud_resource"),
+    ("providers/resource/quads_progress.py", "_flag", "cloud_resource"),
+    ("providers/resource/quads_progress.py", "_post", "cloud_resource"),
+    ("providers/resource/quads_progress.py", "_text", "cloud_resource"),
+    ("providers/resource/quads_progress.py", "assignment_created", "cloud_resource"),
+    ("providers/resource/quads_progress.py", "host_status", "cloud_resource"),
+    ("providers/resource/quads_progress.py", "moves", "cloud_resource"),
     ("providers/resource/selection.py", "<module>", "cloud_resource"),
     ("providers/resource/selection.py", "AWSInstanceSpec", "cloud_resource"),
     ("providers/resource/selection.py", "AWSSelection", "cloud_resource"),
@@ -883,6 +909,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("state_store/api/tickets.py", "create_ticket", "mutating_http_state"),
     ("state_store/api/tickets.py", "extend_iterations", "mutating_http_state"),
     ("state_store/api/tickets.py", "kernel_control", "mutating_http_state"),
+    ("state_store/api/tickets.py", "record_harness_installs", "mutating_http_state"),
     ("state_store/api/tickets.py", "release_claim", "mutating_http_state"),
     ("state_store/api/tickets.py", "renew_claim", "mutating_http_state"),
     ("state_store/api/tickets.py", "update_fields", "mutating_http_state"),
@@ -940,6 +967,16 @@ INVENTORIED_SIDE_EFFECTS = (
 
 # Exact review disposition for every checked-in boundary.
 INVENTORY_DISPOSITIONS = {
+    (
+        "agents/skill_gateway.py",
+        "_controller_has_crucible",
+        "ssh",
+    ): (
+        "system_only",
+        "skill-gateway-maintainers",
+        "agents/skill_gateway.py:_controller_has_crucible",
+        "2027-12-31",
+    ),
     (
         "providers/resource/quads.py",
         "normalize_availability_inputs",
@@ -1236,6 +1273,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/benchmark/server.py:execute_benchmark",
+        "2027-12-31",
+    ),
+    ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:_endpoint_failure_diagnostics",
         "2027-12-31",
     ),
     ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"): (
@@ -1708,6 +1751,16 @@ INVENTORY_DISPOSITIONS = {
         "agents/provisioning/server.py:_check_existing_install_one",
         "2027-12-31",
     ),
+    (
+        "agents/provisioning/server.py",
+        "_record_harness_install_provenance",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_record_harness_install_provenance",
+        "2027-12-31",
+    ),
     ("agents/provisioning/server.py", "_check_host_prerequisites_one", "ssh"): (
         "audited",
         "observability-maintainers",
@@ -1736,6 +1789,42 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/provisioning/server.py:_discover_irqs",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_configure_xps_one", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_configure_xps_one",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_get_irq_affinity_one", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_get_irq_affinity_one",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_get_nic_state_one", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_get_nic_state_one",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_irq_name_table", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_irq_name_table",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_possible_cpu_count", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_possible_cpu_count",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_read_xps", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_read_xps",
         "2027-12-31",
     ),
     ("agents/provisioning/server.py", "_ensure_prerequisites_one", "filesystem"): (
@@ -2024,6 +2113,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/resource/agent.py:_auto_reservation_selection",
+        "2027-12-31",
+    ),
+    ("agents/resource/agent.py", "_harness_removal_allowed", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/agent.py:_harness_removal_allowed",
         "2027-12-31",
     ),
     ("agents/resource/agent.py", "_ssh_cleanup_provider", "cloud_resource"): (
@@ -3904,6 +3999,60 @@ INVENTORY_DISPOSITIONS = {
         "providers/resource/quads.py:validate_reservation_selection",
         "2027-12-31",
     ),
+    ("providers/resource/quads_progress.py", "<module>", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:<module>",
+        "2027-12-31",
+    ),
+    ("providers/resource/quads_progress.py", "__call__", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:__call__",
+        "2027-12-31",
+    ),
+    ("providers/resource/quads_progress.py", "__init__", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:__init__",
+        "2027-12-31",
+    ),
+    ("providers/resource/quads_progress.py", "_flag", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:_flag",
+        "2027-12-31",
+    ),
+    ("providers/resource/quads_progress.py", "_post", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:_post",
+        "2027-12-31",
+    ),
+    ("providers/resource/quads_progress.py", "_text", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:_text",
+        "2027-12-31",
+    ),
+    ("providers/resource/quads_progress.py", "assignment_created", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:assignment_created",
+        "2027-12-31",
+    ),
+    ("providers/resource/quads_progress.py", "host_status", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:host_status",
+        "2027-12-31",
+    ),
+    ("providers/resource/quads_progress.py", "moves", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/quads_progress.py:moves",
+        "2027-12-31",
+    ),
     ("providers/resource/selection.py", "<module>", "cloud_resource"): (
         "audited",
         "observability-maintainers",
@@ -4772,6 +4921,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "state_store/api/tickets.py:kernel_control",
+        "2027-12-31",
+    ),
+    ("state_store/api/tickets.py", "record_harness_installs", "mutating_http_state"): (
+        "audited",
+        "observability-maintainers",
+        "state_store/api/tickets.py:record_harness_installs",
         "2027-12-31",
     ),
     ("state_store/api/tickets.py", "release_claim", "mutating_http_state"): (

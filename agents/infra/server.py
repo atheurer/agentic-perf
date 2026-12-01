@@ -32,7 +32,12 @@ if _project_root not in sys.path:
 from fastmcp.tools.base import ToolResult
 
 from agents.crucible_mcp import CrucibleMCPAdapter
-from agents.ethtool import flow_rule_is_verifiable, parse_ethtool_flow_rules
+from agents.ethtool import (
+    flow_rule_is_verifiable,
+    parse_ethtool_channels,
+    parse_ethtool_coalesce,
+    parse_ethtool_flow_rules,
+)
 from agents.infra.topology import discover_cache_topology
 from agents.mcp_audit import create_ticket_mcp
 from agents.server_utils import (
@@ -515,11 +520,14 @@ async def get_ethtool_info(
     the original flow-type/action text and each qualifier's label, value, and
     mask alongside the unmodified command output. Partial or unsupported rule
     details remain visible and are marked with ``partial=true``.
+    mode='channels' returns current vs maximum channel counts (ethtool -l) and
+    mode='coalesce' returns interrupt coalescing state (ethtool -c), so tuning
+    can be recorded and verified without shelling out by hand.
 
     Args:
         host: IP to SSH into
         iface: Network interface name (e.g. eth0)
-        mode: 'features', 'stats', or 'flow_rules'
+        mode: 'features', 'stats', 'flow_rules', 'channels', or 'coalesce'
         pattern: Case-insensitive regex to filter feature/stat keys (e.g.
             'rx|tx' returns only keys matching that pattern). Empty = all keys.
         active_only: (features mode only) When True (the default), return
@@ -529,7 +537,7 @@ async def get_ethtool_info(
     """
     compiled = None
     if pattern:
-        if mode == "flow_rules":
+        if mode not in ("features", "stats"):
             return json.dumps(
                 {
                     "success": False,
@@ -554,17 +562,22 @@ async def get_ethtool_info(
         flag = "-S"
     elif mode == "flow_rules":
         flag = "-u"
+    elif mode == "channels":
+        flag = "-l"
+    elif mode == "coalesce":
+        flag = "-c"
     else:
         return json.dumps(
             {
                 "success": False,
                 "error": (
-                    f"Unknown mode {mode!r}. Use 'features', 'stats', or 'flow_rules'."
+                    f"Unknown mode {mode!r}. Use 'features', 'stats', "
+                    "'flow_rules', 'channels', or 'coalesce'."
                 ),
             }
         )
 
-    if mode == "flow_rules":
+    if mode in ("flow_rules", "channels", "coalesce"):
         result = await ssh.run(host, f"ethtool {flag} {quoted}", timeout=30)
     else:
         # Try native JSON output first
@@ -579,6 +592,10 @@ async def get_ethtool_info(
     try:
         if mode == "flow_rules":
             parsed_data = {"rules": parse_ethtool_flow_rules(result.stdout)}
+        elif mode == "channels":
+            parsed_data = parse_ethtool_channels(result.stdout)
+        elif mode == "coalesce":
+            parsed_data = parse_ethtool_coalesce(result.stdout)
         else:
             parsed_data = _parse_ethtool_output(result.stdout, mode)
     except ValueError as exc:
@@ -599,7 +616,7 @@ async def get_ethtool_info(
             rule["partial"] = bool(rule.get("partial")) or not flow_rule_is_verifiable(
                 rule
             )
-    if mode == "flow_rules":
+    if mode in ("flow_rules", "channels", "coalesce"):
         filtered_data = parsed_data
     else:
         filtered_data = _filter_ethtool_data(
@@ -1350,13 +1367,33 @@ async def test_port_connectivity(
         return json.dumps(
             {"error": "UDP requires ports in 1..65535 and a positive timeout."}
         )
-    if protocol == "udp":
+    # Validate test addresses as plain IP literals for BOTH protocols before
+    # any SSH call — the TCP path interpolates them into remote shell
+    # commands, so a non-literal value would alter the command instead of
+    # being rejected (#1365). Scoped IPv6 (fe80::1%<scope>) is rejected even
+    # though ipaddress accepts it: the scope identifier is unconstrained
+    # text and is not needed for test traffic.
+    for label, value in (
+        ("server_test_ip", server_test_ip),
+        ("client_test_ip", client_test_ip),
+    ):
+        if not value:
+            continue
         try:
-            ipaddress.ip_address(server_test_ip)
-            if client_test_ip:
-                ipaddress.ip_address(client_test_ip)
+            parsed = ipaddress.ip_address(value)
         except ValueError:
-            return json.dumps({"error": "UDP test addresses must be IP literals."})
+            return json.dumps(
+                {"error": f"{label} must be an IP literal; got {value!r}."}
+            )
+        if getattr(parsed, "scope_id", None) is not None:
+            return json.dumps(
+                {
+                    "error": (
+                        f"{label} must be an unscoped IP literal; "
+                        f"zone indices are not supported (got {value!r})."
+                    )
+                }
+            )
     ssh = _get_ssh()
 
     async def _test_direction(
@@ -1370,8 +1407,11 @@ async def test_port_connectivity(
             return await _test_udp_connectivity_direction(
                 ssh, listener_ssh, connector_ssh, listen_ip, test_port, timeout, label
             )
+        # listen_ip is validated as an unscoped IP literal at the tool
+        # boundary; quoting keeps it data even if validation ever regresses.
         bg_cmd = (
-            f"nohup nc -l {listen_ip} {test_port} > /dev/null 2>&1 &"
+            f"nohup nc -l {shlex.quote(str(listen_ip))} {test_port} "
+            "> /dev/null 2>&1 &"
             f" echo {_PID_SENTINEL}$!"
         )
         start = await ssh.run(listener_ssh, bg_cmd, timeout=10)
@@ -1385,7 +1425,7 @@ async def test_port_connectivity(
                 "error": "Failed to start nc listener",
             }
         try:
-            test_cmd = f"nc -z -w {timeout} {listen_ip} {test_port}"
+            test_cmd = f"nc -z -w {timeout} {shlex.quote(str(listen_ip))} {test_port}"
             test = await ssh.run(connector_ssh, test_cmd, timeout=timeout + 5)
             return {
                 "direction": label,

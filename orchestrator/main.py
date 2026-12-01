@@ -2318,12 +2318,21 @@ async def _check_stale_tasks(
     now = time.time()
     # Claim renewal is a timer-driven store mutation, not agent
     # activity; counting it as activity would mask a stuck agent.
+    # llm_request is intent-to-call, emitted immediately before the
+    # await that can freeze on a stalled LLM connection — counting it
+    # would reset the staleness clock with the very event that
+    # precedes the freeze (#1341). llm_response and tool events remain
+    # the confirmed-progress signals; every LLM call is bounded by the
+    # provider timeout, and config validation ensures the stale
+    # threshold exceeds it, so a healthy in-flight call is not
+    # falsely expired.
     excluded_state_targets = ("renew_claim", "claim_fence")
     # #1364: this watchdog polls every active ticket on every cycle; its
     # read-only GETs are observations of state the orchestrator already
     # holds, and one trace event per poll dominated the spool backlog
     # (74% of a 24-hour run's 51,720 undelivered events). Suppress the
     # read events; any mutating request on this client still traces.
+    excluded_event_phases = ("llm_request",)
     async with AuditedAsyncHTTPClient(
         timeout=5.0,
         headers=_auth_headers(),
@@ -2337,6 +2346,7 @@ async def _check_stale_tasks(
                     event_bus.latest_trace_event_time,
                     tid,
                     exclude_state_targets=excluded_state_targets,
+                    exclude_event_phases=excluded_event_phases,
                 )
             except Exception:
                 trace_ts = None
