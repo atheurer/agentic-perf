@@ -112,7 +112,7 @@ and the [setup and verification how-to](docs/context-gateway-howto.md).
 ```bash
 git clone https://github.com/atheurer/agentic-perf.git
 cd agentic-perf
-pip install -e .
+./scripts/dev-setup.sh    # hooks + development dependencies
 ```
 
 ## Configuration

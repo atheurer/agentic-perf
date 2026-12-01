@@ -163,6 +163,14 @@ cmd_show() { resolve || unresolved; }
 
 cmd_mark() {
     local out marker tmp
+    # Warn when hooks are not installed: this marker cannot be used, and an
+    # orphaned one may later stamp an unrelated commit on a harness without
+    # live resolution.
+    if ! git config --get core.hooksPath > /dev/null 2>&1; then
+        echo "ai-attribution: git hooks are not installed in this repository;" >&2
+        echo "this marker will not be applied to any commit. Run" >&2
+        echo "./scripts/dev-setup.sh to install the hooks." >&2
+    fi
     out="$(resolve)" || unresolved
     marker="$(marker_path)"
     tmp="${marker}.$$"

@@ -7,6 +7,9 @@ install tooling, execute benchmarks, and deliver structured analysis.
 **Stack:** Python 3.12+, FastAPI, asyncio, MCP, Pydantic, httpx.
 **License:** Apache 2.0.
 
+**First session in a fresh clone:** run `./scripts/dev-setup.sh` once. Without
+it no commit checks run — no lint, no tests, no attribution.
+
 This file is the always-loaded core. Load other docs on demand using the
 table below. Anything a tool enforces (lint, format, hooks, CI) is not
 repeated here; `./scripts/lint.sh` and the git hooks are the authority.
