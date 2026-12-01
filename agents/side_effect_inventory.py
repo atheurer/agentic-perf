@@ -847,7 +847,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/ssh.py", "run", "subprocess"),
     ("providers/ssh.py", "run_with_progress", "ssh"),
     ("providers/tracing/client.py", "_operation_post", "mutating_http_state"),
-    ("providers/tracing/client.py", "_send_batch", "mutating_http_state"),
+    ("providers/tracing/client.py", "_deliver_batch", "mutating_http_state"),
     ("providers/tracing/client.py", "record_critical", "mutating_http_state"),
     ("providers/tracing/fingerprints.py", "_fsync_directory", "filesystem"),
     ("providers/tracing/fingerprints.py", "_read_existing", "filesystem"),
@@ -4570,10 +4570,10 @@ INVENTORY_DISPOSITIONS = {
         "providers/tracing/client.py:_operation_post",
         "2027-12-31",
     ),
-    ("providers/tracing/client.py", "_send_batch", "mutating_http_state"): (
+    ("providers/tracing/client.py", "_deliver_batch", "mutating_http_state"): (
         "audited",
         "observability-maintainers",
-        "providers/tracing/client.py:_send_batch",
+        "providers/tracing/client.py:_deliver_batch",
         "2027-12-31",
     ),
     ("providers/tracing/client.py", "record_critical", "mutating_http_state"): (
