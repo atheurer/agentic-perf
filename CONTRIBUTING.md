@@ -27,8 +27,9 @@ We embrace AI-assisted development. This project is built with AI coding
 agents, and we encourage contributors to use AI tools effectively.
 
 **Required:**
-- Tag AI-assisted commits: `AI-assisted-by: <model name>` in the commit
-  message
+- Tag AI-assisted commits with `AI-assisted-by:` (see
+  [docs/development.md](docs/development.md#ai-attribution)); never use a
+  placeholder or an example value.
 - Review all AI-generated code before committing — you are responsible
   for what you submit
 - Follow [AGENTS.md](AGENTS.md) standards — AI agents working on this
@@ -112,8 +113,10 @@ type(scope): brief description
 Detailed explanation of the change, rationale, and trade-offs.
 
 Closes #N
-AI-assisted-by: Claude Sonnet 4
 ```
+
+AI-assisted commits get their `AI-assisted-by:` trailer from
+`scripts/ai-attribution mark`; do not write it by hand.
 
 **Types:** `feat`, `fix`, `docs`, `test`, `refactor`, `chore`
 

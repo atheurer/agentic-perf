@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "top=\"$(git rev-parse --show-toplevel 2>/dev/null)\" && [ -x \"$top/scripts/ai-attribution\" ] && \"$top/scripts/ai-attribution\" record-model 2>/dev/null || true"
+          }
+        ]
+      }
+    ],
+    "PostModelSwitch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "top=\"$(git rev-parse --show-toplevel 2>/dev/null)\" && [ -x \"$top/scripts/ai-attribution\" ] && \"$top/scripts/ai-attribution\" record-model 2>/dev/null || true"
+          }
+        ]
+      }
+    ]
+  }
+}

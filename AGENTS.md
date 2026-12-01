@@ -17,7 +17,7 @@ repeated here; `./scripts/lint.sh` and the git hooks are the authority.
 |---|---|
 | Running or restarting services | `docs/development.md` § Running services |
 | Writing or naming tests (naming, isolation rules) | `docs/development.md` § Testing |
-| Committing, validating, or opening a PR | `CONTRIBUTING.md`, `docs/development.md` § Hooks and validation |
+| Committing, validating, or opening a PR | `CONTRIBUTING.md`, `docs/development.md` § Hooks and validation, § AI attribution |
 | Reviewing or landing a PR | `docs/reviewing.md`; skill `.agents/skills/agentic-perf-pr-cycle` |
 | Changing agent context, prompts, handoffs, or dispatch | `docs/reviewing.md`; skill `.agents/skills/agentic-perf-orchestration` |
 | Creating a worktree or isolated instance | `docs/multi-instance.md` |
@@ -54,8 +54,15 @@ repeated here; `./scripts/lint.sh` and the git hooks are the authority.
 
 ## Commits and PRs
 
-Conventional commits with thorough descriptions. See [CONTRIBUTING.md](CONTRIBUTING.md)
-for the commit format and the AI attribution trailer.
+Conventional commits with thorough descriptions. AI agents: run
+`scripts/ai-attribution mark` before every commit, because the model can change
+between turns; see `docs/development.md` § AI attribution. If it cannot determine
+the model, ask the developer; never guess or copy an example.
+
+When opening a PR, run `scripts/ai-attribution pr <base>` (for example
+`upstream/main`) and put the `AI-assisted-by:` values it lists in the PR
+description. They come from the commits and may name several agents. Do not
+invent, normalize, or substitute values.
 
 ## Architecture principles
 

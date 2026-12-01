@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Add and check AI attribution trailers. The logic is in scripts/ai-attribution
+# so it can be tested and reused; this hook only calls it. If the script is
+# missing the hook does nothing, and attribution plumbing never blocks a commit
+# except to reject an AI-assisted-by value that is not a real identity.
+set -euo pipefail
+
+msg_file="${1:-}"
+[[ -n "${msg_file}" ]] || exit 0
+script="$(git rev-parse --show-toplevel)/scripts/ai-attribution"
+[[ -x "${script}" ]] || exit 0
+
+"${script}" apply-marker "${msg_file}" || true
+exec "${script}" check-message "${msg_file}"

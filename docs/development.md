@@ -107,3 +107,109 @@ when needed.
 
 The scripts exist for CI and manual debugging, not for routine
 pre-commit use.
+
+## AI attribution
+
+AI-assisted commits carry one `AI-assisted-by:` trailer per model. The value
+comes from the harness, never from the agent's memory or from an example: a
+session can switch models between turns, so a remembered value can be wrong
+by the next commit.
+
+**Agents:** run `scripts/ai-attribution mark` before every commit, then
+commit normally. If the script cannot determine the model, ask the developer
+which model produced the change and run
+`AGENTIC_PERF_AI_MODEL=<model-id> scripts/ai-attribution mark`. Do not guess,
+reuse an earlier value, or copy an example.
+
+**What happens:**
+
+| Step | Mechanism |
+|---|---|
+| Resolve | `scripts/ai-attribution mark` writes a marker to the git directory (per worktree, untracked) |
+| Add trailers | `.githooks/commit-msg` adds a fresh marker's models to the final message |
+| Validate | `.githooks/commit-msg` checks every `AI-assisted-by` trailer and rejects values that are not a real identity |
+| Consume | `.githooks/post-commit` removes the marker, so it applies to one commit |
+
+The hooks only call `scripts/ai-attribution`, which holds the logic. Nothing is
+added during a merge, cherry-pick, revert, or rebase, or to an abandoned
+(comment-only) message, which still aborts as git normally does. A value must be
+one line of at most 256 characters with no control characters, and not a
+placeholder (`<...>`, "placeholder").
+
+A commit without a marker is never treated as AI-assisted, so human commits
+need nothing. The tooling needs git 2.31 or newer and `python3`. It avoids bash
+4-only features, but has not been run on macOS's bash 3.2. A marker older than
+`AGENTIC_PERF_AI_MARKER_TTL` seconds (default 3600) is ignored. Values are
+recorded verbatim, never normalized. A non-numeric value for any of the numeric
+settings here falls back to its default.
+
+**Where the model comes from, in order:**
+
+1. `AGENTIC_PERF_AI_MODEL`: comma- or newline-separated, supplied by the
+   developer when the harness cannot report it.
+2. **Adapters.** Executables in the `AGENTIC_PERF_AI_ADAPTERS` directories
+   (colon-separated, searched first), then `scripts/ai-attribution.d/`, tried in
+   filename order. The first that reports a model wins. The repository ships two:
+   - `10-pi-session` (Pi): `PI_SESSION_FILE` records the resolved model of
+     every assistant message, including through a model router (`PI_MODEL`
+     alone only names the router). It lists every distinct model since the
+     previous commit, capped by `AGENTIC_PERF_AI_WINDOW_HOURS` (default 6),
+     plus the latest. This can over-include a model that produced no part of
+     the commit.
+   - `90-hook-recorded` (Claude Code, Codex): the model last stored by
+     `scripts/ai-attribution record-model`, which those harnesses' hooks call
+     with a JSON payload on stdin. It reads `to_model`, `model`, or `model.id`,
+     or the comma-separated dotted paths in `AGENTIC_PERF_AI_PAYLOAD_FIELDS`.
+     It always exits 0 and prints nothing. A recorded model older than
+     `AGENTIC_PERF_AI_RECORDED_TTL` seconds (default 43200) is ignored, so a
+     model from an earlier session is never attributed to today's work; the
+     script then asks the developer.
+
+**Adding a harness.** Add an executable to `scripts/ai-attribution.d/`, or to a
+directory of your own listed in `AGENTIC_PERF_AI_ADAPTERS`; the core script does
+not change. The contract:
+
+- Argument 1 is the window start, in epoch seconds.
+- Print one model ID per line.
+- Exit 0 when you detect your harness and report at least one model.
+- Exit 3 when your harness is not in use, so the next adapter is tried.
+- Any other exit code, or exit 0 with no model, stops resolution. Falling
+  through to a weaker source could record a stale model.
+
+Output is validated like any other value. Files that are not executable, named
+`README*`, or ending in `~` are ignored. Adapter directories are executed, so
+treat `AGENTIC_PERF_AI_ADAPTERS` like `PATH`: set it only to directories you
+trust. `tests/test_ai_attribution.py` checks
+that every shipped adapter exits 3 outside its own harness.
+
+**Claude Code.** The repository ships `.claude/settings.json`, which runs
+`record-model` on `SessionStart` and `PostModelSwitch`. Claude Code's docs say
+`SessionStart` hooks may receive `model` and `PostModelSwitch` hooks receive
+`to_model`, which together follow the model as it changes. Hooks in a project's
+settings run only after you accept Claude Code's workspace trust dialog for the
+folder. The transcript file is not used: the docs say it is written
+asynchronously and may lag the current turn. See the
+[hooks documentation](https://code.claude.com/docs/en/hooks).
+
+**Codex.** The repository ships `.codex/hooks.json`, which runs `record-model`
+on `PreModelRequest`, before each model request. Codex's docs say every command
+hook receives `model` ("Active model slug") on stdin, and that hooks must be
+reviewed and trusted before they run, so approve this one when Codex asks. See
+the [Codex hooks documentation](https://developers.openai.com/codex/hooks).
+
+Both commands locate the script with `git rev-parse --show-toplevel`, so they
+work from a subdirectory or a worktree, and stay silent and succeed when the
+script is missing or the directory is not a repository, so they never disturb the
+harness. Each harness runs these hooks in addition to
+any you configure yourself. To avoid trusting project hooks, put the same entry
+in your own user-level configuration instead.
+
+The Claude Code and Codex configuration follows those documents. Tests execute
+the shipped commands against the documented payload fields, but they have not
+been run inside those harnesses. The Pi integration was checked against a live
+session.
+
+**Limits.** A hook cannot tell an AI commit that skipped `mark` from a human
+commit, and `--no-verify` skips every hook. Pull requests need no marker:
+`scripts/ai-attribution pr [BASE]` lists the distinct trailers in `BASE..HEAD`
+(default `origin/main`) for the description.

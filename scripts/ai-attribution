@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# Resolve the AI model(s) behind a change and record them for the commit hooks.
+#
+# The model identity must come from the harness, never from the agent's own
+# memory: a session can switch models between turns, so a remembered value
+# can be wrong by the next commit. This script never invents a value and
+# never falls back to an example.
+#
+# Usage:
+#   scripts/ai-attribution mark          resolve model(s) and write the marker
+#   scripts/ai-attribution show          resolve and print without writing
+#   scripts/ai-attribution record-model  read a harness hook payload (JSON on
+#                                        stdin) and remember the active model
+#   scripts/ai-attribution clear         remove the marker
+#   scripts/ai-attribution pr [BASE]     list the distinct AI-assisted-by values in
+#                                        BASE..HEAD (default origin/main), for a PR
+#                                        description
+#   scripts/ai-attribution validate VALUE...
+#                                        check AI-assisted-by values
+#   scripts/ai-attribution apply-marker MSG_FILE     (used by the commit-msg hook)
+#   scripts/ai-attribution check-message MSG_FILE    (used by the commit-msg hook)
+#
+# Resolution order:
+#   1. AGENTIC_PERF_AI_MODEL (comma- or newline-separated), supplied by the
+#      developer when the harness cannot report the model.
+#   2. Adapters: executables in the AGENTIC_PERF_AI_ADAPTERS directories
+#      (colon-separated, searched first), then scripts/ai-attribution.d/, in
+#      filename order. The first adapter that reports a model wins. Adding a
+#      harness means adding an adapter; this script does not change.
+#
+# The marker lives in the git directory (per worktree, untracked). The
+# commit-msg hook adds it to the final message as AI-assisted-by trailers and
+# checks every trailer; the post-commit hook consumes the marker. A commit
+# without a marker is never treated as AI-assisted, and nothing is added during
+# a merge, cherry-pick, revert, or rebase, or to an abandoned message. The
+# adapter contract and per-harness setup are in docs/development.md.
+#
+# Environment (numbers are seconds unless noted; a bad value falls back to the
+# default): AGENTIC_PERF_AI_MARKER_TTL (3600), AGENTIC_PERF_AI_RECORDED_TTL
+# (43200), AGENTIC_PERF_AI_WINDOW_HOURS (6).
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+marker_path() { git rev-parse --path-format=absolute --git-path ai-assisted; }
+recorded_path() { git rev-parse --path-format=absolute --git-path ai-current-model; }
+
+# A number, or the default when the value is empty or not a plain integer.
+numeric_or() { if [[ "${1:-}" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+
+# Reject empty, placeholder-like, over-long, and control-character values. A
+# value is written into git trailers and a terminal, so control characters,
+# including newlines, are never acceptable.
+valid_model() {
+    local value="$1" lower
+    [[ -n "${value//[[:space:]]/}" ]] || return 1
+    (( ${#value} <= 256 )) || return 1
+    [[ "${value}" != *[[:cntrl:]]* ]] || return 1
+    lower="$(printf '%s' "${value}" | tr '[:upper:]' '[:lower:]')"
+    [[ "${lower}" != *"<"* && "${lower}" != *placeholder* ]]
+}
+
+trim() { local v="$1"; v="${v#"${v%%[![:space:]]*}"}"; printf '%s' "${v%"${v##*[![:space:]]}"}"; }
+
+rejected() {
+    cat >&2 <<EOF
+ai-attribution: rejected AI-assisted-by value: $(printf '%q' "${1:0:80}")
+- Write the actual model identity in the trailer.
+- Do not use a placeholder such as <model name>, <model>, or <your-...>.
+- It must be one line of at most 256 characters, with no control characters.
+- See docs/development.md, "AI attribution".
+EOF
+}
+
+unresolved() {
+    cat >&2 <<'EOF'
+ai-attribution: could not determine the model from the harness.
+Ask the developer which model produced this change, then run:
+  AGENTIC_PERF_AI_MODEL=<model-id> scripts/ai-attribution mark
+Do not guess, reuse an earlier value, or copy an example.
+EOF
+    exit 1
+}
+
+# Epoch seconds from which adapters should report models: the previous commit,
+# capped at AGENTIC_PERF_AI_WINDOW_HOURS (default 6) ago.
+window_start() {
+    local now head_ts start
+    now="$(date +%s)"
+    head_ts="$(git log -1 --format=%ct HEAD 2> /dev/null || echo 0)"
+    start=$(( now - $(numeric_or "${AGENTIC_PERF_AI_WINDOW_HOURS:-}" 6) * 3600 ))
+    if (( head_ts > start )); then start="${head_ts}"; fi
+    printf '%s\n' "${start}"
+}
+
+# Executable adapters in precedence order: AGENTIC_PERF_AI_ADAPTERS first, then
+# the repository's own; by filename within a directory.
+adapter_files() {
+    {
+        if [[ -n "${AGENTIC_PERF_AI_ADAPTERS:-}" ]]; then
+            printf '%s\n' "${AGENTIC_PERF_AI_ADAPTERS}" | tr ':' '\n'
+        fi
+        printf '%s\n' "${script_dir}/ai-attribution.d"
+    } | while IFS= read -r dir; do
+        [[ -d "${dir}" ]] || continue
+        printf '%s\n' "${dir}"/* | LC_ALL=C sort | while IFS= read -r entry; do
+            [[ -f "${entry}" && -x "${entry}" ]] || continue
+            case "${entry##*/}" in README* | *~) continue ;; esac
+            printf '%s\n' "${entry}"
+        done
+    done
+}
+
+# Print "source=..." then one "model=..." line per model, or return 1.
+resolve() {
+    local models=() source="" line
+
+    if [[ -n "${AGENTIC_PERF_AI_MODEL:-}" ]]; then
+        source="env"
+        while IFS= read -r line; do
+            line="$(trim "${line}")"
+            [[ -n "${line}" ]] && models+=("${line}")
+        done < <(printf '%s\n' "${AGENTIC_PERF_AI_MODEL}" | tr ',' '\n')
+    else
+        local start adapter name out rc
+        start="$(window_start)"
+        while IFS= read -r adapter; do
+            name="${adapter##*/}"
+            # Adapters must not consume this loop's input.
+            if out="$("${adapter}" "${start}" < /dev/null)"; then rc=0; else rc=$?; fi
+            case "${rc}" in
+                3) continue ;;
+                0) ;;
+                *)
+                    # Fail closed: falling through could record a stale value.
+                    echo "ai-attribution: adapter ${name} failed (exit ${rc})" >&2
+                    return 1
+                    ;;
+            esac
+            while IFS= read -r line; do
+                line="$(trim "${line}")"
+                [[ -n "${line}" ]] && models+=("${line}")
+            done <<< "${out}"
+            if [[ ${#models[@]} -eq 0 ]]; then
+                echo "ai-attribution: adapter ${name} reported no model" >&2
+                return 1
+            fi
+            source="$(printf '%s' "${name}" | sed -E 's/^[0-9]+-//')"
+            break
+        done < <(adapter_files)
+    fi
+
+    [[ ${#models[@]} -gt 0 ]] || return 1
+    local m
+    for m in "${models[@]}"; do
+        valid_model "${m}" || { rejected "${m}"; return 1; }
+    done
+    printf 'source=%s\n' "${source}"
+    printf 'model=%s\n' "${models[@]}"
+}
+
+cmd_show() { resolve || unresolved; }
+
+cmd_mark() {
+    local out marker tmp
+    out="$(resolve)" || unresolved
+    marker="$(marker_path)"
+    tmp="${marker}.$$"
+    { printf 'created=%s\n' "$(date +%s)"; printf '%s\n' "${out}"; } > "${tmp}"
+    mv "${tmp}" "${marker}"
+    echo "ai-attribution: marked for the next commit:" >&2
+    printf '%s\n' "${out}" >&2
+}
+
+cmd_clear() { rm -f "$(marker_path 2> /dev/null)" 2> /dev/null || true; }
+
+# The distinct AI-assisted-by values in BASE..HEAD, oldest first and verbatim,
+# one trailer line each, so a PR description reflects every agent that
+# contributed. The summary on stderr says how many commits carry a trailer.
+cmd_pr() {
+    local base="${1:-origin/main}" total=0 attributed=0 sha
+    if ! git rev-parse --verify --quiet "${base}^{commit}" > /dev/null; then
+        echo "ai-attribution: unknown base ref: ${base}" >&2
+        exit 2
+    fi
+    git log --reverse --format='%(trailers:key=AI-assisted-by,valueonly,separator=%x0a)' \
+        "${base}..HEAD" | sed '/^$/d' | awk '!seen[$0]++' | sed 's/^/AI-assisted-by: /'
+    while IFS= read -r sha; do
+        total=$(( total + 1 ))
+        if [[ -n "$(git log -1 --format='%(trailers:key=AI-assisted-by,valueonly)' "${sha}")" ]]; then
+            attributed=$(( attributed + 1 ))
+        fi
+    done < <(git rev-list "${base}..HEAD")
+    echo "ai-attribution: ${attributed} of ${total} commits in ${base}..HEAD carry AI-assisted-by" >&2
+}
+
+cmd_validate() {
+    local value bad=0
+    (( $# )) || { sed -n '2,/^set -euo/p' "$0" | sed '$d;s/^# \{0,1\}//' >&2; exit 2; }
+    for value in "$@"; do
+        valid_model "${value}" || { rejected "${value}"; bad=1; }
+    done
+    return "${bad}"
+}
+
+# Merge, cherry-pick, revert, and rebase messages are not authored by the agent
+# that happens to have a marker.
+in_special_commit() {
+    local name path
+    for name in CHERRY_PICK_HEAD REVERT_HEAD MERGE_HEAD rebase-merge rebase-apply sequencer; do
+        path="$(git rev-parse --path-format=absolute --git-path "${name}")"
+        [[ -e "${path}" ]] && return 0
+    done
+    return 1
+}
+
+# Add the marker's models to a final commit message as trailers. Never fails a
+# commit: attribution plumbing must not block work.
+cmd_apply_marker() {
+    local msg_file="${1:-}" marker created ttl model
+    [[ -n "${msg_file}" && -f "${msg_file}" ]] || return 0
+    in_special_commit && return 0
+    marker="$(marker_path 2> /dev/null)" || return 0
+    [[ -f "${marker}" ]] || return 0
+    created="$(sed -n 's/^created=//p' "${marker}" | head -n1)"
+    [[ "${created}" =~ ^[0-9]+$ ]] || return 0
+    ttl="$(numeric_or "${AGENTIC_PERF_AI_MARKER_TTL:-}" 3600)"
+    if (( $(date +%s) - created > ttl )); then
+        echo "ai-attribution: ignoring a stale attribution marker" >&2
+        return 0
+    fi
+    # An abandoned editor leaves only comments; decorating that would turn an
+    # aborted commit into a real one whose subject is the trailer.
+    [[ -n "$(git stripspace --strip-comments < "${msg_file}")" ]] || return 0
+    while IFS= read -r model; do
+        valid_model "${model}" || continue
+        git interpret-trailers --in-place --if-exists addIfDifferent \
+            --trailer "AI-assisted-by: ${model}" "${msg_file}"
+    done < <(sed -n 's/^model=//p' "${marker}")
+}
+
+# Reject a commit whose AI-assisted-by trailer, any of them, is not a real
+# identity. Only the trailer block is read, so prose in the body is ignored.
+cmd_check_message() {
+    local msg_file="${1:-}" line key value bad=0
+    [[ -n "${msg_file}" && -f "${msg_file}" ]] || return 0
+    while IFS= read -r line; do
+        key="${line%%:*}"
+        [[ "$(printf '%s' "${key}" | tr '[:upper:]' '[:lower:]')" == "ai-assisted-by" ]] || continue
+        value="$(trim "${line#*:}")"
+        valid_model "${value}" || { rejected "${value}"; bad=1; }
+    done < <(git interpret-trailers --parse "${msg_file}")
+    return "${bad}"
+}
+
+# Remember the model a harness hook reports. Never fails the hook, and prints
+# nothing (some harnesses add hook stdout to the model's context). The payload
+# fields tried, in order, are AGENTIC_PERF_AI_PAYLOAD_FIELDS (comma-separated
+# dotted paths; default to_model,model,model.id).
+cmd_record_model() {
+    local model path tmp
+    model="$(AI_PAYLOAD_FIELDS="${AGENTIC_PERF_AI_PAYLOAD_FIELDS:-to_model,model,model.id}" python3 -c '
+import json, os, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for path in os.environ["AI_PAYLOAD_FIELDS"].split(","):
+    value = data
+    for key in path.strip().split("."):
+        value = value.get(key) if isinstance(value, dict) else None
+    if isinstance(value, str) and value.strip():
+        print(value.strip())
+        break
+' 2> /dev/null || true)"
+    [[ -n "${model}" ]] && valid_model "${model}" || return 0
+    path="$(recorded_path 2> /dev/null)" || return 0
+    tmp="${path}.$$"
+    { printf 'recorded=%s\nmodel=%s\n' "$(date +%s)" "${model}" > "${tmp}" && mv "${tmp}" "${path}"; } 2> /dev/null || true
+    return 0
+}
+
+case "${1:-}" in
+    mark) cmd_mark ;;
+    show) cmd_show ;;
+    record-model) cmd_record_model ;;
+    clear) cmd_clear ;;
+    pr) shift; cmd_pr "$@" ;;
+    validate) shift; cmd_validate "$@" ;;
+    apply-marker) shift; cmd_apply_marker "$@" ;;
+    check-message) shift; cmd_check_message "$@" ;;
+    *) sed -n '2,/^set -euo/p' "$0" | sed '$d;s/^# \{0,1\}//' >&2; exit 2 ;;
+esac

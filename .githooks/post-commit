@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Consume the AI attribution marker so it applies to exactly one commit.
+# A failed commit never reaches this hook, so the marker survives for a retry.
+set -euo pipefail
+
+script="$(git rev-parse --show-toplevel)/scripts/ai-attribution"
+[[ -x "${script}" ]] || exit 0
+"${script}" clear || true
