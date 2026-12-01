@@ -10,6 +10,17 @@ Settings scoped to a specific network interface via ethtool:
 - **Channel/queue count** — how many combined queues the NIC exposes
 - **Ring buffer sizes** — how many descriptors per TX/RX ring
 - **Offload flags** — GRO, GSO, LRO, etc.
+- **Interrupt coalescing** — `ethtool -C` (adaptive-rx, rx-usecs, rx-frames,
+  cqe-mode-rx, ...). Pass a `coalesce` mapping to `tune_nic`; only supplied
+  keys are touched and the result carries parsed before/after blocks. Fields a
+  driver reports as `n/a` mean "not applicable", not "failed".
+
+**XPS (TX packet steering)** is not an ethtool knob: it is per-tx-queue
+`/sys/class/net/<if>/queues/tx-N/xps_cpus`. Use `configure_xps` after the
+channel count is set. It does the CPU->bitmap math server-side, decodes every
+queue on readback, rejects CPUs beyond the host's possible count, and warns
+when a mask targets another NUMA node or covers no workload CPU (configured but
+inert).
 
 **Critical ordering constraint:** `tune_nic` MUST be called before `pin_irq`.
 Changing the channel count changes which IRQ numbers the NIC has. If you pin
@@ -69,6 +80,13 @@ on those NICs).
   across its CPUs. Use this when you just want "the right node" without
   looking up NUMA topology yourself.
 
+**Pin by name, not by number.** IRQ numbers are not stable across reboots (the
+same `mlx5_comp0` vector was 1473 on one boot and 1177 on the next). Use
+`get_irq_affinity` to get the NAME -> IRQ -> CPU table, then
+`pin_irq(..., name_pattern="mlx5_comp0")` to pin a single named vector. This
+works for any driver's naming scheme: mlx5 names vectors
+`mlx5_compN@pci:<bdf>`, other drivers use `<iface>-TxRx-N`.
+
 
 **Undoing a pin:** use `reset_irq_pinning` (same device-selection params) to
 restore default `smp_affinity`, clear the IRQ from
@@ -77,6 +95,22 @@ often reused across ticket iterations without teardown — if a previous
 ticket pinned IRQs differently (different NUMA node, different CPU count),
 call `reset_irq_pinning` before re-tuning rather than layering a new pin on
 top of stale bans.
+
+## Recording the Baseline
+
+Do not ask the operator for state a getter can read:
+
+- `get_nic_state(host, interface)` — channels (current vs max), coalescing,
+  qdisc **including per-queue leaf kinds**, decoded XPS masks, MTU, driver,
+  PCI address, and live addresses. On a multiqueue device the `mq` root hides
+  the leaves; a channel change can leave new queues on `pfifo_fast` while old
+  ones stay on `fq_codel`, and a flow only ever hits one leaf.
+- `get_irq_affinity(host, interface | pci, name_pattern)` — the bounded
+  NAME -> IRQ -> CPU table. Filtering happens on the host, so the payload does
+  not depend on CPU count and does not truncate on large hosts.
+
+Use these to record before/after state, to produce the "identify by name"
+evidence a contract asks for, and after a benchmark or reboot to detect drift.
 
 ## IRQ Pinning and irqbalance
 
@@ -112,19 +146,45 @@ Example (AMD R7725, ConnectX-7 NIC on NUMA node 1):
 ## Correct Tuning Order
 
 ```
-1. tune_nic(host, interface, channels=<from_ticket>)  # Set channel count first — use value from ticket
-2. tune_tcp(host, congestion_control="bbr",    # TCP stack (order vs nic doesn't matter,
+1. get_nic_state(host, interface)              # record baseline
+   get_irq_affinity(host, interface)           # NAME -> IRQ -> CPU table
+2. tune_nic(host, interface, channels=<from_ticket>,   # channel count first
+            coalesce=<from_ticket>)                    # and coalescing
+3. tune_tcp(host, congestion_control="bbr",    # TCP stack (order vs nic doesn't matter,
             qdisc="fq")                        # but must be before benchmark starts)
-3. result = pin_irq(host, interface, cpus=[194],  # Pin IRQ after channel count is set
+4. result = pin_irq(host, interface, cpus=[194],  # Pin after channel count is set
+                     name_pattern=<optional>,      # or pin one named vector
                      irqbalance_mode="ban_irq")
-4. verify_host_tuning(host, interface,         # Confirm everything applied
+5. configure_xps(host, interface, mapping=[{"queue": 0, "cpus": [194]}],
+                 workload_cpus=[194])          # after channels, before traffic
+6. verify_host_tuning(host, interface,         # Confirm everything applied
    expected={
        "congestion_control": "bbr",
        "qdisc": "fq",
        "channels": <from_ticket>,
+       "coalesce": <from_ticket>,
+       "xps": [{"queue": 0, "cpus": [194]}],
+       "require_address": True,
+       # Declared contract, not the tool's own output: every live IRQ must
+       # sit inside this CPU set or verification fails the host.
+       "irq_cpus": <from_ticket>,  # e.g. "192-207" or [192, ..., 207]
        "irq_assignments": result["assignments"],  # e.g. [{"irq": 42, "cpu": 194}]
    })
 ```
+
+`irq_cpus` is the check that catches a pin wider than the ticket allows;
+`irq_assignments` alone only re-confirms what `pin_irq` just did, so never
+pass it as the only IRQ expectation. `pin_irq` also echoes `requested_cpus`
+and `applied_cpus` and returns status=error if an explicit request cannot be
+applied exactly. An inactive irqbalance is reported as `not_running`, not an
+error — there is nothing that could override the pin.
+
+`verify_host_tuning` also checks every per-queue qdisc leaf (not just the `mq`
+root), the declared coalescing keys (`n/a` fields are reported as
+`not_applicable`, not failed), decoded XPS CPU lists, and `require_address`
+(fails immediately when the interface came back with no address, which would
+otherwise make the benchmark hang). Its IRQ check reports each vector's `name`
+next to its number so results can be re-identified across boots.
 
 When the ticket requests RX flow-steering rules, call
 `configure_flow_steering` after `tune_nic` and before `pin_irq`. That tool
@@ -152,6 +212,19 @@ Drift detected in the post-run verification is a primary suspect when
 throughput is lower than expected. Include the before/after comparison in the
 review output.
 
+## After a Reboot
+
+A reboot reverts mutable NIC state: channel count, XPS masks (a channel change
+wipes them anyway), IRQ affinity, and qdisc all reset, and the test interface
+can come back up **unaddressed**. IRQ numbers also change across boots. Treat
+any reboot as a drift trigger:
+
+1. `get_irq_affinity` — re-identify vectors by name.
+2. Re-apply the contract: `tune_nic` (channels, coalesce) → `pin_irq` (by
+   `name_pattern`) → `configure_xps` → `tune_tcp` (qdisc) → MTU/IP.
+3. `verify_host_tuning` with `require_address: true` before the benchmark may
+   proceed. A missing address is a hard failure, not a hang.
+
 ## Common Mistakes
 
 - Setting `fq_codel` instead of `fq` with BBR — looks similar, behaves very
@@ -162,3 +235,8 @@ review output.
   banned list only takes effect after restart.
 - Pinning the IRQ and the application thread to the same physical core —
   they compete for execution slots. Use adjacent cores.
+- Referring to an IRQ by number in a contract or runbook. Numbers change across
+  boots; identify and pin by `name_pattern` instead.
+- Changing channels (or rebooting) after pinning/XPS without re-applying: the
+  channel change recreates tx queues and wipes XPS, and new queues can come up
+  on `pfifo_fast`.

@@ -16,3 +16,8 @@ htmlcov/
 .venv
 venv/
 node_modules/
+
+# Local lab run analysis and operator bookmarks (gitignored, but `COPY . .`
+# would otherwise embed them in image layers).
+run-analysis
+enmaas_management

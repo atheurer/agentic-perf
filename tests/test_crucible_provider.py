@@ -2315,6 +2315,14 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(
     monkeypatch.setattr(paths, "TICKET_DIR", tmp_path / "tickets")
     adapter = FakeCrucibleMCP()
 
+    class InstalledControllerSSH:
+        """Crucible is installed on the controller (probe exits 0)."""
+
+        async def run(self, host, command, timeout=30):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
     class Provider:
         organization_resolver = OrganizationSkillResolver.from_instance_config({})
 
@@ -2327,7 +2335,7 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(
         "ticket_id": "PERF-MCP-METADATA-REFS",
         "agent_name": "benchmark-agent",
         "phase": "benchmark",
-        "ssh": None,
+        "ssh": InstalledControllerSSH(),
         "controller_host": "controller.example.test",
         "mcp_adapter": adapter,
         "subject": "harness/crucible",
@@ -2373,3 +2381,426 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(
         "uperf"
     )
     assert ("list_benchmarks", {}) in adapter.calls
+
+
+class TestMvParamsRoleContract:
+    """#1432: paired run files must carry role-scoped mv-params.
+
+    agentic-perf policy for generated run files: rickshaw defaults a
+    roleless parameter to the client engine, so a server-intent
+    parameter silently misroutes. Per-benchmark pairing, no per-set
+    client/server coverage rule (upstream CI accepts all-client
+    paired files)."""
+
+    @staticmethod
+    def _paired_run_file(params):
+        return {
+            "tags": {},
+            "endpoints": [
+                {"host": "10.0.0.1", "engines": ["client"]},
+                {"host": "10.0.0.2", "engines": ["server"]},
+            ],
+            "benchmarks": [
+                {"name": "uperf", "mv-params": {"sets": [{"params": params}]}}
+            ],
+        }
+
+    def test_roleless_params_in_paired_run_file_are_rejected(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = self._paired_run_file([{"arg": "ifname", "vals": ["eth0"]}])
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+        assert "agentic-perf requires" in errors[0]
+        assert "role=client" in errors[0]
+
+    def test_invalid_role_value_is_rejected(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = self._paired_run_file(
+            [{"arg": "ifname", "vals": ["eth0"], "role": "controller"}]
+        )
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+
+    def test_client_and_server_roles_pass(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = self._paired_run_file(
+            [
+                {"arg": "ifname", "vals": ["eth0"], "role": "server"},
+                {"arg": "seconds", "vals": ["30"], "role": "client"},
+            ]
+        )
+        assert crucible_runfile_contract_errors(run_file) == []
+
+    def test_role_all_passes(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = self._paired_run_file(
+            [{"arg": "seconds", "vals": ["30"], "role": "all"}]
+        )
+        assert crucible_runfile_contract_errors(run_file) == []
+
+    def test_client_only_params_pass(self):
+        """#1433 review: rickshaw accepts paired run files whose params
+        are all client-role (upstream CI: cyclictest/oslat.remotehosts.json)
+        — no per-set client/server coverage is demanded."""
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = self._paired_run_file(
+            [
+                {"arg": "ifname", "vals": ["eth0"], "role": "client"},
+                {"arg": "seconds", "vals": ["30"], "role": "client"},
+            ]
+        )
+        assert crucible_runfile_contract_errors(run_file) == []
+
+    def test_non_dict_param_entry_is_an_error_not_a_crash(self):
+        """#1433 review: a string params entry must return a structured
+        error, never raise AttributeError."""
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = self._paired_run_file(["ifname"])
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "non-object entries" in errors[0]
+
+    def test_string_params_value_is_an_error_not_a_crash(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [
+                {"engines": ["client"]},
+                {"engines": ["server"]},
+            ],
+            "benchmarks": [
+                {
+                    "name": "uperf",
+                    "mv-params": {"sets": [{"params": "ifname"}]},
+                }
+            ],
+        }
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "'params' must be an array" in errors[0]
+
+    def test_array_form_mv_params_are_validated(self):
+        """#1433 review: a bare array of parameters must not bypass
+        validation."""
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [
+                {"engines": ["client"]},
+                {"engines": ["server"]},
+            ],
+            "benchmarks": [
+                {
+                    "name": "uperf",
+                    "mv-params": [{"arg": "ifname", "vals": ["eth0"]}],
+                }
+            ],
+        }
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+
+    def test_array_form_mv_params_with_roles_pass(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [
+                {"engines": ["client"]},
+                {"engines": ["server"]},
+            ],
+            "benchmarks": [
+                {
+                    "name": "uperf",
+                    "mv-params": [
+                        {"arg": "ifname", "vals": ["eth0"], "role": "client"}
+                    ],
+                }
+            ],
+        }
+        assert crucible_runfile_contract_errors(run_file) == []
+
+    def test_pairing_is_per_benchmark(self):
+        """#1433 review: a single-role benchmark in a paired run file
+        must not inherit the paired benchmark's role rules — including
+        when it carries its own endpoints."""
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [
+                {"engines": ["client"]},
+                {"engines": ["server"]},
+            ],
+            "benchmarks": [
+                {
+                    "name": "uperf",
+                    "mv-params": {
+                        "sets": [
+                            {
+                                "params": [
+                                    {
+                                        "arg": "ifname",
+                                        "vals": ["eth0"],
+                                        "role": "client",
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                },
+                {
+                    "name": "sleep",
+                    # Own single-role endpoints: not paired, roleless ok.
+                    "endpoints": [{"engines": ["client"]}],
+                    "mv-params": {
+                        "sets": [{"params": [{"arg": "seconds", "vals": ["30"]}]}]
+                    },
+                },
+            ],
+        }
+        assert crucible_runfile_contract_errors(run_file) == []
+
+    def test_benchmark_level_endpoints_can_pair(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [{"engines": ["client"]}],
+            "benchmarks": [
+                {
+                    "name": "uperf",
+                    # Own paired endpoints: role rules apply here.
+                    "endpoints": [
+                        {"engines": ["client"]},
+                        {"engines": ["server"]},
+                    ],
+                    "mv-params": {
+                        "sets": [{"params": [{"arg": "ifname", "vals": ["eth0"]}]}]
+                    },
+                }
+            ],
+        }
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+
+    def test_uppercase_engine_roles_still_pair(self):
+        """#1433 review: engine roles are lowercased like param roles."""
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [
+                {"engines": ["CLIENT"]},
+                {"engines": ["Server"]},
+            ],
+            "benchmarks": [
+                {
+                    "name": "uperf",
+                    "mv-params": {
+                        "sets": [{"params": [{"arg": "ifname", "vals": ["eth0"]}]}]
+                    },
+                }
+            ],
+        }
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+
+    def test_include_as_list_of_groups(self):
+        """#1433 review: include may name several global-options groups."""
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [
+                {"engines": ["client"]},
+                {"engines": ["server"]},
+            ],
+            "benchmarks": [
+                {
+                    "name": "uperf",
+                    "mv-params": {
+                        "global-options": [
+                            {
+                                "name": "sizes",
+                                "params": [
+                                    {"arg": "wsize", "vals": ["64"], "role": "all"}
+                                ],
+                            },
+                            {
+                                "name": "times",
+                                "params": [
+                                    {"arg": "seconds", "vals": ["30"], "role": "all"}
+                                ],
+                            },
+                        ],
+                        "sets": [{"include": ["sizes", "times"]}],
+                    },
+                }
+            ],
+        }
+        assert crucible_runfile_contract_errors(run_file) == []
+
+    def test_single_role_benchmark_does_not_require_roles(self):
+        """Controller-local / single-role benchmarks (e.g. sleep) may carry
+        roleless mv-params — there is no peer binding to lose."""
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [{"host": "10.0.0.1", "engines": ["client"]}],
+            "benchmarks": [
+                {
+                    "name": "sleep",
+                    "mv-params": {
+                        "sets": [{"params": [{"arg": "seconds", "vals": ["30"]}]}]
+                    },
+                }
+            ],
+        }
+        assert crucible_runfile_contract_errors(run_file) == []
+
+    def test_run_file_without_endpoints_does_not_require_roles(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "benchmarks": [
+                {
+                    "name": "sleep",
+                    "mv-params": {
+                        "sets": [{"params": [{"arg": "seconds", "vals": ["30"]}]}]
+                    },
+                }
+            ],
+        }
+        assert crucible_runfile_contract_errors(run_file) == []
+
+    @staticmethod
+    def _remotehosts_run_file(params):
+        # The shape this provider actually generates for remotehost
+        # endpoints: engines live under remotes[].engines as objects.
+        return {
+            "tags": {},
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "settings": {"user": "root", "userenv": "default"},
+                    "remotes": [
+                        {
+                            "engines": [{"role": "client", "ids": [1]}],
+                            "config": {"host": "10.0.0.1", "settings": {}},
+                        },
+                        {
+                            "engines": [{"role": "server", "ids": [1]}],
+                            "config": {"host": "10.0.0.2", "settings": {}},
+                        },
+                    ],
+                }
+            ],
+            "benchmarks": [
+                {"name": "uperf", "mv-params": {"sets": [{"params": params}]}}
+            ],
+        }
+
+    def test_remotehosts_endpoint_shape_is_recognized_as_paired(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        # Generated remotehost run files must be treated as paired, so
+        # roleless parameters in them are rejected (#1432 review finding).
+        run_file = self._remotehosts_run_file([{"arg": "ifname", "vals": ["eth0"]}])
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+
+    def test_kube_endpoint_shape_is_recognized_as_paired(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = {
+            "tags": {},
+            "endpoints": [
+                {
+                    "type": "kube",
+                    "host": "kube.example",
+                    "engines": {"client": "1", "server": "1"},
+                }
+            ],
+            "benchmarks": [
+                {
+                    "name": "uperf",
+                    "mv-params": {
+                        "sets": [{"params": [{"arg": "ifname", "vals": ["eth0"]}]}]
+                    },
+                }
+            ],
+        }
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+
+    def test_included_global_options_are_checked(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        # A set that only includes a global-options group still executes
+        # the group's parameters; roleless ones there must be caught.
+        run_file = self._paired_run_file([])
+        run_file["benchmarks"][0]["mv-params"] = {
+            "global-options": [
+                {
+                    "name": "global",
+                    "params": [{"arg": "ifname", "vals": ["eth0"]}],
+                }
+            ],
+            "sets": [{"include": "global", "params": []}],
+        }
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+
+    def test_included_global_options_roleless_is_rejected(self):
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        # A roleless global included by a set is part of the effective
+        # parameter set: same roleless rejection as inline params.
+        run_file = self._paired_run_file([])
+        run_file["benchmarks"][0]["mv-params"] = {
+            "global-options": [
+                {
+                    "name": "global",
+                    "params": [{"arg": "ifname", "vals": ["eth0"]}],
+                }
+            ],
+            "sets": [{"include": "global", "params": []}],
+        }
+        errors = crucible_runfile_contract_errors(run_file)
+        assert len(errors) == 1
+        assert "ifname" in errors[0]
+
+    def test_included_client_only_globals_pass(self):
+        """#1433 review: client-only included globals are valid (no
+        per-set coverage rule)."""
+        from providers.skills.crucible import crucible_runfile_contract_errors
+
+        run_file = self._paired_run_file([])
+        run_file["benchmarks"][0]["mv-params"] = {
+            "global-options": [
+                {
+                    "name": "global",
+                    "params": [{"arg": "ifname", "vals": ["eth0"], "role": "client"}],
+                }
+            ],
+            "sets": [{"include": "global", "params": []}],
+        }
+        assert crucible_runfile_contract_errors(run_file) == []

@@ -217,6 +217,8 @@ def strip_board_selector_hosts(
     for entry in required_hosts:
         if entry.get("host", "") in board_names:
             entry.pop("host", None)
+            entry.pop("host_ref", None)
+            entry.pop("host_provenance", None)
 
 
 class JumpstarterResourceProvider(ResourceProvider):

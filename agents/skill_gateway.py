@@ -148,6 +148,43 @@ def organization_manages_harness(provider: Any, harness: str) -> bool:
     return bool(resolver and resolver.has_runtime_config(f"harness/{harness}"))
 
 
+async def _controller_install_root(provider: Any, subject: str) -> str:
+    """Resolve the installed controller document root for a harness subject.
+
+    #1422: the root is provider-owned configuration
+    (provisioning.install_target_path — the same key the provisioning
+    verifier uses), never inferred from the subject string. Crucible
+    resolves through the same key: its MCP resources are an enrichment
+    channel, and the PERF-C44A3908 incident was exactly an installed
+    document the MCP contract did not expose. An empty result means the
+    harness has no known installed root and no controller document
+    source.
+    """
+    if not subject.startswith("harness/"):
+        return ""
+    harness = subject.removeprefix("harness/")
+    if not harness or "/" in harness:
+        return ""
+    if harness == "crucible":
+        # Crucible's install location is defined by the controller
+        # contract (CRUCIBLE_HOME), the same source the catalog adapter
+        # resolves — not by agent-prompt knowledge.
+        from agents.server_utils import crucible_controller_root
+
+        return crucible_controller_root()
+    try:
+        config = await provider.get_all_private_config(harness)
+    except Exception:
+        return ""
+    if not isinstance(config, dict):
+        return ""
+    provisioning = config.get("provisioning")
+    if not isinstance(provisioning, dict):
+        return ""
+    root = provisioning.get("install_target_path")
+    return root.strip() if isinstance(root, str) else ""
+
+
 async def skill_config_view(
     provider: Any,
     harness: str,
@@ -908,6 +945,56 @@ def _capture_local_tree(local_skills_dir: Path | None, subject: str) -> dict[str
         "documents": documents,
         "directory_aliases": directory_aliases,
     }
+
+
+_CONTROLLER_INSTALL_PRESENT = "present"
+_CONTROLLER_INSTALL_ABSENT = "absent"
+_CONTROLLER_INSTALL_UNKNOWN = "unknown"
+
+
+async def _controller_install_state(ssh: Any, controller_host: str | None) -> str:
+    """Probe whether Crucible is installed on the controller.
+
+    Three outcomes, because "the probe failed" is not the same fact as
+    "nothing is installed": a transport error or timeout must not make the
+    gateway serve upstream documents when the controller may own them.
+    """
+    if ssh is None or not controller_host:
+        return _CONTROLLER_INSTALL_ABSENT
+    try:
+        result = await ssh.run(
+            controller_host,
+            "test -x /opt/crucible/bin/crucible",
+            timeout=15,
+        )
+    except Exception:
+        return _CONTROLLER_INSTALL_UNKNOWN
+    exit_code = getattr(result, "exit_code", None)
+    if exit_code == 0:
+        return _CONTROLLER_INSTALL_PRESENT
+    # ssh(1) reports transport failures as 255; the executor uses -1 for a
+    # timeout. Any other non-zero status is the remote `test` answering no.
+    if isinstance(exit_code, int) and 0 < exit_code < 255:
+        return _CONTROLLER_INSTALL_ABSENT
+    return _CONTROLLER_INSTALL_UNKNOWN
+
+
+def _elect_software_source(state: str) -> str:
+    """Pick the software-docs source for a controller install state.
+
+    An unknown state keeps the controller authoritative: serving upstream
+    documents on a failed probe would hand the agent the wrong harness
+    contract. Only a definite "not installed" elects upstream.
+    """
+    return "upstream" if state == _CONTROLLER_INSTALL_ABSENT else "controller"
+
+
+async def _controller_has_crucible(ssh: Any, controller_host: str | None) -> bool:
+    """Return True when the controller has a usable Crucible installation."""
+    return (
+        await _controller_install_state(ssh, controller_host)
+        == _CONTROLLER_INSTALL_PRESENT
+    )
 
 
 async def _ticket_source_snapshot(
@@ -2068,7 +2155,8 @@ async def _skill_context_list_search(
             if organization.get("status") in {"available", "unavailable"}:
                 selected_sources.append("organization")
             if subject == "harness/crucible" and phase in {"benchmark", "review"}:
-                selected_sources.append("controller" if controller_host else "upstream")
+                controller_state = await _controller_install_state(ssh, controller_host)
+                selected_sources.append(_elect_software_source(controller_state))
             if subject in _LOCAL_SUBJECT_DIRS:
                 selected_sources.extend(["local", "upstream"])
             if project_documents:
@@ -2192,7 +2280,9 @@ async def _skill_context_list_search(
             )
             continue
         if operation == "list" and source_kind == "controller":
-            if subject != "harness/crucible" or phase not in {"benchmark", "review"}:
+            install_root = await _controller_install_root(provider, subject)
+            controller_source = subject == "harness/crucible" or bool(install_root)
+            if not controller_source or phase not in {"benchmark", "review"}:
                 raise SkillGatewayError(
                     "source_unavailable", "Software source is unavailable in this phase"
                 )
@@ -2203,6 +2293,7 @@ async def _skill_context_list_search(
                         ssh=ssh,
                         controller_host=controller_host,
                         mcp_adapter=mcp_adapter,
+                        install_root=install_root,
                         ticket_id=ticket_id,
                         agent_name=agent_name,
                         phase=phase,
@@ -2218,6 +2309,7 @@ async def _skill_context_list_search(
                         ssh=ssh,
                         controller_host=controller_host,
                         mcp_adapter=mcp_adapter,
+                        install_root=install_root,
                         ticket_id=ticket_id,
                         agent_name=agent_name,
                         phase=phase,
@@ -2523,7 +2615,9 @@ async def _skill_context_list_search(
             )
             continue
         if source_kind == "controller":
-            if subject != "harness/crucible" or phase not in {"benchmark", "review"}:
+            install_root = await _controller_install_root(provider, subject)
+            controller_source = subject == "harness/crucible" or bool(install_root)
+            if not controller_source or phase not in {"benchmark", "review"}:
                 raise SkillGatewayError(
                     "source_unavailable", "Software source is unavailable in this phase"
                 )
@@ -2534,6 +2628,7 @@ async def _skill_context_list_search(
                         ssh=ssh,
                         controller_host=controller_host,
                         mcp_adapter=mcp_adapter,
+                        install_root=install_root,
                         ticket_id=ticket_id,
                         agent_name=agent_name,
                         phase=phase,
@@ -2549,6 +2644,7 @@ async def _skill_context_list_search(
                         ssh=ssh,
                         controller_host=controller_host,
                         mcp_adapter=mcp_adapter,
+                        install_root=install_root,
                         ticket_id=ticket_id,
                         agent_name=agent_name,
                         phase=phase,
@@ -2843,7 +2939,10 @@ async def skill_context_gateway(
                 }
             )
         revision = organization.get("revision", "legacy")
-        software_allowed = subject == "harness/crucible" and phase in {
+        controller_install_root = await _controller_install_root(provider, subject)
+        software_allowed = (
+            subject == "harness/crucible" or bool(controller_install_root)
+        ) and phase in {
             "benchmark",
             "review",
         }
@@ -2973,7 +3072,11 @@ async def skill_context_gateway(
                         )
                     documents.extend(upstream_documents)
             if software_allowed:
-                if not controller_host:
+                # Adapter presence is not installation state: benchmark and
+                # review build a (disconnected) adapter whenever a controller
+                # host exists, so only the probe may elect upstream.
+                controller_state = await _controller_install_state(ssh, controller_host)
+                if _elect_software_source(controller_state) == "upstream":
                     try:
                         (
                             upstream_snapshot,
@@ -3026,6 +3129,7 @@ async def skill_context_gateway(
                             ssh=ssh,
                             controller_host=controller_host,
                             mcp_adapter=mcp_adapter,
+                            install_root=controller_install_root,
                             ticket_id=ticket_id,
                             agent_name=agent_name,
                             phase=phase,
@@ -3341,6 +3445,7 @@ async def skill_context_gateway(
                     ssh=ssh,
                     controller_host=controller_host,
                     mcp_adapter=mcp_adapter,
+                    install_root=controller_install_root,
                     ticket_id=ticket_id,
                     agent_name=agent_name,
                     phase=phase,
