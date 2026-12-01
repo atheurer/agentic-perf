@@ -8,6 +8,7 @@ before burning LLM tokens on a doomed run.
 
 from __future__ import annotations
 
+import difflib
 import logging
 from typing import Any
 
@@ -57,18 +58,27 @@ def _check_named_host_identities(ticket: dict[str, Any]) -> tuple[bool, str]:
     if not missing:
         return True, ""
 
+    details = []
+    for host in missing:
+        closest = difflib.get_close_matches(host, sorted(assigned), n=1, cutoff=0.5)
+        detail = f"required_hosts[].host={host!r}"
+        if closest:
+            detail += f" (closest assigned host: {closest[0]!r})"
+        details.append(detail)
+
     # #1381: these identities were transcribed by the TRIAGE stage from the
     # human-authored ticket text; the resource agent can only echo what
     # required_hosts contains. Name the originating stage so the operator
     # corrects the source, not the echo.
     return (
         False,
-        f"User-provided host identities not found in assigned_hardware_ips: "
-        f"expected={missing}; received={sorted(set(assigned))}. These strings "
-        f"were transcribed by the triage stage from human-authored ticket "
-        f"text and are re-validated at host-consuming handoffs — correct "
-        f"required_hosts (re-run triage or fix the ticket fields); the "
-        f"resource agent cannot repair them.",
+        f"Triage submitted host identities that are not among the assigned "
+        f"hosts: {'; '.join(details)}. expected={missing}; "
+        f"received={sorted(set(assigned))}. These strings were transcribed "
+        f"by the triage stage from human-authored ticket text and are "
+        f"re-validated at host-consuming handoffs — correct required_hosts "
+        f"(re-run triage or fix the ticket fields); the resource agent "
+        f"cannot repair them.",
     )
 
 

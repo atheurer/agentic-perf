@@ -37,8 +37,9 @@ from providers.tracing import (
 from providers.usage import summarize_usage_events
 
 from .audit import AuditLog, get_actor
-from .directives import parse_verbatim_directives
+from .directives import parse_verbatim_directives, validate_verbatim_targets
 from .models import (
+    _HARNESS_PROVENANCE_FIELD,
     _VALIDATION_RESERVED_FIELDS,
     TERMINAL_STATUSES,
     VALID_TRANSITIONS,
@@ -101,6 +102,37 @@ class TicketDispatchBlocked(Exception):
     """A ticket is intentionally prevented from entering agent execution."""
 
     pass
+
+
+def _derive_mv_params_roles(run_file: object) -> dict[str, list[str]]:
+    """Derive the multiplex role map of a validated run file (#1385).
+
+    Returns ``{arg: [roles...]}`` across every mv-params set; an omitted
+    role is recorded as ``"omitted"`` so a human reviewer can see exactly
+    which parameters fall to the harness's ambiguous default. Repeated
+    args with different roles collapse into the sorted role list.
+    """
+    roles: dict[str, set[str]] = {}
+    if not isinstance(run_file, dict):
+        return {}
+    for benchmark in run_file.get("benchmarks") or []:
+        if not isinstance(benchmark, dict):
+            continue
+        mv_params = benchmark.get("mv-params")
+        if not isinstance(mv_params, dict):
+            continue
+        param_sets: list[dict] = [
+            s for s in (mv_params.get("sets") or []) if isinstance(s, dict)
+        ]
+        for param_set in param_sets:
+            for param in param_set.get("params") or []:
+                if not isinstance(param, dict) or not param.get("arg"):
+                    continue
+                role = param.get("role")
+                roles.setdefault(str(param["arg"]), set()).add(
+                    str(role) if isinstance(role, str) and role else "omitted"
+                )
+    return {arg: sorted(values) for arg, values in roles.items()}
 
 
 class TicketStore:
@@ -804,6 +836,13 @@ class TicketStore:
             protected = _VALIDATION_RESERVED_FIELDS.intersection(custom_fields)
             if protected:
                 raise ValueError("benchmark validation fields are reserved")
+            verbatim_errors = validate_verbatim_targets(request.description)
+            if verbatim_errors:
+                # An unsupported agent:<target> fence is stored verbatim by the
+                # parser but delivered to no agent, silently discarding the
+                # author's guidance. Reject at ingestion with an actionable
+                # message so the author can fix the fence and resubmit.
+                raise ValueError("; ".join(verbatim_errors))
             verbatim = parse_verbatim_directives(request.description)
             if verbatim:
                 custom_fields["verbatim_directives"] = verbatim
@@ -1488,6 +1527,61 @@ class TicketStore:
             self._trace_mutation(ticket_id, "extend_iterations", attributes=details)
             return ticket.model_copy(deep=True)
 
+    def record_harness_installs(
+        self,
+        ticket_id: str,
+        records: list[dict],
+        *,
+        session_id: uuid.UUID | None = None,
+        epoch: int | None = None,
+    ) -> Ticket:
+        """Record which hosts THIS ticket installed a harness on (#1382).
+
+        Only this server-owned provenance authorizes harness removal at
+        teardown — a ticket that never installed the harness must never
+        remove it. Written exclusively through the dedicated service API;
+        the generic fields PATCH rejects the field. Each record is
+        {host, harness, install_path}; entries merge per host so repeated
+        provisioning calls are idempotent.
+        """
+        with self._lock:
+            ticket = self._resolve(ticket_id)
+            self._validate_claim_fence(session_id, epoch, ticket_id)
+            validated: list[tuple[str, str, str]] = []
+            for record in records:
+                host = str(record.get("host") or "").strip()
+                harness = str(record.get("harness") or "").strip()
+                if not host or not harness:
+                    raise ValueError("harness install records require host and harness")
+                validated.append((host, harness, str(record.get("install_path") or "")))
+
+            working = ticket.model_copy(deep=True)
+            provenance = working.custom_fields.get(_HARNESS_PROVENANCE_FIELD)
+            if not isinstance(provenance, dict):
+                provenance = {}
+            for host, harness, install_path in validated:
+                provenance[host] = {
+                    "harness": harness,
+                    "install_path": install_path,
+                    "installed_by_ticket": ticket_id,
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                }
+            working.custom_fields[_HARNESS_PROVENANCE_FIELD] = provenance
+            working.updated_at = datetime.now(timezone.utc)
+            self._persist_ticket(working, require_durable=True)
+            self._tickets[ticket.id] = working
+            self._audit_log(
+                "harness_installs_recorded",
+                ticket_id,
+                {"hosts": sorted(provenance), "records": len(records)},
+            )
+            self._trace_mutation(
+                ticket_id,
+                "harness_installs_recorded",
+                attributes={"hosts": sorted(host for host, _, _ in validated)},
+            )
+            return working.model_copy(deep=True)
+
     def update_fields(
         self,
         ticket_id: str,
@@ -1579,6 +1673,11 @@ class TicketStore:
             if protected:
                 raise ValueError(
                     "benchmark validation fields are immutable; use the validations API"
+                )
+            if _HARNESS_PROVENANCE_FIELD in fields:
+                raise ValueError(
+                    "harness install provenance is server-owned; use the "
+                    "harness-installs API"
                 )
             if self._contains_imported_fixture_reserved_field(fields):
                 raise ValueError(
@@ -2030,6 +2129,7 @@ class TicketStore:
                 )
                 raise ValueError(f"approval rejected: {rejection_reason}")
             fields = ticket.custom_fields
+            derived_roles: dict[str, list[str]] | None = None
             if request.kind == "kernel_change":
                 # A kernel change binds to the immutable intent record the
                 # provisioning server persisted; both digests carry the
@@ -2103,6 +2203,10 @@ class TicketStore:
                     raise ValueError(
                         "approval does not match an executable validation record"
                     )
+                # #1385: derive the role map from the immutable validated
+                # run file — never from the LLM's summary prose, which can
+                # claim role semantics the JSON does not encode.
+                derived_roles = _derive_mv_params_roles(validation.get("run_file"))
             raw = ticket.custom_fields.setdefault("approval_requests", {})
             if not isinstance(raw, dict):
                 raise ValueError("approval request state is malformed")
@@ -2166,6 +2270,11 @@ class TicketStore:
                 approval_request_id=approval_id,
                 ticket_id=ticket_id,
                 created_by=created_by,
+                mv_params_roles=(
+                    derived_roles
+                    if request.kind == "benchmark_run_file" and derived_roles
+                    else None
+                ),
                 **request.model_dump(
                     exclude={
                         "expires_at",
@@ -2404,6 +2513,29 @@ class TicketStore:
                 if isinstance(value, dict)
             ]
 
+    @staticmethod
+    def _resolution_request_hash(request: ResolveApprovalRequest) -> str:
+        """Canonical hash of the material resolution-request fields (#1386).
+
+        A replay is idempotent only when the ENTIRE resolution request
+        matches — decision plus comment, reason, and intent bindings. A
+        same-decision replay with a different reason must not be told its
+        request succeeded when the recorded history says otherwise.
+        """
+
+        material = {
+            "decision": request.decision,
+            "comment_id": request.comment_id,
+            "comment": request.comment,
+            "reason": request.reason,
+            "validation_id": request.validation_id,
+            "presented_run_file_digest": request.presented_run_file_digest,
+            "execution_intent_digest": request.execution_intent_digest,
+        }
+        return hashlib.sha256(
+            json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
     def resolve_approval_request(
         self,
         ticket_id: str,
@@ -2412,7 +2544,16 @@ class TicketStore:
         *,
         resolved_by: str,
     ) -> ApprovalRequest:
-        """Resolve exactly once, checking the immutable intent with CAS semantics."""
+        """Resolve exactly once, checking the immutable intent with CAS semantics.
+
+        An identical replay of a resolution that was already recorded — the
+        client could not know it landed because the response was lost —
+        returns the resolved record instead of raising, so an ambiguous send
+        reconciles remote state rather than surfacing a raw 409 (#1386). A
+        DIFFERENT resolution request for an already-resolved approval
+        remains a conflict, and system-side expiry is never treated as a
+        client resolution.
+        """
         with self._lock:
             ticket = self._resolve(ticket_id)
             raw = ticket.custom_fields.get("approval_requests", {})
@@ -2429,6 +2570,18 @@ class TicketStore:
             if isinstance(current_raw, dict):
                 current = ApprovalRequest.model_validate(current_raw)
             if current.status != "pending":
+                # Idempotent replay (#1386): a client that lost the response
+                # retries the identical resolution. Accept it only when the
+                # full material request matches what was recorded and a
+                # client (not the expiry sweeper) recorded it.
+                if (
+                    current.status
+                    in ("approved", "changes_requested", "rejected", "cancelled")
+                    and current.resolved_by not in (None, "system")
+                    and current.resolution_request_hash
+                    == self._resolution_request_hash(request)
+                ):
+                    return current
                 raise ValueError(f"approval request is already {current.status}")
             if request.comment_id:
                 for item in raw.values():
@@ -2458,6 +2611,7 @@ class TicketStore:
                     "resolved_by": resolved_by,
                     "resolution_comment_id": resolution_comment_id,
                     "resolution_reason": request.reason,
+                    "resolution_request_hash": self._resolution_request_hash(request),
                     "record_version": current.record_version + 1,
                 }
             )

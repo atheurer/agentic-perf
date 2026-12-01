@@ -41,13 +41,249 @@ _MAX_CONTEXT_DOCUMENTS = 256
 _MAX_CONTEXT_PACKAGE_BYTES = 32 * 1024 * 1024
 
 
+_MV_PARAM_ROLES = {"client", "server", "all"}
+
+
+def _endpoint_engine_roles(endpoint: dict[str, Any]) -> set[str]:
+    """Engine roles declared by one run-file endpoint.
+
+    Endpoints come in three shapes, all produced by this provider's own
+    run-file generation: flat ``engines`` lists (of role strings or
+    ``{"role": ...}`` engine objects), remotehost endpoints whose engines
+    live under ``remotes[].engines``, and kube endpoints whose ``engines``
+    is a role-keyed dict.
+    """
+    roles: set[str] = set()
+
+    def _add_engines(engines: Any) -> None:
+        # Lowercase: param roles are compared lowercased, so an
+        # uppercase engine role must not split the pairing decision.
+        if isinstance(engines, list):
+            for engine in engines:
+                if isinstance(engine, dict):
+                    role = engine.get("role")
+                else:
+                    role = engine
+                if role is not None:
+                    roles.add(str(role).lower())
+        elif isinstance(engines, dict):
+            roles.update(str(role).lower() for role in engines)
+
+    _add_engines(endpoint.get("engines"))
+    remotes = endpoint.get("remotes")
+    if isinstance(remotes, list):
+        for remote in remotes:
+            if isinstance(remote, dict):
+                _add_engines(remote.get("engines"))
+    return roles
+
+
+def _run_file_is_paired(run_file: dict[str, Any]) -> bool:
+    """True when the run file binds a client endpoint to a server endpoint.
+
+    Only paired benchmarks need role-scoped mv-params: the client's
+    parameters must be delivered to the client so it can resolve its peer
+    (remotehost). A controller-local or single-role benchmark (one engine
+    role across all endpoints) has no peer binding to lose, and its
+    parameters may legitimately carry no role.
+    """
+    endpoints = run_file.get("endpoints")
+    if not isinstance(endpoints, list):
+        return False
+    engines: set[str] = set()
+    for endpoint in endpoints:
+        if isinstance(endpoint, dict):
+            engines |= _endpoint_engine_roles(endpoint)
+    return "client" in engines and "server" in engines
+
+
+def _benchmark_is_paired(run_file_paired: bool, benchmark: dict[str, Any]) -> bool:
+    """Pairing for one benchmark, not the whole run file.
+
+    A benchmark may carry its own ``endpoints`` (overriding the run
+    file's); when it does, that shape decides whether this benchmark
+    binds a client to a server. Otherwise the run file's endpoints
+    decide. Scoping per benchmark keeps a paired uperf benchmark from
+    imposing role rules on a single-role benchmark in the same file
+    (#1432 review).
+    """
+    bench_endpoints = benchmark.get("endpoints")
+    if isinstance(bench_endpoints, list) and bench_endpoints:
+        engines: set[str] = set()
+        for endpoint in bench_endpoints:
+            if isinstance(endpoint, dict):
+                engines |= _endpoint_engine_roles(endpoint)
+        return "client" in engines and "server" in engines
+    return run_file_paired
+
+
+def _mv_params_role_errors(run_file: dict[str, Any]) -> list[str]:
+    """Role violations for paired benchmarks' mv-params (#1432).
+
+    This is agentic-perf policy for generated run files, not a Crucible
+    validity rule: rickshaw defaults a roleless parameter to the client
+    engine (schema/bench-params.json makes ``role`` optional), which is
+    usually right but silently misroutes a server-intent parameter.
+    Requiring an explicit role on every parameter of a paired benchmark
+    removes that ambiguity. No per-set client/server coverage is
+    demanded — upstream CI run files pair client+server engines with
+    all-client parameters and are valid Crucible.
+    """
+    errors: list[str] = []
+    run_file_paired = _run_file_is_paired(run_file)
+    for benchmark in run_file.get("benchmarks") or []:
+        if not isinstance(benchmark, dict):
+            continue
+        if not _benchmark_is_paired(run_file_paired, benchmark):
+            continue
+        benchmark_name = str(benchmark.get("name", "<unnamed>"))
+        mv_params = benchmark.get("mv-params")
+        if mv_params is None:
+            continue
+        # rickshaw accepts both the object form (sets + global-options)
+        # and a bare array; normalize the array so validation covers it.
+        if isinstance(mv_params, list):
+            if all(
+                isinstance(entry, dict) and ("params" in entry or "include" in entry)
+                for entry in mv_params
+            ):
+                sets: list[Any] = mv_params
+            else:
+                sets = [{"params": mv_params}]
+            global_options: Any = []
+        elif isinstance(mv_params, dict):
+            sets = mv_params.get("sets")
+            global_options = mv_params.get("global-options")
+        else:
+            errors.append(
+                f"benchmark {benchmark_name!r} mv-params must be an object "
+                "with 'sets' or an array of parameters"
+            )
+            continue
+        if not isinstance(sets, list):
+            if sets is not None:
+                errors.append(
+                    f"benchmark {benchmark_name!r} mv-params 'sets' must be an array"
+                )
+            continue
+        if not isinstance(global_options, list):
+            global_options = []
+        for param_set in sets:
+            if not isinstance(param_set, dict):
+                errors.append(
+                    f"benchmark {benchmark_name!r} has a non-object mv-params set"
+                )
+                continue
+            raw_params = param_set.get("params")
+            if raw_params is None:
+                params: list[Any] = []
+            elif isinstance(raw_params, list):
+                params = list(raw_params)
+            else:
+                errors.append(
+                    f"benchmark {benchmark_name!r} mv-params 'params' must "
+                    "be an array of parameter objects"
+                )
+                continue
+            # A set may be empty on its own and include a named
+            # global-options group; the effective parameters are the
+            # union, and the role contract applies to all of them.
+            include = param_set.get("include")
+            include_names: list[str] = []
+            if isinstance(include, str):
+                include_names = [include]
+            elif isinstance(include, list):
+                include_names = [name for name in include if isinstance(name, str)]
+            if include_names:
+                for group in global_options:
+                    if (
+                        isinstance(group, dict)
+                        and group.get("name") in include_names
+                        and isinstance(group.get("params"), list)
+                    ):
+                        params.extend(group["params"])
+            invalid_entries = [entry for entry in params if not isinstance(entry, dict)]
+            if invalid_entries:
+                errors.append(
+                    f"benchmark {benchmark_name!r} mv-params set contains "
+                    f"non-object entries ({invalid_entries[0]!r}); each "
+                    "parameter must be an object with 'arg', 'vals', and "
+                    "'role'"
+                )
+                continue
+            if not params:
+                continue
+            roleless = [
+                str(param.get("arg", "<unnamed>"))
+                for param in params
+                if str(param.get("role", "")).lower() not in _MV_PARAM_ROLES
+            ]
+            if roleless:
+                errors.append(
+                    f"benchmark {benchmark_name!r} mv-params entries "
+                    f"{', '.join(roleless)} are missing a role; "
+                    "agentic-perf requires every mv-param in a paired run "
+                    "file to declare role=client, role=server, or role=all "
+                    "— rickshaw defaults roleless parameters to the client "
+                    "engine, so a server-intent parameter silently misroutes"
+                )
+    return errors
+
+
+UPERF_DEFAULT_DATA_PORT = 20000
+
+
+def crucible_failure_probe(run_file: dict[str, Any]) -> dict[str, Any] | None:
+    """Read-only diagnostics to run on endpoint hosts after a failed run.
+
+    Harness knowledge for the uperf port-conflict failure mode (#1359,
+    PERF-AFD1570F): a leftover ``uperf -s`` on an endpoint holds the data
+    port; every subsequent run's client then fails instantly and the
+    generic diagnostics blame the client-server connection instead of the
+    port. Returns None for run files with no uperf benchmark.
+
+    The commands are read-only and bounded: an exact-socket ``ss`` filter,
+    PIDs and executable names only (no full argv), and container names.
+    """
+    benchmarks = run_file.get("benchmarks")
+    if not isinstance(benchmarks, list):
+        return None
+    has_uperf = any(
+        isinstance(benchmark, dict)
+        and "uperf" in str(benchmark.get("name", "")).lower()
+        for benchmark in benchmarks
+    )
+    if not has_uperf:
+        return None
+    return {
+        "name": "uperf-port-conflict",
+        "commands": [
+            f"ss -H -tln 'sport = :{UPERF_DEFAULT_DATA_PORT}' || true",
+            "pgrep -x uperf || true",
+            "podman ps --format '{{.Names}}' 2>/dev/null | grep -i uperf || true",
+        ],
+        "guidance": (
+            "A leftover uperf server holding the data port "
+            f"(default {UPERF_DEFAULT_DATA_PORT}) makes every client fail "
+            "instantly while the server start appears to succeed. If the "
+            "port is held or an uperf process is running on an endpoint, "
+            "stop the stray process/container on that host before the next "
+            "run."
+        ),
+    }
+
+
 def crucible_runfile_contract_errors(run_file: dict[str, Any]) -> list[str]:
     """Return deterministic violations of Crucible's required top-level fields."""
     if "tags" not in run_file:
         return ["missing required top-level key: tags"]
     if not isinstance(run_file["tags"], dict):
         return ["top-level tags must be an object"]
-    return []
+    errors: list[str] = []
+    # Pairing is decided per benchmark (a benchmark may carry its own
+    # endpoints), so the role rules run unconditionally here.
+    errors.extend(_mv_params_role_errors(run_file))
+    return errors
 
 
 def crucible_runfile_schema(schema: dict[str, Any]) -> dict[str, Any]:
