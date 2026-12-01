@@ -116,14 +116,16 @@ async def test_submit_with_dropped_dns_label_is_rejected_with_suggestion():
 
 
 @pytest.mark.asyncio
-async def test_host_from_custom_fields_is_accepted():
+async def test_host_from_pipeline_custom_field_is_not_authoritative():
     agent = _agent(
         custom_fields={
             "known_hosts": {"server": "10.0.0.42"},
         }
     )
     call = _submit_call([{"roles": ["server"], "host": "10.0.0.42"}])
-    assert await agent._validate_submit_call("PERF-TRIAGE-HOST", call) is None
+    rejection = await agent._validate_submit_call("PERF-TRIAGE-HOST", call)
+    assert rejection is not None
+    assert "10.0.0.42" in rejection
 
 
 @pytest.mark.asyncio

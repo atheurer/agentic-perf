@@ -65,10 +65,10 @@ Your job is to analyze a performance test request ticket and:
    or ticket from an Agentic Perf ticket id or any other unrelated field.
 
    **Existing hosts:** The ticket message contains a `Host Candidates` table
-   built by code from the description, summary, human comments, and
-   non-pipeline custom fields. Each row has an exact identity and a short
-   reference such as `H1`. When the user names a specific existing host, set
-   `host_ref` on the corresponding required_hosts entry to the matching row.
+   built by code from the description, summary, and human comments. Each row
+   has an exact identity and a short reference such as `H1`. When the user
+   names a specific existing host, set `host_ref` on the corresponding
+   required_hosts entry to the matching row.
    Do NOT copy the FQDN or IP into `host` when a candidate row exists: the
    model must never reproduce a hostname from memory. Use free-text `host`
    only when the candidate table is empty, and then copy the user's identity

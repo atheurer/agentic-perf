@@ -31,15 +31,16 @@ also be promoted from top-level custom fields for compatibility.
 ### Structured host identities
 
 Triage extracts exact host strings from human-authored ticket text
-(description, summary, human comments, and non-pipeline custom fields) before
-the model call and exposes them to the model as an enumerated `H1`..`Hn`
-candidate table. Each `required_hosts` entry for a user-provided machine should
-carry `host_ref` (the `H<n>` handle), not a copied hostname. Code resolves the
-reference to the canonical FQDN/IP, writes that string to `host` for backward
-compatibility, and records provenance in `host_provenance` on the entry plus a
-ticket-level `host_bindings` map. `H<n>` handles in `parsed_specs` and
-`scoped_context` prose are rendered to the canonical string before downstream
-agents read them.
+(description, summary, and human comments) before the model call and exposes
+them to the model as an enumerated `H1`..`Hn` candidate table. Custom fields
+are never candidate evidence, including pipeline snapshots such as
+`previous_messages`. Each `required_hosts` entry for a user-provided machine
+should carry `host_ref` (the `H<n>` handle), not a copied hostname. Code
+resolves the reference to the canonical FQDN/IP, writes that string to `host`
+for backward compatibility, and records provenance in `host_provenance` on the
+entry plus a ticket-level `host_bindings` map. `H<n>` handles in `parsed_specs`
+and `scoped_context` prose are rendered to the canonical string before
+downstream agents read them.
 
 A free-text `host` is accepted only when it exactly matches a candidate after
 case and optional trailing-root-dot normalization, or when no candidates were

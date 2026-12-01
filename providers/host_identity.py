@@ -34,6 +34,8 @@ import ipaddress
 import re
 from typing import Any
 
+from providers.comment_authors import is_machine_comment_author
+
 # FQDN-shaped tokens: DNS labels separated by dots, at least two labels,
 # each label 1-63 chars of letters/digits/hyphen not starting or ending
 # with a hyphen. Must not be preceded/followed by more name characters.
@@ -53,19 +55,6 @@ _IPV6_TOKEN = re.compile(
 _HOST_REF = re.compile(r"^[Hh][1-9][0-9]*$")
 _HOST_REF_TOKEN = re.compile(r"\b([Hh][1-9][0-9]*)\b")
 
-# Pipeline-written custom fields are not human evidence. Include the remaining
-# custom fields for compatibility with tickets that carry user-supplied host
-# details outside the description/comments.
-AGENT_WRITTEN_HOST_CUSTOM_FIELDS = frozenset(
-    {
-        "required_hosts",
-        "parsed_specs",
-        "scoped_context",
-        "directives",
-        "host_bindings",
-    }
-)
-
 
 def is_ip_literal(value: str) -> bool:
     """True when the value parses as an IPv4 or IPv6 address."""
@@ -76,11 +65,6 @@ def is_ip_literal(value: str) -> bool:
     return True
 
 
-_SYSTEM_OR_AGENT_COMMENT_AUTHORS = frozenset(
-    {"system", "orchestrator", "chat-agent", "benchmark"}
-)
-
-
 def is_human_authored_comment(comment: object) -> bool:
     """Return whether a ticket comment is authoritative human input.
 
@@ -89,23 +73,16 @@ def is_human_authored_comment(comment: object) -> bool:
     the bad string a previous run rejected, so treating their author as user
     evidence lets triage re-accept its own rejection output on rerun.
 
-    This is name-based for now because ``Comment`` has no author-kind field.
-    Add a first-class principal kind to ``AddCommentRequest`` (human, agent,
-    system) and use that here instead of inferring it from author names.
+    Classification is delegated to the shared machine-author definition used
+    by AgentBase. Add a first-class principal kind to ``AddCommentRequest``
+    (human, agent, system) to replace name inference in both places at once.
     """
     if not isinstance(comment, dict):
         return False
     author = comment.get("author")
     if not isinstance(author, str):
         return False
-    normalized = author.strip().casefold()
-    if not normalized or normalized in _SYSTEM_OR_AGENT_COMMENT_AUTHORS:
-        return False
-    if normalized.endswith("-agent"):
-        return False
-    if normalized.endswith("/execute_benchmark"):
-        return False
-    return True
+    return not is_machine_comment_author(author)
 
 
 def extract_host_identities(text: str) -> set[str]:
@@ -150,17 +127,6 @@ def extract_ordered_host_identities(text: str) -> list[str]:
     return found
 
 
-def _flatten_text(value: Any) -> str:
-    """Flatten a ticket field into text for host-candidate extraction."""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        return " ".join(_flatten_text(item) for item in value.values())
-    if isinstance(value, list):
-        return " ".join(_flatten_text(item) for item in value)
-    return ""
-
-
 def collect_host_candidates(ticket: object) -> list[dict[str, str]]:
     """Return deterministic host candidates from human-authored ticket text.
 
@@ -172,31 +138,27 @@ def collect_host_candidates(ticket: object) -> list[dict[str, str]]:
     if not isinstance(ticket, dict):
         return []
 
-    sources: list[tuple[str, str, str, str]] = []
+    # Explicit allowlist: only human-authored ticket text can introduce an
+    # identity. Never scan custom_fields as a class; fields such as
+    # previous_messages and retry diagnostics contain machine-written echoes
+    # of rejected hosts and must not become candidates on a rerun.
+    sources: list[tuple[str, str, str]] = []
     description = ticket.get("description")
     if isinstance(description, str) and description:
-        sources.append((description, "description", "", ""))
+        sources.append((description, "description", ""))
     summary = ticket.get("summary")
     if isinstance(summary, str) and summary:
-        sources.append((summary, "summary", "", ""))
+        sources.append((summary, "summary", ""))
     for comment in ticket.get("comments") or []:
         if not is_human_authored_comment(comment):
             continue
         body = comment.get("body")
         if isinstance(body, str) and body.strip():
-            sources.append((body, "comment", str(comment.get("author") or ""), ""))
-    custom_fields = ticket.get("custom_fields")
-    if isinstance(custom_fields, dict):
-        for key, value in custom_fields.items():
-            if key in AGENT_WRITTEN_HOST_CUSTOM_FIELDS:
-                continue
-            text = _flatten_text(value)
-            if text.strip():
-                sources.append((text, "custom_field", "", str(key)))
+            sources.append((body, "comment", str(comment.get("author") or "")))
 
     candidates: list[dict[str, str]] = []
     seen: set[str] = set()
-    for text, source, author, field in sources:
+    for text, source, author in sources:
         for host in extract_ordered_host_identities(text):
             key = _host_key(host)
             if key in seen:
@@ -209,8 +171,6 @@ def collect_host_candidates(ticket: object) -> list[dict[str, str]]:
             }
             if author:
                 candidate["author"] = author
-            if field:
-                candidate["field"] = field
             candidates.append(candidate)
     return candidates
 
@@ -219,11 +179,8 @@ def candidate_source_label(candidate: dict[str, Any]) -> str:
     """Render a candidate's provenance for the model-facing table."""
     source = str(candidate.get("source") or "unknown")
     author = str(candidate.get("author") or "")
-    field = str(candidate.get("field") or "")
     if source == "comment" and author:
         return f"comment by {author}"
-    if source == "custom_field" and field:
-        return f"custom field {field}"
     return source
 
 

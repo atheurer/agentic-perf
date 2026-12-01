@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -59,6 +60,10 @@ class TestHumanAuthoredComment:
             "orchestrator",
             "triage-agent",
             "resource-agent",
+            "resource-agent/setup_ssh",
+            "system/install_harness",
+            "fleet-coordinator",
+            "image-builder",
             "chat-agent",
             "benchmark",
             "benchmark-agent/execute_benchmark",
@@ -456,11 +461,11 @@ def _triage_ticket(
     }
 
 
-def _triage_agent(ticket: dict):
+def _triage_agent(ticket: dict, llm_provider=None):
     from agents.triage.agent import TriageAgent
 
     agent = TriageAgent(
-        llm_provider=AsyncMock(),
+        llm_provider=llm_provider or AsyncMock(),
         state_store_url="http://localhost:8090",
         skill_provider=_FakeSkillProvider(),
     )
@@ -469,6 +474,23 @@ def _triage_agent(ticket: dict):
     agent._transition_ticket = AsyncMock()
     agent._emit = MagicMock()
     return agent
+
+
+class _ScriptedLLM:
+    def __init__(self, responses: list):
+        self.responses = responses
+        self.messages: list[list[dict]] = []
+
+    async def complete(
+        self,
+        system_prompt: str,
+        messages: list[dict],
+        tools: list | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ):
+        self.messages.append(deepcopy(messages))
+        return self.responses.pop(0)
 
 
 def _submit_call(required_hosts: list[dict]) -> object:
@@ -516,6 +538,66 @@ class TestHostCandidateTable:
             }
         ]
         assert "comment by alice" in format_host_candidate_table(candidates)
+
+    def test_previous_messages_never_contributes_host_candidates(self):
+        from agents.triage.agent import _resolve_triage_host_bindings
+
+        bad = "bad.example.com"
+        ticket = _triage_ticket(
+            description="Use good.example.com for the server",
+            custom_fields={
+                "previous_messages": [
+                    {
+                        "role": "assistant",
+                        "content": json.dumps({"required_hosts": [{"host": bad}]}),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"REJECTED: received={bad!r}; expected='good.example.com'",
+                    },
+                ]
+            },
+        )
+        candidates = collect_host_candidates(ticket)
+        assert [candidate["host"] for candidate in candidates] == ["good.example.com"]
+
+        required = [{"roles": ["server"], "host": bad}]
+        error, _note, bindings = _resolve_triage_host_bindings(required, {}, ticket)
+        assert error is not None
+        assert bad in error
+        assert bindings == {}
+
+    def test_pipeline_custom_fields_are_not_candidate_evidence(self):
+        ticket = _triage_ticket(
+            description="Use good.example.com for the server",
+            custom_fields={
+                "known_hosts": {"server": "bad-from-field.example.com"},
+                "required_hosts": [{"roles": ["server"], "host": "bad.example.com"}],
+            },
+        )
+        hosts = {candidate["host"] for candidate in collect_host_candidates(ticket)}
+        assert hosts == {"good.example.com"}
+
+    @pytest.mark.parametrize(
+        "author",
+        [
+            "fleet-coordinator",
+            "image-builder",
+            "resource-agent/setup_ssh",
+            "system/install_harness",
+        ],
+    )
+    def test_machine_comment_authors_do_not_create_candidates(self, author):
+        ticket = _triage_ticket(
+            description="run a benchmark",
+            comments=[
+                {
+                    "author": author,
+                    "body": "diagnostic echo: bad.example.com",
+                }
+            ],
+        )
+        assert collect_host_candidates(ticket) == []
 
 
 class TestResolveHostBinding:
@@ -723,6 +805,125 @@ class TestAutomaticHostIdentityRetry:
         assert retry is not None
         assert retry.startswith("REJECTED")
         agent._transition_ticket.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_agentbase_run_retries_bad_text_then_accepts_host_ref(self):
+        from agents.base import AgentBase
+        from providers.llm.base import LLMResponse
+
+        bad_host = "u37-h14-000-r7725.labs.perfscale.redhat.com"
+        bad_text = json.dumps(
+            {
+                "parsed_specs": {},
+                "hypothesis": "throughput",
+                "benchmark_suite": "",
+                "absent_suite": False,
+                "required_hosts": [{"roles": ["server"], "host": bad_host}],
+            }
+        )
+        good_text = json.dumps(
+            {
+                "parsed_specs": {},
+                "hypothesis": "throughput",
+                "benchmark_suite": "",
+                "absent_suite": False,
+                "required_hosts": [{"roles": ["server"], "host_ref": "H3"}],
+            }
+        )
+        llm = _ScriptedLLM(
+            [
+                LLMResponse(
+                    text=bad_text,
+                    tool_calls=[],
+                    stop_reason="end_turn",
+                    raw_content=[{"type": "text", "text": bad_text}],
+                ),
+                LLMResponse(
+                    text=good_text,
+                    tool_calls=[],
+                    stop_reason="end_turn",
+                    raw_content=[{"type": "text", "text": good_text}],
+                ),
+            ]
+        )
+        ticket = _triage_ticket()
+        agent = _triage_agent(ticket, llm_provider=llm)
+        agent._update_fields = AsyncMock()
+        agent._save_messages = AsyncMock()
+        agent._request_human_input = AsyncMock()
+        agent._client.get = AsyncMock()
+        agent._client.patch = AsyncMock()
+        agent._client.post = AsyncMock()
+
+        try:
+            await AgentBase.run(agent, ticket["id"])
+        finally:
+            await agent.close()
+
+        assert len(llm.messages) == 2
+        retry_messages = json.dumps(llm.messages[1])
+        assert "REJECTED" in retry_messages
+        assert "received=" in retry_messages
+        assert "expected=" in retry_messages
+        assert "closest=" in retry_messages
+        agent._request_human_input.assert_not_awaited()
+        hitl_calls = [
+            call
+            for call in agent._transition_ticket.await_args_list
+            if call.args[1] == "awaiting_customer_guidance"
+        ]
+        assert hitl_calls == []
+        agent._update_fields.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_agentbase_run_text_retry_failure_moves_to_hitl_once(self):
+        from agents.base import AgentBase
+        from providers.llm.base import LLMResponse
+
+        bad_host = "u37-h14-000-r7725.labs.perfscale.redhat.com"
+        bad_text = json.dumps(
+            {
+                "parsed_specs": {},
+                "hypothesis": "throughput",
+                "benchmark_suite": "",
+                "absent_suite": False,
+                "required_hosts": [{"roles": ["server"], "host": bad_host}],
+            }
+        )
+        response = LLMResponse(
+            text=bad_text,
+            tool_calls=[],
+            stop_reason="end_turn",
+            raw_content=[{"type": "text", "text": bad_text}],
+        )
+        llm = _ScriptedLLM([response, deepcopy(response)])
+        ticket = _triage_ticket()
+        agent = _triage_agent(ticket, llm_provider=llm)
+        agent._update_fields = AsyncMock()
+        agent._save_messages = AsyncMock()
+        agent._request_human_input = AsyncMock()
+        agent._client.get = AsyncMock()
+        agent._client.patch = AsyncMock()
+        agent._client.post = AsyncMock()
+
+        try:
+            await AgentBase.run(agent, ticket["id"])
+        finally:
+            await agent.close()
+
+        assert len(llm.messages) == 2
+        agent._request_human_input.assert_not_awaited()
+        hitl_calls = [
+            call
+            for call in agent._transition_ticket.await_args_list
+            if call.args[1] == "awaiting_customer_guidance"
+        ]
+        assert len(hitl_calls) == 1
+        comment = agent._add_comment.await_args.args[1]
+        assert "after one automatic host-identity retry" in comment
+        assert "expected=" in comment
+        assert "received=" in comment
+        assert "closest=" in comment
 
 
 def test_handoff_compares_resolved_binding_not_retyped_host_field():

@@ -12,9 +12,6 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
 from providers.events import EventBus
-from providers.host_identity import (
-    AGENT_WRITTEN_HOST_CUSTOM_FIELDS as _AGENT_WRITTEN_CUSTOM_FIELDS,
-)
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
 
 from .prompts import TRIAGE_SYSTEM_PROMPT
@@ -733,12 +730,10 @@ def _collect_custom_field_text(value: Any) -> str:
 def _user_authored_host_text(ticket: dict[str, Any]) -> str:
     """All text a human authored on this ticket.
 
-    Summary, description, human comments (clarification answers arrive
-    there), and custom fields the pipeline did not write. Triage-written
-    keys are excluded so the gate cannot be satisfied by its own prior
-    output (#1405 review, B1), and agent/system comments are excluded
-    because they are pipeline noise (#1405 review, B2 makes the user ones
-    count).
+    Only summary, description, and human comments. Custom fields are never
+    host evidence: pipeline-written snapshots such as previous_messages carry
+    rejected hosts and retry diagnostics, and agent/system comments are
+    excluded because they are pipeline noise (#1405 review B1/B2).
     """
     from providers.host_identity import is_human_authored_comment
 
@@ -755,11 +750,6 @@ def _user_authored_host_text(ticket: dict[str, Any]) -> str:
         body = comment.get("body")
         if isinstance(body, str) and body.strip():
             parts.append(body)
-    custom_fields = ticket.get("custom_fields")
-    if isinstance(custom_fields, dict):
-        for key, value in custom_fields.items():
-            if key not in _AGENT_WRITTEN_CUSTOM_FIELDS:
-                parts.append(_collect_custom_field_text(value))
     return "\n".join(parts)
 
 
@@ -793,11 +783,11 @@ def _verbatim_host_mismatches(
 
     Returns ``(index, submitted_host, suggested_hosts)`` tuples for every
     entry whose ``host`` identity does not resolve against user-authored
-    text (summary, description, human comments, non-pipeline custom fields).
-    DNS identity comparison is case-insensitive and ignores the optional
-    trailing root dot; triage later rewrites accepted spelling variants to
-    the ticket's canonical form. Suggested hosts are the hostname/IP tokens
-    the user actually wrote, closest match first.
+    text (summary, description, human comments). DNS identity comparison is
+    case-insensitive and ignores the optional trailing root dot; triage later
+    rewrites accepted spelling variants to the ticket's canonical form.
+    Suggested hosts are the hostname/IP tokens the user actually wrote,
+    closest match first.
     """
     if not isinstance(required_hosts, list):
         return []
@@ -1736,6 +1726,15 @@ class TriageAgent(AgentBase):
                 content += f"**agent:{target}:**\n```\n{text}\n```\n\n"
 
         return [{"role": "user", "content": content}]
+
+    async def _handle_text_completion_before_hitl(
+        self, ticket_id: str, response: LLMResponse
+    ) -> str | None:
+        """Route parseable JSON completions through triage's own handler."""
+        if not response.text or not self._parse_json_response(response.text):
+            return None
+        retry = await self._handle_completion(ticket_id, response)
+        return retry if isinstance(retry, str) and retry else ""
 
     async def _handle_completion(
         self, ticket_id: str, response: LLMResponse
