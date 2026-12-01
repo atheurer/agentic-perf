@@ -116,14 +116,16 @@ async def test_submit_with_dropped_dns_label_is_rejected_with_suggestion():
 
 
 @pytest.mark.asyncio
-async def test_host_from_custom_fields_is_accepted():
+async def test_host_from_pipeline_custom_field_is_not_authoritative():
     agent = _agent(
         custom_fields={
             "known_hosts": {"server": "10.0.0.42"},
         }
     )
     call = _submit_call([{"roles": ["server"], "host": "10.0.0.42"}])
-    assert await agent._validate_submit_call("PERF-TRIAGE-HOST", call) is None
+    rejection = await agent._validate_submit_call("PERF-TRIAGE-HOST", call)
+    assert rejection is not None
+    assert "10.0.0.42" in rejection
 
 
 @pytest.mark.asyncio
@@ -450,11 +452,13 @@ class TestTextCompletionFallbackGate:
             ),
             tool_calls=[],
         )
-        await agent._handle_completion("PERF-TRIAGE-HOST", response)
-        agent._add_comment.assert_awaited_once()
-        comment = agent._add_comment.await_args.args[1]
-        assert comment.startswith("REJECTED")
-        assert "u37-h14-000-r7725.labs.example.com" in comment
+        retry = await agent._handle_completion("PERF-TRIAGE-HOST", response)
+        # The first validation failure is fed back to the model, not shown to
+        # the human. HITL happens only after that automatic retry also fails.
+        assert retry is not None
+        assert retry.startswith("REJECTED")
+        assert "u37-h14-000-r7725.labs.example.com" in retry
+        agent._add_comment.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_json_text_completion_with_good_host_persists(self):

@@ -1411,7 +1411,7 @@ async def controller_context_gateway(
     if mcp_adapter is None and not host_reads_available:
         return failure(
             "unsupported_controller",
-            "The assigned controller does not support MCP contract v3 and no "
+            "The assigned controller has no MCP contract v3 endpoint and no "
             "installed controller document root is configured.",
             requested_ref=path,
             next_action=(

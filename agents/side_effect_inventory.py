@@ -8,6 +8,10 @@ to be consumed.  Each tuple is (relative path, enclosing symbol, category).
 from __future__ import annotations
 
 INVENTORIED_SIDE_EFFECTS = (
+    # Audited: the skill gateway probes the controller over ssh ONLY to decide whether
+    # installed Crucible context should win over upstream context. Read-only, hosts the
+    # ticket already targets, no writes; the result only picks a context source.
+    ("agents/skill_gateway.py", "_controller_has_crucible", "ssh"),
     ("providers/resource/quads.py", "normalize_availability_inputs", "cloud_resource"),
     ("providers/resource/quads.py", "without_os", "cloud_resource"),
     ("agents/platform/agent.py", "_handle_completion", "mcp"),
@@ -966,6 +970,16 @@ INVENTORIED_SIDE_EFFECTS = (
 
 # Exact review disposition for every checked-in boundary.
 INVENTORY_DISPOSITIONS = {
+    (
+        "agents/skill_gateway.py",
+        "_controller_has_crucible",
+        "ssh",
+    ): (
+        "system_only",
+        "skill-gateway-maintainers",
+        "agents/skill_gateway.py:_controller_has_crucible",
+        "2027-12-31",
+    ),
     (
         "providers/resource/quads.py",
         "normalize_availability_inputs",

@@ -13,6 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from providers.comment_authors import is_machine_comment_author
 from providers.events import EventBus
 from providers.execution import AuditedAsyncHTTPClient
 from providers.iteration_budget import (
@@ -1418,6 +1419,25 @@ class AgentBase(ABC):
                         t.name.startswith("submit_") for t in (self.tools or [])
                     )
                     if has_submit_tool:
+                        text_fallback = await self._handle_text_completion_before_hitl(
+                            ticket_id, response
+                        )
+                        if text_fallback is not None:
+                            if text_fallback:
+                                messages.append(
+                                    {
+                                        "role": "assistant",
+                                        "content": response.raw_content,
+                                    }
+                                )
+                                messages.append(
+                                    {"role": "user", "content": text_fallback}
+                                )
+                                await self._save_messages(
+                                    ticket_id, messages, required=True
+                                )
+                                continue
+                            break
                         if self._hitl_just_resumed and not self._post_hitl_nudge_used:
                             self._post_hitl_nudge_used = True
                             self._hitl_just_resumed = False
@@ -1477,7 +1497,14 @@ class AgentBase(ABC):
                         self._hitl_just_resumed = True
                         self._post_hitl_nudge_used = False
                         continue
-                    await self._handle_completion(ticket_id, response)
+                    retry_message = await self._handle_completion(ticket_id, response)
+                    if isinstance(retry_message, str) and retry_message:
+                        messages.append(
+                            {"role": "assistant", "content": response.raw_content}
+                        )
+                        messages.append({"role": "user", "content": retry_message})
+                        await self._save_messages(ticket_id, messages, required=True)
+                        continue
                     break
 
                 # LLM responded with tool calls — HITL nudge
@@ -1637,7 +1664,9 @@ class AgentBase(ABC):
                         raw_content=response.raw_content,
                     )
                     try:
-                        await self._handle_completion(ticket_id, submit_response)
+                        retry_message = await self._handle_completion(
+                            ticket_id, submit_response
+                        )
                     except asyncio.CancelledError:
                         self._trace_terminal_state = LifecycleState.CANCELLED
                         self._trace.record(
@@ -1668,6 +1697,13 @@ class AgentBase(ABC):
                         duration_ms=submit_timer.elapsed_ms(),
                         outcome=OperationOutcome.SUCCESS,
                     )
+                    if isinstance(retry_message, str) and retry_message:
+                        messages.append(
+                            {"role": "assistant", "content": response.raw_content}
+                        )
+                        messages.append({"role": "user", "content": retry_message})
+                        await self._save_messages(ticket_id, messages, required=True)
+                        continue
                     break
 
                 messages.append({"role": "assistant", "content": response.raw_content})
@@ -1951,7 +1987,19 @@ class AgentBase(ABC):
     @abstractmethod
     async def _handle_completion(
         self, ticket_id: str, response: LLMResponse
-    ) -> None: ...
+    ) -> str | None: ...
+
+    async def _handle_text_completion_before_hitl(
+        self, ticket_id: str, response: LLMResponse
+    ) -> str | None:
+        """Optionally handle a parseable text completion before generic HITL.
+
+        Return ``None`` when the completion is not handled and the normal
+        no-submit-tool escalation should run. Return a non-empty string as a
+        retry prompt to continue the LLM loop, or an empty string when the
+        handler completed the work (including requesting HITL itself).
+        """
+        return None
 
     @staticmethod
     def _parse_json_response(text: str | None) -> dict[str, Any]:
@@ -2063,29 +2111,11 @@ class AgentBase(ABC):
     def _is_machine_comment_author(author: Any) -> bool:
         """True for pipeline-generated comments, never for a human's.
 
-        Agents post comments with author=<agent_name> (always "*-agent"),
-        and the orchestrator/system components use their own names. In
-        multi-user deployments a human's comment is stored with her real
-        username, so filtering on author == "user" silently dropped every
-        human reply (#1377).
+        This delegates to the shared low-level classifier so host-candidate
+        extraction and agent context filtering cannot drift in their definition
+        of machine authorship.
         """
-        if not isinstance(author, str) or not author:
-            return True
-        name = author.strip()
-        if name in {
-            "orchestrator",
-            "system",
-            "fleet-coordinator",
-            "image-builder",
-            "benchmark",
-        }:
-            return True
-        # tool_progress and system components post name-scoped comments such as
-        # "resource-agent/setup_ssh" and "system/install_harness"; those are
-        # pipeline noise even though they do not end in "-agent".
-        return (
-            name.endswith("-agent") or "-agent/" in name or name.startswith("system/")
-        )
+        return is_machine_comment_author(author)
 
     @classmethod
     def _user_comments(cls, ticket: dict[str, Any]) -> list[dict[str, Any]]:
