@@ -83,6 +83,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "execute_benchmark", "mcp"),
     ("agents/benchmark/server.py", "execute_benchmark", "mutating_http_state"),
     ("agents/benchmark/server.py", "execute_benchmark", "ssh"),
+    ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"),
     ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"),
     (
         "agents/benchmark/harnesses/boot_time.py",
@@ -101,6 +102,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "validate_benchmark", "mcp"),
     ("agents/crucible_mcp.py", "call_tool", "mcp"),
     ("agents/crucible_mcp.py", "connect", "mcp"),
+    ("agents/crucible_mcp.py", "health_check", "mcp"),
     ("agents/chat/agent.py", "_handle_message", "filesystem"),
     ("agents/chat/agent.py", "clear_session", "mutating_http_state"),
     ("agents/chat/tools.py", "_create_ticket", "mutating_http_state"),
@@ -1278,6 +1280,12 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/server.py:execute_benchmark",
         "2027-12-31",
     ),
+    ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:_ensure_crucible_mcp_available",
+        "2027-12-31",
+    ),
     ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"): (
         "audited",
         "observability-maintainers",
@@ -1374,6 +1382,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/crucible_mcp.py:connect",
+        "2027-12-31",
+    ),
+    ("agents/crucible_mcp.py", "health_check", "mcp"): (
+        "audited",
+        "observability-maintainers",
+        "agents/crucible_mcp.py:health_check",
         "2027-12-31",
     ),
     ("agents/chat/agent.py", "_handle_message", "filesystem"): (
