@@ -215,11 +215,22 @@ in_special_commit() {
 }
 
 # Add the marker's models to a final commit message as trailers. Never fails a
-# commit: attribution plumbing must not block work.
+# commit: attribution plumbing must not block work.  If the harness can be
+# re-resolved at commit time (e.g. Pi's session file reflects a model switch
+# since `mark`), the live value is used; otherwise the marker is the fallback
+# so a commit without live harness state still succeeds.
 cmd_apply_marker() {
-    local msg_file="${1:-}" marker created ttl model
+    local msg_file="${1:-}" marker created ttl model live_models=""
     [[ -n "${msg_file}" && -f "${msg_file}" ]] || return 0
     in_special_commit && return 0
+    # Try a live resolve; if it succeeds, refresh the marker so the commit
+    # sees the model active at commit time, not at `mark` time.  A stale
+    # marker would otherwise mis-attribute after a mid-session model switch.
+    if live_models="$(resolve 2>/dev/null)" && [[ -n "${live_models}" ]]; then
+        marker="$(marker_path 2>/dev/null)" || return 0
+        local tmp="${marker}.$$"
+        { printf 'created=%s\n' "$(date +%s)"; printf '%s\n' "${live_models}"; } > "${tmp}" 2>/dev/null && mv "${tmp}" "${marker}" 2>/dev/null || true
+    fi
     marker="$(marker_path 2> /dev/null)" || return 0
     [[ -f "${marker}" ]] || return 0
     created="$(sed -n 's/^created=//p' "${marker}" | head -n1)"
