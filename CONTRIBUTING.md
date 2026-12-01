@@ -17,8 +17,8 @@ preflight and `pip check`. Keep local and CI environments tied to that lockfile.
 
 1. **Create a feature branch** from `main`
 2. **Make changes** — write tests alongside code, update docs
-3. **Commit** — the pre-commit hook runs scoped lint and tests for staged
-   Python files. It skips Python validation for documentation-only commits.
+3. **Commit** — the pre-commit hook validates what you staged
+   ([details](docs/development.md#hooks-and-validation)).
 4. **Push and open a PR**
 
 ## AI-Assisted Development
@@ -34,13 +34,9 @@ agents, and we encourage contributors to use AI tools effectively.
 - Follow [AGENTS.md](AGENTS.md) standards — AI agents working on this
   project should read it first
 
-**Git hooks enforce quality automatically.** When an AI agent (or human)
-commits, the pre-commit hook runs scoped lint and auto-discovered tests for
-staged Python files, falling back to the full suite when no matching tests are
-discovered. If anything fails, the commit is rejected and the agent sees the
-error output, fixes the issue, and commits again. For a full local check, use
-the commands below. The current CI workflow runs the full suite for pull
-requests targeting `main` or `local-pr-tests`.
+**Git hooks enforce quality automatically.** When a check fails the commit is
+rejected; the agent (or human) sees the output, fixes it, and commits again. For
+the details, see [docs/development.md](docs/development.md#hooks-and-validation).
 
 ## Scripts
 
@@ -54,9 +50,8 @@ requests targeting `main` or `local-pr-tests`.
 | `scripts/audit.sh` | Run audit & trace verification suite | Periodic / before audit gate |
 | `scripts/validate.sh` | Run lint + the full serial test suite | Manual full validation |
 
-The CI workflow runs `scripts/lint.sh` and `scripts/test-parallel.sh`, plus
-security checks. The pre-commit hook runs scoped validation for staged Python
-files and uses the full suite as its fallback.
+CI runs `scripts/lint.sh` and `scripts/test-parallel.sh`, plus security checks,
+for pull requests targeting `main` or `local-pr-tests`.
 
 ## Dependency Lockfiles
 
@@ -81,10 +76,10 @@ pip-compile --extra=dev --extra=gemini --extra=openai \
 - **Formatter:** `ruff format`
 - **Linter:** `ruff check`
 - **Tests:** pytest + pytest-asyncio + pytest-cov
-- **Coverage:** baseline ~41%, threshold 40% (increase as we improve)
+- **Coverage:** the threshold is `fail_under` in `pyproject.toml`
 
-See [AGENTS.md](AGENTS.md) for complete standards, architecture
-principles, and key file paths.
+See [AGENTS.md](AGENTS.md) for the core rules and a map to the detailed
+docs; key file paths are in [docs/development.md](docs/development.md#key-file-paths).
 
 ## Reviewing Changes
 

@@ -107,3 +107,10 @@ periodic sweep skips missing, failed, or inconclusive ticket lookups, and runs
 even when no organization source is configured. Closed markers and stable lock
 files remain as small service metadata so late workers cannot recreate a
 snapshot after content removal.
+
+## Limitations
+
+The scan is a source-policy check, not an operating-system sandbox; it does
+not cover hostile Python, dynamic API lookup, mutations delegated to
+subprocesses or native extensions, or writes performed internally by database
+engines.
