@@ -133,6 +133,18 @@ logic is not judged: keep it in the harness that owns the hardware. Silence a
 deliberate exception with `scope-ok: <reason>` on its line; the reason is
 required.
 
+## Test guard
+
+`scripts/test-guard.py` warns when an existing test file (`tests/test_*.py`) loses lines in the change. Adding new tests or new cases (only additions) is always valid; modifying an existing test's expectations should mean the intended behavior intentionally changed. Treat the test as the signal first: when a code change breaks a test, assume the code is wrong.
+
+| Command | Checks |
+|---|---|
+| `scripts/test-guard.py` | staged changes (what the commit hook runs) |
+| `scripts/test-guard.py --worktree` | staged, unstaged, and untracked changes, while developing |
+| `scripts/test-guard.py --base REF` | commits in `REF...HEAD`, before opening a PR |
+
+It looks only at existing tracked test files that have removed lines; new test files or pure additions are not reported, and it warns without failing. `--strict` exits 1 on findings and `--max N` sets how many are printed. Mark a deliberate exception with `test-guard-ok: <reason>` in the commit message (one file-level entry covers the commit).
+
 ## Context check
 
 `scripts/context-check.py` warns when a change grows `AGENTS.md` or a skill past its

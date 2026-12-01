@@ -33,7 +33,7 @@ repeated here; `./scripts/lint.sh` and the git hooks are the authority.
 
 ## Always
 
-- Add tests and docs in the same commit as the code.
+- Add tests and docs in the same commit as the code. Treat tests as the specification: when a code change breaks a test, assume the code is wrong; only update existing tests when the intended behavior intentionally changed.
 - Handle errors explicitly; never silently swallow exceptions.
 - Comments explain why, not what.
 - Prefer async. Use `asyncio.to_thread` for blocking I/O inside async code.

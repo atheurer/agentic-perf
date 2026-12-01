@@ -60,6 +60,8 @@ where it belongs instead of trimming to hit a number.
 | `.githooks/commit-msg`, `post-commit`, `scripts/ai-attribution` | adds the attribution trailer from the harness; rejects values that are not a real identity | helps; blocks only a bad value |
 | `.githooks/pre-commit`, `scripts/scope-check.py` | provider-, harness-, and session-specific content added to shared code | warns |
 | `.githooks/pre-commit`, `scripts/context-check.py` | `AGENTS.md` or a skill growing past its size budget, with what grew and what to move | warns |
+| `.githooks/pre-commit`, `scripts/test-guard.py` | existing test file modified (treat test as signal; use `test-guard-ok:` if intentional) | warns |
+| `.githooks/pre-commit`, `scripts/test-guard.py` | an existing test that lost lines in this change (treat the test as the signal; only update tests when intended behavior intentionally changed) | warns |
 | `tests/test_agent_context_hygiene.py` | links, routing, helper contract, duplicated paragraphs | blocks in CI |
 
 Details: [development.md](development.md#ai-attribution) and
@@ -75,3 +77,4 @@ Details: [development.md](development.md#ai-attribution) and
   configuration approved once, and neither has been run inside the real harness.
 - `scripts/scope-check.py` sees names, imports, and literals. It cannot tell whether
   an abstraction is the right one.
+- `scripts/test-guard.py` sees removed lines, not intent. It cannot tell an intentional behavior change from an improper weakening.

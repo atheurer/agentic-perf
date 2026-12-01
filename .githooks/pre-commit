@@ -22,7 +22,7 @@ cd "$repo_root"
 # reports provider-, harness-, and session-specific content added to shared
 # code; context-check reports agent guidance growing past its size budget. They
 # warn and never block the commit.
-for check in scope-check.py context-check.py; do
+for check in scope-check.py context-check.py test-guard.py; do
     if [[ -x "${repo_root}/scripts/${check}" ]]; then
         "${repo_root}/scripts/${check}" --staged || true
     fi
