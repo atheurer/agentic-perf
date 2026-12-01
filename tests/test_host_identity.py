@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import json
+from copy import deepcopy
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
 from providers.host_identity import (
+    collect_host_candidates,
     extract_host_identities,
+    format_host_candidate_table,
     is_human_authored_comment,
+    resolve_host_binding,
     resolve_submitted_host,
 )
 
@@ -51,6 +60,10 @@ class TestHumanAuthoredComment:
             "orchestrator",
             "triage-agent",
             "resource-agent",
+            "resource-agent/setup_ssh",
+            "system/install_harness",
+            "fleet-coordinator",
+            "image-builder",
             "chat-agent",
             "benchmark",
             "benchmark-agent/execute_benchmark",
@@ -273,7 +286,7 @@ class TestTriageHostIdentityCorrections:
                         ]
                     },
                 }
-            ]
+            ],
         }
         error, note = self._run([], result)
         assert error is not None
@@ -425,3 +438,539 @@ def test_system_comment_hosts_are_not_authoritative():
     rejection, _note = _apply_host_identity_corrections(required, {}, ticket)
     assert rejection is not None
     assert "host-a.other.example.com" in rejection
+
+
+class _FakeSkillProvider:
+    def list_harnesses(self) -> list[str]:
+        return ["crucible"]
+
+
+def _triage_ticket(
+    description: str = _DESCRIPTION,
+    *,
+    comments: list[dict] | None = None,
+    custom_fields: dict | None = None,
+) -> dict:
+    return {
+        "id": "PERF-HOST-REFS",
+        "status": "triage_pending",
+        "summary": "network throughput on named hosts",
+        "description": description,
+        "comments": comments or [],
+        "custom_fields": custom_fields or {},
+    }
+
+
+def _triage_agent(ticket: dict, llm_provider=None):
+    from agents.triage.agent import TriageAgent
+
+    agent = TriageAgent(
+        llm_provider=llm_provider or AsyncMock(),
+        state_store_url="http://localhost:8090",
+        skill_provider=_FakeSkillProvider(),
+    )
+    agent._get_ticket = AsyncMock(return_value=ticket)
+    agent._add_comment = AsyncMock()
+    agent._transition_ticket = AsyncMock()
+    agent._emit = MagicMock()
+    return agent
+
+
+class _ScriptedLLM:
+    def __init__(self, responses: list):
+        self.responses = responses
+        self.messages: list[list[dict]] = []
+
+    async def complete(
+        self,
+        system_prompt: str,
+        messages: list[dict],
+        tools: list | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+    ):
+        self.messages.append(deepcopy(messages))
+        return self.responses.pop(0)
+
+
+def _submit_call(required_hosts: list[dict]) -> object:
+    from providers.llm.base import ToolCall
+
+    return ToolCall(
+        id="submit-host-refs",
+        name="submit_triage_result",
+        input={
+            "parsed_specs": {},
+            "hypothesis": "throughput",
+            "required_hosts": required_hosts,
+        },
+    )
+
+
+class TestHostCandidateTable:
+    def test_candidates_are_ordered_and_have_provenance(self):
+        candidates = collect_host_candidates(_triage_ticket())
+        assert candidates[0]["ref"] == "H1"
+        assert candidates[0]["host"] == "dhcp-10-26-9-207.perf.eng.bos2.dc.redhat.com"
+        assert candidates[0]["source"] == "description"
+        assert candidates[1]["ref"] == "H2"
+        assert candidates[2]["ref"] == "H3"
+
+    def test_candidate_table_is_rendered_before_the_llm_call(self):
+        agent = _triage_agent(_triage_ticket())
+        content = agent._build_messages(_triage_ticket())[0]["content"]
+        assert "## Host Candidates" in content
+        assert "| H1 | description |" in content
+        assert "u37-h14-000-r7725.rdu3.labs.perfscale.redhat.com" in content
+
+    def test_human_comment_author_is_recorded_as_provenance(self):
+        ticket = _triage_ticket(
+            description="run uperf",
+            comments=[{"author": "alice", "body": "server: host-a.site.example.com"}],
+        )
+        candidates = collect_host_candidates(ticket)
+        assert candidates == [
+            {
+                "ref": "H1",
+                "host": "host-a.site.example.com",
+                "source": "comment",
+                "author": "alice",
+            }
+        ]
+        assert "comment by alice" in format_host_candidate_table(candidates)
+
+    def test_previous_messages_never_contributes_host_candidates(self):
+        from agents.triage.agent import _resolve_triage_host_bindings
+
+        bad = "bad.example.com"
+        ticket = _triage_ticket(
+            description="Use good.example.com for the server",
+            custom_fields={
+                "previous_messages": [
+                    {
+                        "role": "assistant",
+                        "content": json.dumps({"required_hosts": [{"host": bad}]}),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"REJECTED: received={bad!r}; expected='good.example.com'",
+                    },
+                ]
+            },
+        )
+        candidates = collect_host_candidates(ticket)
+        assert [candidate["host"] for candidate in candidates] == ["good.example.com"]
+
+        required = [{"roles": ["server"], "host": bad}]
+        error, _note, bindings = _resolve_triage_host_bindings(required, {}, ticket)
+        assert error is not None
+        assert bad in error
+        assert bindings == {}
+
+    def test_pipeline_custom_fields_are_not_candidate_evidence(self):
+        ticket = _triage_ticket(
+            description="Use good.example.com for the server",
+            custom_fields={
+                "known_hosts": {"server": "bad-from-field.example.com"},
+                "required_hosts": [{"roles": ["server"], "host": "bad.example.com"}],
+            },
+        )
+        hosts = {candidate["host"] for candidate in collect_host_candidates(ticket)}
+        assert hosts == {"good.example.com"}
+
+    @pytest.mark.parametrize(
+        "author",
+        [
+            "fleet-coordinator",
+            "image-builder",
+            "resource-agent/setup_ssh",
+            "system/install_harness",
+        ],
+    )
+    def test_machine_comment_authors_do_not_create_candidates(self, author):
+        ticket = _triage_ticket(
+            description="run a benchmark",
+            comments=[
+                {
+                    "author": author,
+                    "body": "diagnostic echo: bad.example.com",
+                }
+            ],
+        )
+        assert collect_host_candidates(ticket) == []
+
+
+class TestResolveHostBinding:
+    def test_model_chosen_ref_resolves_and_records_provenance(self):
+        from agents.triage.agent import _resolve_triage_host_bindings
+
+        ticket = _triage_ticket()
+        required = [{"roles": ["server"], "host_ref": "H3"}]
+        result = {
+            "scoped_context": {"resource": "Use H3 as the server"},
+            "execution_plan": [
+                {
+                    "agent_type": "resource",
+                    "params": {
+                        "required_hosts": [{"roles": ["client"], "host_ref": "H1"}]
+                    },
+                }
+            ],
+        }
+        error, note, bindings = _resolve_triage_host_bindings(required, result, ticket)
+        assert error is None
+        assert note == ""
+        assert required[0]["host"] == (
+            "u37-h14-000-r7725.rdu3.labs.perfscale.redhat.com"
+        )
+        assert required[0]["host_ref"] == "H3"
+        assert required[0]["host_provenance"]["source"] == "description"
+        assert bindings["H3"]["host"] == required[0]["host"]
+        assert result["scoped_context"]["resource"] == (
+            "Use u37-h14-000-r7725.rdu3.labs.perfscale.redhat.com as the server"
+        )
+        step_host = result["execution_plan"][0]["params"]["required_hosts"][0]
+        assert step_host["host"] == "dhcp-10-26-9-207.perf.eng.bos2.dc.redhat.com"
+        assert step_host["host_ref"] == "H1"
+
+    def test_unknown_ref_is_rejected_with_valid_refs(self):
+        candidates = collect_host_candidates(_triage_ticket())
+        binding, issue = resolve_host_binding(
+            {"roles": ["server"], "host_ref": "H99"},
+            candidates,
+            location="required_hosts[0]",
+        )
+        assert binding is None
+        assert issue is not None
+        assert "unknown host_ref" in issue["reason"]
+        assert "H1" in issue["expected"]
+
+    def test_ambiguous_ref_is_rejected(self):
+        from providers.host_identity import resolve_host_ref
+
+        canonical, reason = resolve_host_ref(
+            "H1",
+            [
+                {"ref": "H1", "host": "one.example.com", "source": "description"},
+                {"ref": "H1", "host": "two.example.com", "source": "summary"},
+            ],
+        )
+        assert canonical is None
+        assert "ambiguous host_ref" in reason
+
+    def test_exact_free_text_candidate_is_accepted_and_given_a_ref(self):
+        from agents.triage.agent import _resolve_triage_host_bindings
+
+        required = [
+            {
+                "roles": ["server"],
+                "host": "U37-H12-000-R7725.RDU3.LABS.PERFSCALE.REDHAT.COM.",
+            }
+        ]
+        error, note, bindings = _resolve_triage_host_bindings(
+            required, {}, _triage_ticket()
+        )
+        assert error is None
+        assert required[0]["host_ref"] == "H2"
+        assert required[0]["host"] == (
+            "u37-h12-000-r7725.rdu3.labs.perfscale.redhat.com"
+        )
+        assert required[0]["host_provenance"]["resolution"] == "exact_free_text"
+        assert "H2" in bindings
+        assert "U37-H12" in note
+
+    def test_free_text_near_miss_is_rejected_not_fuzzy_matched(self):
+        from agents.triage.agent import _resolve_triage_host_bindings
+
+        required = [
+            {
+                "roles": ["server"],
+                "host": "u37-h14-000-r7725.labs.perfscale.redhat.com",
+            }
+        ]
+        error, _note, bindings = _resolve_triage_host_bindings(
+            required, {}, _triage_ticket()
+        )
+        assert error is not None
+        assert "REJECTED" in error
+        assert "received=" in error
+        assert "expected=" in error
+        assert "closest=" in error
+        assert bindings == {}
+        assert "host_ref" not in required[0]
+
+    def test_no_candidates_allows_free_text_with_no_candidate_ref(self):
+        from agents.triage.agent import _resolve_triage_host_bindings
+
+        required = [{"roles": ["server"], "host": "anything.example.com"}]
+        ticket = _triage_ticket(description="run a benchmark with no host names")
+        error, note, bindings = _resolve_triage_host_bindings(required, {}, ticket)
+        assert error is None
+        assert note == ""
+        assert bindings == {}
+        assert required[0]["host"] == "anything.example.com"
+        assert required[0]["host_provenance"]["source"] == "free_text"
+
+
+class TestAutomaticHostIdentityRetry:
+    @pytest.mark.asyncio
+    async def test_retry_with_host_ref_succeeds_without_hitl(self):
+        ticket = _triage_ticket()
+        agent = _triage_agent(ticket)
+        bad = _submit_call(
+            [
+                {
+                    "roles": ["server"],
+                    "host": "u37-h14-000-r7725.labs.perfscale.redhat.com",
+                }
+            ]
+        )
+        retry = await agent._validate_submit_call(ticket["id"], bad)
+        assert retry is not None
+        assert retry.startswith("REJECTED")
+        assert "expected=" in retry
+        assert "received=" in retry
+        assert "closest=" in retry
+        agent._transition_ticket.assert_not_awaited()
+
+        good = _submit_call([{"roles": ["server"], "host_ref": "H3"}])
+        assert await agent._validate_submit_call(ticket["id"], good) is None
+        agent._transition_ticket.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_second_failure_moves_to_hitl_with_per_host_diff(self):
+        from providers.llm.base import LLMResponse
+
+        ticket = _triage_ticket()
+        agent = _triage_agent(ticket)
+        bad_hosts = [
+            {
+                "roles": ["server"],
+                "host": "u37-h14-000-r7725.labs.perfscale.redhat.com",
+            }
+        ]
+        bad = _submit_call(bad_hosts)
+        assert await agent._validate_submit_call(ticket["id"], bad) is not None
+        # The second bad submission is allowed through to completion, which
+        # owns the terminal HITL transition and operator-facing diff.
+        assert await agent._validate_submit_call(ticket["id"], bad) is None
+
+        response = LLMResponse(
+            text=json.dumps(
+                {
+                    "parsed_specs": {},
+                    "hypothesis": "throughput",
+                    "benchmark_suite": "uperf",
+                    "absent_suite": False,
+                    "required_hosts": bad_hosts,
+                }
+            ),
+            tool_calls=[],
+        )
+        assert await agent._handle_completion(ticket["id"], response) is None
+        agent._transition_ticket.assert_awaited_once()
+        args = agent._transition_ticket.await_args
+        assert args.args[1] == "awaiting_customer_guidance"
+        agent._add_comment.assert_awaited_once()
+        comment = agent._add_comment.await_args.args[1]
+        assert "after one automatic host-identity retry" in comment
+        assert "expected=" in comment
+        assert "received=" in comment
+        assert "closest=" in comment
+
+    @pytest.mark.asyncio
+    async def test_text_completion_first_failure_returns_retry_prompt(self):
+        from providers.llm.base import LLMResponse
+
+        ticket = _triage_ticket()
+        agent = _triage_agent(ticket)
+        response = LLMResponse(
+            text=json.dumps(
+                {
+                    "parsed_specs": {},
+                    "hypothesis": "throughput",
+                    "benchmark_suite": "uperf",
+                    "absent_suite": False,
+                    "required_hosts": [
+                        {
+                            "roles": ["server"],
+                            "host": "u37-h14-000-r7725.labs.perfscale.redhat.com",
+                        }
+                    ],
+                }
+            ),
+            tool_calls=[],
+        )
+        retry = await agent._handle_completion(ticket["id"], response)
+        assert retry is not None
+        assert retry.startswith("REJECTED")
+        agent._transition_ticket.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_agentbase_run_retries_bad_text_then_accepts_host_ref(self):
+        from agents.base import AgentBase
+        from providers.llm.base import LLMResponse
+
+        bad_host = "u37-h14-000-r7725.labs.perfscale.redhat.com"
+        bad_text = json.dumps(
+            {
+                "parsed_specs": {},
+                "hypothesis": "throughput",
+                "benchmark_suite": "",
+                "absent_suite": False,
+                "required_hosts": [{"roles": ["server"], "host": bad_host}],
+            }
+        )
+        good_text = json.dumps(
+            {
+                "parsed_specs": {},
+                "hypothesis": "throughput",
+                "benchmark_suite": "",
+                "absent_suite": False,
+                "required_hosts": [{"roles": ["server"], "host_ref": "H3"}],
+            }
+        )
+        llm = _ScriptedLLM(
+            [
+                LLMResponse(
+                    text=bad_text,
+                    tool_calls=[],
+                    stop_reason="end_turn",
+                    raw_content=[{"type": "text", "text": bad_text}],
+                ),
+                LLMResponse(
+                    text=good_text,
+                    tool_calls=[],
+                    stop_reason="end_turn",
+                    raw_content=[{"type": "text", "text": good_text}],
+                ),
+            ]
+        )
+        ticket = _triage_ticket()
+        agent = _triage_agent(ticket, llm_provider=llm)
+        agent._update_fields = AsyncMock()
+        agent._save_messages = AsyncMock()
+        agent._request_human_input = AsyncMock()
+        agent._client.get = AsyncMock()
+        agent._client.patch = AsyncMock()
+        agent._client.post = AsyncMock()
+
+        try:
+            await AgentBase.run(agent, ticket["id"])
+        finally:
+            await agent.close()
+
+        assert len(llm.messages) == 2
+        retry_messages = json.dumps(llm.messages[1])
+        assert "REJECTED" in retry_messages
+        assert "received=" in retry_messages
+        assert "expected=" in retry_messages
+        assert "closest=" in retry_messages
+        agent._request_human_input.assert_not_awaited()
+        hitl_calls = [
+            call
+            for call in agent._transition_ticket.await_args_list
+            if call.args[1] == "awaiting_customer_guidance"
+        ]
+        assert hitl_calls == []
+        agent._update_fields.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_agentbase_run_text_retry_failure_moves_to_hitl_once(self):
+        from agents.base import AgentBase
+        from providers.llm.base import LLMResponse
+
+        bad_host = "u37-h14-000-r7725.labs.perfscale.redhat.com"
+        bad_text = json.dumps(
+            {
+                "parsed_specs": {},
+                "hypothesis": "throughput",
+                "benchmark_suite": "",
+                "absent_suite": False,
+                "required_hosts": [{"roles": ["server"], "host": bad_host}],
+            }
+        )
+        response = LLMResponse(
+            text=bad_text,
+            tool_calls=[],
+            stop_reason="end_turn",
+            raw_content=[{"type": "text", "text": bad_text}],
+        )
+        llm = _ScriptedLLM([response, deepcopy(response)])
+        ticket = _triage_ticket()
+        agent = _triage_agent(ticket, llm_provider=llm)
+        agent._update_fields = AsyncMock()
+        agent._save_messages = AsyncMock()
+        agent._request_human_input = AsyncMock()
+        agent._client.get = AsyncMock()
+        agent._client.patch = AsyncMock()
+        agent._client.post = AsyncMock()
+
+        try:
+            await AgentBase.run(agent, ticket["id"])
+        finally:
+            await agent.close()
+
+        assert len(llm.messages) == 2
+        agent._request_human_input.assert_not_awaited()
+        hitl_calls = [
+            call
+            for call in agent._transition_ticket.await_args_list
+            if call.args[1] == "awaiting_customer_guidance"
+        ]
+        assert len(hitl_calls) == 1
+        comment = agent._add_comment.await_args.args[1]
+        assert "after one automatic host-identity retry" in comment
+        assert "expected=" in comment
+        assert "received=" in comment
+        assert "closest=" in comment
+
+
+def test_handoff_compares_resolved_binding_not_retyped_host_field():
+    from orchestrator.handoff import check_handoff
+
+    ticket = {
+        "custom_fields": {
+            "resource_provider": "user_provided",
+            "required_hosts": [
+                {
+                    "roles": ["server"],
+                    "host_ref": "H1",
+                    # Rendering copy may be stale/tampered; the binding is the
+                    # authoritative identity that handoffs compare.
+                    "host": "retyped.example.com",
+                }
+            ],
+            "host_bindings": {
+                "H1": {
+                    "ref": "H1",
+                    "host": "good.example.com",
+                    "source": "description",
+                }
+            },
+            "assigned_hardware_ips": {
+                "controller": "",
+                "targets": ["good.example.com"],
+            },
+        }
+    }
+    ok, reason = check_handoff("awaiting_provision", ticket)
+    assert ok, reason
+
+
+def test_handoff_rejects_unresolved_host_ref():
+    from orchestrator.handoff import check_handoff
+
+    ticket = {
+        "custom_fields": {
+            "resource_provider": "user_provided",
+            "required_hosts": [{"roles": ["server"], "host_ref": "H1"}],
+            "assigned_hardware_ips": {
+                "controller": "good.example.com",
+                "targets": [],
+            },
+        }
+    }
+    ok, reason = check_handoff("awaiting_provision", ticket)
+    assert not ok
+    assert "unresolved host references" in reason
