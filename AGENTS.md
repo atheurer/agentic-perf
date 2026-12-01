@@ -22,6 +22,7 @@ repeated here; `./scripts/lint.sh` and the git hooks are the authority.
 | Changing agent context, prompts, handoffs, or dispatch | `docs/reviewing.md`; skill `.agents/skills/agentic-perf-orchestration` |
 | Creating a worktree or isolated instance | `docs/multi-instance.md` |
 | Finding where code lives | `docs/development.md` § Key file paths |
+| Changing `AGENTS.md`, skills, hooks, or other agent guidance | `docs/agent-context.md` |
 | Deciding where new behavior belongs | `docs/design-rules.md` § Scope: core versus modular |
 | Adding a harness, directive, tool, or guardrail | `docs/adding-a-harness.md`, `docs/design-rules.md` |
 | Touching filesystem, subprocess, or HTTP side effects | `docs/filesystem-audit-inventory.md`, `docs/subprocess-inventory.md`, `docs/http-audit-inventory.md` |
