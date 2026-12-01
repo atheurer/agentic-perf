@@ -597,6 +597,21 @@ class AgentBase(ABC):
         if self._events:
             self._events.emit(ticket_id, self.agent_name, event_type, data)
 
+    def _record_llm_usage(self, ticket_id: str, usage: dict[str, Any] | None) -> None:
+        if not usage or not self._events:
+            return
+        self._events.record_llm_usage(
+            ticket_id=ticket_id,
+            input_tokens=usage.get("input_tokens", 0),
+            output_tokens=usage.get("output_tokens", 0),
+            duration_ms=0,
+            model=usage.get("model", ""),
+            agent_name=self.agent_name,
+            cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
+            cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
+        )
+        self._emit(ticket_id, "llm_usage", usage)
+
     # Agent roles where investigation context is relevant.
     # Introspection and retrospective agents serve different
     # purposes and should not receive alert grounding.
@@ -1227,26 +1242,7 @@ class AgentBase(ABC):
                     },
                 )
 
-                if response.usage and self._events:
-                    self._events.record_llm_usage(
-                        ticket_id=ticket_id,
-                        input_tokens=response.usage.get("input_tokens", 0),
-                        output_tokens=response.usage.get("output_tokens", 0),
-                        duration_ms=0,
-                        model=response.usage.get("model", ""),
-                        agent_name=self.agent_name,
-                        cache_read_input_tokens=response.usage.get(
-                            "cache_read_input_tokens", 0
-                        ),
-                        cache_creation_input_tokens=response.usage.get(
-                            "cache_creation_input_tokens", 0
-                        ),
-                    )
-                    self._emit(
-                        ticket_id,
-                        "llm_usage",
-                        response.usage,
-                    )
+                self._record_llm_usage(ticket_id, response.usage)
 
                 # --- Context guard (checked first) ---
                 if (
@@ -1974,6 +1970,7 @@ class AgentBase(ABC):
             logger.info(f"[{self.agent_name}] Stopped cleanly after HITL timeout: {e}")
             return
         except ModerationBlockedError as exc:
+            self._record_llm_usage(ticket_id, exc.usage)
             await self._handle_moderation_block(
                 ticket_id, ticket.get("status", ""), exc
             )

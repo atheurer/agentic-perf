@@ -44,8 +44,13 @@ class ModerationDecision:
 
 
 class ModerationBlockedError(Exception):
-    def __init__(self, decision: ModerationDecision) -> None:
+    def __init__(
+        self,
+        decision: ModerationDecision,
+        usage: dict[str, Any] | None = None,
+    ) -> None:
         self.decision = decision
+        self.usage = usage
         reason = decision.failure_reason or "policy"
         super().__init__(f"Content blocked by moderation ({reason})")
 
@@ -57,7 +62,7 @@ class _ModerationRule:
     pattern: re.Pattern[str]
 
 
-def _normalize(text: str) -> str:
+def _normalize(text: str) -> tuple[str, ...]:
     normalized = unicodedata.normalize("NFKC", text).casefold()
     normalized = re.sub(r"!(?=\w)", "i", normalized)
     normalized = re.sub(r"\$(?=\w)", "s", normalized)
@@ -73,22 +78,20 @@ def _normalize(text: str) -> str:
         }
     )
     normalized = normalized.translate(substitutions)
-    tokens = re.findall(r"\w+", normalized, flags=re.UNICODE)
+    fragments = normalized.split()
 
-    collapsed_tokens: list[str] = []
-    single_character_run: list[str] = []
-    for token in tokens:
-        if len(token) == 1:
-            single_character_run.append(token)
+    cleaned_fragments: list[str] = []
+    for fragment in fragments:
+        cleaned_fragment = re.sub(r"[^\w]+", "", fragment, flags=re.UNICODE)
+        if not cleaned_fragment:
             continue
-        if single_character_run:
-            collapsed_tokens.append("".join(single_character_run))
-            single_character_run.clear()
-        collapsed_tokens.append(token)
-    if single_character_run:
-        collapsed_tokens.append("".join(single_character_run))
+        cleaned_fragments.append(cleaned_fragment)
 
-    return " ".join(collapsed_tokens)
+    spaced = " ".join(cleaned_fragments)
+    joined = "".join(cleaned_fragments)
+    if spaced == joined:
+        return (spaced,)
+    return spaced, joined
 
 
 def _compile(rule_id: str, category: str, phrase: str) -> _ModerationRule:
@@ -177,11 +180,14 @@ class ContentModerator:
             )
 
         try:
-            normalized = _normalize(content)
+            normalized_variants = _normalize(content)
             categories: set[str] = set()
             rule_ids: set[str] = set()
             for rule in _RULES:
-                if rule.pattern.search(normalized):
+                if any(
+                    rule.pattern.search(normalized)
+                    for normalized in normalized_variants
+                ):
                     categories.add(rule.category)
                     rule_ids.add(rule.rule_id)
         except Exception:

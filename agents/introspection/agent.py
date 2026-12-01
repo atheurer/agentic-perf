@@ -497,10 +497,16 @@ class IntrospectionAgent:
         ticket_id: str,
         response: Any,
     ) -> None:
+        self._record_usage_data(ticket_id, response.usage)
+
+    def _record_usage_data(
+        self,
+        ticket_id: str,
+        usage: Any,
+    ) -> None:
         """Record LLM token usage for cost accounting."""
-        if not response.usage or not self._events:
+        if not usage or not self._events:
             return
-        usage = response.usage
         # Normalize to dict — some providers may return an
         # object with attributes instead of a plain dict.
         if not isinstance(usage, dict):
@@ -610,6 +616,7 @@ class IntrospectionAgent:
             )
             raise
         except ModerationBlockedError as exc:
+            self._record_usage_data(ticket_id, exc.usage)
             self._trace.record(
                 llm_context,
                 ActionType.LLM,
@@ -747,6 +754,7 @@ class IntrospectionAgent:
                 tools=None,
             )
         except ModerationBlockedError as exc:
+            self._record_usage_data(ticket_id, exc.usage)
             self._trace.record(
                 trace_context,
                 ActionType.LLM,
@@ -1289,6 +1297,7 @@ class IntrospectionAgent:
                 max_tokens=1000,
             )
         except ModerationBlockedError as exc:
+            self._record_usage_data(ticket_id, exc.usage)
             self._trace.record(
                 trace_context,
                 ActionType.LLM,

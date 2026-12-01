@@ -21,7 +21,9 @@ def _iter_strings(value: Any) -> list[str]:
         return [value]
     if isinstance(value, dict):
         strings: list[str] = []
-        for item in value.values():
+        for key, item in value.items():
+            if isinstance(key, str):
+                strings.append(key)
             strings.extend(_iter_strings(item))
         return strings
     if isinstance(value, (list, tuple)):
@@ -60,6 +62,10 @@ class ModeratedLLMProvider(LLMProvider):
     @property
     def provider(self) -> LLMProvider:
         return self._provider
+
+    @property
+    def _model(self) -> str:
+        return getattr(self._provider, "_model", "") or ""
 
     @property
     def timeout(self) -> float | None:
@@ -163,7 +169,7 @@ class ModeratedLLMProvider(LLMProvider):
             audit_callback=self._audit_callback,
         )
         if not output_decision.allowed:
-            raise ModerationBlockedError(output_decision)
+            raise ModerationBlockedError(output_decision, usage=response.usage)
 
         for tool_call in response.tool_calls:
             tool_texts = [tool_call.name]
@@ -175,6 +181,6 @@ class ModeratedLLMProvider(LLMProvider):
                 audit_callback=self._audit_callback,
             )
             if not tool_decision.allowed:
-                raise ModerationBlockedError(tool_decision)
+                raise ModerationBlockedError(tool_decision, usage=response.usage)
 
         return response

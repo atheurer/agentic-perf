@@ -49,6 +49,9 @@ class UnusedProvider(LLMProvider):
 
 
 class HarmfulOutputProvider(LLMProvider):
+    def __init__(self, usage: dict[str, Any] | None = None) -> None:
+        self.usage = usage
+
     async def complete(
         self,
         system_prompt: str,
@@ -57,13 +60,17 @@ class HarmfulOutputProvider(LLMProvider):
         max_tokens: int | None = None,
         timeout: float | None = None,
     ) -> LLMResponse:
-        return LLMResponse(text="Kill yourself")
+        return LLMResponse(text="Kill yourself", usage=self.usage)
 
 
-def _moderation_agent(status: str, event_bus: Mock) -> AgentBase:
+def _moderation_agent(
+    status: str,
+    event_bus: Mock,
+    usage: dict[str, Any] | None = None,
+) -> AgentBase:
     agent = MinimalAgent(
         agent_name="triage-agent",
-        llm_provider=ModeratedLLMProvider(HarmfulOutputProvider()),
+        llm_provider=ModeratedLLMProvider(HarmfulOutputProvider(usage)),
         state_store_url="http://state-store",
         event_bus=event_bus,
     )
@@ -143,6 +150,35 @@ async def test_moderation_pause_emits_one_terminal_event_and_pauses_trace() -> N
     close_call = agent._trace.record.call_args
     assert close_call.args[2] == LifecycleState.PAUSED
     assert close_call.kwargs["outcome"] == OperationOutcome.INDETERMINATE
+
+
+async def test_agent_moderation_block_records_provider_usage() -> None:
+    usage = {
+        "input_tokens": 1000,
+        "output_tokens": 200,
+        "model": "gpt-4o",
+    }
+    event_bus = Mock()
+    agent = _moderation_agent("triage_pending", event_bus, usage=usage)
+
+    await agent.run("TICKET-1")
+
+    event_bus.record_llm_usage.assert_called_once_with(
+        ticket_id="TICKET-1",
+        input_tokens=1000,
+        output_tokens=200,
+        duration_ms=0,
+        model="gpt-4o",
+        agent_name="triage-agent",
+        cache_read_input_tokens=0,
+        cache_creation_input_tokens=0,
+    )
+    event_bus.emit.assert_any_call(
+        "TICKET-1",
+        "triage-agent",
+        "llm_usage",
+        usage,
+    )
 
 
 async def test_moderation_abort_emits_one_terminal_event_and_aborts_trace() -> None:
@@ -229,6 +265,51 @@ async def test_introspection_falls_back_when_output_is_blocked() -> None:
         "rule_ids": ["abusive-threat"],
         "decision": "blocked",
     }
+
+
+async def test_introspection_moderation_block_records_provider_usage() -> None:
+    usage = {
+        "input_tokens": 1000,
+        "output_tokens": 200,
+        "model": "gpt-4o",
+    }
+    event_bus = Mock()
+    inner = Mock(spec=LLMProvider)
+    inner.complete = AsyncMock(
+        return_value=LLMResponse(text="Kill yourself", usage=usage)
+    )
+    agent = IntrospectionAgent(
+        state_store_url="http://state-store",
+        event_bus=event_bus,
+        llm_provider=ModeratedLLMProvider(inner),
+    )
+    agent._current_ticket_id = "TICKET-1"
+
+    result = await agent._llm_narrate(
+        "TICKET-1",
+        {"id": "TICKET-1", "status": "analyzing"},
+        [],
+        [],
+        trigger="transition",
+    )
+
+    assert result is None
+    event_bus.record_llm_usage.assert_called_once_with(
+        ticket_id="TICKET-1",
+        input_tokens=1000,
+        output_tokens=200,
+        duration_ms=0,
+        model="gpt-4o",
+        agent_name="introspection-agent",
+        cache_read_input_tokens=0,
+        cache_creation_input_tokens=0,
+    )
+    event_bus.emit.assert_any_call(
+        "TICKET-1",
+        "introspection-agent",
+        "llm_usage",
+        usage,
+    )
 
 
 async def test_introspection_emits_fallback_when_audit_fails() -> None:

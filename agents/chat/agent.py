@@ -887,7 +887,8 @@ class ChatAgent:
                         "found so far. Try asking a follow-up "
                         "for more details."
                     )
-                except ModerationBlockedError:
+                except ModerationBlockedError as exc:
+                    session.record_usage(exc.usage)
                     text = _CHAT_MODERATION_MESSAGE
                 except Exception:
                     if self._cancellation_requested():
@@ -909,7 +910,8 @@ class ChatAgent:
                 )
                 if self._cancellation_requested():
                     raise asyncio.CancelledError
-            except ModerationBlockedError:
+            except ModerationBlockedError as exc:
+                session.record_usage(exc.usage)
                 session.add_assistant_message(_CHAT_MODERATION_MESSAGE)
                 return _CHAT_MODERATION_MESSAGE
             except Exception as exc:
