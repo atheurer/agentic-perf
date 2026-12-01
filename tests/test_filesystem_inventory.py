@@ -28,6 +28,7 @@ EXCLUDED_SOURCE_DIRS = {
     ".ruff_cache",
     ".pytest_cache",
     ".claude",
+    ".pi",
     "coverage",
 }
 MUTATING_ATTRIBUTES = {
