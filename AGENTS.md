@@ -18,7 +18,7 @@ repeated here; `./scripts/lint.sh` and the git hooks are the authority.
 | Running or restarting services | `docs/development.md` § Running services |
 | Writing or naming tests (naming, isolation rules) | `docs/development.md` § Testing |
 | Committing, validating, or opening a PR | `CONTRIBUTING.md`, `docs/development.md` § Hooks and validation, § AI attribution |
-| Reviewing or landing a PR | `docs/reviewing.md`; skill `.agents/skills/agentic-perf-pr-cycle` |
+| Reviewing or landing a PR | `docs/pr-workflow.md`, `docs/reviewing.md`; skill `.agents/skills/agentic-perf-pr-cycle` |
 | Changing agent context, prompts, handoffs, or dispatch | `docs/reviewing.md`; skill `.agents/skills/agentic-perf-orchestration` |
 | Creating a worktree or isolated instance | `docs/multi-instance.md` |
 | Finding where code lives | `docs/development.md` § Key file paths |

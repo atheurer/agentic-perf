@@ -91,17 +91,15 @@ reviewing orchestration, configuration, and agent workflow changes.
 
 Repository-scoped contributor skills live under `.agents/skills/`. They are
 separate from `skills/`, which contains runtime capabilities loaded by
-agentic-perf agents.
+agentic-perf agents. Each is a short pointer into the docs plus a helper
+script; the docs hold the guidance, so it works without a skill-aware harness.
 
-- [PR cycle](.agents/skills/agentic-perf-pr-cycle/SKILL.md) — review, update,
-  validate, and land an existing pull request.
+- [PR cycle](.agents/skills/agentic-perf-pr-cycle/SKILL.md) —
+  `pr-cycle` reports PR and check state; the workflow is in
+  [docs/pr-workflow.md](docs/pr-workflow.md).
 - [Orchestration development](.agents/skills/agentic-perf-orchestration/SKILL.md)
-  — develop and review changes to agent context, prompts, handoffs, dispatch,
-  and ticket state.
-
-These skills complement this guide and [AGENTS.md](AGENTS.md); the repository
-docs and scripts remain the source of truth for project-specific rules and
-commands.
+  — `trace-contract` lists where a contract name appears; the review criteria
+  are in [docs/reviewing.md](docs/reviewing.md).
 
 ## Commit Messages
 
