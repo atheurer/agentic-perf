@@ -884,6 +884,75 @@ class TestControllerMcpHealthCheck:
         assert start_calls == []
 
 
+async def test_reachability_unwraps_task_group_wrapped_connect_error(monkeypatch):
+    """The MCP SDK connects inside an anyio task group, so a refused
+    connection arrives as ExceptionGroup(httpx.ConnectError) - which is not
+    an OSError. It must still count as unreachable and get the one start."""
+    import httpx
+
+    state = {"checks": 0}
+    started: list[str] = []
+
+    class _Adapter:
+        controller = "controller"
+
+        def endpoint(self):
+            return "http://controller:8889/mcp"
+
+        async def health_check(self):
+            state["checks"] += 1
+            if state["checks"] == 1:
+                raise ExceptionGroup(
+                    "unhandled errors in a TaskGroup",
+                    [httpx.ConnectError("connection refused")],
+                )
+
+    class _StartSSH:
+        async def run(self, host, command, timeout=30, mutating=None, **kw):
+            from types import SimpleNamespace as _NS
+
+            started.append(command)
+            return _NS(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(benchmark_server, "_crucible_mcp", _Adapter())
+    monkeypatch.setattr(benchmark_server, "_ssh", _StartSSH())
+
+    assert (
+        await benchmark_server._ensure_crucible_mcp_available(allow_start=True) is None
+    )
+    assert started == ["crucible start mcp-server"]
+
+
+async def test_answered_request_is_not_remediated(monkeypatch):
+    """A service that answers with an error is running; restarting it would
+    be an unrelated mutation and would hide the real problem."""
+    started: list[str] = []
+
+    class _Adapter:
+        controller = "controller"
+
+        def endpoint(self):
+            return "http://controller:8889/mcp"
+
+        async def health_check(self):
+            raise RuntimeError("HTTP 500 from the MCP endpoint")
+
+    class _StartSSH:
+        async def run(self, host, command, timeout=30, mutating=None, **kw):
+            started.append(command)
+            raise AssertionError("must not start an answering service")
+
+    monkeypatch.setattr(benchmark_server, "_crucible_mcp", _Adapter())
+    monkeypatch.setattr(benchmark_server, "_ssh", _StartSSH())
+
+    payload = json.loads(
+        await benchmark_server._ensure_crucible_mcp_available(allow_start=True)
+    )
+    assert payload["reason_code"] == "controller_mcp_unavailable"
+    assert "rejected the request" in payload["message"]
+    assert started == []
+
+
 async def test_terminal_replay_requires_matching_request_hash(tmp_path, monkeypatch):
     """#1425: the read-only peek must enforce the request-hash binding the
     acquire path enforces — a different controller or command must not

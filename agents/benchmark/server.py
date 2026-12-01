@@ -110,6 +110,50 @@ def _is_run_document_too_large(exc: MCPToolCallError) -> bool:
     return isinstance(payload, dict) and payload.get("code") == "too_large"
 
 
+def _exception_leaves(exc: BaseException) -> list[BaseException]:
+    """Flatten a (possibly nested) exception group into its leaves."""
+    leaves: list[BaseException] = []
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup) and current.exceptions:
+            pending[0:0] = list(current.exceptions)
+            continue
+        leaves.append(current)
+        cause = current.__cause__ or current.__context__
+        if cause is not None:
+            pending.append(cause)
+    return leaves
+
+
+def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
+    """True when the controller MCP endpoint did not answer at all.
+
+    The MCP SDK runs its transport inside an anyio task group, so a refused
+    connection arrives as an ``ExceptionGroup`` wrapping ``httpx.ConnectError``
+    (which is not an ``OSError``), and a stale cached session surfaces as an
+    ``MCPToolCallError`` classified ``transport_before_send``. Both mean the
+    service is down and are worth one start attempt; anything else means
+    something answered.
+    """
+    for leaf in _exception_leaves(exc):
+        if isinstance(leaf, (ConnectionError, OSError, httpx.TransportError)):
+            return True
+        if getattr(leaf, "retry_classification", None) == "transport_before_send":
+            return True
+    return False
+
+
+def _exception_leaf_text(exc: BaseException) -> str:
+    """Render the root cause rather than "unhandled errors in a TaskGroup"."""
+    leaves = _exception_leaves(exc)
+    return str(leaves[0]) if leaves else str(exc)
+
+
 def _execution_result_blob_store(ticket_id: str):
     from providers.tracing import PayloadBlobStore
 
@@ -747,8 +791,11 @@ class _BenchmarkOperation:
             from state_store.trace_store import TraceStore
 
             store = TraceStore(TRACE_DB_PATH)
-            record = await asyncio.to_thread(store.get_operation, self.key)
-            operation = record.__dict__ if record else {}
+            try:
+                record = await asyncio.to_thread(store.get_operation, self.key)
+                operation = record.__dict__ if record else {}
+            finally:
+                await asyncio.to_thread(store.close)
         if operation.get("state") != "terminal":
             return None
         return operation
@@ -1154,9 +1201,7 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
         # failure means the service IS running; restarting it would be an
         # unnecessary mutating action that also obscures the real
         # problem.
-        remediable = isinstance(exc, (ConnectionError, OSError)) or (
-            isinstance(exc, httpx.ConnectError)
-        )
+        remediable = _is_controller_mcp_reachability_error(exc)
         if remediable:
             remediation = (
                 f"Start it on the controller "
@@ -1189,8 +1234,12 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
                     try:
                         await _crucible_mcp.health_check()
                         return None
-                    except Exception:
-                        pass
+                    except Exception as post_start_exc:
+                        remediation = (
+                            "The controller MCP service was started but is "
+                            f"still unhealthy ({_exception_leaf_text(post_start_exc)}). "
+                            "Check its log on the controller."
+                        )
                 else:
                     remediation = (
                         f"Attempting to start it on the controller failed "
@@ -1209,7 +1258,7 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
                 "reason_code": "controller_mcp_unavailable",
                 "message": (
                     f"The controller's Crucible MCP service is not "
-                    f"reachable ({exc}). {remediation}"
+                    f"reachable ({_exception_leaf_text(exc)}). {remediation}"
                 ),
             }
         )

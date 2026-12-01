@@ -8,6 +8,7 @@ durable-operation semantics before dispatching to this adapter.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from dataclasses import dataclass
@@ -297,6 +298,10 @@ class CrucibleMCPAdapter:
             name=self.SERVER_NAME,
             headers={"Authorization": f"Bearer {token}"},
             timeout=self._settings.timeout_seconds,
+            # The SSE read timeout defaults to 300s; bound it to the
+            # configured per-request timeout so a blackholed controller
+            # cannot stall the preflight while it holds the operation lease.
+            sse_read_timeout=self._settings.timeout_seconds,
             trust=self._trust(),
         )
         try:
@@ -361,7 +366,10 @@ class CrucibleMCPAdapter:
         """
         if self._client is not None and self._connected:
             try:
-                raw_info = await self._client.call_tool("crucible_info", {})
+                raw_info = await asyncio.wait_for(
+                    self._client.call_tool("crucible_info", {}),
+                    timeout=self._settings.timeout_seconds,
+                )
                 self.contract_info = self._validate_contract_info(raw_info)
                 return
             except Exception:
