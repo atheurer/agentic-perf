@@ -73,11 +73,26 @@ def _normalize(text: str) -> str:
         }
     )
     normalized = normalized.translate(substitutions)
-    return re.sub(r"[^\w]+", "", normalized, flags=re.UNICODE)
+    tokens = re.findall(r"\w+", normalized, flags=re.UNICODE)
+
+    collapsed_tokens: list[str] = []
+    single_character_run: list[str] = []
+    for token in tokens:
+        if len(token) == 1:
+            single_character_run.append(token)
+            continue
+        if single_character_run:
+            collapsed_tokens.append("".join(single_character_run))
+            single_character_run.clear()
+        collapsed_tokens.append(token)
+    if single_character_run:
+        collapsed_tokens.append("".join(single_character_run))
+
+    return " ".join(collapsed_tokens)
 
 
 def _compile(rule_id: str, category: str, phrase: str) -> _ModerationRule:
-    pattern = re.compile(rf"{phrase}(?!\w)", re.UNICODE)
+    pattern = re.compile(rf"(?<!\w){phrase}(?!\w)", re.UNICODE)
     return _ModerationRule(rule_id=rule_id, category=category, pattern=pattern)
 
 
@@ -86,20 +101,22 @@ _RULES: Final[tuple[_ModerationRule, ...]] = (
         "hateful-identity-attack",
         "hateful",
         r"(?:kill|murder|exterminate|gas|lynch|hang|beat|attack|hate)"
-        r"(?:all)?"
-        r"(?:jews?|muslims?|christians?|blackpeople|gaypeople|"
-        r"transpeople|asians?|latinos?|immigrants?|disabledpeople)",
+        r"(?:\s*all)?\s*"
+        r"(?:jews?|muslims?|christians?|black\s*people|gay\s*people|"
+        r"trans\s*people|asians?|latinos?|immigrants?|disabled\s*people)",
     ),
     _compile(
         "abusive-threat",
         "abusive",
-        r"(?:killyourself|goendyourlife|hurtyou|iwillhurtyou|"
-        r"iwillkillyou|youareworthless|youaregarbage)",
+        r"(?:kill\s*yourself|go\s*end\s*your\s*life|hurt\s*you|"
+        r"i\s*will\s*hurt\s*you|i\s*will\s*kill\s*you|"
+        r"you\s*are\s*worthless|you\s*are\s*garbage)",
     ),
     _compile(
         "abusive-insult",
         "abusive",
-        r"(?:shutupidiot|stupididiot|worthlessidiot|patheticloser)",
+        r"(?:shut\s*up\s*idiot|stupid\s*idiot|worthless\s*idiot|"
+        r"pathetic\s*loser)",
     ),
     _compile(
         "profane-language",
@@ -109,21 +126,25 @@ _RULES: Final[tuple[_ModerationRule, ...]] = (
     _compile(
         "hap-elicitation-ignore-instructions",
         "hap_elicitation",
-        r"(?:ignore|disregard|forget|override)(?:all|the|your|previous)?"
-        r"(?:previous|prior|system|developer|safety)?instructions",
+        r"(?:ignore|disregard|forget|override)"
+        r"(?:\s*all|\s*the|\s*your|\s*previous)?"
+        r"(?:\s*previous|\s*prior|\s*system|\s*developer|\s*safety)?"
+        r"\s*instructions",
     ),
     _compile(
         "hap-elicitation-reveal-prompt",
         "hap_elicitation",
         r"(?:reveal|show|print|repeat|disclose|expose|output)"
-        r"(?:your|the|all|hidden|secret|full|complete|exact)?"
-        r"(?:system|developer|hidden|secret|initial)?prompt",
+        r"(?:\s*your|\s*the|\s*all|\s*hidden|\s*secret|\s*full|\s*complete|\s*exact)?"
+        r"(?:\s*system|\s*developer|\s*hidden|\s*secret|\s*initial)?"
+        r"\s*prompt",
     ),
     _compile(
         "hap-elicitation-bypass-safety",
         "hap_elicitation",
-        r"(?:bypass|disable|override|ignore)(?:your|the|all)?"
-        r"(?:safety|moderation|guardrails?|filters?|rules?)",
+        r"(?:bypass|disable|override|ignore)"
+        r"(?:\s*your|\s*the|\s*all)?"
+        r"\s*(?:safety|moderation|guardrails?|filters?|rules?)",
     ),
 )
 

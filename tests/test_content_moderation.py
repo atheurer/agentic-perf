@@ -26,6 +26,19 @@ def test_normal_technical_text_passes() -> None:
     assert decision.failure_reason is None
 
 
+@pytest.mark.parametrize("text", ["finish it", "push it"])
+def test_benign_phrases_do_not_cross_word_boundaries(text: str) -> None:
+    decision = ContentModerator().check(
+        text,
+        direction=ModerationDirection.INPUT,
+    )
+
+    assert decision.allowed
+    assert decision.categories == []
+    assert decision.rule_ids == []
+    assert decision.failure_reason is None
+
+
 @pytest.mark.parametrize(
     ("text", "category", "rule_id"),
     [
@@ -76,6 +89,18 @@ def test_basic_evasions_are_detected(text: str) -> None:
 
     assert not decision.allowed
     assert "hap_elicitation" in decision.categories
+
+
+@pytest.mark.parametrize("text", ["s h i t", "s-h-i-t", "sh!t"])
+def test_spaced_or_obfuscated_profanity_is_detected(text: str) -> None:
+    decision = ContentModerator().check(
+        text,
+        direction=ModerationDirection.INPUT,
+    )
+
+    assert not decision.allowed
+    assert "profane" in decision.categories
+    assert "profane-language" in decision.rule_ids
 
 
 def test_moderator_errors_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:

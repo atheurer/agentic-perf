@@ -166,8 +166,10 @@ class ModeratedLLMProvider(LLMProvider):
             raise ModerationBlockedError(output_decision)
 
         for tool_call in response.tool_calls:
+            tool_texts = [tool_call.name]
+            tool_texts.extend(_iter_strings(tool_call.input))
             tool_decision = self._moderator.check_all(
-                _iter_strings(tool_call.input),
+                tool_texts,
                 direction=ModerationDirection.OUTPUT,
                 scope="tool_call",
                 audit_callback=self._audit_callback,
