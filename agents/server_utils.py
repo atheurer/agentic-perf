@@ -1104,7 +1104,8 @@ def crucible_controller_root() -> str:
 _CONTROLLER_PATH_EXCLUSION_CASE = (
     'case "$candidate" in '
     "*/.ssh|*/.ssh/*|*.git*|*/secrets|*/secrets/*|*token*|*.pem|*.key|"
-    "*credentials*|*password*) "
+    "*credentials*|*password*|*/.env|*/.env.*|*/id_rsa*|*/authorized_keys|"
+    "*/known_hosts|*/private_key*) "
     "exit 27;; esac"
 )
 
@@ -1215,7 +1216,8 @@ async def _list_controller_directory_ssh(
         '  case "$child" in "$root"/*) ;; *) continue;; esac\n'
         '  case "$child" in '
         "*/.ssh|*/.ssh/*|*.git*|*/secrets|*/secrets/*|*token*|*.pem|*.key|"
-        "*credentials*|*password*) continue;; esac\n"
+        "*credentials*|*password*|*/.env|*/.env.*|*/id_rsa*|*/authorized_keys|"
+        "*/known_hosts|*/private_key*) continue;; esac\n"
         '  if [ -d "$entry" ]; then printf \'directory %s\\n\' "$name"; '
         "else printf 'file %s\\n' \"$name\"; fi\n"
         "done"

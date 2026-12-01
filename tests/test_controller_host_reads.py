@@ -27,12 +27,9 @@ for a in "$@"; do
 done
 for p in "${args[@]}"; do
   if [ -e "$p" ]; then
-    if [ -d "$p" ]; then
-      (cd "$p" && pwd -P) || exit 1
-    else
-      dn=$(cd "$(dirname "$p")" && pwd -P) || exit 1
-      printf '%s/%s\\n' "$dn" "$(basename "$p")"
-    fi
+    # Resolve the leaf component too: coreutils "realpath -e" resolves a
+    # symlink at the leaf, which the exclusion guard relies on.
+    readlink -f -- "$p" || exit 1
   else
     echo "$p: No such file or directory" >&2
     exit 1
@@ -398,6 +395,61 @@ async def test_secrets_descendants_via_symlink_alias_are_excluded(
     )
     assert result["found"] is False
     assert result["reason"] == "controller_path_excluded"
+
+
+@pytest.mark.asyncio
+async def test_dotenv_alias_is_excluded(controller_tree, tmp_path):
+    """``.env`` is not caught by the token/password patterns, and a benign
+    in-root symlink must not turn it into a readable document."""
+    (controller_tree / ".env").write_text("API_TOKEN=secret")
+    (controller_tree / "docs" / "env-link").symlink_to("../.env")
+
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=None,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1422N",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="read",
+            path="docs/env-link",
+        )
+    )
+    print("DEBUG_RESULT", result)
+    assert result["found"] is False
+    assert result["reason"] == "controller_path_excluded"
+
+
+@pytest.mark.asyncio
+async def test_ssh_key_files_are_excluded(controller_tree, tmp_path):
+    """Private keys at the install root are never served.
+
+    The ref validator rejects the bare name before any SSH call, so the
+    reason is ``invalid_controller_path``; the shell exclusion list also
+    carries the same patterns for aliased reads.
+    """
+    (controller_tree / "id_rsa").write_text("PRIVATE KEY")
+
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=None,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1422P",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="read",
+            path="id_rsa",
+        )
+    )
+    assert result["found"] is False
+    assert result["reason"] in {
+        "controller_path_excluded",
+        "invalid_controller_path",
+    }
 
 
 @pytest.mark.asyncio
