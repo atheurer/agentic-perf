@@ -227,6 +227,11 @@ class ApprovalRequest(BaseModel):
     expires_at: datetime | None = None
     ticket_attempt: str | None = None
     claim_id: str | None = None
+    # Server-derived evidence (#1385): the multiplex role map of the
+    # immutable validated run file, computed at approval-creation time so
+    # the human sees the JSON's actual roles next to the LLM-authored
+    # summary. Clients never supply it.
+    mv_params_roles: dict[str, list[str]] | None = None
     record_version: int = 1
 
 
@@ -347,6 +352,24 @@ class ComparisonEvidenceSnapshot(BaseModel):
     benchmark_status: StrictStr | None
 
 
+class HarnessInstallRecord(BaseModel):
+    """A single host's harness install provenance entry (#1382)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host: StrictStr
+    harness: StrictStr
+    install_path: StrictStr = ""
+
+
+class HarnessInstallsRequest(BaseModel):
+    """Server-owned record of harness installs performed by this ticket."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[HarnessInstallRecord]
+
+
 class UpdateFieldsRequest(BaseModel):
     fields: dict[str, Any]
     require_unsuperseded_validation_id: StrictStr | None = Field(
@@ -404,6 +427,11 @@ class ReleaseOrchestratorLeaseRequest(BaseModel):
     session_id: UUID
     epoch: int = Field(gt=0)
 
+
+# Server-owned harness install provenance (#1382): only this record
+# authorizes harness removal at teardown, so it must never be writable
+# through the generic fields PATCH.
+_HARNESS_PROVENANCE_FIELD = "harness_install_provenance"
 
 _VALIDATION_RESERVED_FIELDS = frozenset(
     {

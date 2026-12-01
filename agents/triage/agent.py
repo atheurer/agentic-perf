@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -11,7 +12,7 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
 from providers.events import EventBus
-from providers.llm.base import LLMProvider, LLMResponse, ToolDefinition
+from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
 
 from .prompts import TRIAGE_SYSTEM_PROMPT
 
@@ -386,6 +387,175 @@ def _filter_direct_required_hosts(
             filtered_host["roles"] = remaining_roles
             filtered.append(filtered_host)
     return filtered or [{"roles": ["client"]}]
+
+
+# Hostnames (dotted FQDN labels), IPv4 addresses, IPv6 addresses (bracketed
+# or bare — a bare form must contain "::" or a hex letter so clock times
+# like 12:34:56 are not mistaken for hosts), and host:port forms, for
+# verifying that a required_hosts[].host value was actually named by the
+# user and for suggesting the tokens the user actually wrote.
+_HOSTNAME_TOKEN_RE = re.compile(
+    r"\[[0-9A-Fa-f:]+\](?::\d{1,5})?"  # bracketed IPv6, optional :port
+    # Bare IPv6 in compressed or full form. The lookaheads require at
+    # least two colons AND either "::" or a hex letter, which keeps clock
+    # times (12:34:56) and hex-word noise out of the token set. Leading-::
+    # and trailing-:: edge forms are only recognized bracketed; the gate
+    # itself is a substring match, so this only affects suggestions.
+    r"|\b(?=(?:[0-9A-Fa-f]{0,4}:){2})"
+    r"(?=[0-9A-Fa-f:]*::|[0-9A-Fa-f:]*[A-Fa-f])"
+    r"(?:[0-9A-Fa-f]{0,4}:){1,7}:?[0-9A-Fa-f]{0,4}\b"
+    # host:port — the host part must contain a letter or dot so numeric
+    # clock fragments ("12:34") are not mistaken for hosts.
+    r"|\b(?=[a-zA-Z0-9.-]*[a-zA-Z.])[a-zA-Z0-9.-]+:\d{1,5}\b"
+    r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"  # IPv4
+    r"|\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}\b"  # FQDN
+)
+
+
+def _collect_custom_field_text(value: Any) -> str:
+    """Flatten custom_fields into searchable text for host-verbatim checks."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return " ".join(_collect_custom_field_text(v) for v in value.values())
+    if isinstance(value, list):
+        return " ".join(_collect_custom_field_text(v) for v in value)
+    return ""
+
+
+# Keys triage (or the pipeline) writes into custom_fields. Their text is
+# the model's own prior output, not user intent: including it would let a
+# stale bad host from a previous run re-pass the gate on re-triage after
+# the user fixed the description (#1405 review, B1).
+_AGENT_WRITTEN_CUSTOM_FIELDS = frozenset(
+    {
+        "required_hosts",
+        "parsed_specs",
+        "scoped_context",
+        "directives",
+    }
+)
+
+
+def _user_authored_host_text(ticket: dict[str, Any]) -> str:
+    """All text a human authored on this ticket.
+
+    Description, user comments (clarification answers arrive there), and
+    custom fields the pipeline did not write. Triage-written keys are
+    excluded so the gate cannot be satisfied by its own prior output
+    (#1405 review, B1), and agent/system comments are excluded because
+    they are pipeline noise (#1405 review, B2 makes the user ones count).
+    """
+    parts: list[str] = []
+    description = ticket.get("description")
+    if isinstance(description, str):
+        parts.append(description)
+    for comment in ticket.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        # Multi-user deployments store a human reply under her real username
+        # (#1377), so filter on "is this pipeline noise?" rather than on the
+        # literal "user" author.
+        if AgentBase._is_machine_comment_author(comment.get("author")):
+            continue
+        body = comment.get("body")
+        if isinstance(body, str) and body.strip():
+            parts.append(body)
+    custom_fields = ticket.get("custom_fields")
+    if isinstance(custom_fields, dict):
+        for key, value in custom_fields.items():
+            if key not in _AGENT_WRITTEN_CUSTOM_FIELDS:
+                parts.append(_collect_custom_field_text(value))
+    return "\n".join(parts)
+
+
+def _host_mismatch_message(
+    mismatches: list[tuple[int, str, list[str]]],
+) -> str:
+    """Rejection text naming each bad host value and suggested corrections."""
+    lines = [
+        "REJECTED: required_hosts contains host value(s) that do not appear "
+        "verbatim in the ticket's user-authored text (description, user "
+        "comments). Copy the hostnames the user named exactly — including "
+        "every DNS label, and the user's exact spelling and punctuation."
+    ]
+    for i, submitted, suggestions in mismatches:
+        line = f"  required_hosts[{i}].host = {submitted!r}"
+        if suggestions:
+            line += f" — did you mean one of: {', '.join(suggestions)}?"
+        lines.append(line)
+    lines.append(
+        "Fix the host value(s) and call submit_triage_result again. Omit "
+        "'host' entirely for hosts a provider should allocate."
+    )
+    return "\n".join(lines)
+
+
+def _verbatim_host_mismatches(
+    required_hosts: Any,
+    ticket: dict[str, Any] | None,
+) -> list[tuple[int, str, list[str]]]:
+    """Find required_hosts[].host values the user never named.
+
+    Returns ``(index, submitted_host, suggested_hosts)`` tuples for every
+    entry whose ``host`` appears neither verbatim in user-authored text
+    (description, user comments, non-pipeline custom fields) nor as a
+    case/trailing-dot variant of it. The handoff compares host identities
+    exactly, so a value that only matches case-insensitively is rejected
+    here — with the user's exact spelling suggested — instead of dying at
+    the awaiting_provision handoff two agents later. Suggested hosts are
+    the hostname/IP tokens the user actually wrote, closest match first.
+    """
+    if not isinstance(required_hosts, list):
+        return []
+    if not isinstance(ticket, dict):
+        return []
+    known_text = _user_authored_host_text(ticket)
+    if not known_text.strip():
+        # Nothing user-authored to verify against; leave the handoff checks
+        # as the boundary rather than rejecting blindly. This also covers a
+        # blank description whose hosts were supplied in a user comment.
+        return []
+
+    known_lower = known_text.casefold()
+    known_hosts = sorted(set(_HOSTNAME_TOKEN_RE.findall(known_text)))
+    # The user's exact spellings, for case/trailing-dot corrections.
+    exact_spelling = {token.casefold().rstrip("."): token for token in known_hosts}
+
+    mismatches: list[tuple[int, str, list[str]]] = []
+    for i, entry in enumerate(required_hosts):
+        if not isinstance(entry, dict):
+            continue
+        host = entry.get("host")
+        if not isinstance(host, str) or not host.strip():
+            continue
+        submitted = host.strip()
+        if submitted in known_text:
+            # Exact match — what the handoff comparison will see.
+            continue
+        canonical = submitted.casefold().rstrip(".")
+        if canonical in known_lower or canonical in exact_spelling:
+            # Only a case or trailing-dot variant of the user's spelling:
+            # it would pass a case-insensitive check but the handoff
+            # compares exactly, so reject it here with the exact spelling.
+            mismatches.append(
+                (
+                    i,
+                    submitted,
+                    (
+                        [exact_spelling[canonical]]
+                        if canonical in exact_spelling
+                        else []
+                    ),
+                )
+            )
+            continue
+        suggestions = (
+            difflib.get_close_matches(submitted, known_hosts, n=3, cutoff=0.5)
+            or known_hosts[:3]
+        )
+        mismatches.append((i, submitted, suggestions))
+    return mismatches
 
 
 _SCOPED_CONTEXT_CALL_RE = re.compile(
@@ -1039,6 +1209,47 @@ class TriageAgent(AgentBase):
             return await self._request_human_input(self._ticket_id, question)
         return "No ticket context available."
 
+    async def _validate_submit_call(
+        self,
+        ticket_id: str,
+        submit_call: ToolCall,
+    ) -> str | None:
+        """Reject required_hosts[].host values the user never named.
+
+        Triage occasionally drops a DNS label while copying long, near-identical
+        sibling FQDNs. Nothing caught this until the awaiting_provision
+        handoff — after the resource and platform agents had already run — and
+        the handoff error blamed the resource agent, which had submitted the
+        correct strings (PERF-51EC4BDA). Check here, at submit time, against
+        the user-authored text (description, user comments, non-pipeline
+        custom fields) so the model can self-correct inside the same loop.
+        """
+        if submit_call.name != "submit_triage_result":
+            return None
+        payload = submit_call.input
+        if not isinstance(payload, dict):
+            return None
+        mismatches = _verbatim_host_mismatches(
+            payload.get("required_hosts"), await self._ticket_for_validation(ticket_id)
+        )
+        if not mismatches:
+            return None
+        return _host_mismatch_message(mismatches)
+
+    async def _ticket_for_validation(self, ticket_id: str) -> dict[str, Any] | None:
+        """Fetch the current ticket, failing open when the store is unreachable."""
+        try:
+            return await self._get_ticket(ticket_id)
+        except Exception:
+            # The awaiting_provision handoff re-checks host identities against
+            # assigned_hardware_ips; do not block the submit on a store error.
+            logger.warning(
+                "Unable to fetch ticket %s for host-verbatim validation",
+                ticket_id,
+                exc_info=True,
+            )
+            return None
+
     async def run(self, ticket_id: str) -> None:
         self._ticket_id = ticket_id
 
@@ -1216,6 +1427,17 @@ class TriageAgent(AgentBase):
             return
 
         required_hosts = result.get("required_hosts", [])
+        # The structured submit tool is gated in-loop; the text/JSON
+        # completion fallback would otherwise bypass the host-verbatim
+        # check entirely (#1405 review). Gate here too: persist nothing
+        # and leave the ticket in triage_pending so the next dispatch
+        # sees the rejection comment and self-corrects.
+        mismatches = _verbatim_host_mismatches(
+            required_hosts, await self._ticket_for_validation(ticket_id)
+        )
+        if mismatches:
+            await self._add_comment(ticket_id, _host_mismatch_message(mismatches))
+            return
         directives = result.get("directives", {})
         # Backward compat: top-level host_cleanup moves into directives
         if "host_cleanup" in result and "host_cleanup" not in directives:
