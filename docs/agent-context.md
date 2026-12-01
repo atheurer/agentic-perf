@@ -20,6 +20,10 @@ warns is for judgment calls, such as `scripts/scope-check.py`: it tells an agent
 early, while the fix is cheap, and leaves the decision to the agent and the
 reviewer.
 
+Size limits are warnings for the same reason. `scripts/context-check.py` names the
+sections a change grew and the largest ones to move, so the agent puts material
+where it belongs instead of trimming to hit a number.
+
 ## Where does a new rule go?
 
 1. **Can a tool check it?** Put it in a test, hook, or `scripts/` helper, and
@@ -55,6 +59,7 @@ reviewer.
 |---|---|---|
 | `.githooks/commit-msg`, `post-commit`, `scripts/ai-attribution` | adds the attribution trailer from the harness; rejects values that are not a real identity | helps; blocks only a bad value |
 | `.githooks/pre-commit`, `scripts/scope-check.py` | provider-, harness-, and session-specific content added to shared code | warns |
+| `.githooks/pre-commit`, `scripts/context-check.py` | `AGENTS.md` or a skill growing past its size budget, with what grew and what to move | warns |
 | `tests/test_agent_context_hygiene.py` | links, routing, helper contract, duplicated paragraphs | blocks in CI |
 
 Details: [development.md](development.md#ai-attribution) and

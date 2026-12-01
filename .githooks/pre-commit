@@ -18,10 +18,11 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-# Soft check, so a mistake is reported while it is cheap to fix. scope-check
+# Soft checks, so a mistake is reported while it is cheap to fix. scope-check
 # reports provider-, harness-, and session-specific content added to shared
-# code. It warns and never blocks the commit.
-for check in scope-check.py; do
+# code; context-check reports agent guidance growing past its size budget. They
+# warn and never block the commit.
+for check in scope-check.py context-check.py; do
     if [[ -x "${repo_root}/scripts/${check}" ]]; then
         "${repo_root}/scripts/${check}" --staged || true
     fi

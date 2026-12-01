@@ -37,8 +37,9 @@ agents, and we encourage contributors to use AI tools effectively.
 
 **Git hooks enforce quality automatically.** When a check fails the commit is
 rejected; the agent (or human) sees the output, fixes it, and commits again. The
-hook also prints a soft warning, which never blocks a commit, when new code is
-not modular (`scope-check`); see [docs/development.md](docs/development.md#scope-check).
+hook also prints soft warnings that never block a commit: `scope-check` for new
+code that is not modular and `context-check` for guidance that outgrows its size
+budget. Both are described in [docs/development.md](docs/development.md#scope-check).
 
 ## Scripts
 
@@ -94,6 +95,7 @@ Repository-scoped contributor skills live under `.agents/skills/`. They are
 separate from `skills/`, which contains runtime capabilities loaded by
 agentic-perf agents. Each is a short pointer into the docs plus a helper
 script; the docs hold the guidance, so it works without a skill-aware harness.
+How all of this is organized and maintained: [docs/agent-context.md](docs/agent-context.md).
 
 - [PR cycle](.agents/skills/agentic-perf-pr-cycle/SKILL.md) —
   `pr-cycle` reports PR and check state; the workflow is in

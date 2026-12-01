@@ -2,7 +2,9 @@
 
 These keep the layering described in docs/agent-context.md from decaying: links
 and routing stay valid, helpers document themselves, and no fact is copied
-between files. Failure messages say how to fix the problem.
+between files. Failure messages say how to fix the problem. Size budgets are
+warnings, not failures: scripts/context-check.py owns them and tells the agent what
+to move.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import warnings
 from pathlib import Path
 
 import pytest
@@ -32,6 +35,7 @@ HELPERS = sorted(
         *ROOT.glob(".agents/skills/*/scripts/*"),
         ROOT / "scripts" / "ai-attribution",
         ROOT / "scripts" / "scope-check.py",
+        ROOT / "scripts" / "context-check.py",
     ]
 )
 
@@ -132,6 +136,23 @@ def test_every_owned_doc_is_reachable_from_agents_md(doc: str) -> None:
     assert doc in _read("AGENTS.md"), (
         f"{doc} is not linked from AGENTS.md. Add a routing row so agents can find it."
     )
+
+
+def test_guidance_size_budgets_warn_with_what_to_move() -> None:
+    result = subprocess.run(
+        [str(ROOT / "scripts" / "context-check.py"), "--all"],
+        cwd=ROOT,
+        env={"PATH": os.environ["PATH"], "HOME": str(ROOT)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    if result.stdout:
+        try:
+            warnings.warn(result.stdout, UserWarning, stacklevel=1)
+        except UserWarning:
+            pass  # -W error must not turn an advisory into a failure
 
 
 @pytest.mark.parametrize("skill", SKILLS, ids=lambda p: p.parent.name)

@@ -133,6 +133,21 @@ logic is not judged: keep it in the harness that owns the hardware. Silence a
 deliberate exception with `scope-ok: <reason>` on its line; the reason is
 required.
 
+## Context check
+
+`scripts/context-check.py` warns when a change grows `AGENTS.md` or a skill past its
+size budget; `scripts/context-check.py --all --verbose` shows the budgets and the
+headroom. It names the sections the change grew, the largest sections you could move, and the step to take: move
+reference material into the doc that owns it and leave a routing row
+([agent-context.md](agent-context.md#where-does-a-new-rule-go)).
+
+It reports only when the change adds more than it removes in an over-budget
+file, so unrelated commits stay quiet, and it warns without failing. Modes:
+`--staged` (the default, which the commit hook runs), `--worktree`, `--base REF`,
+and `--all` (every budgeted file as it is now; add `--verbose` to see headroom).
+`--strict` exits 1 on findings. The hygiene tests surface the same warnings in
+the test run.
+
 ## AI attribution
 
 AI-assisted commits carry one `AI-assisted-by:` trailer per model. The value
