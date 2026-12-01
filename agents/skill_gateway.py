@@ -947,10 +947,20 @@ def _capture_local_tree(local_skills_dir: Path | None, subject: str) -> dict[str
     }
 
 
-async def _controller_has_crucible(ssh: Any, controller_host: str | None) -> bool:
-    """Return True when the controller has a usable Crucible installation."""
+_CONTROLLER_INSTALL_PRESENT = "present"
+_CONTROLLER_INSTALL_ABSENT = "absent"
+_CONTROLLER_INSTALL_UNKNOWN = "unknown"
+
+
+async def _controller_install_state(ssh: Any, controller_host: str | None) -> str:
+    """Probe whether Crucible is installed on the controller.
+
+    Three outcomes, because "the probe failed" is not the same fact as
+    "nothing is installed": a transport error or timeout must not make the
+    gateway serve upstream documents when the controller may own them.
+    """
     if ssh is None or not controller_host:
-        return False
+        return _CONTROLLER_INSTALL_ABSENT
     try:
         result = await ssh.run(
             controller_host,
@@ -958,8 +968,33 @@ async def _controller_has_crucible(ssh: Any, controller_host: str | None) -> boo
             timeout=15,
         )
     except Exception:
-        return False
-    return getattr(result, "exit_code", 1) == 0
+        return _CONTROLLER_INSTALL_UNKNOWN
+    exit_code = getattr(result, "exit_code", None)
+    if exit_code == 0:
+        return _CONTROLLER_INSTALL_PRESENT
+    # ssh(1) reports transport failures as 255; the executor uses -1 for a
+    # timeout. Any other non-zero status is the remote `test` answering no.
+    if isinstance(exit_code, int) and 0 < exit_code < 255:
+        return _CONTROLLER_INSTALL_ABSENT
+    return _CONTROLLER_INSTALL_UNKNOWN
+
+
+def _elect_software_source(state: str) -> str:
+    """Pick the software-docs source for a controller install state.
+
+    An unknown state keeps the controller authoritative: serving upstream
+    documents on a failed probe would hand the agent the wrong harness
+    contract. Only a definite "not installed" elects upstream.
+    """
+    return "upstream" if state == _CONTROLLER_INSTALL_ABSENT else "controller"
+
+
+async def _controller_has_crucible(ssh: Any, controller_host: str | None) -> bool:
+    """Return True when the controller has a usable Crucible installation."""
+    return (
+        await _controller_install_state(ssh, controller_host)
+        == _CONTROLLER_INSTALL_PRESENT
+    )
 
 
 async def _ticket_source_snapshot(
@@ -2120,7 +2155,8 @@ async def _skill_context_list_search(
             if organization.get("status") in {"available", "unavailable"}:
                 selected_sources.append("organization")
             if subject == "harness/crucible" and phase in {"benchmark", "review"}:
-                selected_sources.append("controller" if controller_host else "upstream")
+                controller_state = await _controller_install_state(ssh, controller_host)
+                selected_sources.append(_elect_software_source(controller_state))
             if subject in _LOCAL_SUBJECT_DIRS:
                 selected_sources.extend(["local", "upstream"])
             if project_documents:
@@ -3036,10 +3072,11 @@ async def skill_context_gateway(
                         )
                     documents.extend(upstream_documents)
             if software_allowed:
-                controller_installed = mcp_adapter is not None or (
-                    await _controller_has_crucible(ssh, controller_host)
-                )
-                if not controller_installed:
+                # Adapter presence is not installation state: benchmark and
+                # review build a (disconnected) adapter whenever a controller
+                # host exists, so only the probe may elect upstream.
+                controller_state = await _controller_install_state(ssh, controller_host)
+                if _elect_software_source(controller_state) == "upstream":
                     try:
                         (
                             upstream_snapshot,
