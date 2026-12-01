@@ -61,7 +61,7 @@ where it belongs instead of trimming to hit a number.
 | `.githooks/pre-commit`, `scripts/scope-check.py` | provider-, harness-, and session-specific content added to shared code | warns |
 | `.githooks/pre-commit`, `scripts/context-check.py` | `AGENTS.md` or a skill growing past its size budget, with what grew and what to move | warns |
 | `.githooks/pre-commit`, `scripts/test-guard.py` | existing test file modified (treat test as signal; use `test-guard-ok:` if intentional) | warns |
-| `.githooks/pre-commit`, `scripts/test-guard.py` | an existing test that lost lines in this change (treat the test as the signal; only update tests when intended behavior intentionally changed) | warns |
+| `.githooks/pre-commit`, `scripts/guidance-check.py` | agent guidance file changed — consider if imperative could be code (see "Where does a new rule go?" above) | warns |
 | `tests/test_agent_context_hygiene.py` | links, routing, helper contract, duplicated paragraphs | blocks in CI |
 
 Details: [development.md](development.md#ai-attribution) and

@@ -145,6 +145,18 @@ required.
 
 It looks only at existing tracked test files that have removed lines; new test files or pure additions are not reported, and it warns without failing. `--strict` exits 1 on findings and `--max N` sets how many are printed. Mark a deliberate exception with `test-guard-ok: <reason>` in the commit message (one file-level entry covers the commit).
 
+## Guidance check
+
+`scripts/guidance-check.py` reminds when agent guidance changes to consider whether it could be code. If getting it wrong would waste resources or compromise security, prefer a schema, test, or guardrail over prose.
+
+| Command | Checks |
+|---|---|
+| `scripts/guidance-check.py` | staged changes (what the commit hook runs) |
+| `scripts/guidance-check.py --worktree` | staged, unstaged, and untracked changes, while developing |
+| `scripts/guidance-check.py --base REF` | commits in `REF...HEAD`, before opening a PR |
+
+It looks at agent context files (`AGENTS.md`, `CONTRIBUTING.md`, `docs/*.md`, `agents/*/prompts.py` and `prompts/*.md`, `skills/**/*.md`, `.agents/skills/**/*.md`, `providers/skills/*.py`) that gained lines. It warns without failing, and `--strict` / `--max` behave like the other checks. Mark a deliberate exception with `guidance-ok: <reason>` in the commit message.
+
 ## Context check
 
 `scripts/context-check.py` warns when a change grows `AGENTS.md` or a skill past its
