@@ -331,20 +331,19 @@ class TestUserAuthoredTextOnly:
 
 
 class TestCasefoldAlignment:
-    """#1405 review: triage casefolds while the handoff compares exactly —
-    a case or trailing-dot variant must be rejected at the gate, with the
-    user's exact spelling suggested."""
+    """DNS identity comparison ignores case and the optional trailing dot.
 
-    def test_uppercase_variant_rejected_with_exact_spelling(self):
+    Triage rewrites accepted variants to the ticket's canonical spelling and
+    posts an operator-visible correction note; it does not reject them.
+    """
+
+    def test_uppercase_variant_is_accepted(self):
         ticket = {"description": "Use perf-client01.rdu3.labs.example.com please"}
         mismatches = _verbatim_host_mismatches(
             [{"roles": ["client"], "host": "PERF-CLIENT01.RDU3.LABS.EXAMPLE.COM"}],
             ticket,
         )
-        assert len(mismatches) == 1
-        _i, submitted, suggestions = mismatches[0]
-        assert submitted == "PERF-CLIENT01.RDU3.LABS.EXAMPLE.COM"
-        assert suggestions == ["perf-client01.rdu3.labs.example.com"]
+        assert mismatches == []
 
     def test_trailing_dot_variant_rejected(self):
         ticket = {"description": "Use perf-client01.rdu3.labs.example.com."}
@@ -362,8 +361,7 @@ class TestCasefoldAlignment:
             [{"roles": ["client"], "host": "perf-client01.rdu3.labs.example.com."}],
             ticket,
         )
-        assert len(mismatches) == 1
-        assert mismatches[0][2] == ["perf-client01.rdu3.labs.example.com"]
+        assert mismatches == []
 
     def test_exact_match_still_accepted(self):
         ticket = {"description": "Use perf-client01.rdu3.labs.example.com"}
@@ -391,7 +389,7 @@ class TestHostShapeMatrix:
             ("perf-client01.rdu3.labs.example.com:9090", True),
             ("perf-client01.rdu3.labs.example.com ", True),  # stripped
             ("perf-client01.rdu3.labs.example.com,", True),  # comma in text
-            ("PERF-CLIENT01.rdu3.labs.example.com", False),  # case variant
+            ("PERF-CLIENT01.rdu3.labs.example.com", True),  # case variant
             ("perf-client01.rdu3.labs.example.net", False),  # wrong TLD
         ],
     )

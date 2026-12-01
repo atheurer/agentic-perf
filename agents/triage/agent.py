@@ -374,6 +374,185 @@ async def _validate_harness_and_suite(
     return None
 
 
+def _identity_family_candidates(submitted: str, candidates: set[str]) -> list[str]:
+    """Candidates plausibly related to a submitted identity.
+
+    Evidence that the ticket text names hosts in this identity's family is a
+    shared first label. A shared site suffix is too common to justify blocking
+    a ticket, and IP literals have no family: they are only ever matched
+    exactly. Used only to decide whether a mismatch is a bad transcription
+    worth rejecting (#1381) — never to pick a match.
+    """
+    from providers.host_identity import is_ip_literal
+
+    submitted = submitted.strip().rstrip(".")
+    if is_ip_literal(submitted):
+        return []
+    sub_labels = submitted.casefold().split(".")
+    if len(sub_labels) < 2:
+        return []
+    related = []
+    for candidate in candidates:
+        candidate = str(candidate).strip().rstrip(".")
+        if is_ip_literal(candidate):
+            continue
+        cand_labels = candidate.casefold().split(".")
+        if len(cand_labels) < 2:
+            continue
+        shares_first = cand_labels[0] == sub_labels[0]
+        if shares_first:
+            related.append(candidate)
+    return related
+
+
+def _apply_host_identity_corrections(
+    required_hosts: list[dict[str, Any]],
+    result: dict[str, Any],
+    ticket: dict[str, Any],
+) -> tuple[str | None, str]:
+    """Validate triage's host transcriptions against the ticket text (#1381).
+
+    Triage is the only stage that copies user-named hosts out of prose; a
+    dropped DNS label used to travel to every later handoff and wedge the
+    ticket permanently. The ticket text is authoritative:
+
+    - exact (case-insensitive) matches are rewritten to the ticket's spelling;
+    - unambiguously recoverable submissions (one omitted interior label)
+      are rewritten to the authoritative string across top-level and
+      per-step required_hosts and matching parsed_specs/scoped_context text;
+      the rewrite is returned in the note so the operator can see it;
+    - submissions with near-miss evidence but no unambiguous match reject
+      the triage result with a per-host diff — the bad string must not
+      travel;
+    - submissions with no related host in the text at all are left alone:
+      the identity may legitimately come from a clarification comment or
+      structured field the extraction cannot see.
+
+    A unique single-label recovery is still not proof that the submitted
+    string was a typo rather than a different real host. Callers must surface
+    the returned note to the operator; it is never a silent rewrite.
+
+    Returns (rejection_message, correction_note); both None when nothing
+    to do.
+    """
+    from providers.host_identity import (
+        extract_host_identities,
+        is_human_authored_comment,
+        replace_host_identities,
+        resolve_submitted_host,
+    )
+
+    description = ticket.get("description") or ""
+    summary = ticket.get("summary") or ""
+    candidates = extract_host_identities(description) | extract_host_identities(summary)
+    # Human clarification comments are authoritative too: a comment may
+    # legitimately correct or introduce a host after the description was
+    # written. Agent diagnostics are not: triage's own rejection/correction
+    # text contains the bad host and must not re-authorize it on rerun.
+    for comment in ticket.get("comments") or []:
+        if is_human_authored_comment(comment):
+            body = comment.get("body")
+            if isinstance(body, str):
+                candidates |= extract_host_identities(body)
+    if not candidates:
+        return None, ""
+
+    host_sources: list[tuple[str, list[dict[str, Any]]]] = [
+        ("required_hosts", required_hosts)
+    ]
+    raw_plan = result.get("execution_plan")
+    if isinstance(raw_plan, list):
+        for index, step in enumerate(raw_plan):
+            if not isinstance(step, dict):
+                continue
+            params = step.get("params")
+            if not isinstance(params, dict):
+                continue
+            step_hosts = params.get("required_hosts")
+            if isinstance(step_hosts, list):
+                host_sources.append(
+                    (f"execution_plan[{index}].params.required_hosts", step_hosts)
+                )
+
+    corrections: dict[str, str] = {}
+    problems: list[str] = []
+    for source_name, hosts in host_sources:
+        for host in hosts:
+            if not isinstance(host, dict):
+                continue
+            submitted = host.get("host")
+            if not isinstance(submitted, str) or not submitted.strip():
+                continue
+            submitted = submitted.strip()
+            canonical, _reason = resolve_submitted_host(submitted, candidates)
+            if canonical is not None:
+                if canonical != submitted:
+                    corrections[submitted] = canonical
+                continue
+            family = _identity_family_candidates(submitted, candidates)
+            if family:
+                closest = ", ".join(sorted(family)[:3])
+                problems.append(
+                    f"- {submitted!r} in {source_name}: no unambiguous match "
+                    f"in the ticket text (closest: {closest})"
+                )
+    if problems:
+        return (
+            "triage could not transcribe every user-named host verbatim. "
+            "The ticket text (description, summary, and human comments) is "
+            "authoritative — copy these "
+            "identities character for character:\n" + "\n".join(problems),
+            "",
+        )
+    if not corrections:
+        return None, ""
+
+    correction_lookup = {
+        submitted.strip().rstrip(".").casefold(): canonical
+        for submitted, canonical in corrections.items()
+    }
+    for _source_name, hosts in host_sources:
+        for host in hosts:
+            if not isinstance(host, dict) or not isinstance(host.get("host"), str):
+                continue
+            key = host["host"].strip().rstrip(".").casefold()
+            replacement = correction_lookup.get(key)
+            if replacement is not None:
+                host["host"] = replacement
+
+    def _correct_nested(value: Any) -> Any:
+        if isinstance(value, str):
+            return replace_host_identities(value, corrections)
+        if isinstance(value, list):
+            return [_correct_nested(item) for item in value]
+        if isinstance(value, dict):
+            return {key: _correct_nested(item) for key, item in value.items()}
+        return value
+
+    for field_name in ("parsed_specs", "scoped_context"):
+        section = result.get(field_name)
+        if isinstance(section, (dict, list)):
+            result[field_name] = _correct_nested(section)
+
+    # Per-step scoped_context is prose delivered when that step runs, so it
+    # must receive the same in-sentence token corrections as ticket-level text.
+    if isinstance(raw_plan, list):
+        for step in raw_plan:
+            if not isinstance(step, dict):
+                continue
+            params = step.get("params")
+            if not isinstance(params, dict):
+                continue
+            scoped = params.get("scoped_context")
+            if isinstance(scoped, (dict, list)):
+                params["scoped_context"] = _correct_nested(scoped)
+    note = "; ".join(
+        f"{submitted!r} -> {canonical!r}"
+        for submitted, canonical in sorted(corrections.items())
+    )
+    return None, note
+
+
 def _filter_direct_required_hosts(
     required_hosts: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -440,23 +619,24 @@ _AGENT_WRITTEN_CUSTOM_FIELDS = frozenset(
 def _user_authored_host_text(ticket: dict[str, Any]) -> str:
     """All text a human authored on this ticket.
 
-    Description, user comments (clarification answers arrive there), and
-    custom fields the pipeline did not write. Triage-written keys are
-    excluded so the gate cannot be satisfied by its own prior output
-    (#1405 review, B1), and agent/system comments are excluded because
-    they are pipeline noise (#1405 review, B2 makes the user ones count).
+    Summary, description, human comments (clarification answers arrive
+    there), and custom fields the pipeline did not write. Triage-written
+    keys are excluded so the gate cannot be satisfied by its own prior
+    output (#1405 review, B1), and agent/system comments are excluded
+    because they are pipeline noise (#1405 review, B2 makes the user ones
+    count).
     """
+    from providers.host_identity import is_human_authored_comment
+
     parts: list[str] = []
+    summary = ticket.get("summary")
+    if isinstance(summary, str):
+        parts.append(summary)
     description = ticket.get("description")
     if isinstance(description, str):
         parts.append(description)
     for comment in ticket.get("comments") or []:
-        if not isinstance(comment, dict):
-            continue
-        # Multi-user deployments store a human reply under her real username
-        # (#1377), so filter on "is this pipeline noise?" rather than on the
-        # literal "user" author.
-        if AgentBase._is_machine_comment_author(comment.get("author")):
+        if not isinstance(comment, dict) or not is_human_authored_comment(comment):
             continue
         body = comment.get("body")
         if isinstance(body, str) and body.strip():
@@ -498,13 +678,12 @@ def _verbatim_host_mismatches(
     """Find required_hosts[].host values the user never named.
 
     Returns ``(index, submitted_host, suggested_hosts)`` tuples for every
-    entry whose ``host`` appears neither verbatim in user-authored text
-    (description, user comments, non-pipeline custom fields) nor as a
-    case/trailing-dot variant of it. The handoff compares host identities
-    exactly, so a value that only matches case-insensitively is rejected
-    here — with the user's exact spelling suggested — instead of dying at
-    the awaiting_provision handoff two agents later. Suggested hosts are
-    the hostname/IP tokens the user actually wrote, closest match first.
+    entry whose ``host`` identity does not resolve against user-authored
+    text (summary, description, human comments, non-pipeline custom fields).
+    DNS identity comparison is case-insensitive and ignores the optional
+    trailing root dot; triage later rewrites accepted spelling variants to
+    the ticket's canonical form. Suggested hosts are the hostname/IP tokens
+    the user actually wrote, closest match first.
     """
     if not isinstance(required_hosts, list):
         return []
@@ -517,10 +696,8 @@ def _verbatim_host_mismatches(
         # blank description whose hosts were supplied in a user comment.
         return []
 
-    known_lower = known_text.casefold()
     known_hosts = sorted(set(_HOSTNAME_TOKEN_RE.findall(known_text)))
-    # The user's exact spellings, for case/trailing-dot corrections.
-    exact_spelling = {token.casefold().rstrip("."): token for token in known_hosts}
+    known_keys = {token.casefold().rstrip(".") for token in known_hosts}
 
     mismatches: list[tuple[int, str, list[str]]] = []
     for i, entry in enumerate(required_hosts):
@@ -530,25 +707,8 @@ def _verbatim_host_mismatches(
         if not isinstance(host, str) or not host.strip():
             continue
         submitted = host.strip()
-        if submitted in known_text:
-            # Exact match — what the handoff comparison will see.
-            continue
         canonical = submitted.casefold().rstrip(".")
-        if canonical in known_lower or canonical in exact_spelling:
-            # Only a case or trailing-dot variant of the user's spelling:
-            # it would pass a case-insensitive check but the handoff
-            # compares exactly, so reject it here with the exact spelling.
-            mismatches.append(
-                (
-                    i,
-                    submitted,
-                    (
-                        [exact_spelling[canonical]]
-                        if canonical in exact_spelling
-                        else []
-                    ),
-                )
-            )
+        if submitted in known_text or canonical in known_keys:
             continue
         suggestions = (
             difflib.get_close_matches(submitted, known_hosts, n=3, cutoff=0.5)
@@ -1388,11 +1548,10 @@ class TriageAgent(AgentBase):
                 f"```json\n{json.dumps(existing_directives, indent=2)}\n```\n"
             )
 
-        _TRIAGE_NOISE_AUTHORS = frozenset({"system", "orchestrator"})
+        from providers.host_identity import is_human_authored_comment
+
         relevant_comments = [
-            c
-            for c in (ticket.get("comments") or [])
-            if c.get("author") not in _TRIAGE_NOISE_AUTHORS
+            c for c in (ticket.get("comments") or []) if is_human_authored_comment(c)
         ]
         if relevant_comments:
             content += "\n## Previous Comments\n"
@@ -1669,6 +1828,33 @@ class TriageAgent(AgentBase):
                 else host
                 for host in required_hosts
             ]
+
+        # #1381: the ticket text is authoritative for user-named hosts.
+        # Validate triage's transcription before anything is stored: a
+        # dropped DNS label here wedges every later handoff.
+        host_error, host_correction_note = _apply_host_identity_corrections(
+            required_hosts, result, ticket
+        )
+        if host_error:
+            await self._add_comment(
+                ticket_id,
+                f"**Triage validation failed:** {host_error}",
+            )
+            await self._transition_ticket(
+                ticket_id,
+                "awaiting_customer_guidance",
+                comment=(
+                    "Triage validation failed; user-named host identities "
+                    "could not be transcribed verbatim from the ticket text."
+                ),
+            )
+            return
+        if host_correction_note:
+            await self._add_comment(
+                ticket_id,
+                "Corrected host identity transcription against the ticket "
+                f"text: {host_correction_note}",
+            )
 
         fields: dict[str, Any] = {
             "parsed_specs": result.get("parsed_specs", {}),

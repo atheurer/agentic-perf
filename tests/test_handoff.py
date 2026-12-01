@@ -426,7 +426,7 @@ class TestEnrichedRequiredHosts:
 
 
 class TestHostIdentityEnforcement:
-    """When required_hosts carry 'host', identities must appear verbatim."""
+    """When required_hosts carry 'host', identities must match allocation."""
 
     def test_exact_identity_passes(self):
         ticket = {
@@ -461,7 +461,8 @@ class TestHostIdentityEnforcement:
         assert not ok
         assert "node-42.lab.example.com" in reason
 
-    def test_case_mangled_identity_fails(self):
+    def test_case_mangled_identity_passes(self):
+        """DNS identities are case-insensitive at every handoff."""
         ticket = {
             "custom_fields": {
                 "required_hosts": [
@@ -475,8 +476,22 @@ class TestHostIdentityEnforcement:
             }
         }
         ok, reason = check_handoff("awaiting_provision", ticket)
-        assert not ok
-        assert "Ctrl-01.Lab.Example.COM" in reason
+        assert ok, reason
+
+    def test_trailing_dot_identity_passes(self):
+        ticket = {
+            "custom_fields": {
+                "required_hosts": [
+                    {"roles": ["controller"], "host": "ctrl-01.lab.example.com."},
+                ],
+                "assigned_hardware_ips": {
+                    "controller": "ctrl-01.lab.example.com",
+                    "targets": [],
+                },
+            }
+        }
+        ok, reason = check_handoff("awaiting_provision", ticket)
+        assert ok, reason
 
     def test_truncated_identity_fails(self):
         ticket = {
@@ -493,6 +508,32 @@ class TestHostIdentityEnforcement:
         ok, reason = check_handoff("awaiting_provision", ticket)
         assert not ok
         assert "ctrl-01.lab.example.com" in reason
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            "preparing_platform",
+            "executing_benchmark",
+            "awaiting_review",
+            "evaluating_convergence",
+        ],
+    )
+    def test_bad_identity_blocks_downstream_handoffs(self, status):
+        ticket = {
+            "custom_fields": {
+                "resource_provider": "user_provided",
+                "required_hosts": [
+                    {"roles": ["server"], "host": "bad.example.com"},
+                ],
+                "assigned_hardware_ips": {
+                    "controller": "good.example.com",
+                    "targets": [],
+                },
+            }
+        }
+        ok, reason = check_handoff(status, ticket)
+        assert not ok
+        assert "triage stage" in reason
 
     def test_managed_provider_unaffected(self):
         """No host fields → identity check is skipped entirely."""
