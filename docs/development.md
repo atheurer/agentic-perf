@@ -108,6 +108,31 @@ when needed.
 The scripts exist for CI and manual debugging, not for routine
 pre-commit use.
 
+## Scope check
+
+`scripts/scope-check.py` warns when new code stops being modular: a specific
+provider or harness named in shared code, core importing a specific provider
+module, or a ticket ID, private IP, or internal hostname in code or prompts. Why,
+and what to do instead: [design-rules.md](design-rules.md#scope-core-versus-modular).
+
+| Command | Checks |
+|---|---|
+| `scripts/scope-check.py` | staged changes, which is what the commit hook runs |
+| `scripts/scope-check.py --worktree` | staged, unstaged, and untracked changes, while developing |
+| `scripts/scope-check.py --base REF` | commits in `REF...HEAD`, before opening a PR |
+
+It looks only at added lines, so existing code is never reported, and it warns
+without failing. `--strict` exits 1 on findings and `--max N` sets how many are
+printed. Names of specific providers and harnesses come from the layout of
+`providers/resource/`, `providers/skills/`, and `skills/`, so a new harness is
+covered without editing the script. Provider, harness, skill, and
+prompt-fragment directories are where specific behavior belongs, so the name and
+import rules do not apply there; a ticket ID, private IP, or internal hostname is
+flagged everywhere except tests, docs, and skill documents. Hardware-specific
+logic is not judged: keep it in the harness that owns the hardware. Silence a
+deliberate exception with `scope-ok: <reason>` on its line; the reason is
+required.
+
 ## AI attribution
 
 AI-assisted commits carry one `AI-assisted-by:` trailer per model. The value

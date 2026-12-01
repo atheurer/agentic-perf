@@ -6,6 +6,46 @@ and which guardrails exist. The principles are summarized in
 [`AGENTS.md`](../AGENTS.md); the rationale is in
 [design-philosophy.md](design-philosophy.md).
 
+## Scope: core versus modular
+
+Core gets only what every deployment needs. Behavior that belongs to one
+harness, provider, board, or organization lives in the module that owns it, so a
+second user with different hardware, a different provider, or a different lab
+needs a new entry, not an edit to shared code.
+
+**Ask before adding behavior:**
+
+1. Who else needs this? If the honest answer is "only the case in front of me",
+   it is data, configuration, or a private skill, not shared code.
+2. Can it be a table, a directive, or a skill document instead of a branch?
+3. What is the smallest hook core needs so the owner of the behavior can supply
+   it?
+4. Would a harness or provider I have not seen need to change this file? If so,
+   the knowledge is in the wrong layer.
+
+**Hardware- or domain-specific behavior is legitimate in the module that owns
+that domain.** A boot-time harness may know boards. The test is placement and
+shape: keep it in the owning harness or provider, and when a second variant
+appears make it a table or data entry rather than another branch in shared code.
+
+**Modular does not mean speculative.** Build the seam a second user would need
+and stop there; do not add a framework for cases nobody has.
+
+| Adding | Home | Guide |
+|---|---|---|
+| A benchmark harness | `providers/skills/<name>.py` and `skills/<name>/` | [adding-a-harness.md](adding-a-harness.md) |
+| Directive keys for a harness | `register_directives()` in the harness module | [adding-a-harness.md](adding-a-harness.md#directive-schema) |
+| A resource provider | `providers/resource/<name>.py`, a `ResourceProvider` known to `ResourceProviderRegistry` | |
+| Text only one provider needs | `agents/<agent>/prompts/<provider>.md` | |
+| An image build backend | `providers/image_build/`, an `ImageBuildProvider` | |
+| An LLM backend | `providers/llm/`, an `LLMProvider` created by `create_llm_provider` | |
+| An alert or webhook source | `state_store/webhooks/<source>.py` translator | [webhook-ingestion.md](webhook-ingestion.md#adding-a-new-translator) |
+| Organization-specific skills or settings | `~/.agentic-perf/private-skills/` | Knowledge layering, below |
+
+**Catch it early** with [`scripts/scope-check.py`](development.md#scope-check). A
+finding is a question, not a verdict: if the coupling is deliberate, record why
+with `scope-ok: <reason>`.
+
 ## Knowledge layering
 
 When adding something new, use this test to decide where it goes:

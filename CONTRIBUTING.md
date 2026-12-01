@@ -36,8 +36,9 @@ agents, and we encourage contributors to use AI tools effectively.
   project should read it first
 
 **Git hooks enforce quality automatically.** When a check fails the commit is
-rejected; the agent (or human) sees the output, fixes it, and commits again. For
-the details, see [docs/development.md](docs/development.md#hooks-and-validation).
+rejected; the agent (or human) sees the output, fixes it, and commits again. The
+hook also prints a soft warning, which never blocks a commit, when new code is
+not modular (`scope-check`); see [docs/development.md](docs/development.md#scope-check).
 
 ## Scripts
 

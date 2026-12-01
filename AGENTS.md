@@ -22,6 +22,7 @@ repeated here; `./scripts/lint.sh` and the git hooks are the authority.
 | Changing agent context, prompts, handoffs, or dispatch | `docs/reviewing.md`; skill `.agents/skills/agentic-perf-orchestration` |
 | Creating a worktree or isolated instance | `docs/multi-instance.md` |
 | Finding where code lives | `docs/development.md` § Key file paths |
+| Deciding where new behavior belongs | `docs/design-rules.md` § Scope: core versus modular |
 | Adding a harness, directive, tool, or guardrail | `docs/adding-a-harness.md`, `docs/design-rules.md` |
 | Touching filesystem, subprocess, or HTTP side effects | `docs/filesystem-audit-inventory.md`, `docs/subprocess-inventory.md`, `docs/http-audit-inventory.md` |
 | Changing statuses or the state machine | `docs/status-lifecycle.md` |
@@ -37,6 +38,8 @@ repeated here; `./scripts/lint.sh` and the git hooks are the authority.
 - Prefer async. Use `asyncio.to_thread` for blocking I/O inside async code.
 - Annotate new and modified function signatures (not machine-checked).
 - Commit and let the hooks validate. Fix failures; do not work around them.
+- Run `scripts/scope-check.py --worktree` while developing: core gets only what
+  every deployment needs (`docs/design-rules.md` § Scope: core versus modular).
 - Run services in the background only with `./scripts/start-bg.sh`; a bare
   `&` in a compound command kills them when the tool call exits.
 

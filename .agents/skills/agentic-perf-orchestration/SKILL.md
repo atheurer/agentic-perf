@@ -33,3 +33,6 @@ It groups tracked mentions as code, prompts, skills, tests, and docs, and
 reports a group with no mention as `none`. A name that no test mentions has no
 regression coverage that refers to it. It shows where a name appears, not
 whether a line reads or writes it, so read the matches.
+
+While developing, run `scripts/scope-check.py --worktree` to check that new code
+stays modular ([docs/development.md](../../../docs/development.md#scope-check)).
