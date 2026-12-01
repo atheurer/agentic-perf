@@ -100,21 +100,36 @@ def parse(text: str) -> dict[str, FileDiff]:
     files: dict[str, FileDiff] = {}
     current: FileDiff | None = None
     line = 0
+    in_hunk = False
     for raw in text.splitlines():
-        if raw.startswith("+++ "):
+        if raw.startswith("diff --git "):
+            in_hunk = False
             current = None
+            continue
+        if not in_hunk:
             if raw.startswith("+++ b/"):
                 path = raw[6:]
                 current = files.setdefault(path, FileDiff(path))
-        elif raw.startswith("@@"):
+                continue
+            if raw.startswith("--- a/"):
+                continue
+            if raw.startswith("@@"):
+                match = _HUNK.search(raw)
+                line = int(match.group(1)) if match else 0
+                in_hunk = True
+                continue
+            continue
+        # Inside a hunk: every + / - line is content, even "+++ foo" or "---".
+        if raw.startswith("@@"):
             match = _HUNK.search(raw)
             line = int(match.group(1)) if match else 0
-        elif current is None:
             continue
-        elif raw.startswith("+") and not raw.startswith("+++"):
+        if current is None:
+            continue
+        if raw.startswith("+"):
             current.added.append((line, raw[1:]))
             line += 1
-        elif raw.startswith("-") and not raw.startswith("---"):
+        elif raw.startswith("-"):
             current.removed.append(raw[1:])
     return files
 

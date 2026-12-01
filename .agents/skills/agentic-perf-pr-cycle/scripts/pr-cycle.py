@@ -91,7 +91,7 @@ def checks_for(slug: str, sha: str) -> tuple[dict[str, Any], dict[str, Any]]:
 
 def classify(
     runs: dict[str, Any], statuses: dict[str, Any]
-) -> tuple[list[Row], int, bool]:
+) -> tuple[list[Row], int, int, bool]:
     """Rows of (kind, state, name) for every run and status on one commit."""
     rows: list[Row] = []
     listed = runs.get("check_runs", [])
@@ -110,7 +110,7 @@ def classify(
         kind = {"success": "green", "pending": "pending"}.get(state, "failed")
         rows.append((kind, state or "unknown", item.get("context", "status")))
     total = runs.get("total_count", 0)
-    return rows, total, total > len(listed)
+    return rows, total, len(listed), total > len(listed)
 
 
 def verdict(rows: list[Row]) -> tuple[str, bool, dict[str, int]]:
@@ -160,7 +160,7 @@ def cmd_state(args: list[str]) -> int:
     if not slug:
         die("could not determine the repository from the PR URL")
     head = data["headRefOid"]
-    rows, total, truncated = classify(*checks_for(slug, head))
+    rows, total, fetched, truncated = classify(*checks_for(slug, head))
     state, ok, counts = verdict(rows)
     author = (data.get("author") or {}).get("login", "?")
     draft = "yes" if data.get("isDraft") else "no"
@@ -178,10 +178,9 @@ def cmd_state(args: list[str]) -> int:
     for kind, label, name in sorted(rows, key=lambda r: (r[0] == "green", r[2])):
         print(f"  {label:<12} {name}")
     if truncated:
-        print(f"warning: only {len(rows)} of {total} check runs were fetched")
-        print(
-            f"verdict: INCOMPLETE (the other {total - len(rows)} check runs were not read)"
-        )
+        remaining = total - fetched
+        print(f"warning: only {fetched} of {total} check runs were fetched")
+        print(f"verdict: INCOMPLETE ({remaining} more check run(s) not fetched)")
         return 1
     bad = counts["failed"] + counts["cancelled"] + counts["pending"]
     for kind, label, name in rows:
@@ -205,7 +204,7 @@ def age_days(stamp: str, now: float) -> int:
 
 
 def check_label(slug: str, pr: dict[str, Any]) -> str:
-    rows, _, partial = classify(*checks_for(slug, pr["headRefOid"]))
+    rows, _, _, partial = classify(*checks_for(slug, pr["headRefOid"]))
     _, ok, counts = verdict(rows)
     if partial:
         return "part"

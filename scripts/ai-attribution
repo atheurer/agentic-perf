@@ -230,8 +230,23 @@ cmd_apply_marker() {
         return 0
     fi
     # An abandoned editor leaves only comments; decorating that would turn an
-    # aborted commit into a real one whose subject is the trailer.
-    [[ -n "$(git stripspace --strip-comments < "${msg_file}")" ]] || return 0
+    # aborted commit into a real one whose subject is the trailer.  When
+    # commit.verbose is set git inserts a scissors line and the diff below
+    # it, which git stripspace does not remove.
+    local comment_char="#" scissors_found=0 scissors_line=""
+    comment_char="$(git config --get core.commentChar 2>/dev/null)" || comment_char="#"
+    # Build the scissors marker the same way git does: comment char, space,
+    # 24 dashes, space, >8, space, 24 dashes.
+    scissors_line="${comment_char} ------------------------ >8 ------------------------"
+    {
+        while IFS= read -r _line || [[ -n "${_line}" ]]; do
+            if (( scissors_found == 0 )) && [[ "${_line}" == "${scissors_line}" ]]; then
+                scissors_found=1
+                break
+            fi
+            printf '%s\n' "${_line}"
+        done < "${msg_file}"
+    } | git stripspace --strip-comments | grep -q '[^[:space:]]' || return 0
     while IFS= read -r model; do
         valid_model "${model}" || continue
         git interpret-trailers --in-place --if-exists addIfDifferent \
