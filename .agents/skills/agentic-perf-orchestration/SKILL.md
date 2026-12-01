@@ -5,7 +5,7 @@ description: Develop, debug, and review agentic-perf agent context, prompts, han
 
 # Agentic-perf orchestration development
 
-This skill adds two helpers and does not restate the project's guidance:
+Guidance by task:
 
 - What to check, and the edge cases to test:
   [docs/reviewing.md](../../../docs/reviewing.md), including

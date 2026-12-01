@@ -1,9 +1,8 @@
 # Pull request workflow
 
 How to review, update, validate, and land a pull request, one at a time. Lint
-and test commands are in [development.md](development.md#hooks-and-validation)
-and are not repeated here. The helper `pr-cycle` reports PR and check state
-deterministically. Run it from the repository root as
+and test commands: [development.md](development.md#hooks-and-validation). The
+helper `pr-cycle` reports PR and check state deterministically. Run it from the repository root as
 `.agents/skills/agentic-perf-pr-cycle/scripts/pr-cycle.py`; this page calls it
 `pr-cycle`. The workflow does not depend on it.
 

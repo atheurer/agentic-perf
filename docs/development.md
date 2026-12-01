@@ -2,7 +2,7 @@
 
 Day-to-day reference for working on this repository: where code lives, how
 to run services, testing conventions, and how hooks and validation fit
-together. [`AGENTS.md`](../AGENTS.md) routes here on demand.
+together.
 
 ## Key file paths
 

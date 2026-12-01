@@ -10,9 +10,8 @@ install tooling, execute benchmarks, and deliver structured analysis.
 **First session in a fresh clone:** run `./scripts/dev-setup.sh` once. Without
 it no commit checks run — no lint, no tests, no attribution.
 
-This file is the always-loaded core. Load other docs on demand using the
-table below. Anything a tool enforces (lint, format, hooks, CI) is not
-repeated here; `./scripts/lint.sh` and the git hooks are the authority.
+Use the table below to load docs on demand. For anything a tool can
+check (lint, format, hooks, CI), the tool is the authority.
 
 ## Where to look
 

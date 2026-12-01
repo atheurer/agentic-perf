@@ -6,7 +6,7 @@ description: Review, update, validate, and land agentic-perf pull requests, incl
 # Agentic-perf PR cycle
 
 The workflow is [docs/pr-workflow.md](../../../docs/pr-workflow.md); read it
-first. This skill adds helpers and does not restate it. Lint and test commands
+first. Lint and test commands
 are in [docs/development.md](../../../docs/development.md#hooks-and-validation).
 
 ## Helpers
