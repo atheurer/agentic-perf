@@ -615,7 +615,13 @@ def drain_abandoned_spools(
         except SpoolCorruption as exc:
             logger.warning("Quarantined corrupt trace spool %s: %s", path, exc)
             continue
-        except Exception:
+        except Exception as exc:
+            if exc.__class__.__name__ == "_TraceFlushDeadlineExceeded":
+                # Hitting the flush deadline is the documented normal end of
+                # a bounded sweep (partial progress is kept); do not report
+                # it, with a traceback, as a delivery failure.
+                logger.debug("Trace spool sweep reached its flush deadline at %s", path)
+                continue
             # A delivery failure on one spool must not abort the sweep of
             # the remaining spools; the prefix was already acknowledged.
             logger.exception("Failed to drain trace spool %s", path)

@@ -767,6 +767,64 @@ def test_abandoned_drain_batches_and_acks_once_per_batch(tmp_path) -> None:
     assert not (tmp_path / "orphan.spool").exists()
 
 
+def test_abandoned_drain_batch_failure_leaves_frames_unacked(tmp_path) -> None:
+    """A batch is acknowledged only after it was accepted. If delivery
+    fails, the frames of that batch (and later ones) must replay."""
+    producer = TraceSpool(tmp_path, name="orphan")
+    events = [event() for _ in range(5)]
+    for item in events:
+        producer.append(item)
+    producer.close()
+
+    calls = 0
+
+    def deliver_batch(items) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("ingest failed")
+
+    count = drain_abandoned_spools(
+        tmp_path, lambda item: None, deliver_batch=deliver_batch, batch_limit=2
+    )
+    assert count == 2  # only the accepted batch is counted
+    reopened = TraceSpool(tmp_path, name="orphan", create=False)
+    pending = [str(item.event_id) for _, item in reopened.pending()]
+    assert pending == [str(item.event_id) for item in events[2:]]
+    reopened.close()
+
+
+def test_abandoned_drain_deadline_after_a_batch_keeps_progress(tmp_path, monkeypatch):
+    """Expiring the budget mid-sweep keeps the acknowledged batch and
+    leaves the rest for the next sweep (no ack, no loss)."""
+    import providers.tracing.spool as spool_module
+
+    producer = TraceSpool(tmp_path, name="orphan")
+    events = [event() for _ in range(6)]
+    for item in events:
+        producer.append(item)
+    producer.close()
+
+    now = [0.0]
+    monkeypatch.setattr(spool_module.time, "monotonic", lambda: now[0])
+
+    def deliver_batch(items) -> None:
+        now[0] += 100.0  # the first batch consumes the whole budget
+
+    count = drain_abandoned_spools(
+        tmp_path,
+        lambda item: None,
+        deliver_batch=deliver_batch,
+        batch_limit=2,
+        deadline=50.0,
+    )
+    assert count == 2
+    reopened = TraceSpool(tmp_path, name="orphan", create=False)
+    pending = [str(item.event_id) for _, item in reopened.pending()]
+    assert pending == [str(item.event_id) for item in events[2:]]
+    reopened.close()
+
+
 def test_abandoned_drain_deadline_yields_partial_progress(tmp_path) -> None:
     """#1364: hitting the wall-clock budget stops the sweep with the
     acknowledged offsets kept; the next sweep continues."""
