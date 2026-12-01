@@ -2315,6 +2315,14 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(
     monkeypatch.setattr(paths, "TICKET_DIR", tmp_path / "tickets")
     adapter = FakeCrucibleMCP()
 
+    class InstalledControllerSSH:
+        """Crucible is installed on the controller (probe exits 0)."""
+
+        async def run(self, host, command, timeout=30):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+
     class Provider:
         organization_resolver = OrganizationSkillResolver.from_instance_config({})
 
@@ -2327,7 +2335,7 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(
         "ticket_id": "PERF-MCP-METADATA-REFS",
         "agent_name": "benchmark-agent",
         "phase": "benchmark",
-        "ssh": None,
+        "ssh": InstalledControllerSSH(),
         "controller_host": "controller.example.test",
         "mcp_adapter": adapter,
         "subject": "harness/crucible",
