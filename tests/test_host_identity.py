@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from providers.host_identity import (
     extract_host_identities,
+    is_human_authored_comment,
     resolve_submitted_host,
 )
 
@@ -33,6 +34,33 @@ class TestExtractHostIdentities:
     def test_empty_and_non_string(self):
         assert extract_host_identities("") == set()
 
+    def test_trailing_dot_is_extracted_without_root_label(self):
+        assert extract_host_identities("Use h1.site.example.com. now.") == {
+            "h1.site.example.com"
+        }
+
+
+class TestHumanAuthoredComment:
+    def test_human_authors_are_authoritative(self):
+        assert is_human_authored_comment({"author": "user"})
+        assert is_human_authored_comment({"author": "requester"})
+
+    def test_agent_and_system_authors_are_not_authoritative(self):
+        for author in (
+            "system",
+            "orchestrator",
+            "triage-agent",
+            "resource-agent",
+            "chat-agent",
+            "benchmark",
+            "benchmark-agent/execute_benchmark",
+        ):
+            assert not is_human_authored_comment({"author": author})
+
+    def test_malformed_comment_is_not_authoritative(self):
+        assert not is_human_authored_comment("not a comment")
+        assert not is_human_authored_comment({"author": ""})
+
 
 class TestResolveSubmittedHost:
     def test_exact_case_insensitive_match(self):
@@ -41,6 +69,21 @@ class TestResolveSubmittedHost:
             ["u37-h12-000-r7725.rdu3.labs.perfscale.redhat.com"],
         )
         assert canonical == "u37-h12-000-r7725.rdu3.labs.perfscale.redhat.com"
+        assert reason == "exact"
+
+    def test_trailing_dot_matches_without_trailing_dot(self):
+        canonical, reason = resolve_submitted_host(
+            "h1.site.example.com.",
+            ["h1.site.example.com"],
+        )
+        assert canonical == "h1.site.example.com"
+        assert reason == "exact"
+
+        canonical, reason = resolve_submitted_host(
+            "h1.site.example.com",
+            ["h1.site.example.com."],
+        )
+        assert canonical == "h1.site.example.com"
         assert reason == "exact"
 
     def test_recovers_one_omitted_interior_label(self):
@@ -93,13 +136,14 @@ class TestTriageHostIdentityCorrections:
     """The triage completion applies recovery and rejection (#1381)."""
 
     @staticmethod
-    def _run(required_hosts, result, description=_DESCRIPTION):
+    def _run(required_hosts, result, description=_DESCRIPTION, comments=None):
         from agents.triage.agent import _apply_host_identity_corrections
 
         ticket = {
             "id": "PERF-TEST",
             "summary": "network throughput on named hosts",
             "description": description,
+            "comments": comments or [],
         }
         return _apply_host_identity_corrections(required_hosts, result, ticket)
 
@@ -112,16 +156,41 @@ class TestTriageHostIdentityCorrections:
                 "server_host": "u37-h14-000-r7725.labs.perfscale.redhat.com"
             },
             "scoped_context": {
-                "resource": "u37-h14-000-r7725.labs.perfscale.redhat.com"
+                "resource": (
+                    "Use u37-h14-000-r7725.labs.perfscale.redhat.com as server"
+                )
             },
+            "execution_plan": [
+                {
+                    "agent_type": "resource",
+                    "params": {
+                        "required_hosts": [
+                            {
+                                "roles": ["server"],
+                                "host": ("u37-h14-000-r7725.labs.perfscale.redhat.com"),
+                            }
+                        ],
+                        "scoped_context": {
+                            "resource": (
+                                "Connect to "
+                                "u37-h14-000-r7725.labs.perfscale.redhat.com."
+                            )
+                        },
+                    },
+                }
+            ],
         }
         error, note = self._run(required_hosts, result)
         assert error is None
-        assert "rdu3" in note
         canonical = "u37-h14-000-r7725.rdu3.labs.perfscale.redhat.com"
+        bad = "u37-h14-000-r7725.labs.perfscale.redhat.com"
+        assert f"{bad!r} -> {canonical!r}" in note
         assert required_hosts[0]["host"] == canonical
         assert result["parsed_specs"]["server_host"] == canonical
-        assert result["scoped_context"]["resource"] == canonical
+        assert result["scoped_context"]["resource"] == f"Use {canonical} as server"
+        step_params = result["execution_plan"][0]["params"]
+        assert step_params["required_hosts"][0]["host"] == canonical
+        assert step_params["scoped_context"]["resource"] == f"Connect to {canonical}."
 
     def test_unmatched_host_with_near_miss_evidence_rejects(self):
         required_hosts = [
@@ -157,6 +226,60 @@ class TestTriageHostIdentityCorrections:
         assert error is None
         assert note == ""
 
+    def test_case_insensitive_match_is_rewritten_to_ticket_spelling(self):
+        canonical = "u37-h12-000-r7725.rdu3.labs.perfscale.redhat.com"
+        required_hosts = [{"roles": ["server"], "host": canonical.upper()}]
+        result = {"scoped_context": {"resource": f"Use {canonical.upper()}."}}
+        error, note = self._run(required_hosts, result)
+        assert error is None
+        assert required_hosts[0]["host"] == canonical
+        assert result["scoped_context"]["resource"] == f"Use {canonical}."
+        assert f"{canonical.upper()!r} -> {canonical!r}" in note
+
+    def test_ip_family_is_not_near_miss_evidence(self):
+        required_hosts = [{"roles": ["server"], "host": "10.9.9.9"}]
+        error, note = self._run(
+            required_hosts,
+            {},
+            description="the client is 10.1.1.5",
+        )
+        assert error is None
+        assert note == ""
+        assert required_hosts[0]["host"] == "10.9.9.9"
+
+    def test_shared_site_suffix_is_not_near_miss_evidence(self):
+        required_hosts = [{"roles": ["server"], "host": "other-host.site.example.com"}]
+        error, note = self._run(
+            required_hosts,
+            {},
+            description="the client is client-host.other.example.com",
+        )
+        assert error is None
+        assert note == ""
+
+    def test_plan_step_near_miss_rejects_before_plan_is_stored(self):
+        result = {
+            "execution_plan": [
+                {
+                    "agent_type": "resource",
+                    "params": {
+                        "required_hosts": [
+                            {
+                                "roles": ["server"],
+                                "host": (
+                                    "u37-h14-000-r7725.rdu3.labs.perfscale.example.com"
+                                ),
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+        error, note = self._run([], result)
+        assert error is not None
+        assert "execution_plan[0].params.required_hosts" in error
+        assert note == ""
+
     def test_no_host_text_skips_validation(self):
         required_hosts = [{"roles": ["server"], "host": "anything.example.com"}]
         error, note = self._run(
@@ -187,6 +310,79 @@ def test_handoff_failure_names_triage_as_the_source():
     assert not ok
     assert "triage stage" in reason
     assert "resource agent cannot repair" in reason
+
+
+def test_triage_rejection_comment_does_not_authorize_bad_host_on_rerun():
+    """#1381: the rejection message contains the bad host; rerun must reject it."""
+    bad = "u37-h14-000-r7725.perfscale.redhat.com"
+    required = [{"roles": ["server"], "host": bad}]
+    run = TestTriageHostIdentityCorrections._run
+
+    first_error, _ = run(required, {})
+    assert first_error is not None
+
+    rerun_error, _ = run(
+        [{"roles": ["server"], "host": bad}],
+        {},
+        comments=[
+            {
+                "author": "triage-agent",
+                "body": f"**Triage validation failed:** - {bad!r}: no match",
+            }
+        ],
+    )
+    assert rerun_error is not None
+    assert bad in rerun_error
+
+
+def test_triage_correction_comment_does_not_short_circuit_rerun_correction():
+    """#1381: a prior correction note echoes the bad spelling but is not evidence."""
+    bad = "u37-h14-000-r7725.labs.perfscale.redhat.com"
+    good = "u37-h14-000-r7725.rdu3.labs.perfscale.redhat.com"
+    run = TestTriageHostIdentityCorrections._run
+
+    required = [{"roles": ["server"], "host": bad}]
+    error, note = run(required, {})
+    assert error is None
+    assert required[0]["host"] == good
+    assert bad in note
+
+    required = [{"roles": ["server"], "host": bad}]
+    error, note = run(
+        required,
+        {},
+        comments=[
+            {
+                "author": "triage-agent",
+                "body": (
+                    "Corrected host identity transcription against the ticket "
+                    f"text: {bad!r} -> {good!r}"
+                ),
+            }
+        ],
+    )
+    assert error is None
+    assert required[0]["host"] == good
+    assert f"{bad!r} -> {good!r}" in note
+
+
+def test_agent_comment_is_not_the_only_authority_for_a_bad_host():
+    """#1381: only human-authored comments contribute host candidates."""
+    bad = "u37-h14-000-r7725.perfscale.redhat.com"
+    for author in (
+        "triage-agent",
+        "resource-agent",
+        "chat-agent",
+        "benchmark",
+        "benchmark-agent/execute_benchmark",
+    ):
+        rejection, _note = TestTriageHostIdentityCorrections._run(
+            [{"roles": ["server"], "host": bad}],
+            {},
+            comments=[{"author": author, "body": f"use {bad} instead"}],
+        )
+        assert rejection is not None, author
+        assert bad in rejection
 
 
 def test_comment_authoritative_host_not_rejected():
@@ -221,11 +417,11 @@ def test_system_comment_hosts_are_not_authoritative():
         "comments": [
             {
                 "author": "orchestrator",
-                "body": "retrying with host-c.site.example.com",
+                "body": "retrying with host-a.other.example.com",
             }
         ],
     }
-    required = [{"host": "host-c.site.example.com", "role": "client"}]
+    required = [{"host": "host-a.other.example.com", "role": "client"}]
     rejection, _note = _apply_host_identity_corrections(required, {}, ticket)
     assert rejection is not None
-    assert "host-c.site.example.com" in rejection
+    assert "host-a.other.example.com" in rejection

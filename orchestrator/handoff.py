@@ -14,6 +14,64 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
+def _host_identity_key(value: object) -> str:
+    """Return a DNS-, IP-, and case-insensitive key for a host identity."""
+    if not isinstance(value, str):
+        return ""
+    return value.strip().rstrip(".").casefold()
+
+
+def _check_named_host_identities(ticket: dict[str, Any]) -> tuple[bool, str]:
+    """Require user-named hosts to match the hosts allocated for the ticket."""
+    cf = ticket.get("custom_fields", {})
+    required_hosts = cf.get("required_hosts", [])
+    named_hosts = [
+        host["host"]
+        for host in required_hosts
+        if isinstance(host, dict)
+        and isinstance(host.get("host"), str)
+        and host["host"].strip()
+    ]
+    if not named_hosts:
+        return True, ""
+
+    allocation = cf.get("assigned_hardware_ips", {})
+    if not isinstance(allocation, dict):
+        return True, ""
+    assigned: list[str] = []
+    controller = allocation.get("controller")
+    if isinstance(controller, str) and controller.strip():
+        assigned.append(controller)
+    targets = allocation.get("targets", [])
+    if isinstance(targets, list):
+        assigned.extend(
+            target for target in targets if isinstance(target, str) and target.strip()
+        )
+    if not assigned:
+        return True, ""
+
+    assigned_keys = {_host_identity_key(host) for host in assigned}
+    missing = [
+        host for host in named_hosts if _host_identity_key(host) not in assigned_keys
+    ]
+    if not missing:
+        return True, ""
+
+    # #1381: these identities were transcribed by the TRIAGE stage from the
+    # human-authored ticket text; the resource agent can only echo what
+    # required_hosts contains. Name the originating stage so the operator
+    # corrects the source, not the echo.
+    return (
+        False,
+        f"User-provided host identities not found in assigned_hardware_ips: "
+        f"expected={missing}; received={sorted(set(assigned))}. These strings "
+        f"were transcribed by the triage stage from human-authored ticket "
+        f"text and are re-validated at host-consuming handoffs — correct "
+        f"required_hosts (re-run triage or fix the ticket fields); the "
+        f"resource agent cannot repair them.",
+    )
+
+
 def check_handoff(status: str, ticket: dict[str, Any]) -> tuple[bool, str]:
     """Validate that a ticket is ready for the given status.
 
@@ -22,6 +80,9 @@ def check_handoff(status: str, ticket: dict[str, Any]) -> tuple[bool, str]:
     checker = _CHECKS.get(status)
     if checker is None:
         return True, ""
+    identity_ok, identity_reason = _check_named_host_identities(ticket)
+    if not identity_ok:
+        return False, identity_reason
     return checker(ticket)
 
 
@@ -140,26 +201,6 @@ def _check_awaiting_provision(ticket: dict[str, Any]) -> tuple[bool, str]:
             f"controller for roles {roles}, but only {len(unique_targets)} "
             f"unique target(s) found (controller={controller})",
         )
-
-    named_hosts = [h["host"] for h in required_hosts if h.get("host")]
-    if named_hosts:
-        all_assigned = {controller} if controller else set()
-        all_assigned.update(targets)
-        missing = [h for h in named_hosts if h not in all_assigned]
-        if missing:
-            # #1381: these identities were transcribed by the TRIAGE stage
-            # from the ticket text; the resource agent can only echo what
-            # required_hosts contains. Name the originating stage so the
-            # operator corrects the source, not the echo.
-            return (
-                False,
-                f"User-provided host identities not found in "
-                f"assigned_hardware_ips: {missing}. These strings were "
-                f"transcribed by the triage stage from the ticket "
-                f"description and are re-validated on every transition — "
-                f"correct required_hosts (re-run triage or fix the ticket "
-                f"fields); the resource agent cannot repair them.",
-            )
 
     return True, ""
 

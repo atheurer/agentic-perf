@@ -376,20 +376,30 @@ async def _validate_harness_and_suite(
 def _identity_family_candidates(submitted: str, candidates: set[str]) -> list[str]:
     """Candidates plausibly related to a submitted identity.
 
-    Evidence that the ticket text names hosts in this identity's family:
-    a shared first label, or a shared last two labels (the site suffix).
-    Used only to decide whether a mismatch is a bad transcription worth
-    rejecting (#1381) — never to pick a match.
+    Evidence that the ticket text names hosts in this identity's family is a
+    shared first label. A shared site suffix is too common to justify blocking
+    a ticket, and IP literals have no family: they are only ever matched
+    exactly. Used only to decide whether a mismatch is a bad transcription
+    worth rejecting (#1381) — never to pick a match.
     """
-    sub_labels = submitted.lower().split(".")
+    from providers.host_identity import is_ip_literal
+
+    submitted = submitted.strip().rstrip(".")
+    if is_ip_literal(submitted):
+        return []
+    sub_labels = submitted.casefold().split(".")
+    if len(sub_labels) < 2:
+        return []
     related = []
     for candidate in candidates:
-        cand_labels = candidate.lower().split(".")
-        if not sub_labels or not cand_labels:
+        candidate = str(candidate).strip().rstrip(".")
+        if is_ip_literal(candidate):
+            continue
+        cand_labels = candidate.casefold().split(".")
+        if len(cand_labels) < 2:
             continue
         shares_first = cand_labels[0] == sub_labels[0]
-        shares_suffix = cand_labels[-2:] == sub_labels[-2:]
-        if shares_first or shares_suffix:
+        if shares_first:
             related.append(candidate)
     return related
 
@@ -405,10 +415,11 @@ def _apply_host_identity_corrections(
     dropped DNS label used to travel to every later handoff and wedge the
     ticket permanently. The ticket text is authoritative:
 
-    - exact (case-insensitive) matches pass untouched;
+    - exact (case-insensitive) matches are rewritten to the ticket's spelling;
     - unambiguously recoverable submissions (one omitted interior label)
-      are rewritten to the authoritative string, in required_hosts and in
-      matching parsed_specs/scoped_context values;
+      are rewritten to the authoritative string across top-level and
+      per-step required_hosts and matching parsed_specs/scoped_context text;
+      the rewrite is returned in the note so the operator can see it;
     - submissions with near-miss evidence but no unambiguous match reject
       the triage result with a per-host diff — the bad string must not
       travel;
@@ -416,72 +427,101 @@ def _apply_host_identity_corrections(
       the identity may legitimately come from a clarification comment or
       structured field the extraction cannot see.
 
+    A unique single-label recovery is still not proof that the submitted
+    string was a typo rather than a different real host. Callers must surface
+    the returned note to the operator; it is never a silent rewrite.
+
     Returns (rejection_message, correction_note); both None when nothing
     to do.
     """
     from providers.host_identity import (
         extract_host_identities,
+        is_human_authored_comment,
+        replace_host_identities,
         resolve_submitted_host,
     )
 
     description = ticket.get("description") or ""
     summary = ticket.get("summary") or ""
     candidates = extract_host_identities(description) | extract_host_identities(summary)
-    # User clarification comments are authoritative too: a comment may
+    # Human clarification comments are authoritative too: a comment may
     # legitimately correct or introduce a host after the description was
-    # written, and those identities must not be rejected as transcription
-    # failures for not appearing in the description.
+    # written. Agent diagnostics are not: triage's own rejection/correction
+    # text contains the bad host and must not re-authorize it on rerun.
     for comment in ticket.get("comments") or []:
-        if isinstance(comment, dict) and comment.get("author") not in (
-            "system",
-            "orchestrator",
-        ):
+        if is_human_authored_comment(comment):
             body = comment.get("body")
             if isinstance(body, str):
                 candidates |= extract_host_identities(body)
     if not candidates:
         return None, ""
-    lowered = {candidate.lower() for candidate in candidates}
+
+    host_sources: list[tuple[str, list[dict[str, Any]]]] = [
+        ("required_hosts", required_hosts)
+    ]
+    raw_plan = result.get("execution_plan")
+    if isinstance(raw_plan, list):
+        for index, step in enumerate(raw_plan):
+            if not isinstance(step, dict):
+                continue
+            params = step.get("params")
+            if not isinstance(params, dict):
+                continue
+            step_hosts = params.get("required_hosts")
+            if isinstance(step_hosts, list):
+                host_sources.append(
+                    (f"execution_plan[{index}].params.required_hosts", step_hosts)
+                )
+
     corrections: dict[str, str] = {}
     problems: list[str] = []
-    for host in required_hosts:
-        if not isinstance(host, dict):
-            continue
-        submitted = host.get("host")
-        if not isinstance(submitted, str) or not submitted.strip():
-            continue
-        submitted = submitted.strip()
-        if submitted.lower() in lowered:
-            continue
-        canonical, _reason = resolve_submitted_host(submitted, candidates)
-        if canonical is not None:
-            corrections[submitted] = canonical
-            continue
-        family = _identity_family_candidates(submitted, candidates)
-        if family:
-            closest = ", ".join(sorted(family)[:3])
-            problems.append(
-                f"- {submitted!r}: no unambiguous match in the ticket text "
-                f"(closest: {closest})"
-            )
+    for source_name, hosts in host_sources:
+        for host in hosts:
+            if not isinstance(host, dict):
+                continue
+            submitted = host.get("host")
+            if not isinstance(submitted, str) or not submitted.strip():
+                continue
+            submitted = submitted.strip()
+            canonical, _reason = resolve_submitted_host(submitted, candidates)
+            if canonical is not None:
+                if canonical != submitted:
+                    corrections[submitted] = canonical
+                continue
+            family = _identity_family_candidates(submitted, candidates)
+            if family:
+                closest = ", ".join(sorted(family)[:3])
+                problems.append(
+                    f"- {submitted!r} in {source_name}: no unambiguous match "
+                    f"in the ticket text (closest: {closest})"
+                )
     if problems:
         return (
             "triage could not transcribe every user-named host verbatim. "
-            "The ticket description is authoritative — copy these "
+            "The ticket text (description, summary, and human comments) is "
+            "authoritative — copy these "
             "identities character for character:\n" + "\n".join(problems),
             "",
         )
     if not corrections:
         return None, ""
-    for host in required_hosts:
-        if isinstance(host, dict) and isinstance(host.get("host"), str):
-            replacement = corrections.get(host["host"].strip())
+
+    correction_lookup = {
+        submitted.strip().rstrip(".").casefold(): canonical
+        for submitted, canonical in corrections.items()
+    }
+    for _source_name, hosts in host_sources:
+        for host in hosts:
+            if not isinstance(host, dict) or not isinstance(host.get("host"), str):
+                continue
+            key = host["host"].strip().rstrip(".").casefold()
+            replacement = correction_lookup.get(key)
             if replacement is not None:
                 host["host"] = replacement
 
     def _correct_nested(value: Any) -> Any:
         if isinstance(value, str):
-            return corrections.get(value.strip(), value)
+            return replace_host_identities(value, corrections)
         if isinstance(value, list):
             return [_correct_nested(item) for item in value]
         if isinstance(value, dict):
@@ -492,6 +532,19 @@ def _apply_host_identity_corrections(
         section = result.get(field_name)
         if isinstance(section, (dict, list)):
             result[field_name] = _correct_nested(section)
+
+    # Per-step scoped_context is prose delivered when that step runs, so it
+    # must receive the same in-sentence token corrections as ticket-level text.
+    if isinstance(raw_plan, list):
+        for step in raw_plan:
+            if not isinstance(step, dict):
+                continue
+            params = step.get("params")
+            if not isinstance(params, dict):
+                continue
+            scoped = params.get("scoped_context")
+            if isinstance(scoped, (dict, list)):
+                params["scoped_context"] = _correct_nested(scoped)
     note = "; ".join(
         f"{submitted!r} -> {canonical!r}"
         for submitted, canonical in sorted(corrections.items())
@@ -1303,11 +1356,10 @@ class TriageAgent(AgentBase):
                 f"```json\n{json.dumps(existing_directives, indent=2)}\n```\n"
             )
 
-        _TRIAGE_NOISE_AUTHORS = frozenset({"system", "orchestrator"})
+        from providers.host_identity import is_human_authored_comment
+
         relevant_comments = [
-            c
-            for c in (ticket.get("comments") or [])
-            if c.get("author") not in _TRIAGE_NOISE_AUTHORS
+            c for c in (ticket.get("comments") or []) if is_human_authored_comment(c)
         ]
         if relevant_comments:
             content += "\n## Previous Comments\n"

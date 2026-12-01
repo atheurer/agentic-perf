@@ -14,8 +14,12 @@ The helpers here are deliberately conservative:
   candidate that differs from the submitted string by EXACTLY ONE omitted
   interior DNS label (the observed failure mode — a dropped middle label
   like ``rdu3.``). First and last labels must be identical. There is no
-  edit-distance or multi-label matching: a wrong host must never be
-  silently bound to a submitted identity.
+  edit-distance or multi-label matching.
+
+Uniqueness is not proof that the submitted string was itself a typo: a
+submitted real host A can still resemble a different real host B in the
+ticket text. Triage therefore surfaces every recovery as an operator-facing
+correction note rather than binding it silently.
 """
 
 from __future__ import annotations
@@ -40,11 +44,43 @@ _IPV6_TOKEN = re.compile(
 )
 
 
-def _is_ip_literal(value: str) -> bool:
+def is_ip_literal(value: str) -> bool:
     """True when the value parses as an IPv4 or IPv6 address."""
     try:
         ipaddress.ip_address(value)
     except ValueError:
+        return False
+    return True
+
+
+_SYSTEM_OR_AGENT_COMMENT_AUTHORS = frozenset(
+    {"system", "orchestrator", "chat-agent", "benchmark"}
+)
+
+
+def is_human_authored_comment(comment: object) -> bool:
+    """Return whether a ticket comment is authoritative human input.
+
+    Host identities may only be sourced from the description, summary, and
+    human-authored comments. Agent diagnostics and retry notes routinely echo
+    the bad string a previous run rejected, so treating their author as user
+    evidence lets triage re-accept its own rejection output on rerun.
+
+    This is name-based for now because ``Comment`` has no author-kind field.
+    Add a first-class principal kind to ``AddCommentRequest`` (human, agent,
+    system) and use that here instead of inferring it from author names.
+    """
+    if not isinstance(comment, dict):
+        return False
+    author = comment.get("author")
+    if not isinstance(author, str):
+        return False
+    normalized = author.strip().casefold()
+    if not normalized or normalized in _SYSTEM_OR_AGENT_COMMENT_AUTHORS:
+        return False
+    if normalized.endswith("-agent"):
+        return False
+    if normalized.endswith("/execute_benchmark"):
         return False
     return True
 
@@ -63,19 +99,29 @@ def extract_host_identities(text: str) -> set[str]:
         token = match.group(0).rstrip(".")
         # Require at least one letter: pure digit/hyphen dot-separated
         # tokens are version strings ("5.14.0-70.13.1"), not hostnames.
-        if token and not _is_ip_literal(token) and any(c.isalpha() for c in token):
+        if token and not is_ip_literal(token) and any(c.isalpha() for c in token):
             found.add(token)
     for match in _IPV4_TOKEN.finditer(text):
         found.add(match.group(0))
     for match in _IPV6_TOKEN.finditer(text):
         token = match.group(0)
-        if _is_ip_literal(token):
+        if is_ip_literal(token):
             found.add(token)
     return found
 
 
 def _labels(host: str) -> list[str]:
     return host.split(".")
+
+
+def _canonical_host(value: str) -> str:
+    """Trim whitespace and the optional DNS root label from a host string."""
+    return str(value).strip().rstrip(".")
+
+
+def _host_key(value: str) -> str:
+    """Return a comparison key for a DNS identity or IP literal."""
+    return _canonical_host(value).casefold()
 
 
 def _single_interior_label_deletion(submitted: str, candidate: str) -> bool:
@@ -105,35 +151,46 @@ def resolve_submitted_host(
     DNS label; otherwise ``None`` and ``reason`` explains the outcome for
     an operator-facing message.
     """
-    submitted = submitted.strip()
+    submitted = _canonical_host(submitted)
     if not submitted:
         return None, "empty host identity"
-    if _is_ip_literal(submitted):
+    if is_ip_literal(submitted):
         # IP literals are exact-match only; there is no label structure to
         # recover, and never a reason to rewrite one.
         for candidate in candidates:
-            if str(candidate).strip() == submitted:
-                return str(candidate).strip(), "exact"
+            canonical = _canonical_host(str(candidate))
+            if canonical == submitted:
+                return canonical, "exact"
         return None, "IP address not found verbatim"
 
-    lowered = submitted.lower()
-    matches = [
-        str(candidate).strip()
-        for candidate in candidates
-        if str(candidate).strip().lower() == lowered
-    ]
+    lowered = submitted.casefold()
+    normalized_candidates: dict[str, str] = {}
+    for candidate in candidates:
+        canonical = _canonical_host(str(candidate))
+        normalized_candidates.setdefault(canonical.casefold(), canonical)
+    matches = [value for key, value in normalized_candidates.items() if key == lowered]
     if len(matches) == 1:
         return matches[0], "exact"
-    if len(matches) > 1:
-        return None, "multiple case-insensitive matches"
 
     deletions = [
-        str(candidate).strip()
-        for candidate in candidates
-        if _single_interior_label_deletion(lowered, str(candidate).strip().lower())
+        value
+        for key, value in normalized_candidates.items()
+        if _single_interior_label_deletion(lowered, key)
     ]
     if len(deletions) == 1:
         return deletions[0], "restored one omitted DNS label"
     if len(deletions) > 1:
         return None, "multiple candidates differ by one omitted label"
     return None, "no exact or single-label-deletion match"
+
+
+def replace_host_identities(text: str, replacements: dict[str, str]) -> str:
+    """Replace FQDN tokens inside prose using case-insensitive lookups."""
+    if not isinstance(text, str) or not text or not replacements:
+        return text
+    lookup = {_host_key(source): target for source, target in replacements.items()}
+
+    def _replace(match: re.Match[str]) -> str:
+        return lookup.get(_host_key(match.group(0)), match.group(0))
+
+    return _HOST_TOKEN.sub(_replace, text)
