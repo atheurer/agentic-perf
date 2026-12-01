@@ -1851,6 +1851,64 @@ class _ProbeSSH:
 
 
 @pytest.mark.asyncio
+async def test_controller_install_state_is_tri_state():
+    """A failed probe is "unknown", not "absent": a transport error must
+    not elect upstream and hand the agent the wrong harness contract."""
+    from agents.skill_gateway import (
+        _CONTROLLER_INSTALL_ABSENT,
+        _CONTROLLER_INSTALL_PRESENT,
+        _CONTROLLER_INSTALL_UNKNOWN,
+        _controller_install_state,
+    )
+
+    assert (
+        await _controller_install_state(_ProbeSSH(0), "controller.example")
+        == _CONTROLLER_INSTALL_PRESENT
+    )
+    assert (
+        await _controller_install_state(_ProbeSSH(1), "controller.example")
+        == _CONTROLLER_INSTALL_ABSENT
+    )
+    # ssh(1) transport failure and the executor's timeout sentinel.
+    assert (
+        await _controller_install_state(_ProbeSSH(255), "controller.example")
+        == _CONTROLLER_INSTALL_UNKNOWN
+    )
+    assert (
+        await _controller_install_state(_ProbeSSH(-1), "controller.example")
+        == _CONTROLLER_INSTALL_UNKNOWN
+    )
+    assert (
+        await _controller_install_state(
+            _ProbeSSH(0, raise_exc=True), "controller.example"
+        )
+        == _CONTROLLER_INSTALL_UNKNOWN
+    )
+    assert (
+        await _controller_install_state(None, "controller.example")
+        == _CONTROLLER_INSTALL_ABSENT
+    )
+    assert (
+        await _controller_install_state(_ProbeSSH(0), None)
+        == _CONTROLLER_INSTALL_ABSENT
+    )
+
+
+def test_software_source_election_mapping():
+    """Only a definite "not installed" may elect upstream."""
+    from agents.skill_gateway import (
+        _CONTROLLER_INSTALL_ABSENT,
+        _CONTROLLER_INSTALL_PRESENT,
+        _CONTROLLER_INSTALL_UNKNOWN,
+        _elect_software_source,
+    )
+
+    assert _elect_software_source(_CONTROLLER_INSTALL_ABSENT) == "upstream"
+    assert _elect_software_source(_CONTROLLER_INSTALL_PRESENT) == "controller"
+    assert _elect_software_source(_CONTROLLER_INSTALL_UNKNOWN) == "controller"
+
+
+@pytest.mark.asyncio
 async def test_controller_has_crucible_probe():
     from agents.skill_gateway import _controller_has_crucible
 
