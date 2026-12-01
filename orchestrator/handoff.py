@@ -26,13 +26,34 @@ def _check_named_host_identities(ticket: dict[str, Any]) -> tuple[bool, str]:
     """Require user-named hosts to match the hosts allocated for the ticket."""
     cf = ticket.get("custom_fields", {})
     required_hosts = cf.get("required_hosts", [])
-    named_hosts = [
-        host["host"]
-        for host in required_hosts
-        if isinstance(host, dict)
-        and isinstance(host.get("host"), str)
-        and host["host"].strip()
-    ]
+    bindings = cf.get("host_bindings", {})
+    if not isinstance(bindings, dict):
+        bindings = {}
+    named_hosts: list[str] = []
+    unresolved_refs: list[str] = []
+    for host in required_hosts:
+        if not isinstance(host, dict):
+            continue
+        ref = host.get("host_ref")
+        if isinstance(ref, str) and ref.strip():
+            binding = bindings.get(ref)
+            canonical = binding.get("host") if isinstance(binding, dict) else None
+            if isinstance(canonical, str) and canonical.strip():
+                named_hosts.append(canonical)
+            else:
+                unresolved_refs.append(ref)
+            continue
+        if isinstance(host.get("host"), str) and host["host"].strip():
+            named_hosts.append(host["host"])
+
+    if unresolved_refs:
+        return (
+            False,
+            "Triage left unresolved host references on required_hosts: "
+            f"{sorted(set(unresolved_refs))}. expected=resolved host_bindings; "
+            f"received={sorted(set(unresolved_refs))}. Re-run triage so code "
+            "can resolve every host_ref from the human-authored candidate table.",
+        )
     if not named_hosts:
         return True, ""
 

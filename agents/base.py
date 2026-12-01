@@ -1477,7 +1477,14 @@ class AgentBase(ABC):
                         self._hitl_just_resumed = True
                         self._post_hitl_nudge_used = False
                         continue
-                    await self._handle_completion(ticket_id, response)
+                    retry_message = await self._handle_completion(ticket_id, response)
+                    if isinstance(retry_message, str) and retry_message:
+                        messages.append(
+                            {"role": "assistant", "content": response.raw_content}
+                        )
+                        messages.append({"role": "user", "content": retry_message})
+                        await self._save_messages(ticket_id, messages, required=True)
+                        continue
                     break
 
                 # LLM responded with tool calls — HITL nudge
@@ -1637,7 +1644,9 @@ class AgentBase(ABC):
                         raw_content=response.raw_content,
                     )
                     try:
-                        await self._handle_completion(ticket_id, submit_response)
+                        retry_message = await self._handle_completion(
+                            ticket_id, submit_response
+                        )
                     except asyncio.CancelledError:
                         self._trace_terminal_state = LifecycleState.CANCELLED
                         self._trace.record(
@@ -1668,6 +1677,13 @@ class AgentBase(ABC):
                         duration_ms=submit_timer.elapsed_ms(),
                         outcome=OperationOutcome.SUCCESS,
                     )
+                    if isinstance(retry_message, str) and retry_message:
+                        messages.append(
+                            {"role": "assistant", "content": response.raw_content}
+                        )
+                        messages.append({"role": "user", "content": retry_message})
+                        await self._save_messages(ticket_id, messages, required=True)
+                        continue
                     break
 
                 messages.append({"role": "assistant", "content": response.raw_content})
@@ -1951,7 +1967,7 @@ class AgentBase(ABC):
     @abstractmethod
     async def _handle_completion(
         self, ticket_id: str, response: LLMResponse
-    ) -> None: ...
+    ) -> str | None: ...
 
     @staticmethod
     def _parse_json_response(text: str | None) -> dict[str, Any]:

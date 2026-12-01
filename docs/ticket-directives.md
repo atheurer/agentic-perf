@@ -30,10 +30,29 @@ also be promoted from top-level custom fields for compatibility.
 
 ### Structured host identities
 
-Each `required_hosts` entry may carry an optional `host` field — the exact
-FQDN or IP of a user-provided existing machine. Handoff validation enforces
-that every `host` identity appears verbatim in `assigned_hardware_ips`.
-Entries without `host` are provider-allocated and unconstrained.
+Triage extracts exact host strings from human-authored ticket text
+(description, summary, human comments, and non-pipeline custom fields) before
+the model call and exposes them to the model as an enumerated `H1`..`Hn`
+candidate table. Each `required_hosts` entry for a user-provided machine should
+carry `host_ref` (the `H<n>` handle), not a copied hostname. Code resolves the
+reference to the canonical FQDN/IP, writes that string to `host` for backward
+compatibility, and records provenance in `host_provenance` on the entry plus a
+ticket-level `host_bindings` map. `H<n>` handles in `parsed_specs` and
+`scoped_context` prose are rendered to the canonical string before downstream
+agents read them.
+
+A free-text `host` is accepted only when it exactly matches a candidate after
+case and optional trailing-root-dot normalization, or when no candidates were
+extracted at all. Near-miss free text and unknown or ambiguous `host_ref`
+values are validation errors, not fuzzy matches. Validation covers both the
+top-level `required_hosts` list and every `execution_plan[*].params.required_hosts`
+list. Triage automatically retries once with a per-host expected/received/closest
+diff; only a second failure pauses the ticket for customer guidance.
+
+Handoff validation compares the resolved binding identity from `host_bindings`
+against `assigned_hardware_ips`; the `host` field is a rendering copy for
+downstream agents and humans. Entries without either `host_ref` or `host` are
+provider-allocated and unconstrained.
 
 ## Submitting Directives
 

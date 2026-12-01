@@ -450,11 +450,13 @@ class TestTextCompletionFallbackGate:
             ),
             tool_calls=[],
         )
-        await agent._handle_completion("PERF-TRIAGE-HOST", response)
-        agent._add_comment.assert_awaited_once()
-        comment = agent._add_comment.await_args.args[1]
-        assert comment.startswith("REJECTED")
-        assert "u37-h14-000-r7725.labs.example.com" in comment
+        retry = await agent._handle_completion("PERF-TRIAGE-HOST", response)
+        # The first validation failure is fed back to the model, not shown to
+        # the human. HITL happens only after that automatic retry also fails.
+        assert retry is not None
+        assert retry.startswith("REJECTED")
+        assert "u37-h14-000-r7725.labs.example.com" in retry
+        agent._add_comment.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_json_text_completion_with_good_host_persists(self):
