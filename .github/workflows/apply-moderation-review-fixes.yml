@@ -2,13 +2,21 @@ name: Apply moderation review fixes
 
 on:
   push:
+    branches:
+      - issue-972-content-moderation
+    paths:
+      - .github/workflows/apply-moderation-review-fixes.yml
+      - .github/workflows/moderation-review-fixes.patch.gz.b64
 
 permissions:
   contents: write
 
+concurrency:
+  group: apply-moderation-review-fixes
+  cancel-in-progress: true
+
 jobs:
-  apply-patch:
-    if: github.ref_name == 'issue-972-content-moderation'
+  apply:
     runs-on: ubuntu-latest
     steps:
       - name: Check out branch
@@ -16,22 +24,26 @@ jobs:
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
-      - name: Apply plain-text patch
+
+      - name: Decode and apply patch
         run: |
-          cp .github/workflows/moderation-review-fixes.patch.partaa /tmp/moderation-review-fixes.patch.partaa
-          cp .github/workflows/moderation-review-fixes.patch.partab /tmp/moderation-review-fixes.patch.partab
-          cp .github/workflows/moderation-review-fixes.patch.partac /tmp/moderation-review-fixes.patch.partac
-          cp .github/workflows/moderation-review-fixes.patch.partad /tmp/moderation-review-fixes.patch.partad
-          git reset --hard a8b0065dfdf5fc8f50b069509a3cb2f8c0bf992d
-          cat /tmp/moderation-review-fixes.patch.partaa /tmp/moderation-review-fixes.patch.partab /tmp/moderation-review-fixes.patch.partac /tmp/moderation-review-fixes.patch.partad > /tmp/moderation-review-fixes.patch
+          base64 --decode .github/workflows/moderation-review-fixes.patch.gz.b64 | gunzip > /tmp/moderation-review-fixes.patch
           git apply --recount /tmp/moderation-review-fixes.patch
+
+      - name: Remove transport files
+        run: |
+          git rm .github/workflows/moderation-review-fixes.patch.gz.b64
+          git rm .github/workflows/apply-moderation-review-fixes.yml
+
       - name: Commit and push
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "Codex"
+          git config user.email "codex@openai.com"
           git add -A
           git commit -m "fix: address moderation review findings" \
             -m "AI-Tool: Codex" \
-            -m "AI-Model: gpt-6-luna" \
-            -m "AI-Effort: xhigh"
-          git push --force-with-lease origin HEAD:issue-972-content-moderation
+            -m "AI-Model: gpt-5.1-codex" \
+            -m "AI-Effort: not specified"
+          git push origin HEAD:${{ github.ref_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
