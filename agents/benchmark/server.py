@@ -136,7 +136,16 @@ def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
     service is down and are worth one start attempt; anything else means
     something answered.
     """
-    for leaf in _exception_leaves(exc):
+    leaves = _exception_leaves(exc)
+    if any(isinstance(leaf, httpx.HTTPStatusError) for leaf in leaves):
+        return False
+    if any(
+        getattr(leaf, "retry_classification", None)
+        in {"validation", "ambiguous_after_send"}
+        for leaf in leaves
+    ):
+        return False
+    for leaf in leaves:
         if isinstance(leaf, (ConnectionError, OSError, httpx.TransportError)):
             return True
         if getattr(leaf, "retry_classification", None) == "transport_before_send":

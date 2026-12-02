@@ -15,7 +15,6 @@ Usage in an agent's run() method:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import os
@@ -29,11 +28,37 @@ from agents.mcp_client import (
     _MCP_TIMEOUT_CANCELLATION,
     AgentMCPClient,
     MCPHookResult,
+    _group_cancellation,
+    _group_members,
     _MCPDispatchAuditState,
 )
 from providers.tracing import current_trace_context
 
 logger = logging.getLogger(__name__)
+
+
+async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
+    """Drain a cancelled task, tolerating cancellation-bearing groups."""
+    try:
+        await task
+    except asyncio.CancelledError:
+        return
+    except BaseExceptionGroup as exc:
+        fatal = next(
+            (
+                member
+                for member in _group_members(exc)
+                if isinstance(member, BaseException)
+                and not isinstance(member, Exception)
+                and not isinstance(member, asyncio.CancelledError)
+            ),
+            None,
+        )
+        if fatal is not None:
+            raise
+        if _group_cancellation(exc) is None:
+            raise
+
 
 # Tools that agents should see for device interaction.
 # Lease management tools are excluded — the resource
@@ -145,8 +170,7 @@ class _JmpCallHook:
             )
         except asyncio.TimeoutError:
             dispatch_task.cancel(_MCP_TIMEOUT_CANCELLATION)
-            with contextlib.suppress(asyncio.CancelledError):
-                await dispatch_task
+            await _await_cancelled_task(dispatch_task)
             request_sent = audit_state.request_sent
             retry_classification = audit_state.retry_classification
             if request_sent is None or retry_classification is None:
@@ -176,9 +200,7 @@ class _JmpCallHook:
                 if not dispatch_task.done():
                     dispatch_task.cancel(_MCP_PROVIDER_CANCELLATION)
                 try:
-                    await dispatch_task
-                except asyncio.CancelledError:
-                    pass
+                    await _await_cancelled_task(dispatch_task)
                 finally:
                     # _dispatch_mcp_request owns the terminal audit event for
                     # every completed dispatch, including success and failure.
@@ -281,8 +303,7 @@ async def attach_jumpstarter_mcp(
             )
         except asyncio.TimeoutError:
             connect_task.cancel(_MCP_TIMEOUT_CANCELLATION)
-            with contextlib.suppress(asyncio.CancelledError):
-                await connect_task
+            await _await_cancelled_task(connect_task)
             logger.warning(
                 "[jumpstarter-mcp] Connection timed out for %s — "
                 "all exporters may be leased",
@@ -292,8 +313,7 @@ async def attach_jumpstarter_mcp(
         except asyncio.CancelledError:
             if "connect_task" in locals() and not connect_task.done():
                 connect_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await connect_task
+                await _await_cancelled_task(connect_task)
             raise
         logger.info(f"[jumpstarter-mcp] Attached to agent for ticket {ticket_id}")
 

@@ -206,7 +206,10 @@ async def test_jmp_connect_grouped_timeout_returns_hook_result(monkeypatch):
                 audit_state.terminal_recorded = True
             timeout = asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION)
             setattr(timeout, "mcp_audit_recorded", True)
-            raise timeout from None
+            raise BaseExceptionGroup(
+                "timeout cleanup",
+                [timeout, RuntimeError("cleanup failed")],
+            ) from None
 
     mcp.dispatch_internal_tool = AsyncMock(side_effect=_dispatch)
     hook = _JmpCallHook(mcp)

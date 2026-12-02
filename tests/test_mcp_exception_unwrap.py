@@ -484,3 +484,101 @@ async def test_streamable_connect_grouped_startup_failure_settles_ready(
             client.connect_streamable_http(url="http://controller:8889/mcp"),
             timeout=2,
         )
+
+
+@pytest.mark.asyncio
+async def test_streamable_connect_grouped_cancellation_preserves_timeout_marker(
+    monkeypatch,
+) -> None:
+    class _CancelledTransport:
+        async def __aenter__(self):
+            raise BaseExceptionGroup(
+                "startup",
+                [
+                    asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                    RuntimeError("cleanup failed"),
+                ],
+            )
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(
+        "mcp.client.streamable_http.streamablehttp_client",
+        lambda **_kwargs: _CancelledTransport(),
+    )
+    client = AgentMCPClient()
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await asyncio.wait_for(
+            client.connect_streamable_http(url="http://controller:8889/mcp"),
+            timeout=2,
+        )
+
+    assert exc_info.value.args == (_MCP_TIMEOUT_CANCELLATION,)
+
+
+@pytest.mark.asyncio
+async def test_streamable_connect_grouped_fatal_is_reraised(monkeypatch) -> None:
+    class _FatalTransport:
+        async def __aenter__(self):
+            raise BaseExceptionGroup("startup", [SystemExit(1)])
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(
+        "mcp.client.streamable_http.streamablehttp_client",
+        lambda **_kwargs: _FatalTransport(),
+    )
+    client = AgentMCPClient()
+
+    with pytest.raises(BaseExceptionGroup):
+        await asyncio.wait_for(
+            client.connect_streamable_http(url="http://controller:8889/mcp"),
+            timeout=2,
+        )
+
+
+@pytest.mark.asyncio
+async def test_streamable_list_tools_group_cleans_up_connection(monkeypatch) -> None:
+    class _GoodTransport:
+        async def __aenter__(self):
+            return (object(), object())
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class _BadSession:
+        def __init__(self, _read, _write):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def initialize(self):
+            return None
+
+        async def list_tools(self):
+            raise BaseExceptionGroup("list", [httpx.ReadError("read failed")])
+
+    monkeypatch.setattr(
+        "mcp.client.streamable_http.streamablehttp_client",
+        lambda **_kwargs: _GoodTransport(),
+    )
+    monkeypatch.setattr("agents.mcp_client.ClientSession", _BadSession)
+    client = AgentMCPClient()
+
+    with pytest.raises(BaseExceptionGroup):
+        await asyncio.wait_for(
+            client.connect_streamable_http(
+                url="http://controller:8889/mcp",
+                name="controller",
+            ),
+            timeout=2,
+        )
+
+    assert "controller" not in client._servers

@@ -802,7 +802,7 @@ class AgentMCPClient:
                         )
                         ready.set_result(session)
                         await shutdown.wait()
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as cancellation:
                 if not ready.done():
                     startup_terminal_recorded = True
                     self._record_boundary(
@@ -814,9 +814,9 @@ class AgentMCPClient:
                             if startup_cancellation_state == LifecycleState.TIMED_OUT
                             else OperationOutcome.CANCELLED
                         ),
-                        error=asyncio.CancelledError(),
+                        error=cancellation,
                     )
-                    ready.cancel()
+                    ready.cancel(cancellation.args[0] if cancellation.args else None)
                 elif self._servers.get(name) is conn:
                     startup_terminal_recorded = True
                     self._record_boundary(
@@ -876,7 +876,9 @@ class AgentMCPClient:
                             ),
                             error=exc,
                         )
-                        ready.cancel()
+                        ready.cancel(
+                            cancellation.args[0] if cancellation.args else None
+                        )
                     elif self._servers.get(name) is conn:
                         startup_terminal_recorded = True
                         self._record_boundary(
@@ -1053,6 +1055,52 @@ class AgentMCPClient:
                     if cancellation_state == LifecycleState.TIMED_OUT
                     else OperationOutcome.CANCELLED
                 ),
+                error=exc,
+            )
+            await _cleanup_connection()
+            raise
+        except BaseExceptionGroup as exc:
+            fatal = next(
+                (
+                    member
+                    for member in _group_members(exc)
+                    if isinstance(member, BaseException)
+                    and not isinstance(member, Exception)
+                    and not isinstance(member, asyncio.CancelledError)
+                ),
+                None,
+            )
+            if fatal is not None:
+                self._record_boundary(
+                    conn,
+                    LifecycleState.FAILED,
+                    tool_name="list_tools",
+                    outcome=OperationOutcome.FAILURE,
+                    error=exc,
+                )
+                await _cleanup_connection()
+                raise
+            cancellation = _group_cancellation(exc)
+            if cancellation is not None:
+                cancellation_state = _cancellation_state(cancellation)
+                self._record_boundary(
+                    conn,
+                    cancellation_state,
+                    tool_name="list_tools",
+                    outcome=(
+                        OperationOutcome.TIMED_OUT
+                        if cancellation_state == LifecycleState.TIMED_OUT
+                        else OperationOutcome.CANCELLED
+                    ),
+                    error=exc,
+                )
+                await _cleanup_connection()
+                raise cancellation
+            self._record_boundary(
+                conn,
+                LifecycleState.FAILED,
+                tool_name="list_tools",
+                outcome=OperationOutcome.FAILURE,
                 error=exc,
             )
             await _cleanup_connection()

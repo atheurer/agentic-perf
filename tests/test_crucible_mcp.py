@@ -432,3 +432,38 @@ async def test_call_tool_http_401_is_not_classified_as_unreachable():
     assert "unauthorized" in rendered
     assert "TaskGroup" not in rendered
     assert exc_info.value.retry_classification == "validation"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_http_503_is_ambiguous_not_validation():
+    class _FailingConnectClient(FakeMCPClient):
+        async def connect_streamable_http(self, **kwargs: Any) -> None:
+            request = httpx.Request("GET", "http://controller.example:8889/mcp")
+            response = httpx.Response(503, request=request)
+            raise ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [
+                    httpx.HTTPStatusError(
+                        "service unavailable",
+                        request=request,
+                        response=response,
+                    )
+                ],
+            )
+
+    client = _FailingConnectClient(
+        json.dumps({"mcp_contract_version": "3", "execution_supported": True})
+    )
+    instance = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-MCP",
+        agent_id="benchmark-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=SecretProvider(),
+        client=client,
+    )
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await instance.call_tool("crucible_info", {})
+
+    assert exc_info.value.retry_classification == "ambiguous_after_send"
