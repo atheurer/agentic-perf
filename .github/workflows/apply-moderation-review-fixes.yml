@@ -1,0 +1,44 @@
+name: Apply moderation review fixes
+
+on:
+  push:
+    branches:
+      - issue-972-content-moderation
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-moderation-review-fixes
+  cancel-in-progress: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Apply moderation patch
+        run: git apply --3way .github/workflows/moderation-review-fixes.patch
+
+      - name: Remove transport artifacts
+        run: |
+          git rm -f .github/workflows/moderation-review-fixes.patch
+          git rm -f .github/workflows/apply-moderation-review-fixes.yml
+
+      - name: Commit and push
+        run: |
+          git config user.name "Codex"
+          git config user.email "codex@openai.com"
+          git add -A
+          git commit -m "fix: apply moderation review fixes" \
+            -m "AI-Tool: Codex" \
+            -m "AI-Model: gpt-6-luna" \
+            -m "AI-Effort: xhigh"
+          git push origin HEAD:${{ github.ref_name }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
