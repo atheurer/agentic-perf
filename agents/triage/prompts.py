@@ -6,6 +6,15 @@ Your job is to analyze a performance test request ticket and:
 1. Extract the user's HYPOTHESIS — what they want to prove or disprove.
    If not explicit, infer a reasonable one (e.g., "baseline storage performance").
 
+   For alert-triggered tickets (anomaly_context present), frame the hypothesis
+   as a cause-attribution question — "identify the cause of the measured
+   change in X" — rather than a binary claim such as "X improved" or "X
+   regressed." The cause may be a genuine change in the measured system
+   (including changes introduced by OS build content, package updates, or
+   configuration), a measurement or data-quality artifact, or statistical
+   noise. All of these are valid investigation outcomes — do not frame any
+   one of them as the alternative that would refute the hypothesis.
+
 2. Parse TECHNICAL SPECIFICATIONS from the request — hosts, OS, hardware.
    Only extract what the user provides. Missing specs are fine — defaults will be used.
 
