@@ -811,3 +811,127 @@ class TestExceptionGroupWrappedTunnelDeath:
                     board_name="board-1",
                     client_config_path="/tmp/client.yaml",
                 )
+
+
+class TestLeaseReleasedDuringFlash:
+    """An ended lease must not be retried: no reconnect can bring it back."""
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "lease perf-9c1e9de5 released",
+            "LeaseError: lease has already been released",
+            "FAILED_PRECONDITION: no such lease",
+        ],
+    )
+    def test_detected_as_lease_released(self, message: str) -> None:
+        from providers.resource.jumpstarter_provision import is_lease_released
+
+        assert is_lease_released(RuntimeError(message)) is True
+
+    def test_tunnel_death_is_not_lease_released(self) -> None:
+        from providers.resource.jumpstarter_provision import is_lease_released
+
+        exc = RuntimeError(
+            "failed to connect to all addresses; last error: UNKNOWN: "
+            "unix:/tmp/x/socket: connection attempt timed out before "
+            "receiving SETTINGS frame"
+        )
+        assert is_lease_released(exc) is False
+
+    @pytest.mark.asyncio
+    async def test_flash_raises_lease_released_not_tunnel_dead(self) -> None:
+        from unittest.mock import MagicMock
+
+        from providers.resource.jumpstarter_provision import (
+            LeaseReleasedError,
+            ProvisionResult,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        client.storage.flash = MagicMock(
+            side_effect=RuntimeError("lease perf-9c1e9de5 released")
+        )
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        with pytest.raises(LeaseReleasedError):
+            await _run_provision_steps(
+                client,
+                "https://example.test/image.simg.xz",
+                "ssh-rsa AAAA",
+                result,
+                diag,
+            )
+        assert client.storage.flash.call_count == 1
+        assert any("lease ended during provisioning" in d.lower() for d in diag)
+
+    @pytest.mark.asyncio
+    async def test_provision_async_does_not_retry_a_released_lease(self) -> None:
+        """One attempt only: a released lease cannot be reattached."""
+        import sys
+        from types import ModuleType
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            LeaseReleasedError,
+            _provision_async,
+        )
+
+        class AsyncContext:
+            def __init__(self, value):
+                self.value = value
+
+            async def __aenter__(self):
+                return self.value
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+        portal = MagicMock()
+        lease = MagicMock(name="lease-123", exporter_name="board-1")
+        lease.serve_unix_async.return_value = AsyncContext("/tmp/jumpstarter.sock")
+        client = MagicMock()
+        config = MagicMock()
+        config.lease_async.return_value = AsyncContext(lease)
+
+        client_module = ModuleType("jumpstarter.client.client")
+        client_module.client_from_path = MagicMock(return_value=AsyncContext(client))
+        config_module = ModuleType("jumpstarter.config.client")
+        config_module.ClientConfigV1Alpha1 = MagicMock()
+        config_module.ClientConfigV1Alpha1.from_file.return_value = config
+
+        with (
+            patch(
+                "anyio.from_thread.BlockingPortal", return_value=AsyncContext(portal)
+            ),
+            patch.dict(
+                sys.modules,
+                {
+                    "jumpstarter": ModuleType("jumpstarter"),
+                    "jumpstarter.client": ModuleType("jumpstarter.client"),
+                    "jumpstarter.client.client": client_module,
+                    "jumpstarter.config": ModuleType("jumpstarter.config"),
+                    "jumpstarter.config.client": config_module,
+                },
+            ),
+            patch(
+                "providers.resource.jumpstarter_provision._run_provision_steps",
+                side_effect=LeaseReleasedError("lease perf-9c1e9de5 released"),
+            ),
+            patch("providers.resource.jumpstarter_provision._write_flash_diagnostics"),
+        ):
+            result = await _provision_async(
+                lease_name="lease-123",
+                flash_url="https://example.test/image.simg.xz",
+                ssh_public_key="ssh-rsa AAAA",
+                board_name="board-1",
+                client_config_path="/tmp/client.yaml",
+            )
+
+        assert result.success is False
+        assert result.infrastructure_error is True
+        # Only one lease was acquired: no reconnect attempt for a dead lease.
+        assert config.lease_async.call_count == 1
+        assert any("ended during provisioning" in d for d in result.diagnostics)
