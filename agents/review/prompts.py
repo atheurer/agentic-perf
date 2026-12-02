@@ -91,8 +91,10 @@ cache as an alternative source. For other harnesses,
 **First for Crucible:** call `get_run_summary` with the MCP job ID or
 historical run ID. Use `read_run_results` to list and read bounded run
 artifacts through the controller's MCP contract. It does not decompress
-`.xz` files or read artifacts over the supported size; report those
-artifacts as unsupported instead of falling back to SSH.
+`.xz` files or read artifacts over the supported size; bounded-contract
+rejections are reported as unsupported instead of falling back to SSH.
+Transport and invalid-response failures are structured errors and must be
+reported as retrieval failures.
 
 **First for non-Crucible harnesses:** if `output_dir` or `output_dirs` is set
 in the ticket's custom_fields, use `list_benchmark_artifacts` and then

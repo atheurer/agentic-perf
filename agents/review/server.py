@@ -23,8 +23,9 @@ _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
-from agents.crucible_mcp import CrucibleMCPAdapter
+from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
 from agents.mcp_audit import create_ticket_mcp
+from agents.mcp_client import MCPToolCallError
 from agents.server_utils import (
     build_crucible_context_gateway,
     build_repo_cache,
@@ -376,30 +377,37 @@ def _controller_error(reason: str, message: str) -> str:
     return json.dumps({"status": "error", "reason": reason, "message": message})
 
 
+def _structured_mcp_error(exc: Exception) -> dict[str, Any] | None:
+    """Return a structured body from a redacted MCP tool-call error."""
+
+    if not isinstance(exc, MCPToolCallError):
+        return None
+    try:
+        decoded = json.loads(str(exc))
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
 def _mcp_controller_error(
     exc: Exception,
     fallback_message: str,
     fallback_reason: str = "mcp_tool_error",
 ) -> str:
-    """Preserve controller tool errors instead of relabeling them as transport.
+    """Preserve controller tool errors without exposing raw transport details.
 
-    Crucible MCP tool failures often carry a JSON body with ``category``,
+    Crucible MCP tool failures can carry a JSON body with ``category``,
     ``code``, and ``message``. That body is the actionable contract for review
     agents: for example, CDM reports the available metric types and breakouts
-    when a query uses an unsupported name.
+    when a query uses an unsupported name. Raw adapter and connection
+    exceptions do not carry that contract and are reported with a safe generic
+    transport message instead of their unredacted string representation.
     """
     retry_classification = getattr(exc, "retry_classification", None)
     if retry_classification == "transport_before_send":
         fallback_reason = "mcp_transport_error"
-    raw_message = str(exc).strip()
-    upstream_error: dict[str, Any] | None = None
-    try:
-        decoded = json.loads(raw_message)
-        if isinstance(decoded, dict):
-            upstream_error = decoded
-    except (TypeError, json.JSONDecodeError):
-        upstream_error = None
 
+    upstream_error = _structured_mcp_error(exc)
     if upstream_error is not None:
         code = upstream_error.get("code")
         reason = code if isinstance(code, str) and code else fallback_reason
@@ -416,11 +424,46 @@ def _mcp_controller_error(
             }
         )
 
+    if isinstance(exc, MCPToolCallError):
+        raw_message = str(exc).strip()
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": fallback_reason,
+                "message": raw_message or fallback_message,
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    if isinstance(exc, CrucibleMCPError):
+        code = exc.code if isinstance(exc.code, str) and exc.code else "mcp_setup_error"
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": code,
+                "message": str(exc).strip() or fallback_message,
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    if isinstance(exc, ValueError):
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "invalid_mcp_response",
+                "message": "Crucible MCP returned an invalid response.",
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
     return json.dumps(
         {
             "status": "error",
-            "reason": fallback_reason,
-            "message": raw_message or fallback_message,
+            "reason": "mcp_transport_error",
+            "message": fallback_message,
             "exception_type": type(exc).__name__,
             "retry_classification": retry_classification,
         }
@@ -443,10 +486,17 @@ def _review_adapter(controller: str) -> tuple[Any | None, str | None]:
 
 
 def _unknown_mcp_identifier(exc: Exception) -> bool:
-    message = str(exc).casefold()
+    upstream_error = _structured_mcp_error(exc)
+    if upstream_error is not None:
+        code = str(upstream_error.get("code") or "").casefold()
+        if code in {"jobnotfound", "unknown_mcp_job", "unknown_mcp_job_id"}:
+            return True
+        message = str(upstream_error.get("message") or "").casefold()
+    else:
+        message = str(exc).casefold()
     return any(
         marker in message
-        for marker in ("unknown mcp job", "jobnotfound", "not found", "no such job")
+        for marker in ("unknown mcp job", "jobnotfound", "no such job")
     )
 
 
@@ -636,9 +686,15 @@ async def read_run_results(
                 fallback_reason="artifact_not_retrievable",
             )
         )
+        status = (
+            "unsupported"
+            if error.get("reason") in {"artifact_not_retrievable", "result_too_large"}
+            else "error"
+        )
         return json.dumps(
             {
                 **error,
+                "status": status,
                 "run_id": run_id,
                 "file_path": file_path,
             }
@@ -1184,10 +1240,9 @@ async def get_run_metric_by_period(
         period_result = _decode_mcp_result(raw)
     except Exception as exc:
         logger.warning(
-            "Period discovery failed for run %s: %s: %s",
+            "Period discovery failed for run %s: %s",
             run_id,
             exc.__class__.__name__,
-            str(exc)[:1000],
         )
         return _mcp_controller_error(
             exc,
@@ -1224,11 +1279,10 @@ async def get_run_metric_by_period(
             metric_result = _decode_mcp_result(raw)
         except Exception as exc:
             logger.warning(
-                "Period-scoped metric query failed for run %s period %s: %s: %s",
+                "Period-scoped metric query failed for run %s period %s: %s",
                 run_id,
                 period_id,
                 exc.__class__.__name__,
-                str(exc)[:1000],
             )
             error = json.loads(
                 _mcp_controller_error(

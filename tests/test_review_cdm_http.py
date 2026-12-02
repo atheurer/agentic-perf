@@ -329,7 +329,7 @@ class DirectSummaryErrorMCP(ReviewMCP):
                     {
                         "category": "framework",
                         "code": "result_unavailable",
-                        "message": "direct run summary is unavailable",
+                        "message": "direct run summary is not found",
                     }
                 ),
                 "intentional_agent_retry",
@@ -345,7 +345,7 @@ async def test_direct_summary_structured_error_is_preserved(review_mcp, monkeypa
     )
     assert parsed["status"] == "error"
     assert parsed["reason"] == "result_unavailable"
-    assert parsed["message"] == "direct run summary is unavailable"
+    assert parsed["message"] == "direct run summary is not found"
     assert parsed["mcp_error"]["category"] == "framework"
     assert parsed["retry_classification"] == "intentional_agent_retry"
 
@@ -374,7 +374,7 @@ async def test_artifact_structured_error_is_preserved(review_mcp, monkeypatch):
             "controller.example", "historical-1", file_path="results.json"
         )
     )
-    assert parsed["status"] == "error"
+    assert parsed["status"] == "unsupported"
     assert parsed["reason"] == "artifact_not_retrievable"
     assert parsed["message"] == "artifact is outside the retrievable set"
     assert parsed["mcp_error"]["category"] == "user"
@@ -398,6 +398,86 @@ class BreakoutErrorMCP(ReviewMCP):
                 "intentional_agent_retry",
             )
         return await super().call_tool(name, arguments)
+
+
+class RawConnectionErrorMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_indexed_metric":
+            raise RuntimeError("raw connection details must not be exposed")
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_unclassified_connection_error_uses_safe_transport_error(
+    review_mcp, monkeypatch
+):
+    monkeypatch.setattr(review, "_crucible_mcp", RawConnectionErrorMCP())
+    parsed = json.loads(
+        await review.get_cdm_metric(
+            "controller.example",
+            "run-1",
+            source="ethtool",
+            metric_type="packets-sec",
+            period="p1",
+        )
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "mcp_transport_error"
+    assert parsed["message"] == "The structured CDM metric query failed."
+    assert parsed["exception_type"] == "RuntimeError"
+    assert parsed["retry_classification"] is None
+    assert "raw connection details" not in parsed["message"]
+
+
+class InvalidResponseMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_indexed_metric":
+            return "not-json"
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_invalid_metric_response_is_classified_separately(
+    review_mcp, monkeypatch
+):
+    monkeypatch.setattr(review, "_crucible_mcp", InvalidResponseMCP())
+    parsed = json.loads(
+        await review.get_cdm_metric(
+            "controller.example",
+            "run-1",
+            source="ethtool",
+            metric_type="packets-sec",
+            period="p1",
+        )
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "invalid_mcp_response"
+    assert parsed["message"] == "Crucible MCP returned an invalid response."
+    assert parsed["exception_type"] == "ValueError"
+
+
+class ArtifactTransportErrorMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_run_artifact":
+            raise RuntimeError("raw socket details must not be exposed")
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_artifact_transport_error_is_safe_and_distinct(review_mcp, monkeypatch):
+    monkeypatch.setattr(review, "_crucible_mcp", ArtifactTransportErrorMCP())
+    parsed = json.loads(
+        await review.read_run_results(
+            "controller.example", "historical-1", file_path="results.json"
+        )
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "mcp_transport_error"
+    assert parsed["message"] == (
+        "The artifact is not retrievable through the bounded MCP artifact contract."
+    )
+    assert parsed["exception_type"] == "RuntimeError"
+    assert "raw socket details" not in parsed["message"]
 
 
 @pytest.mark.asyncio

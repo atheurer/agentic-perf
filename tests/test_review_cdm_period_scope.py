@@ -374,7 +374,7 @@ async def test_get_run_metric_by_period_discovery_failure(install_adapter):
         )
     )
     assert parsed["status"] == "error"
-    assert parsed["reason"] == "period_discovery_failed"
+    assert parsed["reason"] == "mcp_transport_error"
 
 
 @pytest.mark.asyncio
@@ -394,7 +394,7 @@ async def test_get_run_metric_by_period_invalid_discovery_response(install_adapt
         )
     )
     assert parsed["status"] == "error"
-    assert parsed["reason"] == "period_discovery_failed"
+    assert parsed["reason"] == "invalid_mcp_response"
 
 
 @pytest.mark.asyncio
