@@ -23,6 +23,13 @@ class TestRequiredHostsSchema:
         assert "host" in item_props
         assert item_props["host"]["type"] == "string"
 
+    def test_host_ref_property_exists(self):
+        schema = self._get_schema()
+        item_props = schema["items"]["properties"]
+        assert "host_ref" in item_props
+        assert item_props["host_ref"]["type"] == "string"
+        assert item_props["host_ref"]["pattern"] == "^[Hh][1-9][0-9]*$"
+
     def test_host_not_required(self):
         schema = self._get_schema()
         required = schema["items"].get("required", [])
@@ -36,6 +43,17 @@ class TestRequiredHostsSchema:
     def test_description_mentions_host(self):
         schema = self._get_schema()
         assert "host" in schema["description"].lower()
+
+    def test_plan_step_required_hosts_share_the_host_ref_schema(self):
+        from agents.triage.agent import _LOCAL_TOOLS
+
+        submit = next(t for t in _LOCAL_TOOLS if t.name == "submit_triage_result")
+        params = submit.input_schema["properties"]["execution_plan"]["items"][
+            "properties"
+        ]["params"]
+        item_props = params["properties"]["required_hosts"]["items"]["properties"]
+        assert "host_ref" in item_props
+        assert item_props["host_ref"]["pattern"] == "^[Hh][1-9][0-9]*$"
 
 
 class TestResourceAgentContextRendering:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from agents.ethtool import encode_cpu_mask
+from agents.provisioning.server import _awk_regex_escape, _device_path
 from tests.conftest import MockSSHExecutor, SSHResult, make_provisioning_handlers
 
 PROC_INTERRUPTS_ONE_QUEUE = """\
@@ -38,6 +40,18 @@ Pre-set maximums:
 Combined:    16
 Current hardware settings:
 Combined:    4
+"""
+
+ETHTOOL_L_RX_TX_ONLY = """\
+Channel parameters for eno16695np0:
+Pre-set maximums:
+RX:          8
+TX:          8
+Other:       1
+Current hardware settings:
+RX:          4
+TX:          4
+Other:       1
 """
 
 
@@ -98,6 +112,85 @@ class TestTuneNic:
         )
         assert result["status"] == "ok"
         assert any("ring" in a for a in result["applied"])
+        g_cmd = next(c["command"] for c in ssh.calls if "ethtool -G" in c["command"])
+        # ethtool -G needs four separate tokens, not a quoted "rx 4096" pair.
+        assert "rx 4096 tx 4096" in g_cmd
+        assert "'rx 4096'" not in g_cmd
+
+    @pytest.mark.asyncio
+    async def test_negative_ring_buffer_rejected_before_write(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -G": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            ring_rx=-1,
+        )
+        assert result["status"] == "error"
+        assert any("non-negative" in e for e in result["errors"])
+        assert not any("ethtool -G" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_non_positive_channels_rejected(self):
+        ssh = MockSSHExecutor()
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1", interface="eno16695np0", channels=0
+        )
+        assert result["status"] == "error"
+        assert any("channels must be a positive integer" in e for e in result["errors"])
+        assert not any("ethtool -L" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_rx_tx_only_channels_idempotent(self):
+        """RX/TX-only drivers are compared by sum and not needlessly reset."""
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_RX_TX_ONLY)}
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1", interface="eno16695np0", channels=8
+        )
+        assert result["status"] == "ok"
+        assert any("already 8" in a for a in result["applied"])
+        assert not any("ethtool -L" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_coalesce_double_negative_string_rejected_cleanly(self):
+        """A malformed numeric string raises a handled ValueError, not a crash."""
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)}
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            coalesce={"rx_usecs": "--5"},
+        )
+        assert result["status"] == "error"
+        assert any("rx_usecs" in e for e in result["errors"])
+        assert not any("ethtool -C" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_offloads_skipped_when_earlier_stage_failed(self):
+        """Do not apply later tuning after a prior stage errored."""
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)}
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            ring_rx=-1,
+            offloads={"gro": "on"},
+        )
+        assert result["status"] == "error"
+        assert not any("ethtool -K" in c["command"] for c in ssh.calls)
 
     @pytest.mark.asyncio
     async def test_sets_offloads(self):
@@ -752,6 +845,25 @@ class TestResetIrqPinning:
         assert result["status"] == "error"
 
     @pytest.mark.asyncio
+    async def test_reset_accepts_name_pattern_alone(self):
+        async def tracking_run(host, command, timeout=300):
+            if "awk" in command:
+                return SSHResult(stdout=IRQ_NAME_LINES)
+            if "default_smp_affinity" in command:
+                return SSHResult(stdout="ffffffff")
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", name_pattern="mlx5_comp0@"
+        )
+        assert result["status"] == "ok"
+        assert not any("Must provide" in e for e in result["errors"])
+        assert any("restored to default" in a for a in result["applied"])
+
+    @pytest.mark.asyncio
     async def test_reset_no_irqs_found_returns_error(self):
         ssh = MockSSHExecutor(
             results={
@@ -804,6 +916,24 @@ class TestVerifyHostTuning:
         assert result["checks"]["qdisc"]["ok"] is True
         assert result["checks"]["channels"]["ok"] is True
         assert result["checks"]["irq"]["ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_channels_rx_tx_summed_when_no_combined(self):
+        """Drivers exposing RX/TX instead of Combined are compared by sum."""
+        ssh = MockSSHExecutor(
+            results={
+                "tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2"),
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_RX_TX_ONLY),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"channels": 8},
+        )
+        assert result["checks"]["channels"]["actual"] == 8
+        assert result["checks"]["channels"]["ok"] is True
 
     @pytest.mark.asyncio
     async def test_irq_mismatch_detected(self):
@@ -1171,3 +1301,679 @@ class TestVerifyHostTuning:
         # With no expected values, all checks are unconstrained — all_ok stays True
         assert result["all_ok"] is True
         assert "checks" in result
+
+
+# ---------------------------------------------------------------------------
+# get_irq_affinity / pin_irq by name (#1454)
+# ---------------------------------------------------------------------------
+
+IRQ_NAME_LINES = (
+    "1473\tIR-PCI-MSIX-0001:3f:00.0\tmlx5_comp0@pci:0001:3f:00.0\n"
+    "1474\tIR-PCI-MSIX-0001:3f:00.0\tmlx5_comp1@pci:0001:3f:00.0\n"
+)
+
+COALESCE_TEXT = """\
+Coalesce parameters for eno16695np0:
+Adaptive RX: off  TX: off
+rx-usecs: 8
+rx-frames: 128
+cqe-mode-rx: on
+"""
+
+TC_MQ_LEAVES = """\
+qdisc mq 0: root
+qdisc fq_codel 0: parent :1
+qdisc fq_codel 0: parent :2
+qdisc pfifo_fast 0: parent :3
+"""
+
+TC_MQ_HANDLES = """\
+qdisc mq 0: root
+qdisc fq_codel 0: parent 8001:1
+qdisc fq_codel 0: parent 8001:2
+"""
+
+
+class TestGetIrqAffinity:
+    @pytest.mark.asyncio
+    async def test_invalid_interface_rejected_without_crash(self):
+        ssh = MockSSHExecutor()
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1", interface="../../etc"
+        )
+        assert result["status"] == "error"
+        assert result["vectors"] == []
+
+    @pytest.mark.asyncio
+    async def test_mlx5_name_to_irq_to_cpu_table(self):
+        ssh = MockSSHExecutor(
+            results={
+                "readlink -f": SSHResult(stdout="0001:3f:00.0\n"),
+                "awk -v pat=": SSHResult(stdout=IRQ_NAME_LINES),
+                "for n in ": SSHResult(stdout="1473\t193\t193\n1474\t194,195\t194\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1", interface="eno16695np0"
+        )
+        assert result["status"] == "ok"
+        assert result["pci"] == "0001:3f:00.0"
+        assert result["count"] == 2
+        assert result["table"][0] == {
+            "name": "mlx5_comp0@pci:0001:3f:00.0",
+            "irq": 1473,
+            "cpus": [193],
+        }
+        assert result["vectors"][1]["cpus"] == [194, 195]
+        assert result["vectors"][1]["effective_cpus"] == [194]
+        assert result["vectors"][0]["active"] is True
+        awk_cmd = next(c["command"] for c in ssh.calls if "awk -v pat=" in c["command"])
+        # Bounded read: trim counters on the host instead of head -c a raw dump.
+        assert "head -c" not in awk_cmd
+        assert "cat /proc/interrupts" not in awk_cmd
+
+    @pytest.mark.asyncio
+    async def test_name_pattern_narrows_to_single_vector(self):
+        ssh = MockSSHExecutor(
+            results={
+                "readlink -f": SSHResult(stdout="0001:3f:00.0\n"),
+                "awk -v pat=": SSHResult(stdout=IRQ_NAME_LINES),
+                "for n in ": SSHResult(stdout="1473\t193\t193\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            name_pattern="mlx5_comp0@",
+        )
+        assert result["count"] == 1
+        assert result["vectors"][0]["name"] == "mlx5_comp0@pci:0001:3f:00.0"
+
+    @pytest.mark.asyncio
+    async def test_non_mlx5_interface_named_vectors(self):
+        """Works for drivers that name vectors <iface>-TxRx-N (e.g. bnxt)."""
+        ssh = MockSSHExecutor(
+            results={
+                "readlink -f": SSHResult(stdout="0000:af:00.0\n"),
+                "awk -v pat=": SSHResult(
+                    stdout="101\tIR-PCI-MSIX-0000:af:00.0\tbnxt1-TxRx-0\n"
+                    "102\tIR-PCI-MSIX-0000:af:00.0\tbnxt1-TxRx-1\n"
+                ),
+                "for n in ": SSHResult(stdout="101\t5\t5\n102\t6\t6\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](host="10.0.0.1", interface="bnxt1")
+        assert result["status"] == "ok"
+        assert [v["name"] for v in result["vectors"]] == [
+            "bnxt1-TxRx-0",
+            "bnxt1-TxRx-1",
+        ]
+        assert result["table"][1] == {
+            "name": "bnxt1-TxRx-1",
+            "irq": 102,
+            "cpus": [6],
+        }
+
+    @pytest.mark.asyncio
+    async def test_device_name_pattern_is_not_sent_to_awk(self):
+        """Device scoping happens on the host; the regex is applied in Python."""
+        ssh = MockSSHExecutor(
+            results={
+                "readlink -f": SSHResult(stdout="0001:3f:00.0\n"),
+                "awk -v pat=": SSHResult(stdout=IRQ_NAME_LINES),
+                "for n in ": SSHResult(stdout="1473\t193\t193\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            name_pattern="mlx5_comp0@",
+        )
+        assert result["count"] == 1
+        awk_cmd = next(c["command"] for c in ssh.calls if "awk -v pat=" in c["command"])
+        assert "mlx5_comp" not in awk_cmd
+        assert "0001:3f:00" in awk_cmd
+        assert "eno16695np0" in awk_cmd
+
+    @pytest.mark.asyncio
+    async def test_name_pattern_only_scans_all_trimmed_lines(self):
+        ssh = MockSSHExecutor(
+            results={
+                "awk ": SSHResult(stdout=IRQ_NAME_LINES),
+                "for n in ": SSHResult(stdout="1473\t193\t193\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1", name_pattern="mlx5_comp0@"
+        )
+        assert result["count"] == 1
+        awk_cmd = next(c["command"] for c in ssh.calls if "awk " in c["command"])
+        assert "-v pat" not in awk_cmd
+
+    @pytest.mark.asyncio
+    async def test_requires_identifier(self):
+        handlers = make_handlers(MockSSHExecutor())
+        result = await handlers["get_irq_affinity"](host="10.0.0.1")
+        assert result["status"] == "error"
+        assert "provide interface, pci, or name_pattern" in result["errors"][0]
+
+    @pytest.mark.asyncio
+    async def test_invalid_name_pattern_rejected(self):
+        handlers = make_handlers(MockSSHExecutor())
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1", interface="eno16695np0", name_pattern="["
+        )
+        assert result["status"] == "error"
+        assert "Invalid name_pattern" in result["errors"][0]
+
+    @pytest.mark.asyncio
+    async def test_reports_no_match(self):
+        ssh = MockSSHExecutor(
+            results={
+                "readlink -f": SSHResult(stdout="0001:3f:00.0\n"),
+                "awk -v pat=": SSHResult(stdout=""),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1", interface="eno16695np0"
+        )
+        assert result["status"] == "error"
+        assert "No IRQ names matched" in result["errors"][0]
+
+
+class TestPinIrqByName:
+    @pytest.mark.asyncio
+    async def test_pins_single_named_vector(self):
+        ssh = MockSSHExecutor(
+            results={
+                "readlink -f": SSHResult(stdout="0001:3f:00.0\n"),
+                "awk -v pat=": SSHResult(
+                    stdout="1473\tIR-PCI-MSIX-0001:3f:00.0\t"
+                    "mlx5_comp0@pci:0001:3f:00.0\n"
+                ),
+                "smp_affinity_list": SSHResult(stdout="193"),
+                "base64": SSHResult(stdout="1473"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            name_pattern="mlx5_comp0",
+            cpus=[193],
+        )
+        assert result["status"] == "ok"
+        assert result["irq_numbers"] == [1473]
+        # JSON object keys are strings after the tool boundary round-trip.
+        assert result["irq_names"] == {"1473": "mlx5_comp0@pci:0001:3f:00.0"}
+
+
+# ---------------------------------------------------------------------------
+# tune_nic coalescing (#1446)
+# ---------------------------------------------------------------------------
+
+
+class TestTuneNicCoalesce:
+    @pytest.mark.asyncio
+    async def test_applies_and_reads_back_coalesce(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            channels=1,
+            coalesce={"rx_usecs": 8, "rx_frames": 128, "adaptive_rx": False},
+        )
+        assert result["status"] == "ok"
+        assert result["coalesce_before"]["values"]["rx_usecs"] == 8
+        assert result["coalesce_after"]["values"]["cqe_mode_rx"] == "on"
+        assert any(a.startswith("coalesce:") for a in result["applied"])
+        cmd = next(c["command"] for c in ssh.calls if "ethtool -C" in c["command"])
+        assert "adaptive-rx off" in cmd
+
+    @pytest.mark.asyncio
+    async def test_unknown_coalesce_key_rejected(self):
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)}
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            channels=1,
+            coalesce={"bogus_key": 1},
+        )
+        assert result["status"] == "error"
+        assert "unsupported key" in result["errors"][0]
+
+    @pytest.mark.asyncio
+    async def test_driver_rejection_surfaced(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "ethtool -C": SSHResult(
+                    stdout="Cannot set coalesce params", exit_code=1
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            channels=1,
+            coalesce={"rx_usecs": 8},
+        )
+        assert result["status"] == "error"
+        assert "Cannot set coalesce params" in result["errors"][0]
+
+    @pytest.mark.asyncio
+    async def test_coalesce_value_cannot_inject_shell(self):
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)}
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            channels=1,
+            coalesce={"rx_usecs": "8; touch /tmp/pwned"},
+        )
+        assert result["status"] == "error"
+        assert any("must be an integer" in e for e in result["errors"])
+        assert not any("ethtool -C" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_direct_coalesce_call_does_not_change_channels(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            coalesce={"rx_usecs": 8},
+        )
+        assert result["status"] == "ok"
+        assert not any("ethtool -L" in c["command"] for c in ssh.calls)
+        assert not any("ethtool -l" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_tune_hosts_applies_coalesce_without_channel_change(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_hosts"](
+            targets=[
+                {
+                    "host": "10.0.0.1",
+                    "interface": "eno16695np0",
+                    "coalesce": {"rx_usecs": 8},
+                }
+            ]
+        )
+        assert result["results"]["10.0.0.1"]["status"] == "ok"
+        # A coalesce-only contract must not silently shrink the queue count.
+        assert not any("ethtool -L" in c["command"] for c in ssh.calls)
+
+
+# ---------------------------------------------------------------------------
+# configure_xps / get_nic_state (#1445, #1431, #1371)
+# ---------------------------------------------------------------------------
+
+
+def _xps_readback(masks: dict[int, list[int]]) -> str:
+    return "".join(
+        f"{queue}\t{encode_cpu_mask(cpus, 768)}\n" for queue, cpus in masks.items()
+    )
+
+
+class TestConfigureXps:
+    @pytest.mark.asyncio
+    async def test_sets_and_decodes_masks(self):
+        ssh = MockSSHExecutor(
+            results={
+                "for d in": SSHResult(stdout=_xps_readback({0: [192], 1: [193]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "cat /sys/class/net/eno16695np0/device/numa_node": SSHResult(
+                    stdout="1"
+                ),
+                "node1/cpulist": SSHResult(stdout="192-767"),
+                "ls /sys/class/net/eno16695np0/queues/": SSHResult(
+                    stdout="tx-0\ntx-1\n"
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["configure_xps"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            mapping=[
+                {"queue": 0, "cpus": [192]},
+                {"queue": 1, "cpus": [193]},
+            ],
+            workload_cpus=[192],
+        )
+        assert result["status"] == "ok"
+        assert result["device_numa_node"] == 1
+        assert result["queues"][0]["cpus"] == [192]
+        assert result["warnings"] == []
+
+    @pytest.mark.asyncio
+    async def test_rejects_cpu_beyond_possible(self):
+        ssh = MockSSHExecutor(
+            results={
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "ls /sys/class/net/eno16695np0/queues/": SSHResult(stdout="tx-0\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["configure_xps"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            mapping=[{"queue": 0, "cpus": [768]}],
+        )
+        assert result["status"] == "error"
+        assert any("outside possible range" in e for e in result["errors"])
+
+    @pytest.mark.asyncio
+    async def test_warns_wrong_numa_and_inert(self):
+        ssh = MockSSHExecutor(
+            results={
+                "for d in": SSHResult(stdout=_xps_readback({0: [10]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "cat /sys/class/net/eno16695np0/device/numa_node": SSHResult(
+                    stdout="1"
+                ),
+                "node1/cpulist": SSHResult(stdout="192-767"),
+                "ls /sys/class/net/eno16695np0/queues/": SSHResult(stdout="tx-0\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["configure_xps"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            mapping=[{"queue": 0, "cpus": [10]}],
+            workload_cpus=[200],
+        )
+        assert result["status"] == "ok"
+        assert any("outside device NUMA node" in w for w in result["warnings"])
+        assert any("configured but inert" in w for w in result["warnings"])
+
+    @pytest.mark.asyncio
+    async def test_invalid_mapping_writes_nothing(self):
+        ssh = MockSSHExecutor(
+            results={
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "ls /sys/class/net/eno16695np0/queues/": SSHResult(stdout="tx-0\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["configure_xps"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            mapping=[{"queue": 0, "cpus": [192]}, {"queue": 5, "cpus": []}],
+        )
+        assert result["status"] == "error"
+        assert not any("xps_cpus" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_none_mapping_is_rejected_not_destructive(self):
+        ssh = MockSSHExecutor()
+        handlers = make_handlers(ssh)
+        result = await handlers["configure_xps"](
+            host="10.0.0.1", interface="eno16695np0", mapping=None
+        )
+        assert result["status"] == "error"
+        assert "mapping is required" in result["errors"][0]
+        assert ssh.calls == []
+
+
+class TestGetNicState:
+    @pytest.mark.asyncio
+    async def test_records_baseline(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "tc qdisc show": SSHResult(stdout=TC_MQ_LEAVES),
+                "for d in": SSHResult(stdout=_xps_readback({0: [192]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "cat /sys/class/net/eno16695np0/mtu": SSHResult(stdout="9000"),
+                "device/driver": SSHResult(stdout="mlx5_core"),
+                "readlink -f /sys/class/net/eno16695np0/device": SSHResult(
+                    stdout="0001:3f:00.0"
+                ),
+                "ip -o addr show": SSHResult(
+                    stdout="2: eno16695np0    inet 172.16.131.9/24 brd "
+                    "172.16.131.255 scope global eno16695np0\n"
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_nic_state"](
+            host="10.0.0.1", interface="eno16695np0"
+        )
+        assert result["status"] == "ok"
+        assert result["channels"]["combined"]["current"] == 4
+        assert result["coalescing"]["values"]["rx_usecs"] == 8
+        assert result["qdisc"]["root"] == "mq"
+        assert result["qdisc"]["leaf_kinds"] == ["fq_codel", "pfifo_fast"]
+        assert result["xps"][0]["cpus"] == [192]
+        assert result["mtu"] == 9000
+        assert result["driver"] == "mlx5_core"
+        assert result["pci"] == "0001:3f:00.0"
+        assert result["addresses"] == [{"family": "inet", "address": "172.16.131.9/24"}]
+
+    @pytest.mark.asyncio
+    async def test_unparsable_qdisc_marks_state_error(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "tc qdisc show": SSHResult(stdout="garbage that is not a qdisc\n"),
+                "for d in": SSHResult(stdout=_xps_readback({0: [192]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "cat /sys/class/net/eno16695np0/mtu": SSHResult(stdout="1500"),
+                "device/driver": SSHResult(stdout="mlx5_core"),
+                "readlink -f /sys/class/net/eno16695np0/device": SSHResult(
+                    stdout="0001:3f:00.0"
+                ),
+                "ip -o addr show": SSHResult(stdout=""),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_nic_state"](
+            host="10.0.0.1", interface="eno16695np0"
+        )
+        assert result["status"] == "error"
+        assert any("could not be parsed" in e for e in result["errors"])
+
+
+# ---------------------------------------------------------------------------
+# Extended verify_host_tuning checks (#1371, #1445, #1446, #1447)
+# ---------------------------------------------------------------------------
+
+
+class TestVerifyExtended:
+    def _base(self, extra=None):
+        results = {
+            "net.ipv4.tcp_congestion_control": SSHResult(stdout="bbr"),
+            "tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2"),
+            "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+            "is-active irqbalance": SSHResult(stdout="inactive"),
+        }
+        results.update(extra or {})
+        return MockSSHExecutor(results=results)
+
+    @pytest.mark.asyncio
+    async def test_qdisc_checks_every_leaf_not_just_mq_root(self):
+        ssh = self._base({"tc qdisc show": SSHResult(stdout=TC_MQ_LEAVES)})
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1", interface="eno16695np0", expected={"qdisc": "fq_codel"}
+        )
+        assert result["checks"]["qdisc"]["ok"] is False
+        assert set(result["checks"]["qdisc"]["leaf_kinds"]) == {
+            "fq_codel",
+            "pfifo_fast",
+        }
+
+    @pytest.mark.asyncio
+    async def test_qdisc_parses_real_handle_parent_syntax(self):
+        ssh = self._base({"tc qdisc show": SSHResult(stdout=TC_MQ_HANDLES)})
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1", interface="eno16695np0", expected={"qdisc": "fq_codel"}
+        )
+        assert result["checks"]["qdisc"]["leaf_count"] == 2
+        assert result["checks"]["qdisc"]["ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_coalesce_mismatch_and_not_applicable(self):
+        ssh = self._base(
+            {
+                "ethtool -c": SSHResult(
+                    stdout="Coalesce parameters for eno16695np0:\n"
+                    "rx-usecs: 8\nrx-frames: n/a\n"
+                )
+            }
+        )
+        handlers = make_handlers(ssh)
+        ok = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"coalesce": {"rx_usecs": 8, "rx_frames": "n/a"}},
+        )
+        assert ok["checks"]["coalesce"]["ok"] is True
+        assert ok["checks"]["coalesce"]["not_applicable"] == ["rx_frames"]
+
+        bad = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"coalesce": {"rx_usecs": 16}},
+        )
+        assert bad["checks"]["coalesce"]["ok"] is False
+
+    @pytest.mark.asyncio
+    async def test_xps_mismatch_detected(self):
+        ssh = self._base(
+            {
+                "for d in": SSHResult(stdout=_xps_readback({0: [193]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"xps": [{"queue": 0, "cpus": [192]}]},
+        )
+        assert result["checks"]["xps"]["ok"] is False
+        assert result["all_ok"] is False
+
+    @pytest.mark.asyncio
+    async def test_xps_unlisted_queue_must_be_empty(self):
+        ssh = self._base(
+            {
+                "for d in": SSHResult(stdout=_xps_readback({0: [192], 1: [193]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"xps": [{"queue": 0, "cpus": [192]}]},
+        )
+        assert result["checks"]["xps"]["ok"] is False
+        assert any(m["queue"] == 1 for m in result["checks"]["xps"]["mismatches"])
+
+    @pytest.mark.asyncio
+    async def test_declared_irq_cpus_with_no_discovered_irqs_fails(self):
+        ssh = self._base(
+            {
+                "msi_irqs": SSHResult(stdout=""),
+                "/proc/interrupts": SSHResult(stdout=""),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"irq_cpus": "192-199"},
+        )
+        assert result["checks"]["irq"]["ok"] is False
+        assert result["all_ok"] is False
+
+    @pytest.mark.asyncio
+    async def test_name_scoped_irq_verification_ignores_other_vectors(self):
+        ssh = self._base(
+            {
+                "readlink -f": SSHResult(stdout="0001:3f:00.0\n"),
+                "awk -v pat=": SSHResult(
+                    stdout="1473\tIR-PCI-MSIX-0001:3f:00.0\t"
+                    "mlx5_comp0@pci:0001:3f:00.0\n"
+                ),
+                "smp_affinity_list": SSHResult(stdout="193"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"irq_name_pattern": "mlx5_comp0@", "irq_cpus": [193]},
+        )
+        assert result["checks"]["irq"]["irq_numbers"] == [1473]
+        assert result["checks"]["irq"]["ok"] is True
+        assert result["all_ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_require_address_fails_when_unaddressed(self):
+        ssh = self._base()
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"require_address": True},
+        )
+        assert result["checks"]["address"]["ok"] is False
+        assert result["all_ok"] is False
+
+
+class TestDeviceHelpers:
+    def test_awk_escape_keeps_colons_and_escapes_dots(self):
+        assert _awk_regex_escape("0000:21:00.0") == r"0000:21:00\.0"
+
+    def test_device_path_valid(self):
+        assert _device_path("eno1", "") == "/sys/class/net/eno1/device"
+        assert _device_path("eth0@if5", "") == "/sys/class/net/eth0@if5/device"
+        assert _device_path("", "0000:21:00.0") == "/sys/bus/pci/devices/0000:21:00.0"
+
+    def test_device_path_rejects_traversal_and_slashes(self):
+        with pytest.raises(ValueError):
+            _device_path("../../etc", "")
+        with pytest.raises(ValueError):
+            _device_path("/abs", "")
+        with pytest.raises(ValueError):
+            _device_path("", "0000:21:00.0/../../x")

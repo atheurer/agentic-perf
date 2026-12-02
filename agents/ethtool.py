@@ -544,3 +544,184 @@ def parse_ethtool_flow_rules(output: str) -> list[dict[str, Any]]:
             f"reported {total_match.group(1)}, parsed {len(rules)}"
         )
     return rules
+
+
+_CHANNEL_KEYS = ("rx", "tx", "other", "combined")
+
+
+def parse_ethtool_channels(output: str) -> dict[str, dict[str, int | None]]:
+    """Parse ``ethtool -l`` text into per-type current and maximum values."""
+    result: dict[str, dict[str, int | None]] = {}
+    section: str | None = None
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("Pre-set maximums:"):
+            section = "max"
+            continue
+        if line.startswith("Current hardware settings:"):
+            section = "current"
+            continue
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip().lower()
+        if key not in _CHANNEL_KEYS:
+            continue
+        try:
+            number: int | None = int(val.strip())
+        except ValueError:
+            number = None
+        entry = result.setdefault(key, {"current": None, "max": None})
+        if section is not None:
+            entry[section] = number
+    return result
+
+
+def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
+    """Parse ``ethtool -c`` text into normalized key/value pairs.
+
+    Returns ``{"values": {...}, "not_applicable": [...]}``.  Values are ints for
+    numeric fields, ``"on"``/``"off"`` for toggles, and the raw string otherwise.
+    Fields the driver reports as ``n/a`` are collected in ``not_applicable`` so
+    callers can distinguish "unsupported" from "verification failed".
+    """
+    values: dict[str, Any] = {}
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("Coalesce parameters"):
+            continue
+        if line.startswith("Adaptive"):
+            for match in re.finditer(r"Adaptive (RX|TX):\s*(\S+)", line):
+                key = "adaptive_rx" if match.group(1) == "RX" else "adaptive_tx"
+                values[key] = match.group(2).lower()
+            continue
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = re.sub(r"-", "_", key.strip().lower())
+        text = val.strip()
+        if text.lower() == "n/a":
+            values[key] = "n/a"
+        elif text.lower() in ("on", "off"):
+            values[key] = text.lower()
+        else:
+            try:
+                values[key] = int(text)
+            except ValueError:
+                values[key] = text
+    return {
+        "values": values,
+        "not_applicable": sorted(k for k, v in values.items() if v == "n/a"),
+    }
+
+
+_QDISC_LINE = re.compile(
+    r"^qdisc\s+(\S+)\s+[0-9a-fA-F]+:\s+(root|parent\s+(\S+))", re.IGNORECASE
+)
+
+
+def parse_tc_qdisc(output: str) -> dict[str, Any]:
+    """Parse ``tc qdisc show dev IFACE`` into the root and per-queue leaves.
+
+    On a multiqueue device the root is ``mq`` and the interface's effective
+    qdisc is the per-queue leaf (``parent :1``, ``:2`` ...).  Reporting only the
+    root token hides leaves created by a runtime channel change (#1371).
+    """
+    root: str | None = None
+    leaves: list[dict[str, str]] = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        match = _QDISC_LINE.match(line)
+        if not match:
+            continue
+        kind = match.group(1)
+        if match.group(2).lower() == "root":
+            root = kind
+        else:
+            leaves.append({"kind": kind, "parent": match.group(3)})
+    kinds = sorted({leaf["kind"] for leaf in leaves})
+    return {
+        "root": root,
+        "leaves": leaves,
+        "leaf_kinds": kinds,
+        "uniform_leaf": kinds[0] if len(kinds) == 1 else None,
+        "leaf_count": len(leaves),
+    }
+
+
+def effective_qdisc_kinds(parsed: dict[str, Any]) -> list[str]:
+    """Return the qdisc kind(s) a flow on this interface can actually hit."""
+    kinds = list(parsed.get("leaf_kinds") or [])
+    if kinds:
+        return kinds
+    root = parsed.get("root")
+    return [root] if root else []
+
+
+def parse_irq_name_lines(output: str) -> list[dict[str, Any]]:
+    """Parse ``irq<TAB>chip<TAB>name`` lines emitted from /proc/interrupts."""
+    vectors: list[dict[str, Any]] = []
+    for raw in output.splitlines():
+        if not raw.strip():
+            continue
+        parts = raw.split("\t")
+        if len(parts) < 3:
+            parts = raw.split(None, 2)
+        if len(parts) < 3:
+            continue
+        irq_text = parts[0].strip().rstrip(":")
+        if not irq_text.isdigit():
+            continue
+        vectors.append(
+            {
+                "irq": int(irq_text),
+                "chip": parts[1].strip(),
+                "name": parts[2].strip(),
+            }
+        )
+    return vectors
+
+
+def decode_cpu_mask(mask: str, possible: int | None = None) -> list[int]:
+    """Decode a Linux CPU bitmap (hex, optionally comma-grouped) into CPU ids."""
+    text = mask.strip().lower()
+    if not text:
+        return []
+    if text.startswith("0x"):
+        text = text[2:]
+    text = "".join(text.split(","))
+    try:
+        value = int(text, 16)
+    except ValueError:
+        return []
+    cpus = []
+    bit = 0
+    while value:
+        if value & 1:
+            cpus.append(bit)
+        value >>= 1
+        bit += 1
+    if possible is not None:
+        cpus = [cpu for cpu in cpus if cpu < possible]
+    return cpus
+
+
+def encode_cpu_mask(cpus: list[int], possible: int) -> str:
+    """Encode CPU ids into the grouped hex bitmap Linux expects in sysfs."""
+    value = 0
+    for cpu in cpus:
+        if cpu < 0 or cpu >= possible:
+            raise ValueError(f"CPU {cpu} outside possible range 0..{possible - 1}")
+        value |= 1 << cpu
+    if value == 0:
+        return "0"
+    groups = (possible + 31) // 32
+    parts = [
+        f"{(value >> (32 * group)) & 0xFFFFFFFF:08x}"
+        for group in range(groups - 1, -1, -1)
+    ]
+    while len(parts) > 1 and parts[0] == "00000000":
+        parts.pop(0)
+    return ",".join(parts) or "0"

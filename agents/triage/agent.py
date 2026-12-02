@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import re
@@ -11,7 +12,7 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
 from providers.events import EventBus
-from providers.llm.base import LLMProvider, LLMResponse, ToolDefinition
+from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
 
 from .prompts import TRIAGE_SYSTEM_PROMPT
 
@@ -373,6 +374,185 @@ async def _validate_harness_and_suite(
     return None
 
 
+def _identity_family_candidates(submitted: str, candidates: set[str]) -> list[str]:
+    """Candidates plausibly related to a submitted identity.
+
+    Evidence that the ticket text names hosts in this identity's family is a
+    shared first label. A shared site suffix is too common to justify blocking
+    a ticket, and IP literals have no family: they are only ever matched
+    exactly. Used only to decide whether a mismatch is a bad transcription
+    worth rejecting (#1381) — never to pick a match.
+    """
+    from providers.host_identity import is_ip_literal
+
+    submitted = submitted.strip().rstrip(".")
+    if is_ip_literal(submitted):
+        return []
+    sub_labels = submitted.casefold().split(".")
+    if len(sub_labels) < 2:
+        return []
+    related = []
+    for candidate in candidates:
+        candidate = str(candidate).strip().rstrip(".")
+        if is_ip_literal(candidate):
+            continue
+        cand_labels = candidate.casefold().split(".")
+        if len(cand_labels) < 2:
+            continue
+        shares_first = cand_labels[0] == sub_labels[0]
+        if shares_first:
+            related.append(candidate)
+    return related
+
+
+def _apply_host_identity_corrections(
+    required_hosts: list[dict[str, Any]],
+    result: dict[str, Any],
+    ticket: dict[str, Any],
+) -> tuple[str | None, str]:
+    """Validate triage's host transcriptions against the ticket text (#1381).
+
+    Triage is the only stage that copies user-named hosts out of prose; a
+    dropped DNS label used to travel to every later handoff and wedge the
+    ticket permanently. The ticket text is authoritative:
+
+    - exact (case-insensitive) matches are rewritten to the ticket's spelling;
+    - unambiguously recoverable submissions (one omitted interior label)
+      are rewritten to the authoritative string across top-level and
+      per-step required_hosts and matching parsed_specs/scoped_context text;
+      the rewrite is returned in the note so the operator can see it;
+    - submissions with near-miss evidence but no unambiguous match reject
+      the triage result with a per-host diff — the bad string must not
+      travel;
+    - submissions with no related host in the text at all are left alone:
+      the identity may legitimately come from a clarification comment or
+      structured field the extraction cannot see.
+
+    A unique single-label recovery is still not proof that the submitted
+    string was a typo rather than a different real host. Callers must surface
+    the returned note to the operator; it is never a silent rewrite.
+
+    Returns (rejection_message, correction_note); both None when nothing
+    to do.
+    """
+    from providers.host_identity import (
+        extract_host_identities,
+        is_human_authored_comment,
+        replace_host_identities,
+        resolve_submitted_host,
+    )
+
+    description = ticket.get("description") or ""
+    summary = ticket.get("summary") or ""
+    candidates = extract_host_identities(description) | extract_host_identities(summary)
+    # Human clarification comments are authoritative too: a comment may
+    # legitimately correct or introduce a host after the description was
+    # written. Agent diagnostics are not: triage's own rejection/correction
+    # text contains the bad host and must not re-authorize it on rerun.
+    for comment in ticket.get("comments") or []:
+        if is_human_authored_comment(comment):
+            body = comment.get("body")
+            if isinstance(body, str):
+                candidates |= extract_host_identities(body)
+    if not candidates:
+        return None, ""
+
+    host_sources: list[tuple[str, list[dict[str, Any]]]] = [
+        ("required_hosts", required_hosts)
+    ]
+    raw_plan = result.get("execution_plan")
+    if isinstance(raw_plan, list):
+        for index, step in enumerate(raw_plan):
+            if not isinstance(step, dict):
+                continue
+            params = step.get("params")
+            if not isinstance(params, dict):
+                continue
+            step_hosts = params.get("required_hosts")
+            if isinstance(step_hosts, list):
+                host_sources.append(
+                    (f"execution_plan[{index}].params.required_hosts", step_hosts)
+                )
+
+    corrections: dict[str, str] = {}
+    problems: list[str] = []
+    for source_name, hosts in host_sources:
+        for host in hosts:
+            if not isinstance(host, dict):
+                continue
+            submitted = host.get("host")
+            if not isinstance(submitted, str) or not submitted.strip():
+                continue
+            submitted = submitted.strip()
+            canonical, _reason = resolve_submitted_host(submitted, candidates)
+            if canonical is not None:
+                if canonical != submitted:
+                    corrections[submitted] = canonical
+                continue
+            family = _identity_family_candidates(submitted, candidates)
+            if family:
+                closest = ", ".join(sorted(family)[:3])
+                problems.append(
+                    f"- {submitted!r} in {source_name}: no unambiguous match "
+                    f"in the ticket text (closest: {closest})"
+                )
+    if problems:
+        return (
+            "triage could not transcribe every user-named host verbatim. "
+            "The ticket text (description, summary, and human comments) is "
+            "authoritative — copy these "
+            "identities character for character:\n" + "\n".join(problems),
+            "",
+        )
+    if not corrections:
+        return None, ""
+
+    correction_lookup = {
+        submitted.strip().rstrip(".").casefold(): canonical
+        for submitted, canonical in corrections.items()
+    }
+    for _source_name, hosts in host_sources:
+        for host in hosts:
+            if not isinstance(host, dict) or not isinstance(host.get("host"), str):
+                continue
+            key = host["host"].strip().rstrip(".").casefold()
+            replacement = correction_lookup.get(key)
+            if replacement is not None:
+                host["host"] = replacement
+
+    def _correct_nested(value: Any) -> Any:
+        if isinstance(value, str):
+            return replace_host_identities(value, corrections)
+        if isinstance(value, list):
+            return [_correct_nested(item) for item in value]
+        if isinstance(value, dict):
+            return {key: _correct_nested(item) for key, item in value.items()}
+        return value
+
+    for field_name in ("parsed_specs", "scoped_context"):
+        section = result.get(field_name)
+        if isinstance(section, (dict, list)):
+            result[field_name] = _correct_nested(section)
+
+    # Per-step scoped_context is prose delivered when that step runs, so it
+    # must receive the same in-sentence token corrections as ticket-level text.
+    if isinstance(raw_plan, list):
+        for step in raw_plan:
+            if not isinstance(step, dict):
+                continue
+            params = step.get("params")
+            if not isinstance(params, dict):
+                continue
+            scoped = params.get("scoped_context")
+            if isinstance(scoped, (dict, list)):
+                params["scoped_context"] = _correct_nested(scoped)
+    note = "; ".join(
+        f"{submitted!r} -> {canonical!r}"
+        for submitted, canonical in sorted(corrections.items())
+    )
+    return None, note
+
+
 def _filter_direct_required_hosts(
     required_hosts: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -386,6 +566,260 @@ def _filter_direct_required_hosts(
             filtered_host["roles"] = remaining_roles
             filtered.append(filtered_host)
     return filtered or [{"roles": ["client"]}]
+
+
+def _required_host_sources(
+    required_hosts: list[dict[str, Any]], result: dict[str, Any]
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Return every model-produced list of host requirements."""
+    sources: list[tuple[str, list[dict[str, Any]]]] = [
+        ("required_hosts", required_hosts)
+    ]
+    raw_plan = result.get("execution_plan")
+    if isinstance(raw_plan, list):
+        for index, step in enumerate(raw_plan):
+            if not isinstance(step, dict):
+                continue
+            params = step.get("params")
+            if not isinstance(params, dict):
+                continue
+            step_hosts = params.get("required_hosts")
+            if isinstance(step_hosts, list):
+                sources.append(
+                    (f"execution_plan[{index}].params.required_hosts", step_hosts)
+                )
+    return sources
+
+
+def _correct_host_prose(value: Any, candidates: list[dict[str, Any]]) -> Any:
+    """Apply candidate spellings to human-facing prose fields."""
+    from providers.host_identity import (
+        render_host_refs,
+        replace_host_identities_with_candidates,
+    )
+
+    if isinstance(value, str):
+        rendered = render_host_refs(value, candidates)
+        return replace_host_identities_with_candidates(rendered, candidates)
+    if isinstance(value, list):
+        return [_correct_host_prose(item, candidates) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _correct_host_prose(item, candidates) for key, item in value.items()
+        }
+    return value
+
+
+def _resolve_triage_host_bindings(
+    required_hosts: list[dict[str, Any]],
+    result: dict[str, Any],
+    ticket: dict[str, Any],
+) -> tuple[str | None, str, dict[str, dict[str, str]]]:
+    """Resolve host refs and exact free-text candidates to canonical strings.
+
+    The model sees an enumerated H1..Hn table in its initial context. This
+    function is the only triage-side place that turns those handles back into
+    exact host strings. Every top-level and per-step ``required_hosts`` entry is
+    checked before any fields are persisted. An issue returns a per-host diff
+    suitable for the one automatic retry, or for HITL after that retry fails.
+    """
+    from providers.host_identity import (
+        collect_host_candidates,
+        format_host_binding_issues,
+        resolve_host_binding,
+    )
+
+    candidates = collect_host_candidates(ticket)
+    pending: list[tuple[dict[str, Any], dict[str, str]]] = []
+    issues: list[dict[str, str]] = []
+    for source_name, hosts in _required_host_sources(required_hosts, result):
+        for index, entry in enumerate(hosts):
+            location = f"{source_name}[{index}]"
+            binding, issue = resolve_host_binding(
+                entry,
+                candidates,
+                location=location,
+                allow_recovery=False,
+            )
+            if issue is not None:
+                issues.append(issue)
+                continue
+            if binding is not None:
+                pending.append((entry, binding))
+
+    if issues:
+        return format_host_binding_issues(issues), "", {}
+
+    bindings: dict[str, dict[str, str]] = {}
+    corrections: dict[str, str] = {}
+    for entry, binding in pending:
+        previous = entry.get("host")
+        canonical = binding["host"]
+        ref = binding.get("ref", "")
+        if isinstance(previous, str) and previous.strip().rstrip(".") != canonical:
+            corrections[previous] = canonical
+        if ref:
+            entry["host_ref"] = ref
+        entry["host"] = canonical
+        provenance = {
+            key: value
+            for key, value in binding.items()
+            if key in {"ref", "host", "source", "author", "field", "resolution"}
+        }
+        entry["host_provenance"] = provenance
+        if ref:
+            bindings[ref] = provenance
+
+    for field_name in ("parsed_specs", "scoped_context"):
+        section = result.get(field_name)
+        if isinstance(section, (dict, list)):
+            result[field_name] = _correct_host_prose(section, candidates)
+    raw_plan = result.get("execution_plan")
+    if isinstance(raw_plan, list):
+        for step in raw_plan:
+            if not isinstance(step, dict):
+                continue
+            params = step.get("params")
+            if not isinstance(params, dict):
+                continue
+            scoped = params.get("scoped_context")
+            if isinstance(scoped, (dict, list)):
+                params["scoped_context"] = _correct_host_prose(scoped, candidates)
+
+    note = "; ".join(
+        f"{submitted!r} -> {canonical!r}"
+        for submitted, canonical in sorted(corrections.items())
+    )
+    return None, note, bindings
+
+
+# Hostnames (dotted FQDN labels), IPv4 addresses, IPv6 addresses (bracketed
+# or bare — a bare form must contain "::" or a hex letter so clock times
+# like 12:34:56 are not mistaken for hosts), and host:port forms, for
+# verifying that a required_hosts[].host value was actually named by the
+# user and for suggesting the tokens the user actually wrote.
+_HOSTNAME_TOKEN_RE = re.compile(
+    r"\[[0-9A-Fa-f:]+\](?::\d{1,5})?"  # bracketed IPv6, optional :port
+    # Bare IPv6 in compressed or full form. The lookaheads require at
+    # least two colons AND either "::" or a hex letter, which keeps clock
+    # times (12:34:56) and hex-word noise out of the token set. Leading-::
+    # and trailing-:: edge forms are only recognized bracketed; the gate
+    # itself is a substring match, so this only affects suggestions.
+    r"|\b(?=(?:[0-9A-Fa-f]{0,4}:){2})"
+    r"(?=[0-9A-Fa-f:]*::|[0-9A-Fa-f:]*[A-Fa-f])"
+    r"(?:[0-9A-Fa-f]{0,4}:){1,7}:?[0-9A-Fa-f]{0,4}\b"
+    # host:port — the host part must contain a letter or dot so numeric
+    # clock fragments ("12:34") are not mistaken for hosts.
+    r"|\b(?=[a-zA-Z0-9.-]*[a-zA-Z.])[a-zA-Z0-9.-]+:\d{1,5}\b"
+    r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"  # IPv4
+    r"|\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}\b"  # FQDN
+)
+
+
+def _collect_custom_field_text(value: Any) -> str:
+    """Flatten custom_fields into searchable text for host-verbatim checks."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return " ".join(_collect_custom_field_text(v) for v in value.values())
+    if isinstance(value, list):
+        return " ".join(_collect_custom_field_text(v) for v in value)
+    return ""
+
+
+def _user_authored_host_text(ticket: dict[str, Any]) -> str:
+    """All text a human authored on this ticket.
+
+    Only summary, description, and human comments. Custom fields are never
+    host evidence: pipeline-written snapshots such as previous_messages carry
+    rejected hosts and retry diagnostics, and agent/system comments are
+    excluded because they are pipeline noise (#1405 review B1/B2).
+    """
+    from providers.host_identity import is_human_authored_comment
+
+    parts: list[str] = []
+    summary = ticket.get("summary")
+    if isinstance(summary, str):
+        parts.append(summary)
+    description = ticket.get("description")
+    if isinstance(description, str):
+        parts.append(description)
+    for comment in ticket.get("comments") or []:
+        if not isinstance(comment, dict) or not is_human_authored_comment(comment):
+            continue
+        body = comment.get("body")
+        if isinstance(body, str) and body.strip():
+            parts.append(body)
+    return "\n".join(parts)
+
+
+def _host_mismatch_message(
+    mismatches: list[tuple[int, str, list[str]]],
+) -> str:
+    """Rejection text naming each bad host value and suggested corrections."""
+    lines = [
+        "REJECTED: required_hosts contains host value(s) that do not appear "
+        "verbatim in the ticket's user-authored text (description, user "
+        "comments). Copy the hostnames the user named exactly — including "
+        "every DNS label, and the user's exact spelling and punctuation."
+    ]
+    for i, submitted, suggestions in mismatches:
+        line = f"  required_hosts[{i}].host = {submitted!r}"
+        if suggestions:
+            line += f" — did you mean one of: {', '.join(suggestions)}?"
+        lines.append(line)
+    lines.append(
+        "Fix the host value(s) and call submit_triage_result again. Omit "
+        "'host' entirely for hosts a provider should allocate."
+    )
+    return "\n".join(lines)
+
+
+def _verbatim_host_mismatches(
+    required_hosts: Any,
+    ticket: dict[str, Any] | None,
+) -> list[tuple[int, str, list[str]]]:
+    """Find required_hosts[].host values the user never named.
+
+    Returns ``(index, submitted_host, suggested_hosts)`` tuples for every
+    entry whose ``host`` identity does not resolve against user-authored
+    text (summary, description, human comments). DNS identity comparison is
+    case-insensitive and ignores the optional trailing root dot; triage later
+    rewrites accepted spelling variants to the ticket's canonical form.
+    Suggested hosts are the hostname/IP tokens the user actually wrote,
+    closest match first.
+    """
+    if not isinstance(required_hosts, list):
+        return []
+    if not isinstance(ticket, dict):
+        return []
+    known_text = _user_authored_host_text(ticket)
+    if not known_text.strip():
+        # Nothing user-authored to verify against; leave the handoff checks
+        # as the boundary rather than rejecting blindly. This also covers a
+        # blank description whose hosts were supplied in a user comment.
+        return []
+
+    known_hosts = sorted(set(_HOSTNAME_TOKEN_RE.findall(known_text)))
+    known_keys = {token.casefold().rstrip(".") for token in known_hosts}
+
+    mismatches: list[tuple[int, str, list[str]]] = []
+    for i, entry in enumerate(required_hosts):
+        if not isinstance(entry, dict):
+            continue
+        host = entry.get("host")
+        if not isinstance(host, str) or not host.strip():
+            continue
+        submitted = host.strip()
+        canonical = submitted.casefold().rstrip(".")
+        if submitted in known_text or canonical in known_keys:
+            continue
+        suggestions = (
+            difflib.get_close_matches(submitted, known_hosts, n=3, cutoff=0.5)
+            or known_hosts[:3]
+        )
+        mismatches.append((i, submitted, suggestions))
+    return mismatches
 
 
 _SCOPED_CONTEXT_CALL_RE = re.compile(
@@ -408,6 +842,56 @@ def _discover_scoped_context_keys() -> frozenset[str]:
 
 
 _KNOWN_SCOPED_CONTEXT_KEYS = _discover_scoped_context_keys()
+
+_REQUIRED_HOST_ENTRY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "roles": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Roles this host serves (e.g. "
+                '["controller"], ["client"], '
+                '["controller", "client"])'
+            ),
+        },
+        "nic_speed": {
+            "type": ["integer", "string"],
+            "description": "Required NIC speed in Gbps (e.g. 25, '100Gbps')",
+        },
+        "min_cores": {
+            "type": "integer",
+            "description": "Minimum CPU cores",
+        },
+        "min_memory_gb": {
+            "type": "integer",
+            "description": "Minimum RAM in GB",
+        },
+        "os": {
+            "type": "string",
+            "description": "OS requirement (e.g. 'RHEL9')",
+        },
+        "host_ref": {
+            "type": "string",
+            "pattern": "^[Hh][1-9][0-9]*$",
+            "description": (
+                "Reference to an exact host in the Host Candidates table "
+                "(H1, H2, ...). Prefer this over copying a hostname."
+            ),
+        },
+        "host": {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "Exact FQDN or IP of an existing host the user named. Use "
+                "host_ref instead when the Host Candidates table contains "
+                "the host. Free text is accepted only when it exactly matches "
+                "a candidate or when no candidates were extracted."
+            ),
+        },
+    },
+    "required": ["roles"],
+}
 
 _LOCAL_TOOLS = [
     ToolDefinition(
@@ -459,49 +943,7 @@ _LOCAL_TOOLS = [
                 },
                 "required_hosts": {
                     "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "roles": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": (
-                                    "Roles this host serves (e.g. "
-                                    '["controller"], ["client"], '
-                                    '["controller", "client"])'
-                                ),
-                            },
-                            "nic_speed": {
-                                "type": ["integer", "string"],
-                                "description": (
-                                    "Required NIC speed in Gbps (e.g. 25, '100Gbps')"
-                                ),
-                            },
-                            "min_cores": {
-                                "type": "integer",
-                                "description": "Minimum CPU cores",
-                            },
-                            "min_memory_gb": {
-                                "type": "integer",
-                                "description": "Minimum RAM in GB",
-                            },
-                            "os": {
-                                "type": "string",
-                                "description": "OS requirement (e.g. 'RHEL9')",
-                            },
-                            "host": {
-                                "type": "string",
-                                "minLength": 1,
-                                "description": (
-                                    "Exact FQDN or IP of an existing host "
-                                    "the user named, copied VERBATIM "
-                                    "(case, domain suffixes). Omit for "
-                                    "hosts a provider will allocate."
-                                ),
-                            },
-                        },
-                        "required": ["roles"],
-                    },
+                    "items": _REQUIRED_HOST_ENTRY_SCHEMA,
                     "description": (
                         "Every host needed for the test, each with its "
                         "roles and optional hardware requirements. "
@@ -509,14 +951,14 @@ _LOCAL_TOOLS = [
                         "multiple roles (e.g. controller + client). "
                         "Attach hardware specs the user requested to "
                         "the relevant host entries. When the user names "
-                        "specific existing hosts, set 'host' to the "
-                        "exact FQDN or IP — never paraphrase, truncate, "
-                        "or resolve. "
-                        "Example: [{roles: [controller], host: "
-                        "'ctrl-01.lab.example.com'}, "
+                        "specific existing hosts, set 'host_ref' to the "
+                        "matching H<n> row from the Host Candidates table. "
+                        "Never retype, paraphrase, truncate, or resolve a "
+                        "hostname from memory. Use free-text 'host' only "
+                        "when no candidates were extracted. "
+                        "Example: [{roles: [controller], host_ref: 'H1'}, "
                         "{roles: [client], nic_speed: 25, os: 'RHEL9'}, "
-                        "{roles: [server], host: "
-                        "'node-42.lab.example.com'}]"
+                        "{roles: [server], host_ref: 'H2'}]"
                     ),
                 },
                 "directives": {
@@ -759,6 +1201,17 @@ _LOCAL_TOOLS = [
                                     "and optional directives overrides. "
                                     "For teardown/provision/review: empty."
                                 ),
+                                "properties": {
+                                    "required_hosts": {
+                                        "type": "array",
+                                        "items": _REQUIRED_HOST_ENTRY_SCHEMA,
+                                        "description": (
+                                            "Step-specific host requirements. "
+                                            "Use the same host_ref values as "
+                                            "the Host Candidates table."
+                                        ),
+                                    },
+                                },
                             },
                         },
                         "required": ["agent_type", "params"],
@@ -806,14 +1259,13 @@ _LOCAL_TOOLS = [
                             "description": (
                                 "Context for the resource agent. REQUIRED "
                                 "whenever required_hosts is non-empty. "
-                                "For user-provided hosts: quote every "
-                                "hostname, FQDN, and IP address VERBATIM "
-                                "from the ticket — do NOT paraphrase as "
-                                "geographic labels (e.g. 'BOS controller') "
-                                "or invent shorthand names. The resource "
-                                "agent uses these exact strings to SSH into "
-                                "the hosts; a paraphrase causes it to "
-                                "invent bogus hostnames. "
+                                "For user-provided hosts: refer to each "
+                                "host by its Host Candidates host_ref (H1, "
+                                "H2, ...) rather than copying the hostname; "
+                                "code renders the exact string before the "
+                                "resource agent reads it. Do NOT paraphrase "
+                                "as geographic labels (e.g. 'BOS controller') "
+                                "or invent shorthand names. "
                                 "For cloud/QUADS: include provider, "
                                 "instance type, region, and any constraints "
                                 "the user specified."
@@ -1015,6 +1467,7 @@ class TriageAgent(AgentBase):
     ) -> None:
         self._skill_provider = skill_provider
         self._ticket_id: str | None = None
+        self._host_identity_retry_used = False
 
         local_tools = list(_LOCAL_TOOLS)
 
@@ -1038,6 +1491,61 @@ class TriageAgent(AgentBase):
         if self._ticket_id:
             return await self._request_human_input(self._ticket_id, question)
         return "No ticket context available."
+
+    async def _validate_submit_call(
+        self,
+        ticket_id: str,
+        submit_call: ToolCall,
+    ) -> str | None:
+        """Resolve host references before the submit can complete.
+
+        The first bad submission is rejected back to the model with a per-host
+        diff, which is the automatic retry. If the retry is also bad, return
+        None so the completion handler can persist nothing and move the ticket
+        to human guidance with the same diff. Unknown refs and non-exact free
+        text are validation errors, never fuzzy matches.
+        """
+        if submit_call.name != "submit_triage_result":
+            return None
+        payload = submit_call.input
+        if not isinstance(payload, dict):
+            return None
+        ticket = await self._ticket_for_validation(ticket_id)
+        if ticket is None:
+            return None
+        required_hosts = payload.get("required_hosts")
+        if not isinstance(required_hosts, list):
+            required_hosts = []
+        error, _note, _bindings = _resolve_triage_host_bindings(
+            required_hosts,
+            payload,
+            ticket,
+        )
+        if error is None:
+            return None
+        if not self._host_identity_retry_used:
+            self._host_identity_retry_used = True
+            self._emit(
+                ticket_id,
+                "host_identity_retry",
+                {"reason": "submit_validation", "diff": error},
+            )
+            return error
+        return None
+
+    async def _ticket_for_validation(self, ticket_id: str) -> dict[str, Any] | None:
+        """Fetch the current ticket, failing open when the store is unreachable."""
+        try:
+            return await self._get_ticket(ticket_id)
+        except Exception:
+            # The awaiting_provision handoff re-checks host identities against
+            # assigned_hardware_ips; do not block the submit on a store error.
+            logger.warning(
+                "Unable to fetch ticket %s for host-verbatim validation",
+                ticket_id,
+                exc_info=True,
+            )
+            return None
 
     async def run(self, ticket_id: str) -> None:
         self._ticket_id = ticket_id
@@ -1129,6 +1637,21 @@ class TriageAgent(AgentBase):
             )
         content = f"## Performance Test Request\n\n{header}"
 
+        from providers.host_identity import (
+            collect_host_candidates,
+            format_host_candidate_table,
+        )
+
+        candidates = collect_host_candidates(ticket)
+        content += (
+            "\n## Host Candidates (authoritative exact strings)\n\n"
+            "These identities were extracted by code from human-authored "
+            "ticket text. When a host is in this table, set `host_ref` on "
+            "the matching required_hosts entry instead of retyping the "
+            "hostname. References are case-insensitive.\n\n"
+            f"{format_host_candidate_table(candidates)}\n"
+        )
+
         # Tell triage whether external data tools are available
         has_data_tools = self._has_external_data_tools()
         cf = ticket.get("custom_fields", {})
@@ -1177,11 +1700,10 @@ class TriageAgent(AgentBase):
                 f"```json\n{json.dumps(existing_directives, indent=2)}\n```\n"
             )
 
-        _TRIAGE_NOISE_AUTHORS = frozenset({"system", "orchestrator"})
+        from providers.host_identity import is_human_authored_comment
+
         relevant_comments = [
-            c
-            for c in (ticket.get("comments") or [])
-            if c.get("author") not in _TRIAGE_NOISE_AUTHORS
+            c for c in (ticket.get("comments") or []) if is_human_authored_comment(c)
         ]
         if relevant_comments:
             content += "\n## Previous Comments\n"
@@ -1205,7 +1727,18 @@ class TriageAgent(AgentBase):
 
         return [{"role": "user", "content": content}]
 
-    async def _handle_completion(self, ticket_id: str, response: LLMResponse) -> None:
+    async def _handle_text_completion_before_hitl(
+        self, ticket_id: str, response: LLMResponse
+    ) -> str | None:
+        """Route parseable JSON completions through triage's own handler."""
+        if not response.text or not self._parse_json_response(response.text):
+            return None
+        retry = await self._handle_completion(ticket_id, response)
+        return retry if isinstance(retry, str) and retry else ""
+
+    async def _handle_completion(
+        self, ticket_id: str, response: LLMResponse
+    ) -> str | None:
         result = self._get_submit_result(response)
         if not result:
             result = self._parse_json_response(response.text)
@@ -1216,6 +1749,40 @@ class TriageAgent(AgentBase):
             return
 
         required_hosts = result.get("required_hosts", [])
+        if not isinstance(required_hosts, list):
+            required_hosts = []
+        host_note = ""
+        host_bindings: dict[str, dict[str, str]] = {}
+        validation_ticket = await self._ticket_for_validation(ticket_id)
+        if validation_ticket is not None:
+            host_error, host_note, host_bindings = _resolve_triage_host_bindings(
+                required_hosts,
+                result,
+                validation_ticket,
+            )
+            if host_error:
+                if not self._host_identity_retry_used:
+                    self._host_identity_retry_used = True
+                    self._emit(
+                        ticket_id,
+                        "host_identity_retry",
+                        {"reason": "completion_validation", "diff": host_error},
+                    )
+                    return host_error
+                await self._add_comment(
+                    ticket_id,
+                    "**Triage validation failed after one automatic "
+                    f"host-identity retry:** {host_error}",
+                )
+                await self._transition_ticket(
+                    ticket_id,
+                    "awaiting_customer_guidance",
+                    comment=(
+                        "Triage host identities still failed validation after "
+                        "one automatic retry."
+                    ),
+                )
+                return None
         directives = result.get("directives", {})
         # Backward compat: top-level host_cleanup moves into directives
         if "host_cleanup" in result and "host_cleanup" not in directives:
@@ -1448,6 +2015,13 @@ class TriageAgent(AgentBase):
                 for host in required_hosts
             ]
 
+        if host_note:
+            await self._add_comment(
+                ticket_id,
+                "Corrected host identity transcription against the ticket "
+                f"text: {host_note}",
+            )
+
         fields: dict[str, Any] = {
             "parsed_specs": result.get("parsed_specs", {}),
             "hypothesis": result.get("hypothesis", ""),
@@ -1457,6 +2031,8 @@ class TriageAgent(AgentBase):
             "directives": directives,
             "execution_model": execution_model,
         }
+        if host_bindings:
+            fields["host_bindings"] = host_bindings
         if hasattr(self._skill_provider, "get_source_provenance"):
             source_provenance = self._skill_provider.get_source_provenance("crucible")
             if source_provenance:
