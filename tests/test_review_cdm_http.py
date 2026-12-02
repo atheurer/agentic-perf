@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 import agents.review.server as review
+from agents.mcp_client import MCPToolCallError
 
 
 class ReviewMCP:
@@ -224,6 +225,129 @@ async def test_structured_metric_tools_map_period_queries(review_mcp):
             "filter": "role=client",
         },
     ) in review_mcp.calls
+
+
+class StructuredErrorMCP(ReviewMCP):
+    """Return the structured errors observed from Crucible MCP tools."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_local_run_summary":
+            raise MCPToolCallError(
+                json.dumps(
+                    {
+                        "category": "user",
+                        "code": "result_unavailable",
+                        "message": "local run summary is unavailable",
+                    }
+                ),
+                "ambiguous_after_send",
+            )
+        if name == "get_indexed_metric" and arguments.get("type") == "tx-packets":
+            raise MCPToolCallError(
+                json.dumps(
+                    {
+                        "category": "framework",
+                        "code": "result_query_failed",
+                        "message": (
+                            "the metric-type [tx-packets] was not found; "
+                            "available types: packets-sec"
+                        ),
+                    }
+                ),
+                "ambiguous_after_send",
+            )
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_structured_mcp_errors_and_metric_contract_recovery(
+    review_mcp, monkeypatch
+):
+    adapter = StructuredErrorMCP()
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+
+    summary = json.loads(
+        await review.get_run_summary("controller.example", "historical-1")
+    )
+    assert summary["status"] == "error"
+    assert summary["reason"] == "result_unavailable"
+    assert summary["message"] == "local run summary is unavailable"
+    assert summary["mcp_error"] == {
+        "category": "user",
+        "code": "result_unavailable",
+        "message": "local run summary is unavailable",
+    }
+    assert summary["retry_classification"] == "ambiguous_after_send"
+
+    invalid_metric = json.loads(
+        await review.get_cdm_metric(
+            "controller.example",
+            "run-1",
+            source="ethtool",
+            metric_type="tx-packets",
+            period="p1",
+        )
+    )
+    assert invalid_metric["status"] == "error"
+    assert invalid_metric["reason"] == "result_query_failed"
+    assert "packets-sec" in invalid_metric["message"]
+    assert invalid_metric["mcp_error"]["category"] == "framework"
+    assert invalid_metric["retry_classification"] == "ambiguous_after_send"
+
+    period_error = json.loads(
+        await review.get_run_metric_by_period(
+            "controller.example",
+            "run-1",
+            source="ethtool",
+            type="tx-packets",
+        )
+    )
+    assert period_error["status"] == "error"
+    assert period_error["reason"] == "metric_query_failed"
+    first_period = period_error["period_results"][0]
+    assert first_period["reason"] == "result_query_failed"
+    assert "packets-sec" in first_period["error"]
+    assert first_period["mcp_error"]["code"] == "result_query_failed"
+
+    corrected = json.loads(
+        await review.get_run_metric_by_period(
+            "controller.example",
+            "run-1",
+            source="ethtool",
+            type="packets-sec",
+        )
+    )
+    assert corrected["status"] == "ok"
+    assert corrected["aggregate"]["all"]["mean"] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_plain_pre_send_mcp_error_remains_transport_error(
+    review_mcp, monkeypatch
+):
+    class PreSendErrorMCP(ReviewMCP):
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+            if name == "get_indexed_metric":
+                raise MCPToolCallError(
+                    "connection reset before request send", "transport_before_send"
+                )
+            return await super().call_tool(name, arguments)
+
+    monkeypatch.setattr(review, "_crucible_mcp", PreSendErrorMCP())
+    parsed = json.loads(
+        await review.get_cdm_metric(
+            "controller.example",
+            "run-1",
+            source="ethtool",
+            metric_type="packets-sec",
+            period="p1",
+        )
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "mcp_transport_error"
+    assert parsed["message"] == "connection reset before request send"
+    assert parsed["exception_type"] == "MCPToolCallError"
+    assert parsed["retry_classification"] == "transport_before_send"
 
 
 @pytest.mark.asyncio
