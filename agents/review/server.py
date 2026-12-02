@@ -23,8 +23,9 @@ _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
-from agents.crucible_mcp import CrucibleMCPAdapter
+from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
 from agents.mcp_audit import create_ticket_mcp
+from agents.mcp_client import MCPToolCallError
 from agents.server_utils import (
     build_crucible_context_gateway,
     build_repo_cache,
@@ -376,6 +377,102 @@ def _controller_error(reason: str, message: str) -> str:
     return json.dumps({"status": "error", "reason": reason, "message": message})
 
 
+def _structured_mcp_error(exc: Exception) -> dict[str, Any] | None:
+    """Return a structured body from a redacted MCP tool-call error."""
+
+    if not isinstance(exc, MCPToolCallError):
+        return None
+    try:
+        decoded = json.loads(str(exc))
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _mcp_controller_error(
+    exc: Exception,
+    fallback_message: str,
+    fallback_reason: str = "mcp_tool_error",
+) -> str:
+    """Preserve controller tool errors without exposing raw transport details.
+
+    Crucible MCP tool failures can carry a JSON body with ``category``,
+    ``code``, and ``message``. That body is the actionable contract for review
+    agents: for example, CDM reports the available metric types and breakouts
+    when a query uses an unsupported name. Raw adapter and connection
+    exceptions do not carry that contract and are reported with a safe generic
+    transport message instead of their unredacted string representation.
+    """
+    retry_classification = getattr(exc, "retry_classification", None)
+    upstream_error = _structured_mcp_error(exc)
+    if (
+        upstream_error is None
+        and isinstance(exc, MCPToolCallError)
+        and retry_classification in {"transport_before_send", "ambiguous_after_send"}
+    ):
+        fallback_reason = "mcp_transport_error"
+    if upstream_error is not None:
+        code = upstream_error.get("code")
+        reason = code if isinstance(code, str) and code else fallback_reason
+        message = upstream_error.get("message")
+        if not isinstance(message, str) or not message:
+            message = fallback_message
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": reason,
+                "message": message,
+                "mcp_error": upstream_error,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    if isinstance(exc, MCPToolCallError):
+        raw_message = str(exc).strip()
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": fallback_reason,
+                "message": raw_message or fallback_message,
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    if isinstance(exc, CrucibleMCPError):
+        code = exc.code if isinstance(exc.code, str) and exc.code else "mcp_setup_error"
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": code,
+                "message": str(exc).strip() or fallback_message,
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    if isinstance(exc, ValueError):
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "invalid_mcp_response",
+                "message": "Crucible MCP returned an invalid response.",
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    return json.dumps(
+        {
+            "status": "error",
+            "reason": "mcp_transport_error",
+            "message": fallback_message,
+            "exception_type": type(exc).__name__,
+            "retry_classification": retry_classification,
+        }
+    )
+
+
 def _review_adapter(controller: str) -> tuple[Any | None, str | None]:
     assigned_controller = ticket_controller_host(_ticket)
     if not assigned_controller or controller != assigned_controller:
@@ -392,10 +489,17 @@ def _review_adapter(controller: str) -> tuple[Any | None, str | None]:
 
 
 def _unknown_mcp_identifier(exc: Exception) -> bool:
-    message = str(exc).casefold()
+    upstream_error = _structured_mcp_error(exc)
+    if upstream_error is not None:
+        code = str(upstream_error.get("code") or "").casefold()
+        if code in {"jobnotfound", "unknown_mcp_job", "unknown_mcp_job_id"}:
+            return True
+        message = str(upstream_error.get("message") or "").casefold()
+    else:
+        message = str(exc).casefold()
     return any(
         marker in message
-        for marker in ("unknown mcp job", "jobnotfound", "not found", "no such job")
+        for marker in ("unknown mcp job", "jobnotfound", "no such job")
     )
 
 
@@ -450,12 +554,20 @@ async def _run_artifact_context(
             return (
                 None,
                 None,
-                _controller_error(
-                    "mcp_transport_error",
-                    "The Crucible MCP artifact request failed.",
-                ),
+                _mcp_controller_error(exc, "The Crucible MCP artifact request failed."),
             )
-    run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    try:
+        run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    except Exception as exc:
+        return (
+            None,
+            None,
+            _mcp_controller_error(
+                exc,
+                "The Crucible local-run lookup failed.",
+                fallback_reason="local_run_lookup_failed",
+            ),
+        )
     if run_path is None:
         return (
             None,
@@ -474,14 +586,11 @@ async def _run_artifact_context(
             },
         )
         return {"run_path": run_path}, _decode_mcp_result(raw), None
-    except Exception:
+    except Exception as exc:
         return (
             None,
             None,
-            _controller_error(
-                "mcp_transport_error",
-                "The Crucible MCP artifact request failed.",
-            ),
+            _mcp_controller_error(exc, "The Crucible MCP artifact request failed."),
         )
 
 
@@ -580,17 +689,28 @@ async def read_run_results(
             },
         )
         artifact = _decode_mcp_result(raw)
-    except Exception:
-        return json.dumps(
-            {
-                "status": "unsupported",
-                "run_id": run_id,
-                "file_path": file_path,
-                "reason": "artifact_not_retrievable",
-                "message": (
+    except Exception as exc:
+        error = json.loads(
+            _mcp_controller_error(
+                exc,
+                (
                     "The artifact is not retrievable through the bounded MCP "
                     "artifact contract."
                 ),
+                fallback_reason="artifact_not_retrievable",
+            )
+        )
+        status = (
+            "unsupported"
+            if error.get("reason") in {"artifact_not_retrievable", "result_too_large"}
+            else "error"
+        )
+        return json.dumps(
+            {
+                **error,
+                "status": status,
+                "run_id": run_id,
+                "file_path": file_path,
             }
         )
     text = artifact.get("text")
@@ -642,12 +762,20 @@ async def get_run_summary(
         return json.dumps({**result, "run_id": run_id, "identifier_type": "mcp_job"})
     except Exception as exc:
         if not _unknown_mcp_identifier(exc):
-            return _controller_error(
-                "mcp_transport_error",
+            return _mcp_controller_error(
+                exc,
                 "The Crucible MCP summary request failed.",
+                fallback_reason="summary_query_failed",
             )
 
-    run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    try:
+        run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc,
+            "The Crucible local-run lookup failed.",
+            fallback_reason="local_run_lookup_failed",
+        )
     if run_path is None:
         return _controller_error(
             "run_not_found", lookup_error or "The run was not found."
@@ -655,10 +783,9 @@ async def get_run_summary(
     try:
         raw = await adapter.call_tool("get_local_run_summary", {"run_path": run_path})
         result = _decode_mcp_result(raw)
-    except Exception:
-        return _controller_error(
-            "mcp_transport_error",
-            "The Crucible MCP historical summary request failed.",
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc, "The Crucible MCP historical summary request failed."
         )
     return json.dumps({**result, "run_id": run_id, "identifier_type": "historical_run"})
 
@@ -676,9 +803,11 @@ async def list_cdm_periods(
     try:
         raw = await adapter.call_tool("list_indexed_periods", {"run": run_id})
         return json.dumps(_decode_mcp_result(raw))
-    except Exception:
-        return _controller_error(
-            "mcp_transport_error", "The Crucible period discovery request failed."
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc,
+            "The Crucible period discovery request failed.",
+            fallback_reason="period_discovery_failed",
         )
 
 
@@ -732,9 +861,11 @@ async def get_cdm_metric(
     try:
         raw = await adapter.call_tool("get_indexed_metric", arguments)
         return json.dumps(_decode_mcp_result(raw))
-    except Exception:
-        return _controller_error(
-            "mcp_transport_error", "The structured CDM metric query failed."
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc,
+            "The structured CDM metric query failed.",
+            fallback_reason="metric_query_failed",
         )
 
 
@@ -853,10 +984,11 @@ async def compare_results(
         try:
             raw = await adapter.call_tool("list_indexed_periods", {"run": run_id})
             period_result = _decode_mcp_result(raw)
-        except Exception:
-            return _controller_error(
-                "period_discovery_failed",
+        except Exception as exc:
+            return _mcp_controller_error(
+                exc,
                 f"Period discovery failed for run {run_id}.",
+                fallback_reason="period_discovery_failed",
             )
         periods = []
         for item in period_result.get("periods", []):
@@ -923,10 +1055,11 @@ async def compare_results(
         try:
             raw = await adapter.call_tool("get_indexed_metric", arguments)
             metric_result = _decode_mcp_result(raw)
-        except Exception:
-            return _controller_error(
-                "mcp_transport_error",
+        except Exception as exc:
+            return _mcp_controller_error(
+                exc,
                 f"The structured CDM metric query failed for run {run_id}.",
+                fallback_reason="metric_query_failed",
             )
         aggregates, non_numeric = _metric_aggregates(metric_result, aggregation)
         results[run_id] = {
@@ -1132,9 +1265,10 @@ async def get_run_metric_by_period(
             run_id,
             exc.__class__.__name__,
         )
-        return _controller_error(
-            "period_discovery_failed",
+        return _mcp_controller_error(
+            exc,
             f"Period discovery failed for run {run_id}.",
+            fallback_reason="period_discovery_failed",
         )
 
     periods = _discovered_period_ids(period_result)
@@ -1171,9 +1305,17 @@ async def get_run_metric_by_period(
                 period_id,
                 exc.__class__.__name__,
             )
+            error = json.loads(
+                _mcp_controller_error(
+                    exc,
+                    "The structured CDM metric query failed for this period.",
+                    fallback_reason="metric_query_failed",
+                )
+            )
             return {
                 "period": period_id,
-                "error": "The structured CDM metric query failed for this period.",
+                "error": error["message"],
+                **error,
             }
         values = metric_result.get("values")
         per_breakout: dict[str, dict[str, Any]] = {}

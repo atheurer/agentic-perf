@@ -91,8 +91,10 @@ cache as an alternative source. For other harnesses,
 **First for Crucible:** call `get_run_summary` with the MCP job ID or
 historical run ID. Use `read_run_results` to list and read bounded run
 artifacts through the controller's MCP contract. It does not decompress
-`.xz` files or read artifacts over the supported size; report those
-artifacts as unsupported instead of falling back to SSH.
+`.xz` files or read artifacts over the supported size; bounded-contract
+rejections are reported as unsupported instead of falling back to SSH.
+Transport and invalid-response failures are structured errors and must be
+reported as retrieval failures.
 
 **First for non-Crucible harnesses:** if `output_dir` or `output_dirs` is set
 in the ticket's custom_fields, use `list_benchmark_artifacts` and then
@@ -113,6 +115,19 @@ For continuously sampled tool metrics (for example `mpstat` Busy-CPU,
 source and type. It bounds each query to the run's discovered primary
 periods, so whole-run averages do not dilute active-time values with idle
 time between periods.
+
+If a CDM metric query returns a structured error, read the upstream `code`,
+`message`, and `mcp_error` before deciding that data is unavailable. CDM
+commonly reports the available metric types or breakout dimensions when the
+requested name is unsupported. Retry once with the exact supported contract
+when the ticket's requested measurement maps directly to it; otherwise use
+artifact retrieval. Do not classify a tool-level `result_query_failed` as an
+MCP transport failure.
+
+For `get_run_metric_by_period`, a top-level `status: "ok"` can still contain
+failed periods. Inspect every `period_results` entry for `error`, `reason`, and
+`mcp_error`, use `failed_periods` to report partial retrieval, and do not treat
+an aggregate over only successful periods as complete evidence.
 
 When artifact listings return `next_offset`, pass that value as the next call's
 `listing_offset` until `complete` is true. Keep `offset` for paginating the
