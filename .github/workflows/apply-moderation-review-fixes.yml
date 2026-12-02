@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - issue-972-content-moderation
+  workflow_dispatch:
 
 permissions:
   contents: write
