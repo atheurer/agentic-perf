@@ -429,6 +429,36 @@ async def test_unclassified_connection_error_uses_safe_transport_error(
     assert "raw connection details" not in parsed["message"]
 
 
+class AfterSendMetricTransportErrorMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_indexed_metric":
+            raise MCPToolCallError(
+                "connection reset after request send", "ambiguous_after_send"
+            )
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_after_send_metric_transport_error_is_classified_as_transport(
+    review_mcp, monkeypatch
+):
+    monkeypatch.setattr(review, "_crucible_mcp", AfterSendMetricTransportErrorMCP())
+    parsed = json.loads(
+        await review.get_cdm_metric(
+            "controller.example",
+            "run-1",
+            source="ethtool",
+            metric_type="packets-sec",
+            period="p1",
+        )
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "mcp_transport_error"
+    assert parsed["message"] == "connection reset after request send"
+    assert parsed["exception_type"] == "MCPToolCallError"
+    assert parsed["retry_classification"] == "ambiguous_after_send"
+
+
 class InvalidResponseMCP(ReviewMCP):
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         if name == "get_indexed_metric":
@@ -478,6 +508,32 @@ async def test_artifact_transport_error_is_safe_and_distinct(review_mcp, monkeyp
     )
     assert parsed["exception_type"] == "RuntimeError"
     assert "raw socket details" not in parsed["message"]
+
+
+class AfterSendArtifactTransportErrorMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_run_artifact":
+            raise MCPToolCallError(
+                "connection reset after request send", "ambiguous_after_send"
+            )
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_after_send_artifact_transport_error_is_not_unsupported(
+    review_mcp, monkeypatch
+):
+    monkeypatch.setattr(review, "_crucible_mcp", AfterSendArtifactTransportErrorMCP())
+    parsed = json.loads(
+        await review.read_run_results(
+            "controller.example", "historical-1", file_path="results.json"
+        )
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "mcp_transport_error"
+    assert parsed["message"] == "connection reset after request send"
+    assert parsed["exception_type"] == "MCPToolCallError"
+    assert parsed["retry_classification"] == "ambiguous_after_send"
 
 
 @pytest.mark.asyncio

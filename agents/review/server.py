@@ -404,10 +404,13 @@ def _mcp_controller_error(
     transport message instead of their unredacted string representation.
     """
     retry_classification = getattr(exc, "retry_classification", None)
-    if retry_classification == "transport_before_send":
-        fallback_reason = "mcp_transport_error"
-
     upstream_error = _structured_mcp_error(exc)
+    if (
+        upstream_error is None
+        and isinstance(exc, MCPToolCallError)
+        and retry_classification in {"transport_before_send", "ambiguous_after_send"}
+    ):
+        fallback_reason = "mcp_transport_error"
     if upstream_error is not None:
         code = upstream_error.get("code")
         reason = code if isinstance(code, str) and code else fallback_reason
