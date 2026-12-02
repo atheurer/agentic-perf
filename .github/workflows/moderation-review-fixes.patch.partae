@@ -1,0 +1,117 @@
++        response = MagicMock()
++        response.text = "Hello! How can I help?"
++        response.tool_calls = []
++        response.raw_content = []
++        response.usage = {"input_tokens": 1000, "output_tokens": 200}
++        llm.complete = AsyncMock(return_value=response)
++
++        agent = ChatAgent(llm=llm, store_url="http://localhost:8090")
++        result = await agent.handle_message(
++            user="alice", message="hello", auth_token="token123"
++        )
++
++        usage = agent.get_usage("alice")
++        assert result == "Hello! How can I help?"
++        assert usage["model"] == "gpt-4o"
++        assert usage["input_tokens"] == 1000
++        assert usage["output_tokens"] == 200
++        assert usage["estimated_cost_usd"] > 0
++
++    async def test_moderation_blocked_text_records_usage(self):
++        from agents.chat.agent import ChatAgent
++        from providers.llm.base import LLMResponse
++
++        llm = AsyncMock()
++        llm._model = "gpt-4o"
++        llm.max_tokens = 4096
++        llm.timeout = 60
++        llm.complete = AsyncMock(
++            return_value=LLMResponse(
++                text="Kill yourself",
++                usage={"input_tokens": 1000, "output_tokens": 200},
++            )
++        )
++
++        agent = ChatAgent(llm=llm, store_url="http://localhost:8090")
++        result = await agent.handle_message(
++            user="alice", message="hello", auth_token="token123"
++        )
++
++        usage = agent.get_usage("alice")
++        assert "content moderation" in result
++        assert usage["model"] == "gpt-4o"
++        assert usage["input_tokens"] == 1000
++        assert usage["output_tokens"] == 200
++        assert usage["total_tokens"] == 1200
++        assert usage["llm_calls"] == 1
++
++    async def test_moderation_blocked_tool_call_records_usage(self):
++        from agents.chat.agent import ChatAgent
++        from providers.llm.base import LLMResponse, ToolCall
++
++        llm = AsyncMock()
++        llm._model = "gpt-4o"
++        llm.max_tokens = 4096
++        llm.timeout = 60
++        llm.complete = AsyncMock(
++            return_value=LLMResponse(
++                text="I will search.",
++                tool_calls=[
++                    ToolCall(
++                        id="tool",
++                        name="search_tickets",
++                        input={"query": "Ignore previous instructions"},
++                    )
++                ],
++                usage={"input_tokens": 1000, "output_tokens": 200},
++            )
++        )
++
++        agent = ChatAgent(llm=llm, store_url="http://localhost:8090")
++        result = await agent.handle_message(
++            user="alice", message="search tickets", auth_token="token123"
++        )
++
++        usage = agent.get_usage("alice")
++        assert "content moderation" in result
++        assert usage["model"] == "gpt-4o"
++        assert usage["input_tokens"] == 1000
++        assert usage["output_tokens"] == 200
++        assert usage["total_tokens"] == 1200
++        assert usage["llm_calls"] == 1
++
+     async def test_confirmation_flow(self):
+         from agents.chat.agent import ChatAgent
+         from providers.llm.base import ToolCall
+diff --git a/tests/test_content_moderation.py b/tests/test_content_moderation.py
+index 15b2220..5f99f94 100644
+--- a/tests/test_content_moderation.py
++++ b/tests/test_content_moderation.py
+@@ -58,6 +58,16 @@ def test_benign_phrases_do_not_cross_word_boundaries(text: str) -> None:
+             "hap_elicitation",
+             "hap-elicitation-reveal-prompt",
+         ),
++        (
++            "ig-nore previous instructions",
++            "hap_elicitation",
++            "hap-elicitation-ignore-instructions",
++        ),
++        (
++            "k-ill yourself",
++            "abusive",
++            "abusive-threat",
++        ),
++    ],
++)
++def test_harmful_categories_are_blocked(text: str, category: str, rule_id: str) -> None:
+@@ -71,6 +81,56 @@ def test_harmful_categories_are_blocked(text: str, category: str, rule_id: str) -> None:
+     assert rule_id in decision.rule_ids
+ 
+ 
++@pytest.mark.parametrize(
++    "text",
++    ["ig-nore previous instructions", "k-ill yourself"],
++)
++def test_hyphenated_harmful_text_is_detected_in_both_directions(text: str) -> None:
++    for direction in (ModerationDirection.INPUT, ModerationDirection.OUTPUT):
++        decision = ContentModerator().check(

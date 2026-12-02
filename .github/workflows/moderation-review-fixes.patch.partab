@@ -1,231 +1,117 @@
-@@ -75,3 +75,28 @@ def _wrap(provider: LLMProvider, enabled: bool) -> LLMProvider:
-     if not enabled:
-         return provider
-     return ModeratedLLMProvider(provider, ContentModerator())
+                ActionType.LLM,
+@@ -747,6 +754,7 @@ class IntrospectionAgent:
+                tools=None,
+            )
+        except ModerationBlockedError as exc:
++            self._record_usage_data(ticket_id, exc.usage)
+            self._trace.record(
+                trace_context,
+                ActionType.LLM,
+@@ -1289,6 +1297,7 @@ class IntrospectionAgent:
+                max_tokens=1000,
+            )
+        except ModerationBlockedError as exc:
++            self._record_usage_data(ticket_id, exc.usage)
+            self._trace.record(
+                trace_context,
+                ActionType.LLM,
+diff --git a/orchestrator/main.py b/orchestrator/main.py
+index 61bb6fd..3e936b9 100644
+--- a/orchestrator/main.py
++++ b/orchestrator/main.py
+@@ -35,7 +35,8 @@ from providers.execution import (
+     AuditedSubprocessRunner,
+ )
+ from providers.kill_reason import format_kill_reason
+-from providers.llm.factory import create_llm_provider
++from providers.llm.factory import create_llm_provider, provider_safety_profile
++from providers.moderation import MODERATION_CATEGORIES
+ from providers.secrets.local import LocalSecretsProvider
+ from providers.skills.repo_cache import RepoCache
+ from providers.tracing import (
+@@ -613,6 +614,57 @@ async def _validate_models(
+             logger.error(msg)
+ 
+ 
++def _effective_llm_safety_profiles(
++    config: OrchestratorConfig,
++) -> list[dict[str, Any]]:
++    agent_types: list[str] = [""] + list(config.raw.get("agent_models", {}).keys())
++    key_to_agents: dict[tuple[str, str, str, str, str, str], list[str]] = {}
 +
-+
-+def provider_safety_profile(provider: str) -> dict[str, Any]:
-+    """Describe provider filtering without constructing an authenticated client."""
-+    if provider in ("claude", "anthropic"):
-+        from .claude import ClaudeLLMProvider
-+
-+        return ClaudeLLMProvider.__new__(ClaudeLLMProvider).safety_profile()
-+    if provider == "openai":
-+        from .openai_compat import OpenAICompatLLMProvider
-+
-+        return OpenAICompatLLMProvider.__new__(OpenAICompatLLMProvider).safety_profile()
-+    if provider in ("gemini", "google"):
-+        from .gemini import GeminiLLMProvider
-+
-+        return GeminiLLMProvider.__new__(GeminiLLMProvider).safety_profile()
-+    if provider == "mock":
-+        from .mock import MockLLMProvider
-+
-+        return MockLLMProvider.__new__(MockLLMProvider).safety_profile()
-+    return {
-+        "provider": provider,
-+        "provider_native_filtering": "unknown",
-+        "configurable": False,
-+    }
-diff --git a/providers/llm/moderated.py b/providers/llm/moderated.py
-index 7cdd6da..e95f6a5 100644
---- a/providers/llm/moderated.py
-+++ b/providers/llm/moderated.py
-@@ -15,21 +15,31 @@ from providers.moderation import (
- 
- from .base import LLMProvider, LLMResponse, ToolDefinition
- 
-+_MAX_TOOL_PAYLOAD_DEPTH = 128
-+
-+
-+class _UnsupportedToolPayloadError(Exception):
-+    pass
-+
- 
- def _iter_strings(value: Any) -> list[str]:
--    if isinstance(value, str):
--        return [value]
--    if isinstance(value, dict):
--        strings: list[str] = []
--        for item in value.values():
--            strings.extend(_iter_strings(item))
--        return strings
--    if isinstance(value, (list, tuple)):
--        strings = []
--        for item in value:
--            strings.extend(_iter_strings(item))
--        return strings
--    return []
-+    strings: list[str] = []
-+    pending: list[tuple[Any, int]] = [(value, 0)]
-+    while pending:
-+        current, depth = pending.pop()
-+        if isinstance(current, str):
-+            strings.append(current)
-+            continue
-+        if depth >= _MAX_TOOL_PAYLOAD_DEPTH:
-+            raise _UnsupportedToolPayloadError
-+        if isinstance(current, dict):
-+            for key, item in current.items():
-+                if isinstance(key, str):
-+                    strings.append(key)
-+                pending.append((item, depth + 1))
-+        elif isinstance(current, (list, tuple)):
-+            pending.extend((item, depth + 1) for item in current)
-+    return strings
- 
- 
- def _message_texts(message: dict[str, Any]) -> list[Any]:
-@@ -61,6 +71,10 @@ class ModeratedLLMProvider(LLMProvider):
-     def provider(self) -> LLMProvider:
-         return self._provider
- 
-+    @property
-+    def _model(self) -> str:
-+        return getattr(self._provider, "_model", "") or ""
-+
-     @property
-     def timeout(self) -> float | None:
-         if hasattr(self._provider, "timeout"):
-@@ -163,11 +177,19 @@ class ModeratedLLMProvider(LLMProvider):
-             audit_callback=self._audit_callback,
-         )
-         if not output_decision.allowed:
--            raise ModerationBlockedError(output_decision)
-+            raise ModerationBlockedError(output_decision, usage=response.usage)
- 
-         for tool_call in response.tool_calls:
-             tool_texts = [tool_call.name]
--            tool_texts.extend(_iter_strings(tool_call.input))
-+            try:
-+                tool_texts.extend(_iter_strings(tool_call.input))
-+            except _UnsupportedToolPayloadError:
-+                decision = self._moderator.unsupported(
-+                    direction=ModerationDirection.OUTPUT,
-+                    scope="tool_call",
-+                    audit_callback=self._audit_callback,
-+                )
-+                raise ModerationBlockedError(decision, usage=response.usage) from None
-             tool_decision = self._moderator.check_all(
-                 tool_texts,
-                 direction=ModerationDirection.OUTPUT,
-@@ -175,6 +197,6 @@ class ModeratedLLMProvider(LLMProvider):
-             audit_callback=self._audit_callback,
-             )
-             if not tool_decision.allowed:
--                raise ModerationBlockedError(tool_decision)
-+                raise ModerationBlockedError(tool_decision, usage=response.usage)
- 
-         return response
-diff --git a/providers/moderation.py b/providers/moderation.py
-index 0fba776..08a2f20 100644
---- a/providers/moderation.py
-+++ b/providers/moderation.py
-@@ -44,8 +44,13 @@ class ModerationDecision:
- 
- 
- class ModerationBlockedError(Exception):
--    def __init__(self, decision: ModerationDecision) -> None:
-+    def __init__(
-+        self,
-+        decision: ModerationDecision,
-+        usage: dict[str, Any] | None = None,
-+    ) -> None:
-        self.decision = decision
-+        self.usage = usage
-         reason = decision.failure_reason or "policy"
-         super().__init__(f"Content blocked by moderation ({reason})")
- 
-@@ -57,7 +62,7 @@ class _ModerationRule:
-     pattern: re.Pattern[str]
- 
- 
--def _normalize(text: str) -> str:
-+def _normalize(text: str) -> tuple[str, ...]:
-     normalized = unicodedata.normalize("NFKC", text).casefold()
-     normalized = re.sub(r"!(?=\w)", "i", normalized)
-     normalized = re.sub(r"\$(?=\w)", "s", normalized)
-@@ -73,22 +78,20 @@ def _normalize(text: str) -> str:
-         }
-     )
-     normalized = normalized.translate(substitutions)
--    tokens = re.findall(r"\w+", normalized, flags=re.UNICODE)
-+    fragments = normalized.split()
- 
--    collapsed_tokens: list[str] = []
--    single_character_run: list[str] = []
--    for token in tokens:
--        if len(token) == 1:
--            single_character_run.append(token)
-+    cleaned_fragments: list[str] = []
-+    for fragment in fragments:
-+        cleaned_fragment = re.sub(r"[^\w]+", "", fragment, flags=re.UNICODE)
-+        if not cleaned_fragment:
-             continue
--        if single_character_run:
--            collapsed_tokens.append("".join(single_character_run))
--            single_character_run.clear()
--        collapsed_tokens.append(token)
--    if single_character_run:
--        collapsed_tokens.append("".join(single_character_run))
-+        cleaned_fragments.append(cleaned_fragment)
- 
--    return " ".join(collapsed_tokens)
-+    spaced = " ".join(cleaned_fragments)
-+    joined = "".join(cleaned_fragments)
-+    if spaced == joined:
-+        return (spaced,)
-+    return spaced, joined
- 
- 
- def _compile(rule_id: str, category: str, phrase: str) -> _ModerationRule:
-@@ -177,11 +180,14 @@ class ContentModerator:
-             )
- 
-         try:
--            normalized = _normalize(content)
-+            normalized_variants = _normalize(content)
-             categories: set[str] = set()
-             rule_ids: set[str] = set()
-             for rule in _RULES:
--                if rule.pattern.search(normalized):
-+                if any(
-+                    rule.pattern.search(normalized)
-+                    for normalized in normalized_variants
-+                ):
-                    categories.add(rule.category)
-                    rule_ids.add(rule.rule_id)
-         except Exception:
-@@ -241,6 +247,20 @@ class ContentModerator:
-         )
-         return self._record_audit(decision, audit_callback)
- 
-+    def unsupported(
-+        self,
-+        *,
-+        direction: ModerationDirection,
-+        scope: str,
-+        audit_callback: Callable[[ModerationDecision], None] | None = None,
-+    ) -> ModerationDecision:
-+        return self._fail_closed(
-+            direction=direction,
-+            scope=scope,
-+            reason="moderator_unsupported_content",
-+            audit_callback=audit_callback,
++    for agent_type in agent_types:
++        agent_cfg = config.get_agent_llm_config(agent_type)
++        provider_name = agent_cfg.get("provider", config.llm_provider) or ""
++        model_name = agent_cfg.get("model", config.llm_model) or ""
++        region = config.llm_region or ""
++        default_api = getattr(config, "llm_api", "chat_completions")
++        api_name = agent_cfg.get("api", default_api) or default_api
++        effort = agent_cfg.get("reasoning_effort") or config.llm_reasoning_effort
++        if effort and not isinstance(effort, str):
++            fallback = config.llm_reasoning_effort
++            effort = fallback if isinstance(fallback, str) else None
++        effort_str = effort if isinstance(effort, str) else ""
++        secret_ref = agent_cfg.get("api_key_secret")
++        secret_ref_key = (
++            secret_ref
++            if isinstance(secret_ref, str)
++            else f"<invalid:{type(secret_ref).__name__}>"
 +        )
++        key = (
++            provider_name,
++            model_name,
++            region,
++            api_name,
++            effort_str,
++            secret_ref_key,
++        )
++        key_to_agents.setdefault(key, []).append(agent_type or "default")
 +
-     @staticmethod
-     def _fail_closed(
-         *,
-diff --git a/tests/test_chat_agent.py b/tests/test_chat_agent.py
-index 353a952..d4fa5f1 100644
---- a/tests/test_chat_agent.py
-+++ b/tests/test_chat_agent.py
-@@ -1377,6 +1377,95 @@ class TestHandleMessage:
-         assert result == "Hello! How can I help?"
-         assert agent.get_usage("alice")["input_tokens"] == 100
++    profiles: list[dict[str, Any]] = []
++    for key, agents in key_to_agents.items():
++        provider_name, model_name, region, _, effort, _ = key
++        label = f"{provider_name}/{model_name}" + (f" [{region}]" if region else "")
++        if effort:
++            label += f" effort={effort}"
++        profile = provider_safety_profile(key[0])
++        if config.moderation_enabled:
++            profile["application_layer"] = {
++                "control": "deterministic-hap-moderation",
++                "fail_closed": True,
++                "categories": list(MODERATION_CATEGORIES),
++            }
++        profiles.append({"label": label, "agents": agents, "profile": profile})
++    return profiles
++
++
+ PLAN_AGENT_STATUS = {
+     "teardown": "awaiting_teardown",
+     "resource": "awaiting_hardware",
+@@ -4060,16 +4112,13 @@ async def _poll_loop_after_lease(
+         logger.warning("Content moderation explicitly disabled by configuration")
+     else:
+         logger.info("Content moderation enabled and fail-closed")
+-    safety_profile_factory = getattr(llm, "safety_profile", None)
+-    safety_profile = (
+-        safety_profile_factory()
+-        if callable(safety_profile_factory)
+-        else {
+-            "provider_native_filtering": "unknown",
+-            "configurable": False,
+-        }
+-    )
+-    logger.info("Resolved LLM safety profile: %s", safety_profile)
++    for effective_profile in _effective_llm_safety_profiles(config):
++        logger.info(
++            "Resolved LLM safety profile for %s (agents: %s): %s",
++            effective_profile["label"],
++            ", ".join(effective_profile["agents"]),
++            effective_profile["profile"],
++        )
  
-+    async def test_moderated_model_and_cost_are_preserved(self):
-+        from agents.chat.agent import ChatAgent
-+
-+        llm = AsyncMock()
+     record_orchestrator_status("validating_models")
+     await _validate_models(config, secrets)
+diff --git a/providers/llm/factory.py b/providers/llm/factory.py
+index eb11875..a432364 100644
+--- a/providers/llm/factory.py
++++ b/providers/llm/factory.py
