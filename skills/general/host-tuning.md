@@ -94,7 +94,9 @@ restore default `smp_affinity`, clear the IRQ from
 often reused across ticket iterations without teardown — if a previous
 ticket pinned IRQs differently (different NUMA node, different CPU count),
 call `reset_irq_pinning` before re-tuning rather than layering a new pin on
-top of stale bans.
+top of stale bans. Each `readback` entry uses `smp_affinity` for the hex mask
+and `effective_affinity_list` for the decimal CPU list; the latter is `null`
+when the kernel does not expose it.
 
 ## Recording the Baseline
 
@@ -107,7 +109,9 @@ Do not ask the operator for state a getter can read:
   ones stay on `fq_codel`, and a flow only ever hits one leaf.
 - `get_irq_affinity(host, interface | pci, name_pattern)` — the bounded
   NAME -> IRQ -> CPU table. Filtering happens on the host, so the payload does
-  not depend on CPU count and does not truncate on large hosts.
+  not depend on CPU count and does not truncate on large hosts. If every
+  affinity readback line is unparseable, the result is an error rather than an
+  all-inactive table.
 
 Use these to record before/after state, to produce the "identify by name"
 evidence a contract asks for, and after a benchmark or reboot to detect drift.

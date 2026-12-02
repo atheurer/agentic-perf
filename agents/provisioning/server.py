@@ -1873,7 +1873,9 @@ async def _read_xps(
     r = await _ssh.run(
         host,
         f"for d in /sys/class/net/{quoted}/queues/tx-*; do "
-        'n=${d##*tx-}; printf \'{"queue":%s,"cpus":"%s"}\\n\' '
+        '[ -e "$d" ] || continue; '
+        'n=${d##*tx-}; case "$n" in ""|*[!0-9]*) continue ;; esac; '
+        'printf \'{"queue":%s,"cpus":"%s"}\\n\' '
         '"$n" "$(cat "$d"/xps_cpus '
         '2>/dev/null)"; done',
     )
@@ -2899,16 +2901,44 @@ def _parse_affinity_list(text: str) -> list[int]:
         return []
 
 
-def _parse_irq_affinity_json(text: str) -> tuple[str, str] | None:
-    """Parse one smp/effective affinity readback object, or None if malformed."""
+def _is_hex_cpu_mask(text: str) -> bool:
+    """Return whether text is a Linux smp_affinity hex CPU mask."""
+    value = text.strip()
+    if not value:
+        return False
+    return all(re.fullmatch(r"[0-9a-fA-F]+", part) for part in value.split(","))
+
+
+def _is_decimal_cpulist(text: str) -> bool:
+    """Return whether text is a Linux decimal CPU-list range."""
+    value = text.strip()
+    if not value:
+        return False
+    for part in value.split(","):
+        if not re.fullmatch(r"\d+(?:-\d+)?", part):
+            return False
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            if int(lo) > int(hi):
+                return False
+    return True
+
+
+def _parse_irq_affinity_json(
+    text: str,
+    *,
+    smp_key: str = "smp",
+    effective_key: str = "effective",
+) -> tuple[str, str] | None:
+    """Parse one affinity readback object, or None if malformed."""
     try:
         payload = json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return None
     if not isinstance(payload, dict):
         return None
-    smp = payload.get("smp")
-    effective = payload.get("effective")
+    smp = payload.get(smp_key)
+    effective = payload.get(effective_key)
     if not isinstance(effective, str):
         effective = ""
     if not isinstance(smp, str):
@@ -3441,8 +3471,9 @@ async def get_irq_affinity(
     `effective_cpus`/`effective_affinity_list`, plus `active`. Use this table to
     produce the "identify by name" evidence a tuning contract asks for, and
     pass `name_pattern` to pin_irq to pin a single named vector. Malformed
-    affinity lines are counted in `malformed_lines` and reported in `warnings`;
-    the remaining vectors are still returned with status=ok."""
+    affinity lines are counted in `malformed_lines` and reported in `warnings`.
+    If no affinity line is parseable, the result is status=error; otherwise the
+    remaining vectors are still returned with status=ok."""
     await _ensure_init()
     return json.dumps(await _get_irq_affinity_one(host, interface, pci, name_pattern))
 
@@ -3529,6 +3560,11 @@ async def _get_irq_affinity_one(
     if malformed_lines:
         warnings.append(
             f"{malformed_lines} malformed affinity readback line(s) skipped"
+        )
+    if not affinity:
+        errors.append(
+            "affinity readback contained no parseable vector entries "
+            f"({malformed_lines} malformed line(s))"
         )
 
     table = []
@@ -3647,6 +3683,7 @@ async def _reset_irq_pinning_one(
             "errors": [
                 "Must provide interface, pci, irqs, or name_pattern to identify the device"
             ],
+            "readback": readback,
         }
 
     irq_numbers, resolved_pci = await _discover_irqs(
@@ -3662,6 +3699,7 @@ async def _reset_irq_pinning_one(
             "errors": [
                 f"No IRQs found for {ident} (checked msi_irqs and /proc/interrupts)"
             ],
+            "readback": readback,
         }
 
     rd = await _ssh.run(host, "cat /proc/irq/default_smp_affinity 2>&1")
@@ -3675,12 +3713,16 @@ async def _reset_irq_pinning_one(
             applied.append(f"IRQ {irq} affinity restored to default ({default_mask})")
             rv = await _ssh.run(
                 host,
-                f'printf \'{{"smp":"%s","effective":"%s"}}\' '
+                f'printf \'{{"smp_affinity":"%s","effective_affinity_list":"%s"}}\' '
                 f'"$(cat /proc/irq/{int(irq)}/smp_affinity 2>/dev/null)" '
                 f'"$(cat /proc/irq/{int(irq)}/effective_affinity_list '
                 '2>/dev/null)"',
             )
-            parsed = _parse_irq_affinity_json(rv.stdout)
+            parsed = _parse_irq_affinity_json(
+                rv.stdout,
+                smp_key="smp_affinity",
+                effective_key="effective_affinity_list",
+            )
             if parsed is None:
                 errors.append(
                     f"affinity readback failed for IRQ {irq}: "
@@ -3688,20 +3730,28 @@ async def _reset_irq_pinning_one(
                 )
             else:
                 smp, effective = parsed
-                readback.append(
-                    {
-                        "irq": irq,
-                        "smp": smp,
-                        "effective": effective or None,
-                    }
-                )
-                if not smp:
-                    errors.append(f"affinity readback empty for IRQ {irq}: smp='{smp}'")
+                if not _is_hex_cpu_mask(smp):
+                    errors.append(
+                        f"affinity readback failed for IRQ {irq}: "
+                        f"unparseable smp_affinity mask '{smp}'"
+                    )
+                elif effective and not _is_decimal_cpulist(effective):
+                    errors.append(
+                        f"affinity readback failed for IRQ {irq}: "
+                        f"unparseable effective_affinity_list '{effective}'"
+                    )
                 else:
+                    readback.append(
+                        {
+                            "irq": irq,
+                            "smp_affinity": smp,
+                            "effective_affinity_list": effective or None,
+                        }
+                    )
                     effective_text = f"'{effective}'" if effective else "unknown"
                     applied.append(
-                        f"IRQ {irq} affinity readback: smp='{smp}', "
-                        f"effective={effective_text}"
+                        f"IRQ {irq} affinity readback: smp_affinity='{smp}', "
+                        f"effective_affinity_list={effective_text}"
                     )
         else:
             errors.append(
@@ -3784,7 +3834,7 @@ async def reset_irq_pinning(
     user: str = "root",
     ssh_key_path: str = "",
 ) -> str:
-    """Undo a previous pin_irq call: restores default smp_affinity for the device's IRQs, removes them from IRQBALANCE_BANNED_INTERRUPTS, and unmasks+restarts irqbalance. Pass `cpus` (the CPU list previously used) to also clear IRQBALANCE_BANNED_CPUS entries for a prior ban_cpu pin. The result includes each IRQ's read-back smp_affinity and effective_affinity_list; effective is None/unknown when the kernel does not expose it. Safe to call unconditionally regardless of which irqbalance_mode was previously used — use this before re-tuning a host that may carry a stale pin from a previous ticket."""
+    """Undo a previous pin_irq call: restores default smp_affinity for the device's IRQs, removes them from IRQBALANCE_BANNED_INTERRUPTS, and unmasks+restarts irqbalance. Pass `cpus` (the CPU list previously used) to also clear IRQBALANCE_BANNED_CPUS entries for a prior ban_cpu pin. Each `readback` entry reports `smp_affinity` (hex mask) and `effective_affinity_list` (decimal CPU list); the latter is None/unknown when the kernel does not expose it. Safe to call unconditionally regardless of which irqbalance_mode was previously used — use this before re-tuning a host that may carry a stale pin from a previous ticket."""
     await _ensure_init()
     return json.dumps(
         await _reset_irq_pinning_one(
@@ -3800,6 +3850,7 @@ async def _verify_host_tuning_one(
 ) -> dict:
     exp = expected or {}
     checks: dict[str, dict] = {}
+    warnings: list[str] = []
     all_ok = True
 
     # TCP congestion control (sysctl)
@@ -3897,6 +3948,10 @@ async def _verify_host_tuning_one(
             xps_readback_error = (
                 "xps readback contained no parseable queue entries "
                 f"({xps_malformed_lines} malformed line(s))"
+            )
+        if xps_malformed_lines:
+            warnings.append(
+                f"{xps_malformed_lines} malformed xps readback line(s) skipped"
             )
         if isinstance(expected_xps, dict):
             wanted = [
@@ -4146,6 +4201,7 @@ async def _verify_host_tuning_one(
         "interface": interface,
         "all_ok": all_ok,
         "checks": checks,
+        "warnings": warnings,
     }
 
 

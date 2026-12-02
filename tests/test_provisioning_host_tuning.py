@@ -62,11 +62,28 @@ def make_handlers(ssh: MockSSHExecutor):
 
 
 JSON_IRQ_AFFINITY_READBACK = '{"smp":"%s","effective":"%s"}'
+JSON_RESET_AFFINITY_READBACK = '{"smp_affinity":"%s","effective_affinity_list":"%s"}'
 
 
 def _affinity_readback(smp: str, effective: str | None = None) -> str:
     return json.dumps(
         {"smp": smp, "effective": smp if effective is None else effective},
+        separators=(",", ":"),
+    )
+
+
+def _reset_affinity_readback(
+    smp_affinity: str, effective_affinity_list: str | None = None
+) -> str:
+    return json.dumps(
+        {
+            "smp_affinity": smp_affinity,
+            "effective_affinity_list": (
+                smp_affinity
+                if effective_affinity_list is None
+                else effective_affinity_list
+            ),
+        },
         separators=(",", ":"),
     )
 
@@ -1006,8 +1023,8 @@ class TestResetIrqPinning:
                 return SSHResult(stdout="407\n408\n")
             if "default_smp_affinity" in command:
                 return SSHResult(stdout="ffffffff")
-            if JSON_IRQ_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_affinity_readback("ff", "0-767"))
+            if JSON_RESET_AFFINITY_READBACK in command:
+                return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
@@ -1031,8 +1048,8 @@ class TestResetIrqPinning:
                 return SSHResult(stdout="407\n")
             if "IRQBALANCE_BANNED_CPUS" in command:
                 return SSHResult(stdout='IRQBALANCE_BANNED_CPUS="0xc"')
-            if JSON_IRQ_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_affinity_readback("ff", "0-767"))
+            if JSON_RESET_AFFINITY_READBACK in command:
+                return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
@@ -1050,6 +1067,7 @@ class TestResetIrqPinning:
         handlers = make_handlers(ssh)
         result = await handlers["reset_irq_pinning"](host="10.0.0.1")
         assert result["status"] == "error"
+        assert result["readback"] == []
 
     @pytest.mark.asyncio
     async def test_reset_accepts_name_pattern_alone(self):
@@ -1058,8 +1076,8 @@ class TestResetIrqPinning:
                 return SSHResult(stdout=IRQ_NAME_LINES)
             if "default_smp_affinity" in command:
                 return SSHResult(stdout="ffffffff")
-            if JSON_IRQ_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_affinity_readback("ff", "0-767"))
+            if JSON_RESET_AFFINITY_READBACK in command:
+                return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
@@ -1082,8 +1100,8 @@ class TestResetIrqPinning:
                 return SSHResult(stdout="407\n")
             if "default_smp_affinity" in command:
                 return SSHResult(stdout="ffffffff")
-            if JSON_IRQ_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_affinity_readback("ff", "0-767"))
+            if JSON_RESET_AFFINITY_READBACK in command:
+                return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
@@ -1093,16 +1111,23 @@ class TestResetIrqPinning:
             host="10.0.0.1", interface="ens1f0np0"
         )
         assert result["status"] == "ok"
-        assert result["readback"] == [{"irq": 407, "smp": "ff", "effective": "0-767"}]
+        assert result["readback"] == [
+            {
+                "irq": 407,
+                "smp_affinity": "ff",
+                "effective_affinity_list": "0-767",
+            }
+        ]
         assert any(
-            "readback: smp='ff', effective='0-767'" in a for a in result["applied"]
+            "readback: smp_affinity='ff', effective_affinity_list='0-767'" in a
+            for a in result["applied"]
         )
         readback_cmd = next(
-            command for command in commands if JSON_IRQ_AFFINITY_READBACK in command
+            command for command in commands if JSON_RESET_AFFINITY_READBACK in command
         )
         assert "/proc/irq/407/smp_affinity" in readback_cmd
         assert "/proc/irq/407/effective_affinity_list" in readback_cmd
-        assert '{"smp":"%s","effective":"%s"}' in readback_cmd
+        assert JSON_RESET_AFFINITY_READBACK in readback_cmd
 
     @pytest.mark.asyncio
     async def test_reset_allows_missing_effective_readback(self):
@@ -1111,8 +1136,8 @@ class TestResetIrqPinning:
                 return SSHResult(stdout="407\n")
             if "default_smp_affinity" in command:
                 return SSHResult(stdout="ffffffff")
-            if JSON_IRQ_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_affinity_readback("ff", ""))
+            if JSON_RESET_AFFINITY_READBACK in command:
+                return SSHResult(stdout=_reset_affinity_readback("ff", ""))
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
@@ -1123,9 +1148,15 @@ class TestResetIrqPinning:
         )
         assert result["status"] == "ok"
         assert result["errors"] == []
-        assert result["readback"] == [{"irq": 407, "smp": "ff", "effective": None}]
+        assert result["readback"] == [
+            {
+                "irq": 407,
+                "smp_affinity": "ff",
+                "effective_affinity_list": None,
+            }
+        ]
         assert any(
-            "readback: smp='ff', effective=unknown" in item
+            "readback: smp_affinity='ff', effective_affinity_list=unknown" in item
             for item in result["applied"]
         )
 
@@ -1136,7 +1167,7 @@ class TestResetIrqPinning:
                 return SSHResult(stdout="407\n")
             if "default_smp_affinity" in command:
                 return SSHResult(stdout="ffffffff")
-            if JSON_IRQ_AFFINITY_READBACK in command:
+            if JSON_RESET_AFFINITY_READBACK in command:
                 return SSHResult(stdout="not-json")
             return SSHResult(stdout="", exit_code=0)
 
@@ -1151,6 +1182,40 @@ class TestResetIrqPinning:
         assert any(
             "affinity readback failed for IRQ 407" in e for e in result["errors"]
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("smp_affinity", "effective_affinity_list", "error_fragment"),
+        [
+            ("not-hex", "0-767", "unparseable smp_affinity mask"),
+            ("ff", "not-a-cpulist", "unparseable effective_affinity_list"),
+        ],
+    )
+    async def test_reset_errors_on_invalid_readback_format(
+        self, smp_affinity, effective_affinity_list, error_fragment
+    ):
+        async def tracking_run(host, command, timeout=300):
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if "default_smp_affinity" in command:
+                return SSHResult(stdout="ffffffff")
+            if JSON_RESET_AFFINITY_READBACK in command:
+                return SSHResult(
+                    stdout=_reset_affinity_readback(
+                        smp_affinity, effective_affinity_list
+                    )
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0"
+        )
+        assert result["status"] == "error"
+        assert result["readback"] == []
+        assert any(error_fragment in e for e in result["errors"])
 
     @pytest.mark.asyncio
     async def test_reset_no_irqs_found_returns_error(self):
@@ -1168,6 +1233,7 @@ class TestResetIrqPinning:
             host="10.0.0.1", interface="eno16695np0"
         )
         assert result["status"] == "error"
+        assert result["readback"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -1698,6 +1764,28 @@ class TestGetIrqAffinity:
         )
 
     @pytest.mark.asyncio
+    async def test_all_malformed_affinity_lines_is_error(self):
+        ssh = MockSSHExecutor(
+            results={
+                "readlink -f": SSHResult(stdout="0001:3f:00.0\n"),
+                "awk -v pat=": SSHResult(stdout=IRQ_NAME_LINES),
+                "for n in ": SSHResult(stdout="not-json\nalso-not-json\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_irq_affinity"](
+            host="10.0.0.1", interface="eno16695np0"
+        )
+        assert result["status"] == "error"
+        assert result["count"] == 2
+        assert all(not vector["active"] for vector in result["vectors"])
+        assert result["malformed_lines"] == 2
+        assert any("no parseable vector entries" in e for e in result["errors"])
+        assert any(
+            "2 malformed affinity readback line" in w for w in result["warnings"]
+        )
+
+    @pytest.mark.asyncio
     async def test_name_pattern_narrows_to_single_vector(self):
         ssh = MockSSHExecutor(
             results={
@@ -2160,6 +2248,35 @@ class TestGetNicState:
         assert result["addresses"] == [{"family": "inet", "address": "172.16.131.9/24"}]
 
     @pytest.mark.asyncio
+    async def test_no_tx_queues_does_not_error_on_xps(self):
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2"),
+                "for d in": SSHResult(stdout=""),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "cat /sys/class/net/eno16695np0/mtu": SSHResult(stdout="1500"),
+                "device/driver": SSHResult(stdout="mlx5_core"),
+                "readlink -f /sys/class/net/eno16695np0/device": SSHResult(
+                    stdout="0001:3f:00.0"
+                ),
+                "ip -o addr show": SSHResult(stdout=""),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["get_nic_state"](
+            host="10.0.0.1", interface="eno16695np0"
+        )
+        assert result["status"] == "ok"
+        assert result["xps"] == []
+        assert result["malformed_lines"] == 0
+        assert not any("xps readback" in e for e in result["errors"])
+        xps_cmd = next(c["command"] for c in ssh.calls if "for d in" in c["command"])
+        assert '[ -e "$d" ] || continue' in xps_cmd
+        assert 'case "$n" in ""|*[!0-9]*) continue ;; esac' in xps_cmd
+
+    @pytest.mark.asyncio
     async def test_unparsable_qdisc_marks_state_error(self):
         ssh = MockSSHExecutor(
             results={
@@ -2265,6 +2382,25 @@ class TestVerifyExtended:
         )
         assert result["checks"]["xps"]["ok"] is False
         assert result["all_ok"] is False
+
+    @pytest.mark.asyncio
+    async def test_xps_partial_malformed_readback_surfaces_warning(self):
+        ssh = self._base(
+            {
+                "for d in": SSHResult(stdout=_xps_readback({0: [192]}) + "not-json\n"),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"xps": [{"queue": 0, "cpus": [192]}]},
+        )
+        assert result["checks"]["xps"]["ok"] is True
+        assert result["checks"]["xps"]["malformed_lines"] == 1
+        assert result["all_ok"] is True
+        assert any("1 malformed xps readback line" in w for w in result["warnings"])
 
     @pytest.mark.asyncio
     async def test_xps_unlisted_queue_must_be_empty(self):
