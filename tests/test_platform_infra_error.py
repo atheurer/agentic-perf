@@ -935,3 +935,109 @@ class TestLeaseReleasedDuringFlash:
         # Only one lease was acquired: no reconnect attempt for a dead lease.
         assert config.lease_async.call_count == 1
         assert any("ended during provisioning" in d for d in result.diagnostics)
+
+
+class TestLeaseAuditInstrumentation:
+    """The client-side record that proves whether we could have released a lease."""
+
+    def test_reattaching_by_name_does_not_release(self) -> None:
+        from providers.resource.jumpstarter_provision import lease_release_on_exit
+
+        # Provisioning always reattaches by name, so the SDK must not delete.
+        assert lease_release_on_exit("perf-9c1e9de5") is False
+
+    def test_empty_lease_name_would_release(self) -> None:
+        import os
+
+        from providers.resource.jumpstarter_provision import lease_release_on_exit
+
+        previous = os.environ.pop("JMP_LEASE", None)
+        try:
+            assert lease_release_on_exit("") is True
+        finally:
+            if previous is not None:
+                os.environ["JMP_LEASE"] = previous
+
+    def test_jmp_lease_env_suppresses_release(self) -> None:
+        import os
+
+        from providers.resource.jumpstarter_provision import lease_release_on_exit
+
+        previous = os.environ.get("JMP_LEASE")
+        os.environ["JMP_LEASE"] = "perf-abc12345"
+        try:
+            assert lease_release_on_exit("") is False
+        finally:
+            if previous is None:
+                os.environ.pop("JMP_LEASE", None)
+            else:
+                os.environ["JMP_LEASE"] = previous
+
+    @pytest.mark.asyncio
+    async def test_acquisition_is_logged_with_release_flag(self, caplog) -> None:
+        """Managed runs log lease acquisition and release_on_exit=False."""
+        import logging
+        import sys
+        from types import ModuleType
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import _provision_async
+
+        class AsyncContext:
+            def __init__(self, value):
+                self.value = value
+
+            async def __aenter__(self):
+                return self.value
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+        portal = MagicMock()
+        lease = MagicMock(exporter_name="board-1")
+        lease.name = "perf-abc12345"
+        lease.serve_unix_async.return_value = AsyncContext("/tmp/jumpstarter.sock")
+        client = MagicMock()
+        config = MagicMock()
+        config.lease_async.return_value = AsyncContext(lease)
+
+        client_module = ModuleType("jumpstarter.client.client")
+        client_module.client_from_path = MagicMock(return_value=AsyncContext(client))
+        config_module = ModuleType("jumpstarter.config.client")
+        config_module.ClientConfigV1Alpha1 = MagicMock()
+        config_module.ClientConfigV1Alpha1.from_file.return_value = config
+
+        from providers.resource.jumpstarter_provision import ProvisionResult
+
+        with (
+            patch(
+                "anyio.from_thread.BlockingPortal", return_value=AsyncContext(portal)
+            ),
+            patch.dict(
+                sys.modules,
+                {
+                    "jumpstarter": ModuleType("jumpstarter"),
+                    "jumpstarter.client": ModuleType("jumpstarter.client"),
+                    "jumpstarter.client.client": client_module,
+                    "jumpstarter.config": ModuleType("jumpstarter.config"),
+                    "jumpstarter.config.client": config_module,
+                },
+            ),
+            patch(
+                "providers.resource.jumpstarter_provision._run_provision_steps",
+                return_value=ProvisionResult(success=True),
+            ),
+            caplog.at_level(
+                logging.INFO, logger="providers.resource.jumpstarter_provision"
+            ),
+        ):
+            await _provision_async(
+                lease_name="perf-abc12345",
+                flash_url="https://example.test/image.simg.xz",
+                ssh_public_key="ssh-rsa AAAA",
+                board_name="board-1",
+                client_config_path="/tmp/client.yaml",
+            )
+
+        assert "lease-audit] acquire lease=perf-abc12345" in caplog.text
+        assert "release_on_exit=False" in caplog.text
