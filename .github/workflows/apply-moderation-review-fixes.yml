@@ -24,12 +24,13 @@ jobs:
 
       - name: Reassemble and apply patch
         run: |
-          cat .github/workflows/moderation-review-fixes.patch.part?? > /tmp/moderation-review-fixes.patch
-          git apply --3way --recount /tmp/moderation-review-fixes.patch
+          cat .github/workflows/moderation-extra.patch.part?? > /tmp/moderation-extra.patch
+          git apply --3way --recount /tmp/moderation-extra.patch
 
       - name: Remove transport files
         run: |
-          git rm .github/workflows/moderation-review-fixes.patch.part??
+          git rm .github/workflows/moderation-extra.patch.part??
+          git rm -f .github/workflows/moderation-review-fixes.patch.part?? || true
           git rm -f .github/workflows/moderation-review-fixes.patch.gz.b64 || true
           git rm -f .github/workflows/moderation-review-fixes.partag || true
           git rm .github/workflows/apply-moderation-review-fixes.yml

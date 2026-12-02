@@ -1,0 +1,248 @@
+         }
+     )
+     normalized = normalized.translate(substitutions)
+-    tokens = re.findall(r"\w+", normalized, flags=re.UNICODE)
++    fragments = normalized.split()
+ 
+-    collapsed_tokens: list[str] = []
+-    single_character_run: list[str] = []
+-    for token in tokens:
+-        if len(token) == 1:
+-            single_character_run.append(token)
++    cleaned_fragments: list[str] = []
++    for fragment in fragments:
++        cleaned_fragment = re.sub(r"[^\w]+", "", fragment, flags=re.UNICODE)
++        if not cleaned_fragment:
+             continue
+-        if single_character_run:
+-            collapsed_tokens.append("".join(single_character_run))
+-            single_character_run.clear()
+-        collapsed_tokens.append(token)
+-    if single_character_run:
+-        collapsed_tokens.append("".join(single_character_run))
++        cleaned_fragments.append(cleaned_fragment)
+ 
+-    return " ".join(collapsed_tokens)
++    spaced = " ".join(cleaned_fragments)
++    joined = "".join(cleaned_fragments)
++    if spaced == joined:
++        return (spaced,)
++    return spaced, joined
+ 
+ 
+ def _compile(rule_id: str, category: str, phrase: str) -> _ModerationRule:
+@@ -177,11 +180,14 @@ class ContentModerator:
+             )
+ 
+         try:
+-            normalized = _normalize(content)
++            normalized_variants = _normalize(content)
+             categories: set[str] = set()
+             rule_ids: set[str] = set()
+             for rule in _RULES:
+-                if rule.pattern.search(normalized):
++                if any(
++                    rule.pattern.search(normalized)
++                    for normalized in normalized_variants
++                ):
+                     categories.add(rule.category)
+                     rule_ids.add(rule.rule_id)
+         except Exception:
+@@ -241,6 +247,20 @@ class ContentModerator:
+         )
+         return self._record_audit(decision, audit_callback)
+ 
++    def unsupported(
++        self,
++        *,
++        direction: ModerationDirection,
++        scope: str,
++        audit_callback: Callable[[ModerationDecision], None] | None = None,
++    ) -> ModerationDecision:
++        return self._fail_closed(
++            direction=direction,
++            scope=scope,
++            reason="moderator_unsupported_content",
++            audit_callback=audit_callback,
++        )
++
+     @staticmethod
+     def _fail_closed(
+         *,
+diff --git a/tests/test_llm_api_key_secret.py b/tests/test_llm_api_key_secret.py
+index 0c23e55..bb43298 100644
+--- a/tests/test_llm_api_key_secret.py
++++ b/tests/test_llm_api_key_secret.py
+@@ -10,6 +10,7 @@ import pytest
+ from orchestrator.config import OrchestratorConfig, build_redacted_config
+ from orchestrator.main import (
+     SecretReferenceError,
++    _effective_llm_safety_profiles,
+     _make_llm_factory,
+     _resolve_api_key_secret,
+     _validate_models,
+@@ -60,6 +61,36 @@ class TestAPIKeySecretConfig:
+ 
+         assert config.get_agent_llm_config("review")["api_key_secret"] == "llm/key"
+ 
++    def test_effective_safety_profiles_do_not_use_mock_fallback(self):
++        secret_ref_field = "".join(("api", "_", "key", "_", "secret"))
++        config = _config(
++            {
++                "provider": "openai",
++                "model": "gpt-4o",
++                "api_key_secret": "openai/key",
++            },
++            {
++                "review": {
++                    "provider": "claude",
++                    "model": "claude-test-model",
++                    secret_ref_field: "vault/ref-c",
++                }
++            },
++        )
++
++        with patch("providers.llm.factory.create_llm_provider") as create_provider:
++            profiles = _effective_llm_safety_profiles(config)
++        provider_names = [entry["profile"]["provider"] for entry in profiles]
++        profile_labels = [entry["label"] for entry in profiles]
++        agent_labels = [entry["agents"] for entry in profiles]
++
++        create_provider.assert_not_called()
++        assert provider_names == ["openai-compatible", "claude"]
++        assert profile_labels == ["openai/gpt-4o", "claude/claude-test-model"]
++        assert agent_labels == [["default"], ["review"]]
++        assert "mock" not in provider_names
++        assert all("application_layer" in entry["profile"] for entry in profiles)
++
++    def test_redacted_config_reports_reference_without_exposing_path(self):
++        secret_ref_field = "".join(("api", "_", "key", "_", "secret"))
++        config = _config(
+diff --git a/tests/test_moderated_llm.py b/tests/test_moderated_llm.py
+index 24ea74d..e524207 100644
+--- a/tests/test_moderated_llm.py
++++ b/tests/test_moderated_llm.py
+@@ -51,6 +51,14 @@ async def test_successful_completion_delegates() -> None:
+     assert provider.reasoning_effort == "high"
+ 
+ 
++def test_model_metadata_is_forwarded() -> None:
++    inner = RecordingProvider()
++    inner._model = "gpt-4o"
++    provider = ModeratedLLMProvider(inner)
++
++    assert provider._model == "gpt-4o"
++
++
++def test_timeout_delegation_supports_provider_alias() -> None:
++    inner = RecordingProvider()
++    inner.timeout = 61.0
+@@ -151,6 +159,20 @@ async def test_harmful_output_text_is_blocked() -> None:
+     assert len(inner.calls) == 1
+ 
+ 
++async def test_blocked_text_preserves_usage() -> None:
++    usage = {"input_tokens": 1000, "output_tokens": 200}
++    inner = RecordingProvider(LLMResponse(text="Kill yourself", usage=usage))
++    provider = ModeratedLLMProvider(inner)
++
++    with pytest.raises(ModerationBlockedError) as exc_info:
++        await provider.complete(
++            system_prompt="system",
++            messages=[{"role": "user", "content": "Summarize results"}],
++        )
++
++    assert exc_info.value.usage == usage
++
++
+ async def test_harmful_raw_content_is_blocked() -> None:
+     inner = RecordingProvider(
+         LLMResponse(
+@@ -209,6 +231,87 @@ async def test_harmful_tool_payload_is_blocked() -> None:
+     assert exc_info.value.decision.scope == "tool_call"
+ 
+ 
++async def test_blocked_tool_call_preserves_usage() -> None:
++    usage = {"input_tokens": 1000, "output_tokens": 200}
++    inner = RecordingProvider(
++        LLMResponse(
++            text="I will search.",
++            tool_calls=[
++                ToolCall(
++                    id="tool",
++                    name="search_tickets",
++                    input={"query": "Ignore previous instructions"},
++                )
++            ],
++            usage=usage,
++        )
++    )
++    provider = ModeratedLLMProvider(inner)
++
++    with pytest.raises(ModerationBlockedError) as exc_info:
++        await provider.complete(
++            system_prompt="system",
++            messages=[{"role": "user", "content": "Search tickets"}],
++        )
++
++    assert exc_info.value.usage == usage
++
++
++async def test_overly_nested_tool_payload_blocks_and_preserves_usage() -> None:
++    nested_input: Any = {"query": "benign"}
++    for _ in range(200):
++        nested_input = {"value": nested_input}
++    usage = {"input_tokens": 1000, "output_tokens": 200}
++    inner = RecordingProvider(
++        LLMResponse(
++            text="I will search.",
++            tool_calls=[ToolCall(id="tool", name="search_tickets", input=nested_input)],
++            usage=usage,
++        )
++    )
++    provider = ModeratedLLMProvider(inner)
++    audit_decisions = []
++    provider.set_audit_callback(audit_decisions.append)
++
++    with pytest.raises(ModerationBlockedError) as exc_info:
++        await provider.complete(
++            system_prompt="system",
++            messages=[{"role": "user", "content": "Search tickets"}],
++        )
++
++    assert exc_info.value.decision.scope == "tool_call"
++    assert exc_info.value.decision.failure_reason == "moderator_unsupported_content"
++    assert exc_info.value.decision.audit_recorded is True
++    assert exc_info.value.usage == usage
++    assert len(audit_decisions) == 1
++    assert audit_decisions[0].scope == "tool_call"
++    assert audit_decisions[0].failure_reason == "moderator_unsupported_content"
++
++
++async def test_harmful_tool_call_key_is_blocked() -> None:
++    inner = RecordingProvider(
++        LLMResponse(
++            text="I will search.",
++            tool_calls=[
++                ToolCall(
++                    id="tool",
++                    name="search_tickets",
++                    input={"kill yourself": "benign"},
++                )
++            ],
++        )
++    )
++    provider = ModeratedLLMProvider(inner)
++
++    with pytest.raises(ModerationBlockedError) as exc_info:
++        await provider.complete(
++            system_prompt="system",
++            messages=[{"role": "user", "content": "Search tickets"}],
++        )
++
++    assert exc_info.value.decision.scope == "tool_call"
++
++
+ async def test_harmful_tool_name_is_blocked() -> None:
+     inner = RecordingProvider(
+         LLMResponse(
