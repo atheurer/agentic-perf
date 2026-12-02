@@ -67,10 +67,36 @@ class TunnelDeadError(Exception):
     """The Jumpstarter tunnel must be re-established before continuing."""
 
 
+class LeaseReleasedError(Exception):
+    """The lease no longer exists, so no reconnect can succeed.
+
+    The controller reports the lease as ended while a flash is running. The
+    lease object is gone from the controller, so reattaching with a fresh
+    channel cannot work; report it rather than spending a second attempt.
+    """
+
+
 def is_tunnel_dead(exc: BaseException) -> bool:
     """Return True when *exc* means the tunnel needs reconnecting."""
     message = repr(exc).lower()
     return any(pattern in message for pattern in _TUNNEL_DEAD_PATTERNS)
+
+
+# The lease name usually sits between "lease" and the verb, e.g.
+# "lease perf-9c1e9de5 released", so match with patterns rather than
+# fixed substrings.
+_LEASE_RELEASED_PATTERNS = (
+    re.compile(r"\blease\b[^\n]{0,80}\breleased\b"),
+    re.compile(r"\blease\b[^\n]{0,80}\bexpired\b"),
+    re.compile(r"no such lease"),
+    re.compile(r"lease not found"),
+)
+
+
+def is_lease_released(exc: BaseException) -> bool:
+    """Return True when *exc* means the lease itself no longer exists."""
+    message = repr(exc).lower()
+    return any(pattern.search(message) for pattern in _LEASE_RELEASED_PATTERNS)
 
 
 _INFRASTRUCTURE_ERROR_DIAGNOSTIC = (
@@ -591,6 +617,25 @@ async def _provision_async(
                                     ticket_id=ticket_id,
                                     artifact_dir=artifact_dir,
                                 )
+            except LeaseReleasedError as exc:
+                # The lease ended during provisioning. Reconnecting cannot
+                # succeed because the lease object is gone from the
+                # controller, so record the cause and stop.
+                logger.error(
+                    "[platform] Lease ended during provisioning for %s (%s) "
+                    "on attempt %d/%d: %s",
+                    board_name,
+                    ticket_id,
+                    attempt,
+                    attempts,
+                    exc,
+                )
+                diag.append(f"Lease ended during provisioning: {exc}")
+                result.infrastructure_error = True
+                diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+                _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+                result.diagnostics = diag
+                return result
             except (TunnelDeadError, BaseExceptionGroup) as caught:
                 # The SDK's DriverClient runs a task group internally; a
                 # TunnelDeadError raised inside it can arrive either directly
@@ -599,6 +644,26 @@ async def _provision_async(
                 if isinstance(caught, BaseExceptionGroup) and not isinstance(
                     caught, TunnelDeadError
                 ):
+                    released = [
+                        e
+                        for e in caught.exceptions
+                        if isinstance(e, LeaseReleasedError)
+                    ]
+                    if released:
+                        exc = released[0]
+                        logger.error(
+                            "[platform] Lease ended during provisioning for "
+                            "%s (%s): %s",
+                            board_name,
+                            ticket_id,
+                            exc,
+                        )
+                        diag.append(f"Lease ended during provisioning: {exc}")
+                        result.infrastructure_error = True
+                        diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+                        _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+                        result.diagnostics = diag
+                        return result
                     tunnel_deads = [
                         e for e in caught.exceptions if isinstance(e, TunnelDeadError)
                     ]
@@ -675,6 +740,16 @@ async def _run_provision_steps(
         diag.append(f"Flash succeeded in {result.flash_duration_s:.0f}s")
     except Exception as exc:
         result.flash_duration_s = time.monotonic() - t0
+        # An ended lease cannot be recovered by reconnecting: the lease
+        # object is gone from the controller. Report it as its own failure so
+        # the ticket says what happened instead of retrying a vanished lease.
+        if is_lease_released(exc):
+            diag.append(
+                "Flash aborted: the lease ended during provisioning "
+                f"({_format_exception_chain(exc)[:200]})"
+            )
+            result.diagnostics = diag
+            raise LeaseReleasedError(str(exc)) from exc
         # A dead tunnel cannot be retried on this client: it holds the dead
         # channel. Reconnect by unwinding to the caller, which owns the
         # lease/socket/client context and can retry with a fresh tunnel.
