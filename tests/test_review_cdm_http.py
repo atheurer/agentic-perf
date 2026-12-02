@@ -350,6 +350,57 @@ async def test_direct_summary_structured_error_is_preserved(review_mcp, monkeypa
     assert parsed["retry_classification"] == "intentional_agent_retry"
 
 
+class LocalRunTransportErrorMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "list_local_runs":
+            raise MCPToolCallError(
+                "connection reset after request send", "ambiguous_after_send"
+            )
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_historical_lookup_transport_error_is_structured(review_mcp, monkeypatch):
+    adapter = LocalRunTransportErrorMCP()
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+
+    summary = json.loads(
+        await review.get_run_summary("controller.example", "historical-1")
+    )
+    assert summary["status"] == "error"
+    assert summary["reason"] == "mcp_transport_error"
+    assert summary["message"] == "connection reset after request send"
+    assert summary["retry_classification"] == "ambiguous_after_send"
+
+    artifact = json.loads(
+        await review.read_run_results("controller.example", "historical-1")
+    )
+    assert artifact["status"] == "error"
+    assert artifact["reason"] == "mcp_transport_error"
+    assert artifact["retry_classification"] == "ambiguous_after_send"
+
+
+class LocalRunInvalidResponseMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "list_local_runs":
+            return "not-json"
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_historical_lookup_invalid_response_is_structured(
+    review_mcp, monkeypatch
+):
+    monkeypatch.setattr(review, "_crucible_mcp", LocalRunInvalidResponseMCP())
+    parsed = json.loads(
+        await review.get_run_summary("controller.example", "historical-1")
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "invalid_mcp_response"
+    assert parsed["message"] == "Crucible MCP returned an invalid response."
+    assert parsed["exception_type"] == "ValueError"
+
+
 class ArtifactErrorMCP(ReviewMCP):
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         if name == "get_run_artifact":

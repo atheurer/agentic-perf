@@ -556,7 +556,18 @@ async def _run_artifact_context(
                 None,
                 _mcp_controller_error(exc, "The Crucible MCP artifact request failed."),
             )
-    run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    try:
+        run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    except Exception as exc:
+        return (
+            None,
+            None,
+            _mcp_controller_error(
+                exc,
+                "The Crucible local-run lookup failed.",
+                fallback_reason="local_run_lookup_failed",
+            ),
+        )
     if run_path is None:
         return (
             None,
@@ -757,7 +768,14 @@ async def get_run_summary(
                 fallback_reason="summary_query_failed",
             )
 
-    run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    try:
+        run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc,
+            "The Crucible local-run lookup failed.",
+            fallback_reason="local_run_lookup_failed",
+        )
     if run_path is None:
         return _controller_error(
             "run_not_found", lookup_error or "The run was not found."
