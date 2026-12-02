@@ -143,6 +143,13 @@ async def test_moderation_pause_emits_one_terminal_event_and_pauses_trace() -> N
         event_type for event_type in event_types if event_type in TERMINAL_EVENTS
     ]
     assert terminal_events == ["agent_stopped"]
+    stopped_call = next(
+        call
+        for call in event_bus.emit.call_args_list
+        if call.args[2] == "agent_stopped"
+    )
+    assert stopped_call.args[3]["mode"] == "content_moderation"
+    assert "reason" not in stopped_call.args[3]
     assert "agent_finished" not in event_types
     assert agent._trace_terminal_state == LifecycleState.PAUSED
 
@@ -376,6 +383,54 @@ def test_redacted_diagnostics_show_moderation_state() -> None:
             "hap_elicitation",
         ],
     }
+
+
+def test_redacted_diagnostics_show_provider_safety_profiles() -> None:
+    config = OrchestratorConfig(
+        raw_config={
+            "llm": {"provider": "claude"},
+            "agent_models": {"introspection": {"provider": "openai"}},
+        }
+    )
+
+    snapshot = build_redacted_config(config)
+
+    profiles = snapshot["llm"]["provider_safety_profiles"]
+    assert set(profiles) == {"claude", "openai"}
+    assert profiles["claude"]["provider_native_filtering"] == "inherent"
+    assert profiles["openai"]["provider_native_filtering"] == "endpoint-dependent"
+    application_layer = {
+        "control": "deterministic-hap-moderation",
+        "fail_closed": True,
+        "categories": [
+            "hateful",
+            "abusive",
+            "profane",
+            "hap_elicitation",
+        ],
+    }
+    assert profiles["claude"]["application_layer"] == application_layer
+    assert profiles["openai"]["application_layer"] == application_layer
+
+    def assert_no_credential_fields(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, nested_value in value.items():
+                assert not any(
+                    field in str(key).lower()
+                    for field in (
+                        "api_key",
+                        "token",
+                        "secret",
+                        "password",
+                        "credential",
+                    )
+                )
+                assert_no_credential_fields(nested_value)
+        elif isinstance(value, list):
+            for item in value:
+                assert_no_credential_fields(item)
+
+    assert_no_credential_fields(profiles)
 
 
 def test_provider_safety_profiles_are_accurate() -> None:

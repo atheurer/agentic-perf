@@ -1999,7 +1999,7 @@ class AgentBase(ABC):
             f"**Agent {self.agent_name} stopped safely.** The request or response "
             "failed content moderation and was not displayed or executed."
         )
-        terminal_data = {"reason": "content_moderation", **decision.audit_data()}
+        terminal_data = {"mode": "content_moderation", **decision.audit_data()}
         try:
             await self._add_comment(ticket_id, comment)
             if self._can_pause_for_guidance(current_status):

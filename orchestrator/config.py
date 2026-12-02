@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from paths import CONFIG_PATH, get_instance_name, resolve_state_store
+from providers.llm.factory import provider_safety_profile
 from providers.moderation import MODERATION_CATEGORIES
 
 logger = logging.getLogger(__name__)
@@ -850,6 +851,27 @@ def build_redacted_config(
         if timeout is not None:
             safe_model_timeouts[model] = timeout
 
+    effective_providers = {config.llm_provider}
+    for agent_config in config._agent_models.values():
+        if isinstance(agent_config, dict):
+            provider = agent_config.get("provider", config.llm_provider)
+            if isinstance(provider, str):
+                effective_providers.add(provider)
+    provider_safety_profiles: dict[str, dict[str, Any]] = {}
+    for provider in sorted(
+        provider_name
+        for provider_name in effective_providers
+        if isinstance(provider_name, str)
+    ):
+        profile = provider_safety_profile(provider)
+        if config.moderation_enabled:
+            profile["application_layer"] = {
+                "control": "deterministic-hap-moderation",
+                "fail_closed": True,
+                "categories": list(MODERATION_CATEGORIES),
+            }
+        provider_safety_profiles[provider] = profile
+
     snapshot: dict = {
         "instance_name": config.instance_name,
         "agentic_perf_home": str(agentic_perf_home),
@@ -886,6 +908,7 @@ def build_redacted_config(
             "model_timeouts": safe_model_timeouts,
             "max_tokens": config.llm_max_tokens,
             "reasoning_effort": config.llm_reasoning_effort,
+            "provider_safety_profiles": provider_safety_profiles,
         },
         "moderation": {
             "enabled": config.moderation_enabled,

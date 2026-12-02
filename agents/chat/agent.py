@@ -950,6 +950,10 @@ class ChatAgent:
                         "I wasn't able to use my tools for "
                         "this request. Could you try rephrasing?"
                     )
+                except ModerationBlockedError as exc:
+                    session.record_usage(exc.usage)
+                    session.add_assistant_message(_CHAT_MODERATION_MESSAGE)
+                    return _CHAT_MODERATION_MESSAGE
                 except Exception as retry_exc:
                     if self._cancellation_requested():
                         raise asyncio.CancelledError from retry_exc

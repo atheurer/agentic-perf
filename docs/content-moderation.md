@@ -46,6 +46,30 @@ The resolved value appears in the redacted configuration diagnostics as:
 
 ```json
 {
+  "llm": {
+    "provider_safety_profiles": {
+      "gemini": {
+        "provider_native_filtering": "configured",
+        "configurable": true,
+        "harm_categories": {
+          "harassment": "BLOCK_MEDIUM_AND_ABOVE",
+          "hate_speech": "BLOCK_MEDIUM_AND_ABOVE",
+          "sexually_explicit": "BLOCK_MEDIUM_AND_ABOVE",
+          "dangerous_content": "BLOCK_MEDIUM_AND_ABOVE"
+        },
+        "application_layer": {
+          "control": "deterministic-hap-moderation",
+          "fail_closed": true,
+          "categories": [
+            "hateful",
+            "abusive",
+            "profane",
+            "hap_elicitation"
+          ]
+        }
+      }
+    }
+  },
   "moderation": {
     "enabled": true,
     "fail_closed": true,
