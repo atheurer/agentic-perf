@@ -23,7 +23,9 @@ Tools that take uniform parameters across hosts use `hosts: list[str]`:
 
 Install-related tools also accept `controller_host` — set this to the
 controller's IP when the harness uses a dedicated controller so the
-harness is only installed/checked/verified on the controller. The
+harness is only installed/checked/verified on the controller. If you omit
+it, these tools resolve the controller from the ticket's assigned
+controller role. The
 controller is also included in the operation automatically if you omit it
 from `hosts`. For the install/verify/update/uninstall tools
 (`install_harness`, `verify_harness_install`, `check_existing_install`,
@@ -168,9 +170,13 @@ installs the harness when it is missing, then verifies it, in one batched call.
       requested; never pass only the `assignments` that pin_irq
       returned as the expectation, because that validates the tool
       against its own output and cannot catch a pin applied outside
-      the contract. If verification shows any requested setting did
-      NOT take effect, do NOT report provisioning_complete=true —
-      call request_clarification instead.
+      the contract. When the ticket scopes IRQ verification to named
+      vectors, pass the same `irq_name_pattern` in `expected` (and in
+      each `tune_hosts` target). Omitting it intentionally checks
+      every discovered device IRQ, so async/eq or allocated-but-idle
+      vectors outside the contract will fail. If verification shows any
+      requested setting did NOT take effect, do NOT report
+      provisioning_complete=true — call request_clarification instead.
 
    IRQ identifiers: never refer to a vector by number alone. IRQ numbers
    are not stable across reboots (the same mlx5_comp0 vector was 1473 on
@@ -238,6 +244,12 @@ status `failed` or `partial` and include its details.
 If submit_provisioning_result returns a tool error, correct the reported
 fields and retry the submission. Invalid results are not accepted or sent to
 human review automatically.
+
+If the user explicitly accepts provisioning after reviewing the evidence,
+immediately call submit_provisioning_result with the accepted state and
+verification evidence. Do not end the turn by explaining that the benchmark
+agent owns execution; the orchestrator performs that handoff after your
+structured result.
 
 ### When to ask for guidance
 

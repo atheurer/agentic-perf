@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from agents.ethtool import encode_cpu_mask
+from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce
 from agents.provisioning.server import _awk_regex_escape, _device_path
 from tests.conftest import MockSSHExecutor, SSHResult, make_provisioning_handlers
 
@@ -1320,6 +1320,15 @@ rx-frames: 128
 cqe-mode-rx: on
 """
 
+COALESCE_TEXT_SPACED_CQE = """\
+Coalesce parameters for eno16695np0:
+Adaptive RX: on  TX: off
+rx-usecs: 8
+rx-frames: 128
+CQE mode RX: on
+CQE mode TX: off
+"""
+
 TC_MQ_LEAVES = """\
 qdisc mq 0: root
 qdisc fq_codel 0: parent :1
@@ -1518,6 +1527,34 @@ class TestPinIrqByName:
 # ---------------------------------------------------------------------------
 # tune_nic coalescing (#1446)
 # ---------------------------------------------------------------------------
+
+
+class TestCoalesceVerification:
+    def test_parses_spaced_cqe_mode_labels(self):
+        result = parse_ethtool_coalesce(COALESCE_TEXT_SPACED_CQE)
+
+        assert result["values"]["cqe_mode_rx"] == "on"
+        assert result["values"]["cqe_mode_tx"] == "off"
+
+    @pytest.mark.asyncio
+    async def test_verify_accepts_spaced_cqe_mode_label(self):
+        ssh = MockSSHExecutor(
+            results={"ethtool -c": SSHResult(stdout=COALESCE_TEXT_SPACED_CQE)}
+        )
+        handlers = make_handlers(ssh)
+
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"coalesce": {"cqe_mode_rx": "on", "cqe_mode_tx": "off"}},
+        )
+
+        assert result["all_ok"] is True
+        assert result["checks"]["coalesce"]["ok"] is True
+        assert result["checks"]["coalesce"]["actual"] == {
+            "cqe_mode_rx": "on",
+            "cqe_mode_tx": "off",
+        }
 
 
 class TestTuneNicCoalesce:

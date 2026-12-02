@@ -52,6 +52,7 @@ from agents.server_utils import (
     build_skill_provider_async,
     build_ssh_from_ticket,
     read_skill_documents,
+    ticket_controller_host,
 )
 from agents.skill_gateway import (
     SKILL_GATEWAY_TOOL_DESCRIPTION,
@@ -182,6 +183,19 @@ async def _gather_for_hosts(
         else:
             results[host] = result
     return results
+
+
+def _effective_controller_host(controller_host: str) -> str:
+    """Resolve a controller from the call, then from ticket allocation.
+
+    Controller-only harness operations must not fall back to checking every
+    endpoint when the model omits the optional controller argument. The ticket
+    already owns the authoritative controller/target role assignment.
+    """
+    explicit = str(controller_host or "").strip()
+    if explicit:
+        return explicit
+    return ticket_controller_host(_ticket) or ""
 
 
 def _filter_controller_only(
@@ -1394,7 +1408,7 @@ async def install_harness(
     constraints = private_config.get("constraints", {})
     install_path = provisioning.get("install_target_path", f"/opt/{harness_name}")
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -1423,7 +1437,7 @@ async def verify_harness_install(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -1449,7 +1463,7 @@ async def check_existing_install(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -1475,7 +1489,7 @@ async def update_install(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -1500,7 +1514,7 @@ async def uninstall_harness(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -3986,6 +4000,12 @@ async def verify_host_tuning(
     check (e.g. [{"irq": 407, "cpu": 2}, ...]); each entry is checked against
     its assigned CPU. Pass both when you have the declared range.
 
+    Pass `expected["irq_name_pattern"]` whenever the contract applies only to
+    named vectors (for example completion vectors). Without that pattern,
+    verification intentionally covers every IRQ discovered for the device, so
+    async/eq or allocated-but-idle vectors outside the declared CPU range will
+    fail.
+
     Also supported: `expected["coalesce"]` (snake_case key -> value; fields the
     driver reports as n/a are listed as not_applicable, not failed),
     `expected["xps"]` ([{"queue": N, "cpus": [...]}] or {queue: cpus}),
@@ -4390,7 +4410,7 @@ async def ensure_harness_installed(
     provisioning = private_config.get("provisioning", {})
     constraints = private_config.get("constraints", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
