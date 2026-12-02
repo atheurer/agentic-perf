@@ -394,3 +394,41 @@ async def test_health_check_normalizes_initial_connect_exception_group():
     assert "connection refused" in rendered
     assert "TaskGroup" not in rendered
     assert exc_info.value.retry_classification == "transport_before_send"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_http_401_is_not_classified_as_unreachable():
+    class _FailingConnectClient(FakeMCPClient):
+        async def connect_streamable_http(self, **kwargs: Any) -> None:
+            request = httpx.Request("GET", "http://controller.example:8889/mcp")
+            response = httpx.Response(401, request=request)
+            raise ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [
+                    httpx.HTTPStatusError(
+                        "unauthorized",
+                        request=request,
+                        response=response,
+                    )
+                ],
+            )
+
+    client = _FailingConnectClient(
+        json.dumps({"mcp_contract_version": "3", "execution_supported": True})
+    )
+    instance = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-MCP",
+        agent_id="benchmark-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=SecretProvider(),
+        client=client,
+    )
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await instance.call_tool("crucible_info", {})
+
+    rendered = str(exc_info.value)
+    assert "unauthorized" in rendered
+    assert "TaskGroup" not in rendered
+    assert exc_info.value.retry_classification == "validation"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import agents.benchmark.server as benchmark
+from agents.crucible_mcp import CrucibleMCPError
 
 
 def test_redact_ticket_text_uses_ticket_scoped_string_redactor(monkeypatch) -> None:
@@ -165,3 +166,52 @@ async def test_crucible_post_start_failure_redacts_leaf(monkeypatch):
     assert "SECRET-TOKEN" not in message
     assert "[REDACTED]" in message
     assert "TaskGroup" not in message
+
+
+@pytest.mark.asyncio
+async def test_crucible_contract_error_branch_redacts_message(monkeypatch):
+    class _ContractAdapter(_ReachableAdapter):
+        async def health_check(self) -> None:
+            raise CrucibleMCPError(
+                "invalid_configuration",
+                "Bearer SECRET-TOKEN",
+            )
+
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: _Redactor(),
+    )
+    monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _ContractAdapter())
+    monkeypatch.setattr(benchmark, "_ssh", None)
+
+    result = json.loads(
+        await benchmark._ensure_crucible_mcp_available(allow_start=False)
+    )
+
+    message = result["message"]
+    assert "SECRET-TOKEN" not in message
+    assert "[REDACTED]" in message
+
+
+@pytest.mark.asyncio
+async def test_crucible_start_exception_branch_redacts_message(monkeypatch):
+    class _StartSSH:
+        async def run(self, host, command, timeout=30, mutating=None, **kwargs):
+            raise RuntimeError("Bearer SECRET-TOKEN")
+
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: _Redactor(),
+    )
+    monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _ReachableAdapter())
+    monkeypatch.setattr(benchmark, "_ssh", _StartSSH())
+
+    result = json.loads(
+        await benchmark._ensure_crucible_mcp_available(allow_start=True)
+    )
+
+    message = result["message"]
+    assert "SECRET-TOKEN" not in message
+    assert "[REDACTED]" in message

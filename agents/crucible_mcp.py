@@ -15,7 +15,12 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from agents.mcp_client import AgentMCPClient, MCPToolCallError, _exception_leaf_text
+from agents.mcp_client import (
+    AgentMCPClient,
+    MCPToolCallError,
+    _exception_leaf_text,
+    _exception_leaves,
+)
 from providers.tracing import TraceContext, current_trace_context
 
 
@@ -353,6 +358,20 @@ class CrucibleMCPAdapter:
             )
         return self._client
 
+    def _connect_error_classification(self, exc: BaseException) -> str:
+        """Distinguish an unreachable endpoint from an answered rejection."""
+        from httpx import HTTPStatusError, TransportError
+
+        leaves = _exception_leaves(exc)
+        if any(isinstance(leaf, HTTPStatusError) for leaf in leaves):
+            return "validation"
+        if any(
+            isinstance(leaf, (ConnectionError, OSError, TimeoutError, TransportError))
+            for leaf in leaves
+        ):
+            return "transport_before_send"
+        return "ambiguous_after_send"
+
     def _redact_error_text(self, text: str) -> str:
         try:
             from providers.redaction import get_shared_redactor
@@ -374,7 +393,7 @@ class CrucibleMCPAdapter:
         except Exception as exc:
             raise MCPToolCallError(
                 self._redact_error_text(_exception_leaf_text(exc)),
-                "transport_before_send",
+                self._connect_error_classification(exc),
             ) from exc
 
     async def health_check(self) -> None:

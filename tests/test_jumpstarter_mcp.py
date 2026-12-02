@@ -6,6 +6,7 @@ and tool filtering for agent scope control.
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -15,7 +16,11 @@ from agents.jumpstarter_mcp import (
     _JmpCallHook,
     attach_jumpstarter_mcp,
 )
-from agents.mcp_client import AgentMCPClient, MCPHookResult
+from agents.mcp_client import (
+    _MCP_TIMEOUT_CANCELLATION,
+    AgentMCPClient,
+    MCPHookResult,
+)
 from providers.tracing import TraceContext, bind_trace_context, reset_trace_context
 
 
@@ -185,3 +190,35 @@ class TestInternalDispatch:
 
         assert result.is_error is True
         assert hook._connected is False
+
+
+@pytest.mark.asyncio
+async def test_jmp_connect_grouped_timeout_returns_hook_result(monkeypatch):
+    monkeypatch.setattr("agents.jumpstarter_mcp._JMP_CONNECT_TIMEOUT", 0.01)
+    mcp = MagicMock(spec=AgentMCPClient)
+
+    async def _dispatch(*_args, **kwargs):
+        audit_state = kwargs.get("audit_state")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            if audit_state is not None:
+                audit_state.terminal_recorded = True
+            timeout = asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION)
+            setattr(timeout, "mcp_audit_recorded", True)
+            raise timeout from None
+
+    mcp.dispatch_internal_tool = AsyncMock(side_effect=_dispatch)
+    hook = _JmpCallHook(mcp)
+    token = bind_trace_context(
+        TraceContext(ticket_id="PERF-TEST", agent_id="benchmark")
+    )
+    try:
+        result = await hook.pre_call("jmp_connect", {})
+    finally:
+        reset_trace_context(token)
+
+    assert result is not None
+    assert result.is_error is True
+    assert result.request_sent is True
+    assert result.audit_recorded is True

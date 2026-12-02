@@ -181,11 +181,20 @@ def _group_members(exc: BaseException) -> list[BaseException]:
 
 
 def _group_cancellation(exc: BaseException) -> asyncio.CancelledError | None:
-    """Return a cancellation member hidden inside an exception group, if any."""
+    """Return the cancellation member hidden inside an exception group, if any.
+
+    A timeout-marked cancellation wins over a plain cancellation regardless of
+    member order, so a nested task-group cleanup cannot hide the timeout.
+    """
+    fallback: asyncio.CancelledError | None = None
     for member in _group_members(exc):
-        if isinstance(member, asyncio.CancelledError):
+        if not isinstance(member, asyncio.CancelledError):
+            continue
+        if member.args == (_MCP_TIMEOUT_CANCELLATION,):
             return member
-    return None
+        if fallback is None:
+            fallback = member
+    return fallback
 
 
 def _is_disconnect_error(exc: BaseException) -> bool:
@@ -772,7 +781,7 @@ class AgentMCPClient:
             )
 
         async def _hold_connection() -> None:
-            nonlocal startup_terminal_recorded
+            nonlocal startup_terminal_recorded, startup_cancellation_state
             try:
                 async with transport_cm as streams:
                     read_stream = streams[0]
@@ -816,6 +825,86 @@ class AgentMCPClient:
                         outcome=OperationOutcome.CANCELLED,
                         tool_name="server_exit",
                         error=asyncio.CancelledError(),
+                    )
+                raise
+            except BaseExceptionGroup as exc:
+                fatal = next(
+                    (
+                        member
+                        for member in _group_members(exc)
+                        if isinstance(member, BaseException)
+                        and not isinstance(member, Exception)
+                        and not isinstance(member, asyncio.CancelledError)
+                    ),
+                    None,
+                )
+                if fatal is not None:
+                    if not ready.done():
+                        startup_terminal_recorded = True
+                        self._record_boundary(
+                            conn,
+                            LifecycleState.FAILED,
+                            outcome=OperationOutcome.FAILURE,
+                            tool_name="initialize",
+                            error=exc,
+                        )
+                        ready.set_exception(exc)
+                    elif self._servers.get(name) is conn:
+                        startup_terminal_recorded = True
+                        self._record_boundary(
+                            conn,
+                            LifecycleState.FAILED,
+                            outcome=OperationOutcome.FAILURE,
+                            tool_name="server_exit",
+                            error=exc,
+                        )
+                    raise
+                cancellation = _group_cancellation(exc)
+                if cancellation is not None:
+                    startup_cancellation_state = _cancellation_state(cancellation)
+                    if not ready.done():
+                        startup_terminal_recorded = True
+                        self._record_boundary(
+                            conn,
+                            startup_cancellation_state,
+                            tool_name="initialize",
+                            outcome=(
+                                OperationOutcome.TIMED_OUT
+                                if startup_cancellation_state
+                                == LifecycleState.TIMED_OUT
+                                else OperationOutcome.CANCELLED
+                            ),
+                            error=exc,
+                        )
+                        ready.cancel()
+                    elif self._servers.get(name) is conn:
+                        startup_terminal_recorded = True
+                        self._record_boundary(
+                            conn,
+                            startup_cancellation_state,
+                            outcome=OperationOutcome.CANCELLED,
+                            tool_name="server_exit",
+                            error=exc,
+                        )
+                    raise cancellation
+                if not ready.done():
+                    startup_terminal_recorded = True
+                    self._record_boundary(
+                        conn,
+                        LifecycleState.FAILED,
+                        outcome=OperationOutcome.FAILURE,
+                        tool_name="initialize",
+                        error=exc,
+                    )
+                    ready.set_exception(exc)
+                elif self._servers.get(name) is conn:
+                    startup_terminal_recorded = True
+                    self._record_boundary(
+                        conn,
+                        LifecycleState.FAILED,
+                        outcome=OperationOutcome.FAILURE,
+                        tool_name="server_exit",
+                        error=exc,
                     )
                 raise
             except Exception as exc:
@@ -1465,9 +1554,6 @@ class AgentMCPClient:
             try:
                 await connect_task
             except (Exception, BaseExceptionGroup) as exc:
-                cancellation = _group_cancellation(exc)
-                if cancellation is not None:
-                    raise cancellation
                 fatal = next(
                     (
                         member
@@ -1480,10 +1566,15 @@ class AgentMCPClient:
                 )
                 if fatal is not None:
                     raise
+                cancellation = _group_cancellation(exc)
+                if cancellation is not None:
+                    raise cancellation
+                leaves = _exception_leaves(exc)
+                error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
                 logger.warning(
                     "Failed to reconnect MCP server %s (error_type=%s)",
                     conn.name,
-                    type(exc).__name__,
+                    error_type,
                 )
                 return False
             finally:
@@ -1794,6 +1885,18 @@ class AgentMCPClient:
                 setattr(exc, "mcp_audit_recorded", True)
             raise
         except (Exception, BaseExceptionGroup) as exc:
+            fatal = next(
+                (
+                    member
+                    for member in _group_members(exc)
+                    if isinstance(member, BaseException)
+                    and not isinstance(member, Exception)
+                    and not isinstance(member, asyncio.CancelledError)
+                ),
+                None,
+            )
+            if fatal is not None:
+                raise
             cancellation = _group_cancellation(exc)
             if cancellation is not None:
                 cancellation_state = (
@@ -1825,18 +1928,6 @@ class AgentMCPClient:
                 if terminal_recorded:
                     setattr(cancellation, "mcp_audit_recorded", True)
                 raise cancellation
-            fatal = next(
-                (
-                    member
-                    for member in _group_members(exc)
-                    if isinstance(member, BaseException)
-                    and not isinstance(member, Exception)
-                    and not isinstance(member, asyncio.CancelledError)
-                ),
-                None,
-            )
-            if fatal is not None:
-                raise
             # Detect transport-level disconnection and attempt reconnect
             # before reporting a terminal failure.
             if _is_disconnect_error(exc) and conn._connect_params is not None:
@@ -2117,18 +2208,6 @@ class AgentMCPClient:
                     raise MCPToolCallError(message, exc.retry_classification) from exc
                 raise
             except (Exception, BaseExceptionGroup) as e:
-                cancellation = _group_cancellation(e)
-                if cancellation is not None:
-                    if not getattr(cancellation, "mcp_audit_recorded", False):
-                        self._record_boundary(
-                            conn,
-                            LifecycleState.CANCELLED,
-                            context=context,
-                            tool_name=name,
-                            outcome=OperationOutcome.CANCELLED,
-                            error=e,
-                        )
-                    raise cancellation
                 fatal = next(
                     (
                         member
@@ -2141,6 +2220,18 @@ class AgentMCPClient:
                 )
                 if fatal is not None:
                     raise
+                cancellation = _group_cancellation(e)
+                if cancellation is not None:
+                    if not getattr(cancellation, "mcp_audit_recorded", False):
+                        self._record_boundary(
+                            conn,
+                            LifecycleState.CANCELLED,
+                            context=context,
+                            tool_name=name,
+                            outcome=OperationOutcome.CANCELLED,
+                            error=e,
+                        )
+                    raise cancellation
                 # Ordinary hooks do not have an audited dispatch contract. If
                 # one raises, preserve the existing ambiguous classification.
                 self._record_boundary(

@@ -353,3 +353,134 @@ async def test_call_tool_reconnect_success_keeps_leaf_diagnostic(monkeypatch) ->
     assert "Reconnected for future calls" in rendered
     assert "TaskGroup" not in rendered
     assert session.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_call_tool_fatal_member_wins_over_cancellation() -> None:
+    error = BaseExceptionGroup(
+        "mixed",
+        [
+            asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+            SystemExit(3),
+        ],
+    )
+    client, session = _make_client(error)
+
+    with pytest.raises(BaseExceptionGroup):
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    assert session.call_count == 1
+    assert not any(
+        event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+        for event in client.audit_events
+    )
+
+
+@pytest.mark.asyncio
+async def test_grouped_timeout_wins_over_plain_cancellation_order_independent() -> None:
+    plain = asyncio.CancelledError()
+    timeout = asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION)
+    error = BaseExceptionGroup("nested", [plain, timeout])
+    client, _session = _make_client(error)
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+    assert terminal[0].lifecycle.retry_kind == RetryKind.AMBIGUOUS_AFTER_SEND
+
+
+@pytest.mark.asyncio
+async def test_reconnect_server_returns_false_for_ordinary_group(monkeypatch) -> None:
+    client, _session = _make_client(
+        RuntimeError("unused"),
+        connect_params=_default_connect_params(),
+    )
+    conn = client._servers["test-server"]
+
+    async def _fail(*_args, **_kwargs):
+        raise ExceptionGroup("connect", [httpx.ConnectError("down")])
+
+    monkeypatch.setattr(client, "connect_command", _fail)
+
+    assert await client._reconnect_server(conn) is False
+
+
+@pytest.mark.asyncio
+async def test_reconnect_server_propagates_grouped_cancellation(monkeypatch) -> None:
+    client, _session = _make_client(
+        RuntimeError("unused"),
+        connect_params=_default_connect_params(),
+    )
+    conn = client._servers["test-server"]
+
+    async def _fail(*_args, **_kwargs):
+        raise BaseExceptionGroup(
+            "connect",
+            [
+                asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                RuntimeError("cleanup failed"),
+            ],
+        )
+
+    monkeypatch.setattr(client, "connect_command", _fail)
+
+    with pytest.raises(asyncio.CancelledError):
+        await client._reconnect_server(conn)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_server_reraises_fatal_group(monkeypatch) -> None:
+    client, _session = _make_client(
+        RuntimeError("unused"),
+        connect_params=_default_connect_params(),
+    )
+    conn = client._servers["test-server"]
+
+    async def _fail(*_args, **_kwargs):
+        raise BaseExceptionGroup("connect", [SystemExit(1)])
+
+    monkeypatch.setattr(client, "connect_command", _fail)
+
+    with pytest.raises(BaseExceptionGroup):
+        await client._reconnect_server(conn)
+
+
+@pytest.mark.asyncio
+async def test_streamable_connect_grouped_startup_failure_settles_ready(
+    monkeypatch,
+) -> None:
+    class _BadTransport:
+        async def __aenter__(self):
+            raise BaseExceptionGroup("startup", [httpx.ConnectError("down")])
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(
+        "mcp.client.streamable_http.streamablehttp_client",
+        lambda **_kwargs: _BadTransport(),
+    )
+    client = AgentMCPClient()
+
+    with pytest.raises(BaseExceptionGroup):
+        await asyncio.wait_for(
+            client.connect_streamable_http(url="http://controller:8889/mcp"),
+            timeout=2,
+        )
