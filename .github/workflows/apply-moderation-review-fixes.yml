@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - issue-972-content-moderation
-    paths:
-      - .github/workflows/apply-moderation-review-fixes.yml
-      - .github/workflows/moderation-review-fixes.patch.part??
 
 permissions:
   contents: write
@@ -34,6 +31,7 @@ jobs:
         run: |
           git rm .github/workflows/moderation-review-fixes.patch.part??
           git rm -f .github/workflows/moderation-review-fixes.patch.gz.b64 || true
+          git rm -f .github/workflows/moderation-review-fixes.partag || true
           git rm .github/workflows/apply-moderation-review-fixes.yml
 
       - name: Commit and push
