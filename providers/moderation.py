@@ -247,6 +247,20 @@ class ContentModerator:
         )
         return self._record_audit(decision, audit_callback)
 
+    def unsupported(
+        self,
+        *,
+        direction: ModerationDirection,
+        scope: str,
+        audit_callback: Callable[[ModerationDecision], None] | None = None,
+    ) -> ModerationDecision:
+        return self._fail_closed(
+            direction=direction,
+            scope=scope,
+            reason="moderator_unsupported_content",
+            audit_callback=audit_callback,
+        )
+
     @staticmethod
     def _fail_closed(
         *,

@@ -75,3 +75,28 @@ def _wrap(provider: LLMProvider, enabled: bool) -> LLMProvider:
     if not enabled:
         return provider
     return ModeratedLLMProvider(provider, ContentModerator())
+
+
+def provider_safety_profile(provider: str) -> dict[str, Any]:
+    """Describe provider filtering without constructing an authenticated client."""
+    if provider in ("claude", "anthropic"):
+        from .claude import ClaudeLLMProvider
+
+        return ClaudeLLMProvider.__new__(ClaudeLLMProvider).safety_profile()
+    if provider == "openai":
+        from .openai_compat import OpenAICompatLLMProvider
+
+        return OpenAICompatLLMProvider.__new__(OpenAICompatLLMProvider).safety_profile()
+    if provider in ("gemini", "google"):
+        from .gemini import GeminiLLMProvider
+
+        return GeminiLLMProvider.__new__(GeminiLLMProvider).safety_profile()
+    if provider == "mock":
+        from .mock import MockLLMProvider
+
+        return MockLLMProvider.__new__(MockLLMProvider).safety_profile()
+    return {
+        "provider": provider,
+        "provider_native_filtering": "unknown",
+        "configurable": False,
+    }
