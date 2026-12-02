@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from contextlib import ExitStack
@@ -167,6 +168,20 @@ class ProvisionResult:
                     + ", ".join(artifact_files)
                 )
         return response
+
+
+def lease_release_on_exit(lease_name: str) -> bool:
+    """Whether the SDK will delete the lease when its context exits.
+
+    Mirrors ``ClientConfigV1Alpha1.lease_async``: the SDK sets
+    ``release_lease = lease_name == ""`` (with ``JMP_LEASE`` as a fallback
+    source for the name) and issues DeleteLease on exit when that is true.
+
+    Logged at acquisition so a client-side record can prove whether this
+    process was even able to release the lease, instead of inferring it from
+    the absence of other log lines.
+    """
+    return not (lease_name or os.environ.get("JMP_LEASE", ""))
 
 
 _DEFAULT_PROVISION_LEASE_DURATION_SECONDS = 14_400
@@ -597,6 +612,31 @@ async def _provision_async(
                         f"Lease acquired: {lease.name} "
                         f"(exporter={result.board_name}, attempt {attempt})"
                     )
+                    release_on_exit = lease_release_on_exit(lease_name)
+                    # Warning level: the package root logger sits at WARNING,
+                    # so an INFO line here is never emitted. One line per
+                    # lease attachment is cheap and it is the record that
+                    # proves whether this process could have released it.
+                    logger.warning(
+                        "[lease-audit] acquire lease=%s attempt=%d/%d "
+                        "exporter=%s release_on_exit=%s pid=%d",
+                        lease.name,
+                        attempt,
+                        attempts,
+                        result.board_name,
+                        release_on_exit,
+                        os.getpid(),
+                    )
+                    if release_on_exit:
+                        # The SDK deletes the lease when this context exits.
+                        # Provisioning must reattach by name so a running
+                        # flash cannot be cancelled by our own teardown.
+                        logger.warning(
+                            "[lease-audit] release_on_exit is true for %s; "
+                            "the SDK will delete this lease when the context "
+                            "exits",
+                            lease.name,
+                        )
 
                     async with lease.serve_unix_async() as path:
                         with ExitStack() as stack:
