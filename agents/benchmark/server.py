@@ -24,13 +24,16 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+
+import httpx
 
 _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from agents.benchmark.harnesses.boot_time import BootTimeContext, run_boot_time_test
-from agents.crucible_mcp import CrucibleMCPAdapter
+from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
 from agents.mcp_audit import create_ticket_mcp
 from agents.mcp_client import MCPToolCallError
 from agents.server_utils import (
@@ -43,6 +46,7 @@ from agents.server_utils import (
     build_ssh_from_ticket,
     controller_context_gateway,
     crucible_context_gateway,
+    crucible_controller_root,
     is_self_host,
     read_skill_documents,
     ticket_controller_host,
@@ -72,7 +76,11 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
-from providers.skills.crucible import crucible_runfile_contract_errors
+from providers.skills.crucible import (
+    CRUCIBLE_MCP_SERVICE_START_COMMAND,
+    crucible_failure_probe,
+    crucible_runfile_contract_errors,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +109,50 @@ def _is_run_document_too_large(exc: MCPToolCallError) -> bool:
     except json.JSONDecodeError:
         return False
     return isinstance(payload, dict) and payload.get("code") == "too_large"
+
+
+def _exception_leaves(exc: BaseException) -> list[BaseException]:
+    """Flatten a (possibly nested) exception group into its leaves."""
+    leaves: list[BaseException] = []
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup) and current.exceptions:
+            pending[0:0] = list(current.exceptions)
+            continue
+        leaves.append(current)
+        cause = current.__cause__ or current.__context__
+        if cause is not None:
+            pending.append(cause)
+    return leaves
+
+
+def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
+    """True when the controller MCP endpoint did not answer at all.
+
+    The MCP SDK runs its transport inside an anyio task group, so a refused
+    connection arrives as an ``ExceptionGroup`` wrapping ``httpx.ConnectError``
+    (which is not an ``OSError``), and a stale cached session surfaces as an
+    ``MCPToolCallError`` classified ``transport_before_send``. Both mean the
+    service is down and are worth one start attempt; anything else means
+    something answered.
+    """
+    for leaf in _exception_leaves(exc):
+        if isinstance(leaf, (ConnectionError, OSError, httpx.TransportError)):
+            return True
+        if getattr(leaf, "retry_classification", None) == "transport_before_send":
+            return True
+    return False
+
+
+def _exception_leaf_text(exc: BaseException) -> str:
+    """Render the root cause rather than "unhandled errors in a TaskGroup"."""
+    leaves = _exception_leaves(exc)
+    return str(leaves[0]) if leaves else str(exc)
 
 
 def _execution_result_blob_store(ticket_id: str):
@@ -594,6 +646,58 @@ _initialized = False
 _crucible_mcp: CrucibleMCPAdapter | None = None
 
 
+async def _endpoint_failure_diagnostics(run_file: dict[str, Any]) -> dict[str, Any]:
+    """Run harness-declared read-only probes on endpoint hosts (#1359).
+
+    When a crucible run fails, the harness may declare read-only probe
+    commands (providers/skills/crucible.py::crucible_failure_probe) whose
+    output distinguishes the real failure mode — e.g. a leftover uperf
+    server holding the data port — from the generic client-connection
+    symptom. Bounded: SSH-reachable hosts only, at most three hosts, ten
+    seconds per command, marked non-mutating, output capped per host.
+    Probe failures are non-fatal and reported as such.
+    """
+    probe = crucible_failure_probe(run_file)
+    if probe is None or _ssh is None:
+        return {}
+    fields = _ticket.get("custom_fields", {}) if _ticket else {}
+    hw = fields.get("ssh_hardware_ips") or fields.get("assigned_hardware_ips") or {}
+    hosts: list[str] = []
+    controller = hw.get("controller")
+    if isinstance(controller, str) and controller:
+        hosts.append(controller)
+    targets = hw.get("targets")
+    if isinstance(targets, list):
+        hosts.extend(str(target) for target in targets if target)
+    hosts = list(dict.fromkeys(hosts))[:3]
+    if not hosts:
+        return {}
+    results: dict[str, str] = {}
+    for host in hosts:
+        lines: list[str] = []
+        for command in probe["commands"]:
+            try:
+                result = await _ssh.run(
+                    host,
+                    command,
+                    timeout=10,
+                    mutating=False,
+                )
+                output = (result.stdout or "").strip()
+                # Cap per command: diagnostics, not a firehose.
+                lines.append(output[:2000] if output else "(no output)")
+            except Exception as exc:
+                lines.append(f"(probe failed: {exc})")
+        results[host] = "\n".join(lines)[:4000]
+    return {
+        "failure_diagnostics": {
+            "name": probe["name"],
+            "guidance": probe["guidance"],
+            "hosts": results,
+        }
+    }
+
+
 def _truncated_output_guidance(
     stdout: str,
     stderr: str,
@@ -715,6 +819,42 @@ class _BenchmarkOperation:
             operation = self._local.get_operation(self.key)
             return (operation.__dict__ if operation else {}), "in_progress"
         return operation.__dict__, status
+
+    async def peek_terminal(self) -> dict[str, Any] | None:
+        """Read the operation without claiming it; return it if terminal.
+
+        Unlike ``acquire``, this never creates or leases the operation —
+        safe to call speculatively (e.g. the controller-MCP preflight,
+        #1425) without interfering with a subsequent real launch.
+        Best-effort: any read failure returns None so callers fall back
+        to their normal paths.
+        """
+        token = os.environ.get("AGENTIC_PERF_API_TOKEN", "")
+        url = os.environ.get("STATE_STORE_URL", "http://localhost:8090")
+        if token:
+            from providers.tracing.client import TraceClient
+
+            client = TraceClient(url, token)
+            try:
+                result = await asyncio.to_thread(client.operation_get, self.key)
+                operation = result.get("operation", {})
+            except Exception:
+                return None
+            finally:
+                await asyncio.to_thread(client.close)
+        else:
+            from paths import TRACE_DB_PATH
+            from state_store.trace_store import TraceStore
+
+            store = TraceStore(TRACE_DB_PATH)
+            try:
+                record = await asyncio.to_thread(store.get_operation, self.key)
+                operation = record.__dict__ if record else {}
+            finally:
+                await asyncio.to_thread(store.close)
+        if operation.get("state") != "terminal":
+            return None
+        return operation
 
     async def start_renewal(self, operation: dict[str, Any]) -> None:
         """Keep this fenced execution lease alive until terminalization.
@@ -916,9 +1056,10 @@ class _BenchmarkOperation:
             "complete": "complete",
             "fail": "fail",
             "indeterminate": "mark_indeterminate",
+            "release": "release",
         }[action]
         call_kwargs = {"descriptor": kwargs.get("descriptor", {})}
-        if action in {"prepared", "side-effect-started"}:
+        if action in {"prepared", "side-effect-started", "release"}:
             call_kwargs = {}
         elif action == "external-id":
             call_kwargs = {"external_ids": kwargs.get("external_ids", {})}
@@ -938,6 +1079,16 @@ class _BenchmarkOperation:
                 self._local.close()
         finally:
             self._closed = True
+
+    async def release(self, operation: dict[str, Any]) -> None:
+        """Relinquish a pre-side-effect lease without terminalizing (#1357).
+
+        Stops lease renewal first — a renewal racing the release would
+        either fail on the released record or resurrect the lease.
+        """
+        await self._await_renewal_resolution()
+        await self.stop_renewal()
+        await self.transition("release", operation)
 
     async def terminalize(
         self,
@@ -1004,6 +1155,169 @@ class _BenchmarkOperation:
                 except Exception:
                     logger.exception("benchmark operation indeterminate write failed")
         return False
+
+
+async def _terminal_replay_payload(
+    validation_id: str | None, controller: str, harness_name: str
+) -> str | None:
+    """Return the durable result of a terminal execution, if one exists.
+
+    A retry of a completed execution must return its recorded result
+    without relaunching — and, in the controller-MCP preflight (#1425),
+    without health-checking or remediating the controller service: the
+    result is already durable, so the service's state is irrelevant.
+    """
+    if not validation_id:
+        return None
+    ticket_id = os.environ.get("TICKET_ID", "")
+    fields = _ticket.get("custom_fields", {}) if _ticket else {}
+    records = fields.get("benchmark_validations", {}).get("records", {})
+    replay_record = records.get(validation_id, {})
+    if not isinstance(replay_record, dict):
+        return None
+    replay_key, replay_hash, _ = _benchmark_intent_identity(
+        ticket_id,
+        validation_id,
+        replay_record,
+        controller,
+        harness_name,
+        replay_record.get("run_command", "crucible run"),
+    )
+    replay_guard = _BenchmarkOperation(
+        replay_key,
+        replay_hash,
+        os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname()),
+    )
+    replay_operation = await replay_guard.peek_terminal()
+    if replay_operation is None:
+        return None
+    # The peek is read-only, so the hash invariant the acquire path
+    # enforces must be checked explicitly: an operation recorded under a
+    # different controller, harness, or command must not replay here.
+    if str(replay_operation.get("request_hash", "")) != replay_hash:
+        return None
+    descriptor = replay_operation.get("result_descriptor") or {}
+    cached = descriptor.get("benchmark_result") or descriptor.get("result")
+    if isinstance(cached, dict):
+        cached = _replay_operation_result(ticket_id, cached)
+        return json.dumps(
+            {
+                **cached,
+                "operation_id": replay_key,
+                "existing_operation": True,
+            }
+        )
+    return None
+
+
+async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
+    """Health-check the controller's Crucible MCP service (#1425).
+
+    ``crucible update`` can stop ``crucible-mcp-server`` while
+    ``services.json`` still shows it enabled, leaving the agent unable to
+    obtain a validation id with no actionable error (PERF-887B82D7). This
+    preflight actually round-trips the contract probe (a cached connection
+    may be stale) and returns a clear, actionable error payload — or None
+    when the service is healthy.
+
+    ``allow_start`` gates the one remediation attempt: validation stays
+    read-only (it never starts services), while execution — which starts
+    far heavier things — may start a stopped service on the controller
+    before retrying. Configuration and contract-version failures are
+    never remediated; only unreachable-service failures are.
+    """
+    if _crucible_mcp is None:
+        return None
+    health_check = getattr(_crucible_mcp, "health_check", None)
+    if health_check is None:
+        # Adapters without a health probe (e.g. test doubles) cannot be
+        # checked; the contract call itself will surface any problem.
+        return None
+    try:
+        await health_check()
+        return None
+    except CrucibleMCPError as exc:
+        # Configuration, authentication, or contract problems are not
+        # service problems; restarting would not help and could disrupt a
+        # healthy controller.
+        return json.dumps(
+            {
+                "status": "failed",
+                "reason_code": "controller_mcp_unavailable",
+                "message": (
+                    f"The controller's Crucible MCP service failed its "
+                    f"contract check: {exc}. Check the crucible_mcp "
+                    f"configuration (URL, port, secret) for the controller."
+                ),
+            }
+        )
+    except Exception as exc:
+        # Remediation is reserved for reachability failures — the service
+        # is not listening. An HTTP status, authentication, or request
+        # failure means the service IS running; restarting it would be an
+        # unnecessary mutating action that also obscures the real
+        # problem.
+        remediable = _is_controller_mcp_reachability_error(exc)
+        if remediable:
+            remediation = (
+                f"Start it on the controller "
+                f"(e.g. `{CRUCIBLE_MCP_SERVICE_START_COMMAND}` on "
+                f"{_crucible_mcp.controller}) and retry."
+            )
+        else:
+            remediation = (
+                "The service is running but rejected the request; check "
+                "the crucible_mcp configuration (URL, port, secret) for "
+                "the controller."
+            )
+        # Never auto-start when the configured endpoint is an override
+        # (proxy, alternate host): the assigned controller is not
+        # necessarily where the service lives, and starting things there
+        # would be an unrelated mutation.
+        endpoint_host = urlparse(_crucible_mcp.endpoint()).hostname or ""
+        endpoint_is_controller = endpoint_host.lower() == (
+            _crucible_mcp.controller.lower().strip("[]")
+        )
+        if allow_start and remediable and endpoint_is_controller and _ssh is not None:
+            try:
+                started = await _ssh.run(
+                    _crucible_mcp.controller,
+                    CRUCIBLE_MCP_SERVICE_START_COMMAND,
+                    timeout=30,
+                    mutating=True,
+                )
+                if started.exit_code == 0:
+                    try:
+                        await _crucible_mcp.health_check()
+                        return None
+                    except Exception as post_start_exc:
+                        remediation = (
+                            "The controller MCP service was started but is "
+                            f"still unhealthy ({_exception_leaf_text(post_start_exc)}). "
+                            "Check its log on the controller."
+                        )
+                else:
+                    remediation = (
+                        f"Attempting to start it on the controller failed "
+                        f"(exit {started.exit_code}: "
+                        f"{(started.stderr or '').strip()[:300]}). "
+                        f"{remediation}"
+                    )
+            except Exception as start_exc:
+                remediation = (
+                    f"Attempting to start it on the controller failed "
+                    f"({start_exc}). {remediation}"
+                )
+        return json.dumps(
+            {
+                "status": "failed",
+                "reason_code": "controller_mcp_unavailable",
+                "message": (
+                    f"The controller's Crucible MCP service is not "
+                    f"reachable ({_exception_leaf_text(exc)}). {remediation}"
+                ),
+            }
+        )
 
 
 async def _ensure_init():
@@ -1449,7 +1763,7 @@ async def get_execution_config(harness_name: str) -> str:
 
 @mcp.tool()
 async def get_runfile_schema(harness: str = "crucible") -> str:
-    """Get the JSON schema that defines the structure of a valid run-file. Use this to understand what top-level keys, benchmark objects, endpoint structures, and mv-params formats are allowed. The schema enforces additionalProperties: false, so only documented keys are permitted."""
+    """Get the JSON schema that defines the structure of a valid run-file. For Crucible, the gateway serves the structural reference as the `docs/run-files` context ref and enforces the installed schema through validation."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
@@ -1459,8 +1773,9 @@ async def get_runfile_schema(harness: str = "crucible") -> str:
                 "harness": "crucible",
                 "message": (
                     "The Crucible run-file schema is controller-sourced context. "
-                    'Use get_skill_context(subject="harness/crucible", operation="bootstrap" or '
-                    '"read") to retrieve it.'
+                    "Read get_skill_context(subject='harness/crucible', "
+                    "operation='read', ref='docs/run-files') for the structural "
+                    "reference, and use validate_benchmark for schema enforcement."
                 ),
             }
         )
@@ -1481,7 +1796,7 @@ async def get_runfile_schema(harness: str = "crucible") -> str:
 
 @mcp.tool()
 async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str:
-    """Get the parameter definitions (multiplex.json) for a specific benchmark. Returns presets (named parameter sets like 'basic', 'default') and validations (regex patterns for allowed values per argument). Use this to understand what mv-params arguments are valid and what values they accept."""
+    """Get the parameter definitions for a specific benchmark. For Crucible, use the gateway ref `benchmark/<name>`, which returns parameter validation rules, CDM/output metadata, and the benchmark description."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
@@ -1492,8 +1807,11 @@ async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str
                 "harness": "crucible",
                 "message": (
                     "Crucible benchmark metadata is controller-sourced context. "
-                    "Use get_skill_context(subject='harness/crucible') to read multiplex.json "
-                    "and related files."
+                    "Read get_skill_context(subject='harness/crucible', "
+                    "operation='read', ref='benchmark/<name>') for the description, "
+                    "CDM/output metadata, and parameter_validation rules. Named "
+                    "presets are not exposed; parameters that are omitted keep "
+                    "their preset defaults automatically."
                 ),
             }
         )
@@ -1563,6 +1881,7 @@ async def _get_crucible_benchmark_context_tool(
             ssh=_ssh,
             controller_host=controller_host,
             mcp_adapter=_crucible_mcp,
+            install_root=crucible_controller_root(),
             ticket_id=os.environ.get("TICKET_ID", ""),
             agent_name="benchmark-agent",
             phase="benchmark",
@@ -1634,6 +1953,7 @@ async def _legacy_get_crucible_benchmark_context(
             ssh=_ssh,
             controller_host=controller_host,
             mcp_adapter=_crucible_mcp,
+            install_root=crucible_controller_root(),
             ticket_id=os.environ.get("TICKET_ID", ""),
             agent_name="benchmark-agent",
             phase=phase,
@@ -1754,8 +2074,10 @@ async def get_tool_params(tool: str, harness: str = "crucible") -> str:
                 "harness": "crucible",
                 "message": (
                     "Crucible tool metadata is controller-sourced context. "
-                    "Use get_skill_context(subject='harness/crucible') to read the tool "
-                    "metadata and parameter files."
+                    "Read get_skill_context(subject='harness/crucible', "
+                    "operation='read', ref='tools/<tool>') for the tool metadata, "
+                    "and docs/tool-collection for the default tools and their "
+                    "common arguments."
                 ),
             }
         )
@@ -1811,8 +2133,10 @@ async def get_example_runfile(
                 "harness": "crucible",
                 "endpoint_type": ep_type,
                 "message": (
-                    "Crucible examples are controller-sourced context. Use "
-                    "get_skill_context(subject='harness/crucible') to discover and read them."
+                    "Crucible example run-files are not served over MCP. Read "
+                    "get_skill_context(subject='harness/crucible', "
+                    "operation='read', ref='docs/run-files') for the run-file "
+                    "structure and construct the document from the ticket."
                 ),
             }
         )
@@ -2327,6 +2651,43 @@ def _normalize_plan_mv_params(plan_mv_params):
     return {}
 
 
+def _plan_mv_param_entries(plan_mv_params: Any) -> list[dict[str, Any]]:
+    """Extract (arg, vals, role) entries from either plan mv_params form.
+
+    A plan entry may carry an explicit ``role`` — the user's multiplex
+    role contract (#1385). The same argument may appear twice with
+    different roles (e.g. cpu-pin once for the client and once for the
+    server), so entries are a list, never collapsed by arg. The dict form
+    accepts both ``{arg: vals}`` and ``{arg: {"vals": ..., "role": ...}}``.
+    """
+    entries: list[dict[str, Any]] = []
+    if isinstance(plan_mv_params, list):
+        for entry in plan_mv_params:
+            if isinstance(entry, dict) and entry.get("arg"):
+                role = entry.get("role")
+                entries.append(
+                    {
+                        "arg": str(entry["arg"]),
+                        "vals": entry.get("vals"),
+                        "role": str(role) if isinstance(role, str) and role else None,
+                    }
+                )
+    elif isinstance(plan_mv_params, dict):
+        for arg, value in plan_mv_params.items():
+            if isinstance(value, dict):
+                role = value.get("role")
+                entries.append(
+                    {
+                        "arg": str(arg),
+                        "vals": value.get("vals"),
+                        "role": (str(role) if isinstance(role, str) and role else None),
+                    }
+                )
+            else:
+                entries.append({"arg": str(arg), "vals": value, "role": None})
+    return entries
+
+
 def _check_plan_mv_params(
     ticket: dict[str, Any],
     run_file: dict[str, Any] | None,
@@ -2345,7 +2706,10 @@ def _check_plan_mv_params(
     """
     # Harness-neutral: the run file under execution is passed in
     # directly (from the validation record for crucible, or the
-    # caller-supplied file for generic adapters).
+    # caller-supplied file for generic adapters). Extract the role-
+    # bearing entries BEFORE normalization — normalization collapses to
+    # {arg: vals} and would drop the user's role contract (#1385).
+    plan_entries = _plan_mv_param_entries(plan_mv_params)
     plan_mv_params = _normalize_plan_mv_params(plan_mv_params)
     if not plan_mv_params and not enforce_no_extras:
         return ""
@@ -2368,17 +2732,109 @@ def _check_plan_mv_params(
                 not isinstance(param, dict) or not param.get("arg") for param in params
             ):
                 return "run file contains malformed mv-params"
-            names = [str(param["arg"]) for param in params]
-            if len(names) != len(set(names)):
-                return "run file contains duplicate mv-params"
+            # #1385: the same argument may legitimately appear twice
+            # with different roles (cpu-pin for the client and again for
+            # the server); only duplicate (arg, role) pairs are errors.
+            pairs = [
+                (str(param["arg"]), str(param.get("role") or "")) for param in params
+            ]
+            if len(pairs) != len(set(pairs)):
+                return "run file contains duplicate mv-params (same arg and role)"
             runfile_params = {str(param["arg"]): param.get("vals") for param in params}
-            for key, expected in plan_mv_params.items():
-                expected_vals = expected if isinstance(expected, list) else [expected]
-                actual = runfile_params.get(str(key))
-                if actual != [str(value) for value in expected_vals]:
+
+            def _vals_of(param: dict) -> list:
+                vals = param.get("vals")
+                return vals if isinstance(vals, list) else [vals]
+
+            # #1385: when the plan carries any role for an argument, the
+            # run file's role set for that argument must EQUAL the plan's
+            # role set — a requested server-only param generated with both
+            # server and client entries changes scope while passing an
+            # existence-only check. Plan-side hygiene is enforced too:
+            # duplicate (arg, role) entries and mixed role/roleless entries
+            # for one argument are ambiguous contracts, rejected outright.
+            plan_roles: dict[str, set[str]] = {}
+            for entry in plan_entries:
+                key = entry["arg"]
+                role = entry.get("role")
+                if role is None:
+                    if key in plan_roles:
+                        return (
+                            "plan mv-params mix roleless and role-scoped entries "
+                            f"for {key!r}; give every {key!r} entry a role"
+                        )
+                    continue
+                if role in plan_roles.setdefault(key, set()):
+                    return (
+                        f"plan mv-params contain duplicate entries for "
+                        f"{key!r} with role={role!r}"
+                    )
+                plan_roles[key].add(role)
+                if any(
+                    other.get("arg") == key and other.get("role") is None
+                    for other in plan_entries
+                ):
+                    return (
+                        "plan mv-params mix roleless and role-scoped entries "
+                        f"for {key!r}; give every {key!r} entry a role"
+                    )
+            for key, expected_roles in plan_roles.items():
+                actual_roles = {
+                    str(param.get("role") or "")
+                    for param in params
+                    if str(param["arg"]) == key
+                }
+                if actual_roles != expected_roles:
+                    return (
+                        f"run file mv-params violate the requested role contract: "
+                        f"plan requires {key} with role(s) "
+                        f"{sorted(expected_roles)!r}, run file has "
+                        f"{sorted(actual_roles)!r}"
+                    )
+            for entry in plan_entries:
+                key = entry["arg"]
+                expected_vals = (
+                    entry["vals"]
+                    if isinstance(entry["vals"], list)
+                    else [entry["vals"]]
+                )
+                expected_str = [str(value) for value in expected_vals]
+                # Existence, not a dict lookup: the same arg may appear
+                # twice with different roles and different vals.
+                matching = [
+                    param
+                    for param in params
+                    if str(param["arg"]) == key
+                    and [str(value) for value in _vals_of(param)] == expected_str
+                ]
+                if not matching:
+                    actual = runfile_params.get(key)
                     return (
                         f"run file mv-params does not match the plan: plan requires "
                         f"{key}={expected_vals!r}, run file has {actual!r} (or omits it)"
+                    )
+                expected_role = entry.get("role")
+                if expected_role is None:
+                    continue
+                # The user's role contract is enforced mechanically: the
+                # run-file param for this arg must carry exactly the
+                # requested role — an omitted role falls to the harness's
+                # ambiguous default and silently narrows the requested
+                # scope (PERF-92D9775E).
+                if not any(
+                    str(param.get("role") or "") == expected_role for param in matching
+                ):
+                    actual_roles = sorted(
+                        {
+                            str(param.get("role") or "<omitted>")
+                            for param in params
+                            if str(param["arg"]) == key
+                        }
+                    )
+                    return (
+                        f"run file mv-params violate the requested role contract: "
+                        f"plan requires {key} with role={expected_role!r}, run file "
+                        f"has role(s) {actual_roles!r} for {key}"
                     )
             extras = sorted(set(runfile_params) - {str(key) for key in plan_mv_params})
             if extras and (plan_mv_params or enforce_no_extras):
@@ -2586,43 +3042,24 @@ async def execute_benchmark(
         # A terminal replay is safe even after the ticket has advanced or
         # paused. Resolve it before enforcing the current execution status so
         # reconnects can retrieve the durable result without relaunching.
-        ticket_id = os.environ.get("TICKET_ID", "")
-        fields = _ticket.get("custom_fields", {}) if _ticket else {}
-        records = fields.get("benchmark_validations", {}).get("records", {})
-        replay_record = records.get(validation_id, {}) if validation_id else {}
-        if validation_id and isinstance(replay_record, dict):
-            replay_key, replay_hash, _ = _benchmark_intent_identity(
-                ticket_id,
-                validation_id,
-                replay_record,
-                controller,
-                harness_name,
-                replay_record.get("run_command", "crucible run"),
-            )
-            replay_guard = _BenchmarkOperation(
-                replay_key,
-                replay_hash,
-                os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname()),
-            )
-            try:
-                replay_operation, replay_status = await replay_guard.acquire()
-                if replay_status == "terminal":
-                    descriptor = replay_operation.get("result_descriptor") or {}
-                    cached = descriptor.get("benchmark_result") or descriptor.get(
-                        "result"
-                    )
-                    if isinstance(cached, dict):
-                        cached = _replay_operation_result(ticket_id, cached)
-                        return json.dumps(
-                            {
-                                **cached,
-                                "operation_id": replay_key,
-                                "existing_operation": True,
-                            }
-                        )
-            finally:
-                await replay_guard.close()
+        replay_payload = await _terminal_replay_payload(
+            validation_id, controller, harness_name
+        )
+        if replay_payload is not None:
+            return replay_payload
         return json.dumps(active_check)
+
+    # #1425: a terminal replay is resolved before any preflight so a
+    # retry of a completed run still returns its durable result even
+    # when the controller service is down (read-only peek — no claim,
+    # no lease, no remediation).
+    if harness_name == "crucible" and _crucible_mcp is not None:
+        replay_payload = await _terminal_replay_payload(
+            validation_id, controller, harness_name
+        )
+        if replay_payload is not None:
+            return replay_payload
+
     run_uuid = uuid.uuid4().hex[:8]
     step_params = plan_step_params(active_check) or {}
     in_workload_group = bool(step_params.get("workload_group"))
@@ -3112,6 +3549,17 @@ async def execute_benchmark(
                         "fail",
                         {"outcome": "approval_required", "benchmark_result": rejection},
                     )
+                else:
+                    # Retryable: release the pre-side-effect lease so the
+                    # retry acquires cleanly instead of waiting out the
+                    # TTL against existing_operation (#1357).
+                    try:
+                        await operation_guard.release(operation_record)
+                    except Exception:
+                        logger.exception(
+                            "[benchmark] operation release failed; lease "
+                            "will lapse at TTL"
+                        )
                 await operation_guard.close()
             return json.dumps(rejection)
 
@@ -3155,6 +3603,14 @@ async def execute_benchmark(
         persisted_approval_id = external_ids.get("approval_request_id")
         if persisted_approval_id and persisted_approval_id != approval_request_id:
             if operation_guard and operation_owned:
+                # Deterministic, retryable-with-right-input rejection before
+                # any side effect: release, don't leak the lease (#1357).
+                try:
+                    await operation_guard.release(operation_record)
+                except Exception:
+                    logger.exception(
+                        "[benchmark] operation release failed; lease will lapse at TTL"
+                    )
                 await operation_guard.close()
             return json.dumps(
                 {"status": "rejected", "reason_code": "approval_binding_mismatch"}
@@ -3171,6 +3627,12 @@ async def execute_benchmark(
                 )
             except Exception:
                 logger.exception("[benchmark] approval ID persistence failed")
+                try:
+                    await operation_guard.release(operation_record)
+                except Exception:
+                    logger.exception(
+                        "[benchmark] operation release failed; lease will lapse at TTL"
+                    )
                 await operation_guard.close()
                 return json.dumps(
                     {"status": "rejected", "reason_code": "approval_check_failed"}
@@ -3273,6 +3735,22 @@ async def execute_benchmark(
             f"[{minutes}m] {output_line}",
             "execute_benchmark",
         )
+
+    # #1425: health-check the controller's Crucible MCP service before
+    # the first launch side effect — after every deterministic intent,
+    # binding, and approval check has passed. A stopped service is
+    # remediated here (execution exists to start far heavier things);
+    # a service that cannot be started fails with the remediation named,
+    # instead of an unactionable failure deep in the launch.
+    if harness_name == "crucible" and _crucible_mcp is not None:
+        health_error = await _ensure_crucible_mcp_available(allow_start=True)
+        if health_error is not None:
+            # Pre-side-effect rejection: release the prepared operation
+            # (non-terminal) so a retry after the service is restored
+            # reuses it rather than minting a new execution attempt.
+            if operation_guard and operation_owned:
+                await operation_guard.close()
+            return health_error
 
     # The validated Crucible path below is the only path with a durable
     # validation lifecycle and controller-side reconciliation identity.  The
@@ -4901,6 +5379,12 @@ async def execute_benchmark(
                     response["run_log"] = (await fetch_logs())[-50_000:]
                 except Exception:
                     response["log_status"] = "unavailable"
+                # #1359: harness-declared endpoint probes turn "client
+                # could not connect" into "port 20000 was held by PID X".
+                try:
+                    response.update(await _endpoint_failure_diagnostics(run_file))
+                except Exception:
+                    logger.exception("endpoint failure diagnostics failed")
                 return await finish_execution(response, "fail")
 
             if state != "completed":
@@ -5094,6 +5578,14 @@ async def validate_benchmark(
                 "errors": ["Crucible MCP contract v3 is unavailable"],
             }
         )
+
+    # #1425: health-check the controller service before the contract call.
+    # Diagnostic-only: validation never starts services.
+    health_error = await _ensure_crucible_mcp_available(allow_start=False)
+    if health_error is not None:
+        payload = json.loads(health_error)
+        payload.update({"valid": False, "harness": harness_name})
+        return json.dumps(payload)
 
     try:
         ticket_id = os.environ.get("TICKET_ID", "")

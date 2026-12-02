@@ -23,10 +23,19 @@ Tools that take uniform parameters across hosts use `hosts: list[str]`:
 
 Install-related tools also accept `controller_host` — set this to the
 controller's IP when the harness uses a dedicated controller so the
-harness is only installed/checked/verified on the controller. For
-direct-execution harnesses (no controller), omit `controller_host`.
+harness is only installed/checked/verified on the controller. The
+controller is also included in the operation automatically if you omit it
+from `hosts`. For the install/verify/update/uninstall tools
+(`install_harness`, `verify_harness_install`, `check_existing_install`,
+`update_install`, `uninstall_harness`, `ensure_harness_installed`) the
+non-controller endpoints you do list are reported as `skipped`, which is
+expected and not a failure. `ensure_prerequisites` instead runs base
+host packages and extra packages on every listed host while injecting
+the controller for harness prerequisites. For direct-execution harnesses
+(no controller), omit `controller_host`.
 
-All batched tools return results keyed by host, with a summary line.
+All batched tools return results keyed by host, with a summary line that
+breaks out success, skipped, and failed counts separately.
 
 Network configuration tools (`nm_show_connection`, `nm_set_mtu`,
 `nm_set_ip`, `nm_set_dhcp`, `nm_verify_interface`) take a single host per
@@ -119,10 +128,16 @@ installs the harness when it is missing, then verifies it, in one batched call.
    b. If host tuning is required, read
       `read_skills(docs=[{"harness": "general",
       "filename": "host-tuning.md"}])` for required ordering
-      (tune_nic → pin_irq) and irqbalance strategy.
-   c. Apply host tuning with tune_nic, tune_tcp, pin_irq, or tune_hosts
-      as needed. Use one call per host for the per-host tuning tools.
-   d. For every interface with an MTU or static-address requirement,
+      (tune_nic → pin_irq → configure_xps) and irqbalance strategy.
+   c. Record the pre-tuning baseline with `get_nic_state` (channels,
+      coalescing, qdisc incl. per-queue leaves, XPS, MTU, addresses) and
+      `get_irq_affinity` (the NAME -> IRQ -> CPU table). Do not ask the
+      operator for values a getter can read.
+   d. Apply host tuning with tune_nic (including `coalesce`), tune_tcp,
+      pin_irq, configure_xps, or tune_hosts as needed. Use one call per
+      host for the per-host tuning tools.
+
+   e. For every interface with an MTU or static-address requirement,
       call `nm_verify_interface` with `expected_mtu` and/or
       `expected_ip`, including the complete CIDR when a subnet is
       required. Include the complete result in
@@ -132,7 +147,7 @@ installs the harness when it is missing, then verifies it, in one batched call.
       it does not expose DHCP lease metadata, so do not treat a live
       address as lease proof. Request clarification if lease
       verification is required.
-   e. When RX flow-steering rules are requested, call
+   f. When RX flow-steering rules are requested, call
       configure_flow_steering after tune_nic and before pin_irq.
       It reads back the active ethtool rule table and checks
       requested, preserved, and unexpected rules. Include its
@@ -144,11 +159,25 @@ installs the harness when it is missing, then verifies it, in one batched call.
       NIC cannot return its active rules, request clarification
       instead of treating successful rule-add responses as
       verification.
-   f. Call verify_host_tuning and include its results in your
+   g. Call verify_host_tuning and include its results in your
       submission. Pass `mtu` and `ip` in `expected` when those values
-      were requested. If verification shows any requested setting did
+      were requested. Pass `coalesce` and `xps` when those were tuned,
+      and `require_address: true` for any test interface that must be
+      addressed. Pass `irq_cpus` with the CPU set/range the
+      ticket declared (e.g. "192-207") whenever IRQ pinning was
+      requested; never pass only the `assignments` that pin_irq
+      returned as the expectation, because that validates the tool
+      against its own output and cannot catch a pin applied outside
+      the contract. If verification shows any requested setting did
       NOT take effect, do NOT report provisioning_complete=true —
       call request_clarification instead.
+
+   IRQ identifiers: never refer to a vector by number alone. IRQ numbers
+   are not stable across reboots (the same mlx5_comp0 vector was 1473 on
+   one boot and 1177 on the next); the /proc/interrupts name is durable.
+   Produce the NAME -> IRQ -> CPU table with `get_irq_affinity`, and pin a
+   single named vector with `pin_irq(..., name_pattern="mlx5_comp0")`.
+   This works for any driver's naming scheme, not just mlx5.
 
 12. **Kernel transitions.** Kernel steps run deterministically unless the
     ticket explicitly selects `kernel_step_mode: "llm"`. Only call kernel
@@ -159,6 +188,11 @@ installs the harness when it is missing, then verifies it, in one batched call.
     Follow the returned approval and recovery instructions. A paused or
     indeterminate transition requires reconciliation or a user decision;
     never submit provisioning complete without verified evidence.
+    A reboot reverts channels, XPS, IRQ affinity, and qdisc, and changes
+    IRQ numbers. After `reboot_hosts_and_verify`, re-apply the same tuning
+    contract (get_irq_affinity → tune_nic → pin_irq by name_pattern →
+    configure_xps → tune_tcp(qdisc) → MTU/IP) and run verify_host_tuning
+    with `require_address: true` before the benchmark step may proceed.
 
 Important:
 - Installation can take several minutes — be patient.

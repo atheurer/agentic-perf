@@ -6,7 +6,13 @@ agentic-perf validator enforces its own run-file contract; pass the exact file
 that validated to execute_benchmark, and do not modify it between validation
 and execution.
 
-Set mv-params explicitly from the plan step's `mv_params`. Every multiplex
+Set mv-params explicitly from the plan step's `mv_params`. Every mv-param in a
+run file whose endpoints bind a client to a server must also declare
+`role=client`, `role=server`, or `role=all` — this is agentic-perf policy
+for generated run files: rickshaw defaults a roleless parameter to the
+client engine, which is usually right but silently misroutes a
+server-intent parameter. No per-set client/server role coverage is
+required; paired run files with all-client parameters are valid. Every multiplex
 parameter the plan names must appear in the run file's
 `benchmarks[0].mv-params.sets[0].params` with the same values — execute_benchmark
 rejects the run otherwise (`runfile_params_mismatch`). Omitting a parameter is
@@ -23,6 +29,21 @@ bench-uperf documentation requires it. The uperf server's ifname option
 selects the interface address it advertises; it is a server-side interface
 choice, not a substitute for a client remotehost value. Follow the installed
 benchmark subproject documentation when its behavior differs.
+
+uperf's engine scripts accept different argument sets per role, and rickshaw
+routes mv-params to roles via a per-param `"role"` attribute in the run file.
+`uperf-client` has no `ifname` option — passing it fails with "Unrecognized
+option specified" (rc=1 within a second, all samples failed). `ifname` is
+required on the server (`uperf-server-start`) because it drives the server's
+svc (IP/ports) advertisement; without it the client never learns the server
+address and fails with "remotehost is not set". Tag each mv-params entry with
+its role (`"role": "client"` on test-type/protocol/duration/nthreads,
+`"role": "server"` on ifname) rather than relying on defaults: an untagged
+ifname is routed to the client and breaks the run, and omitting ifname
+entirely breaks the server's svc advertisement. When the client reports
+"remotehost is not set", check the server's ifname/msgs/tx/svc first — that
+error means the client never received the advertisement, not that a client
+remotehost value is missing.
 
 If validation rejects a required role, profiler, or endpoint combination,
 inspect the returned schema and current controller guidance. Do not invent

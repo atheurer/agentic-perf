@@ -29,3 +29,10 @@ docs/.claude/
 tui/aptui
 tui/dist/
 .pi/
+
+# Local lab run analysis and operator bookmarks — not intended for the
+# public repository (contain internal hostnames, subnets, and personal
+# account URLs). Root-anchored so tracked docs under skills/ and docs/
+# are never shadowed.
+/run-analysis
+/enmaas_management
