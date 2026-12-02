@@ -16,12 +16,14 @@ jobs:
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
-      - name: Decode and apply patch
+      - name: Apply plain-text patch
         run: |
-          cp .github/workflows/moderation-review-fixes.patch.b64.part1 /tmp/moderation-review-fixes.patch.b64.part1
-          cp .github/workflows/moderation-review-fixes.patch.b64.part2 /tmp/moderation-review-fixes.patch.b64.part2
+          cp .github/workflows/moderation-review-fixes.patch.partaa /tmp/moderation-review-fixes.patch.partaa
+          cp .github/workflows/moderation-review-fixes.patch.partab /tmp/moderation-review-fixes.patch.partab
+          cp .github/workflows/moderation-review-fixes.patch.partac /tmp/moderation-review-fixes.patch.partac
+          cp .github/workflows/moderation-review-fixes.patch.partad /tmp/moderation-review-fixes.patch.partad
           git reset --hard a8b0065dfdf5fc8f50b069509a3cb2f8c0bf992d
-          cat /tmp/moderation-review-fixes.patch.b64.part1 /tmp/moderation-review-fixes.patch.b64.part2 | tr -d '[:space:]' | fold -w 76 | base64 -d | xz -d > /tmp/moderation-review-fixes.patch
+          cat /tmp/moderation-review-fixes.patch.partaa /tmp/moderation-review-fixes.patch.partab /tmp/moderation-review-fixes.patch.partac /tmp/moderation-review-fixes.patch.partad > /tmp/moderation-review-fixes.patch
           git apply /tmp/moderation-review-fixes.patch
       - name: Commit and push
         run: |
