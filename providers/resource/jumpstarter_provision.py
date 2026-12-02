@@ -50,6 +50,29 @@ _INFRASTRUCTURE_ERROR_PATTERNS = (
     "lease expired",
     "exporter disconnected",
 )
+# A tunnel that never became usable, or died mid-operation. These are
+# recoverable by reconnecting: the lease survives, only the local gRPC
+# channel and its unix socket are gone. Retrying on the same client can
+# never succeed, because the client holds the dead channel.
+_TUNNEL_DEAD_PATTERNS = (
+    "connection attempt timed out before receiving settings frame",
+    "recvmsg:connection reset by peer",
+    "transport is closing",
+    "exporterunreachable",
+    "failed to connect to all addresses",
+)
+
+
+class TunnelDeadError(Exception):
+    """The Jumpstarter tunnel must be re-established before continuing."""
+
+
+def is_tunnel_dead(exc: BaseException) -> bool:
+    """Return True when *exc* means the tunnel needs reconnecting."""
+    message = repr(exc).lower()
+    return any(pattern in message for pattern in _TUNNEL_DEAD_PATTERNS)
+
+
 _INFRASTRUCTURE_ERROR_DIAGNOSTIC = (
     "INFRASTRUCTURE_ERROR: This failure is caused by the "
     "test environment (not the OS image). Retrying with "
@@ -522,39 +545,94 @@ async def _provision_async(
     config = ClientConfigV1Alpha1.from_file(client_config_path)
 
     async with BlockingPortal() as portal:
-        # When lease_name is set, the resource agent already
-        # created the lease. Don't pass selector — it causes
-        # a mismatch if the key order differs and the SDK
-        # creates a new lease instead of reusing the existing.
-        async with config.lease_async(
-            selector=None if lease_name else (selector or None),
-            exporter_name=None,
-            lease_name=lease_name,
-            duration=timedelta(seconds=lease_duration_seconds),
-            portal=portal,
-        ) as lease:
-            result.board_name = getattr(lease, "exporter_name", "") or board_name
-            diag.append(f"Lease acquired: {lease.name} (exporter={result.board_name})")
+        # Two tunnel attempts. A dead tunnel is recoverable: the lease is a
+        # cluster resource that outlives this process's gRPC channel, so
+        # re-entering lease_async reattaches and serve_unix_async opens a
+        # fresh local socket. Retrying on the same client cannot work, since
+        # it still holds the dead channel.
+        attempts = 2
+        for attempt in range(1, attempts + 1):
+            try:
+                # When lease_name is set, the resource agent already
+                # created the lease. Don't pass selector — it causes
+                # a mismatch if the key order differs and the SDK
+                # creates a new lease instead of reusing the existing.
+                async with config.lease_async(
+                    selector=None if lease_name else (selector or None),
+                    exporter_name=None,
+                    lease_name=lease_name,
+                    duration=timedelta(seconds=lease_duration_seconds),
+                    portal=portal,
+                ) as lease:
+                    result.board_name = (
+                        getattr(lease, "exporter_name", "") or board_name
+                    )
+                    diag.append(
+                        f"Lease acquired: {lease.name} "
+                        f"(exporter={result.board_name}, attempt {attempt})"
+                    )
 
-            async with lease.serve_unix_async() as path:
-                with ExitStack() as stack:
-                    async with client_from_path(
-                        path,
-                        portal,
-                        stack,
-                        allow=config.drivers.allow,
-                        unsafe=config.drivers.unsafe,
-                    ) as client:
-                        return await _run_provision_steps(
-                            client,
-                            flash_url,
-                            ssh_public_key,
-                            result,
-                            diag,
-                            board_name=board_name,
-                            ticket_id=ticket_id,
-                            artifact_dir=artifact_dir,
-                        )
+                    async with lease.serve_unix_async() as path:
+                        with ExitStack() as stack:
+                            async with client_from_path(
+                                path,
+                                portal,
+                                stack,
+                                allow=config.drivers.allow,
+                                unsafe=config.drivers.unsafe,
+                            ) as client:
+                                return await _run_provision_steps(
+                                    client,
+                                    flash_url,
+                                    ssh_public_key,
+                                    result,
+                                    diag,
+                                    board_name=board_name,
+                                    ticket_id=ticket_id,
+                                    artifact_dir=artifact_dir,
+                                )
+            except (TunnelDeadError, BaseExceptionGroup) as caught:
+                # The SDK's DriverClient runs a task group internally; a
+                # TunnelDeadError raised inside it can arrive either directly
+                # or wrapped in an ExceptionGroup. Normalize to the direct
+                # exception either way.
+                if isinstance(caught, BaseExceptionGroup) and not isinstance(
+                    caught, TunnelDeadError
+                ):
+                    tunnel_deads = [
+                        e for e in caught.exceptions if isinstance(e, TunnelDeadError)
+                    ]
+                    if not tunnel_deads:
+                        raise
+                    exc = tunnel_deads[0]
+                else:
+                    exc = caught
+                logger.warning(
+                    "[platform] Jumpstarter tunnel lost for %s (%s) on "
+                    "attempt %d/%d: %s",
+                    board_name,
+                    ticket_id,
+                    attempt,
+                    attempts,
+                    exc,
+                )
+                if attempt == attempts:
+                    diag.append(f"Tunnel lost on both attempts: {exc}")
+                    # A dead tunnel is infrastructure by definition: the
+                    # test environment's gRPC channel failed, not the image.
+                    result.infrastructure_error = True
+                    diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+                    _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+                    result.diagnostics = diag
+                    return result
+                diag.append(
+                    f"Tunnel lost (attempt {attempt}); reconnecting with a "
+                    "fresh channel"
+                )
+
+    # Unreachable: the loop either returns a result or raises.
+    result.diagnostics = diag
+    return result
 
 
 async def _run_provision_steps(
@@ -597,6 +675,16 @@ async def _run_provision_steps(
         diag.append(f"Flash succeeded in {result.flash_duration_s:.0f}s")
     except Exception as exc:
         result.flash_duration_s = time.monotonic() - t0
+        # A dead tunnel cannot be retried on this client: it holds the dead
+        # channel. Reconnect by unwinding to the caller, which owns the
+        # lease/socket/client context and can retry with a fresh tunnel.
+        if is_tunnel_dead(exc):
+            diag.append(
+                "Flash aborted: Jumpstarter tunnel lost after "
+                f"{result.flash_duration_s:.0f}s; reconnecting"
+            )
+            result.diagnostics = diag
+            raise TunnelDeadError(str(exc)) from exc
         # Use repr() for ExceptionGroup/TaskGroup so sub-exception
         # messages are visible in diagnostics, not just the group label.
         safe_exc = _redact_flash_detail(ticket_id, _format_exception_chain(exc))
