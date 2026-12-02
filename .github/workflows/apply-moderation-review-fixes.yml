@@ -24,7 +24,7 @@ jobs:
           cp .github/workflows/moderation-review-fixes.patch.partad /tmp/moderation-review-fixes.patch.partad
           git reset --hard a8b0065dfdf5fc8f50b069509a3cb2f8c0bf992d
           cat /tmp/moderation-review-fixes.patch.partaa /tmp/moderation-review-fixes.patch.partab /tmp/moderation-review-fixes.patch.partac /tmp/moderation-review-fixes.patch.partad > /tmp/moderation-review-fixes.patch
-          git apply /tmp/moderation-review-fixes.patch
+          git apply --recount /tmp/moderation-review-fixes.patch
       - name: Commit and push
         run: |
           git config user.name "github-actions[bot]"
