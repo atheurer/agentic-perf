@@ -15,23 +15,31 @@ from providers.moderation import (
 
 from .base import LLMProvider, LLMResponse, ToolDefinition
 
+_MAX_TOOL_PAYLOAD_DEPTH = 128
+
+
+class _UnsupportedToolPayloadError(Exception):
+    pass
+
 
 def _iter_strings(value: Any) -> list[str]:
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, dict):
-        strings: list[str] = []
-        for key, item in value.items():
-            if isinstance(key, str):
-                strings.append(key)
-            strings.extend(_iter_strings(item))
-        return strings
-    if isinstance(value, (list, tuple)):
-        strings = []
-        for item in value:
-            strings.extend(_iter_strings(item))
-        return strings
-    return []
+    strings: list[str] = []
+    pending: list[tuple[Any, int]] = [(value, 0)]
+    while pending:
+        current, depth = pending.pop()
+        if isinstance(current, str):
+            strings.append(current)
+            continue
+        if depth >= _MAX_TOOL_PAYLOAD_DEPTH:
+            raise _UnsupportedToolPayloadError
+        if isinstance(current, dict):
+            for key, item in current.items():
+                if isinstance(key, str):
+                    strings.append(key)
+                pending.append((item, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            pending.extend((item, depth + 1) for item in current)
+    return strings
 
 
 def _message_texts(message: dict[str, Any]) -> list[Any]:
@@ -173,7 +181,15 @@ class ModeratedLLMProvider(LLMProvider):
 
         for tool_call in response.tool_calls:
             tool_texts = [tool_call.name]
-            tool_texts.extend(_iter_strings(tool_call.input))
+            try:
+                tool_texts.extend(_iter_strings(tool_call.input))
+            except _UnsupportedToolPayloadError:
+                decision = self._moderator.unsupported(
+                    direction=ModerationDirection.OUTPUT,
+                    scope="tool_call",
+                    audit_callback=self._audit_callback,
+                )
+                raise ModerationBlockedError(decision, usage=response.usage) from None
             tool_decision = self._moderator.check_all(
                 tool_texts,
                 direction=ModerationDirection.OUTPUT,
