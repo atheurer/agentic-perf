@@ -625,17 +625,22 @@ async def read_run_results(
             },
         )
         artifact = _decode_mcp_result(raw)
-    except Exception:
-        return json.dumps(
-            {
-                "status": "unsupported",
-                "run_id": run_id,
-                "file_path": file_path,
-                "reason": "artifact_not_retrievable",
-                "message": (
+    except Exception as exc:
+        error = json.loads(
+            _mcp_controller_error(
+                exc,
+                (
                     "The artifact is not retrievable through the bounded MCP "
                     "artifact contract."
                 ),
+                fallback_reason="artifact_not_retrievable",
+            )
+        )
+        return json.dumps(
+            {
+                **error,
+                "run_id": run_id,
+                "file_path": file_path,
             }
         )
     text = artifact.get("text")
@@ -687,9 +692,10 @@ async def get_run_summary(
         return json.dumps({**result, "run_id": run_id, "identifier_type": "mcp_job"})
     except Exception as exc:
         if not _unknown_mcp_identifier(exc):
-            return _controller_error(
-                "mcp_transport_error",
+            return _mcp_controller_error(
+                exc,
                 "The Crucible MCP summary request failed.",
+                fallback_reason="summary_query_failed",
             )
 
     run_path, lookup_error = await _find_local_run_path(adapter, run_id)

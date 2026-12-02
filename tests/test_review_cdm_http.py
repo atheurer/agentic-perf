@@ -240,7 +240,7 @@ class StructuredErrorMCP(ReviewMCP):
                         "message": "local run summary is unavailable",
                     }
                 ),
-                "ambiguous_after_send",
+                "intentional_agent_retry",
             )
         if name == "get_indexed_metric" and arguments.get("type") == "tx-packets":
             raise MCPToolCallError(
@@ -254,7 +254,7 @@ class StructuredErrorMCP(ReviewMCP):
                         ),
                     }
                 ),
-                "ambiguous_after_send",
+                "intentional_agent_retry",
             )
         return await super().call_tool(name, arguments)
 
@@ -277,7 +277,7 @@ async def test_structured_mcp_errors_and_metric_contract_recovery(
         "code": "result_unavailable",
         "message": "local run summary is unavailable",
     }
-    assert summary["retry_classification"] == "ambiguous_after_send"
+    assert summary["retry_classification"] == "intentional_agent_retry"
 
     invalid_metric = json.loads(
         await review.get_cdm_metric(
@@ -292,7 +292,7 @@ async def test_structured_mcp_errors_and_metric_contract_recovery(
     assert invalid_metric["reason"] == "result_query_failed"
     assert "packets-sec" in invalid_metric["message"]
     assert invalid_metric["mcp_error"]["category"] == "framework"
-    assert invalid_metric["retry_classification"] == "ambiguous_after_send"
+    assert invalid_metric["retry_classification"] == "intentional_agent_retry"
 
     period_error = json.loads(
         await review.get_run_metric_by_period(
@@ -319,6 +319,130 @@ async def test_structured_mcp_errors_and_metric_contract_recovery(
     )
     assert corrected["status"] == "ok"
     assert corrected["aggregate"]["all"]["mean"] == 5.0
+
+
+class DirectSummaryErrorMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_run_summary" and arguments.get("mcp_job_id") == "direct-error":
+            raise MCPToolCallError(
+                json.dumps(
+                    {
+                        "category": "framework",
+                        "code": "result_unavailable",
+                        "message": "direct run summary is unavailable",
+                    }
+                ),
+                "intentional_agent_retry",
+            )
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_direct_summary_structured_error_is_preserved(review_mcp, monkeypatch):
+    monkeypatch.setattr(review, "_crucible_mcp", DirectSummaryErrorMCP())
+    parsed = json.loads(
+        await review.get_run_summary("controller.example", "direct-error")
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "result_unavailable"
+    assert parsed["message"] == "direct run summary is unavailable"
+    assert parsed["mcp_error"]["category"] == "framework"
+    assert parsed["retry_classification"] == "intentional_agent_retry"
+
+
+class ArtifactErrorMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_run_artifact":
+            raise MCPToolCallError(
+                json.dumps(
+                    {
+                        "category": "user",
+                        "code": "artifact_not_retrievable",
+                        "message": "artifact is outside the retrievable set",
+                    }
+                ),
+                "intentional_agent_retry",
+            )
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_artifact_structured_error_is_preserved(review_mcp, monkeypatch):
+    monkeypatch.setattr(review, "_crucible_mcp", ArtifactErrorMCP())
+    parsed = json.loads(
+        await review.read_run_results(
+            "controller.example", "historical-1", file_path="results.json"
+        )
+    )
+    assert parsed["status"] == "error"
+    assert parsed["reason"] == "artifact_not_retrievable"
+    assert parsed["message"] == "artifact is outside the retrievable set"
+    assert parsed["mcp_error"]["category"] == "user"
+    assert parsed["retry_classification"] == "intentional_agent_retry"
+
+
+class BreakoutErrorMCP(ReviewMCP):
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        if name == "get_indexed_metric" and arguments.get("breakout") == ["direction"]:
+            raise MCPToolCallError(
+                json.dumps(
+                    {
+                        "category": "user",
+                        "code": "result_query_failed",
+                        "message": (
+                            "the breakout [direction] was not found; "
+                            "available breakouts: hostname,irq"
+                        ),
+                    }
+                ),
+                "intentional_agent_retry",
+            )
+        return await super().call_tool(name, arguments)
+
+
+@pytest.mark.asyncio
+async def test_breakout_contract_error_supports_recovery(review_mcp, monkeypatch):
+    adapter = BreakoutErrorMCP()
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+
+    invalid = json.loads(
+        await review.get_cdm_metric(
+            "controller.example",
+            "run-1",
+            source="procstat",
+            metric_type="interrupts-sec",
+            period="p1",
+            breakout=["direction"],
+        )
+    )
+    assert invalid["status"] == "error"
+    assert invalid["reason"] == "result_query_failed"
+    assert "hostname,irq" in invalid["message"]
+    assert invalid["mcp_error"]["category"] == "user"
+    assert invalid["retry_classification"] == "intentional_agent_retry"
+
+    corrected = json.loads(
+        await review.get_cdm_metric(
+            "controller.example",
+            "run-1",
+            source="procstat",
+            metric_type="interrupts-sec",
+            period="p1",
+            breakout=["hostname", "irq"],
+        )
+    )
+    assert corrected["values"]["all"] == [{"value": 4}, {"value": 6}]
+    assert (
+        "get_indexed_metric",
+        {
+            "run": "run-1",
+            "source": "procstat",
+            "type": "interrupts-sec",
+            "resolution": 1,
+            "period": "p1",
+            "breakout": ["hostname", "irq"],
+        },
+    ) in adapter.calls
 
 
 @pytest.mark.asyncio

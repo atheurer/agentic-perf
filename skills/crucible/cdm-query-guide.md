@@ -14,10 +14,12 @@ an unsupported metric type or breakout, use the available names in the
 structured CDM error to retry once with the exact contract, or fall back to
 run artifacts when no indexed metric matches the requested measurement. A
 tool-level `result_query_failed` is not evidence of an MCP transport failure.
-For multi-pair results, use the run file and the returned metric metadata to
-map values to benchmark IDs and hosts. If the API or metric metadata does not
-establish that mapping, present the ambiguity for clarification rather than
-guessing.
+For period-scoped results, inspect every `period_results` entry for `error`,
+`reason`, and `mcp_error`; a top-level `status: "ok"` can still represent a
+partial result when `failed_periods` is nonempty. For multi-pair results, use
+the run file and the returned metric metadata to map values to benchmark IDs
+and hosts. If the API or metric metadata does not establish that mapping,
+present the ambiguity for clarification rather than guessing.
 
 Scope every metric-data query to a benchmark's active period. A run spans idle
 gaps between periods (sample setup/teardown, inter-sample pauses); averaging a

@@ -122,6 +122,11 @@ when the ticket's requested measurement maps directly to it; otherwise use
 artifact retrieval. Do not classify a tool-level `result_query_failed` as an
 MCP transport failure.
 
+For `get_run_metric_by_period`, a top-level `status: "ok"` can still contain
+failed periods. Inspect every `period_results` entry for `error`, `reason`, and
+`mcp_error`, use `failed_periods` to report partial retrieval, and do not treat
+an aggregate over only successful periods as complete evidence.
+
 When artifact listings return `next_offset`, pass that value as the next call's
 `listing_offset` until `complete` is true. Keep `offset` for paginating the
 content of a selected artifact.
