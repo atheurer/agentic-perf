@@ -21,6 +21,7 @@ from typing import BinaryIO, Callable, Iterator
 
 from paths import TRACE_SPOOL_DIR
 
+from .limits import MAX_TRACE_INGEST_BODY_BYTES
 from .models import TraceEventV1
 
 _HEADER = struct.Struct("!I")
@@ -522,6 +523,10 @@ def prune_spool_directory(
 def drain_abandoned_spools(
     directory: Path,
     deliver: Callable[[TraceEventV1], None],
+    *,
+    deliver_batch: Callable[[list[TraceEventV1]], None] | None = None,
+    deadline: float | None = None,
+    batch_limit: int = 100,
 ) -> int:
     """Drain regular orphan spool files; symlinks are never followed.
 
@@ -529,15 +534,22 @@ def drain_abandoned_spools(
     delivery callback returns.  It is suitable for the orchestrator restart
     sweeper as well as a supervisor that reaps MCP subprocesses.
 
-    Frames are acknowledged in ONE batch per spool (the offset of the last
-    delivered frame) rather than per event (#1380): each acknowledge()
-    writes the ack file atomically (temp file + fsync + rename) and
-    fsyncs its directory, so per-event acks cost two fsyncs and a rename
-    per frame; batching collapses that to one such write per spool.
-    Delivery stays at-least-once: undelivered frames are never
-    acknowledged, so a crash between delivery and the batch ack merely
-    redelivers them on the next sweep (consumers are already required to
-    be idempotent).
+    #1364: when ``deliver_batch`` is supplied, frames are delivered in
+    bounded batches (one ingestion request per batch instead of one per
+    event) and the orphan spool is acknowledged at the batch's final
+    offset after the whole batch is accepted. ``deadline`` bounds the
+    sweep's wall clock; hitting it stops with the partial progress kept
+    (acknowledged offsets persist), which is normal for large backlogs.
+
+    Without ``deliver_batch`` the frames go through ``deliver`` one at a
+    time but are still acknowledged in ONE batch per spool (the offset of
+    the last delivered frame) rather than per event (#1380): each
+    acknowledge() writes the ack file atomically (temp file + fsync +
+    rename) and fsyncs its directory, so per-event acks cost two fsyncs
+    and a rename per frame. Delivery is at-least-once either way:
+    undelivered frames are never acknowledged, so a crash between
+    delivery and the batch ack merely redelivers them on the next sweep
+    (consumers are already required to be idempotent).
     """
     root = Path(directory)
     if not root.exists():
@@ -555,38 +567,61 @@ def drain_abandoned_spools(
         except (BlockingIOError, FileNotFoundError):
             continue
         try:
-            delivered = 0
-            last_offset: int | None = None
-            try:
-                for offset, event in spool.pending():
-                    deliver(event)
-                    delivered += 1
-                    last_offset = offset
-            except SpoolCorruption:
-                # pending() already quarantined the corrupt spool (renamed
-                # it and left an empty replacement); acknowledging the
-                # delivered prefix would target the wrong file. The prefix
-                # did reach the store and is preserved in the quarantined
-                # file, so the drained count must still include it. Let
-                # the corruption reach the outer handler with no ack.
-                count += delivered
-                raise
-            except Exception:
-                # Delivery failed mid-spool: acknowledge only the delivered
-                # prefix so successfully delivered frames are not replayed,
-                # then let the failure propagate to the outer handler.
+            if deliver_batch is not None:
+                while True:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return count
+                    batch = spool.pending_batch(
+                        batch_limit,
+                        max_payload_bytes=MAX_TRACE_INGEST_BODY_BYTES,
+                    )
+                    if not batch:
+                        break
+                    # The batch is acknowledged only after the whole batch was
+                    # accepted; an exception leaves every frame un-acked.
+                    deliver_batch([event for _, event in batch])
+                    spool.acknowledge(batch[-1][0])
+                    count += len(batch)
+            else:
+                delivered = 0
+                last_offset: int | None = None
+                try:
+                    for offset, event in spool.pending():
+                        deliver(event)
+                        delivered += 1
+                        last_offset = offset
+                except SpoolCorruption:
+                    # pending() already quarantined the corrupt spool
+                    # (renamed it and left an empty replacement);
+                    # acknowledging the delivered prefix would target the
+                    # wrong file. The prefix did reach the store and is
+                    # preserved in the quarantined file, so the drained
+                    # count must still include it. Let the corruption reach
+                    # the outer handler with no ack.
+                    count += delivered
+                    raise
+                except Exception:
+                    # Delivery failed mid-spool: acknowledge only the
+                    # delivered prefix so successfully delivered frames are
+                    # not replayed, then let the failure propagate.
+                    if last_offset is not None:
+                        spool.acknowledge(last_offset)
+                        count += delivered
+                    raise
                 if last_offset is not None:
                     spool.acknowledge(last_offset)
-                    count += delivered
-                raise
-            if last_offset is not None:
-                spool.acknowledge(last_offset)
-            count += delivered
+                count += delivered
             spool.compact()
         except SpoolCorruption as exc:
             logger.warning("Quarantined corrupt trace spool %s: %s", path, exc)
             continue
-        except Exception:
+        except Exception as exc:
+            if exc.__class__.__name__ == "_TraceFlushDeadlineExceeded":
+                # Hitting the flush deadline is the documented normal end of
+                # a bounded sweep (partial progress is kept); do not report
+                # it, with a traceback, as a delivery failure.
+                logger.debug("Trace spool sweep reached its flush deadline at %s", path)
+                continue
             # A delivery failure on one spool must not abort the sweep of
             # the remaining spools; the prefix was already acknowledged.
             logger.exception("Failed to drain trace spool %s", path)

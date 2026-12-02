@@ -6,7 +6,13 @@ agentic-perf validator enforces its own run-file contract; pass the exact file
 that validated to execute_benchmark, and do not modify it between validation
 and execution.
 
-Set mv-params explicitly from the plan step's `mv_params`. Every multiplex
+Set mv-params explicitly from the plan step's `mv_params`. Every mv-param in a
+run file whose endpoints bind a client to a server must also declare
+`role=client`, `role=server`, or `role=all` — this is agentic-perf policy
+for generated run files: rickshaw defaults a roleless parameter to the
+client engine, which is usually right but silently misroutes a
+server-intent parameter. No per-set client/server role coverage is
+required; paired run files with all-client parameters are valid. Every multiplex
 parameter the plan names must appear in the run file's
 `benchmarks[0].mv-params.sets[0].params` with the same values — execute_benchmark
 rejects the run otherwise (`runfile_params_mismatch`). Omitting a parameter is

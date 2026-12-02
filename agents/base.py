@@ -13,6 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from providers.comment_authors import is_machine_comment_author
 from providers.events import EventBus
 from providers.execution import AuditedAsyncHTTPClient
 from providers.iteration_budget import (
@@ -688,6 +689,13 @@ class AgentBase(ABC):
         ticket = await self._get_ticket(ticket_id)
         if not isinstance(ticket.get("custom_fields"), dict):
             ticket = {**ticket, "custom_fields": {}}
+        # Watermark for #1377: when this run's conversation is snapshotted,
+        # record which comments already existed so a remembered resume can
+        # append only the comments that arrived after the snapshot instead
+        # of re-appending the whole history every resume.
+        self._snapshot_comment_ids = [
+            c.get("id") for c in (ticket.get("comments") or []) if c.get("id")
+        ]
         self._dispatched_status = ticket.get("status", "")
         if not getattr(self, "_iteration_agent_type", None):
             self._iteration_agent_type = STATUS_AGENT_MAP.get(
@@ -777,11 +785,35 @@ class AgentBase(ABC):
             logger.info(
                 f"[{self.agent_name}] Resuming with {len(messages)} previous messages"
             )
+            # The snapshot predates whatever comment resumed this agent;
+            # without this the reply that resumed the ticket is invisible
+            # and the agent replays its stale prior outcome (#1377). Append
+            # the comments that arrived after the snapshot's watermark so
+            # the resuming instruction is always delivered, without
+            # re-appending the history the snapshot already contains.
+            watermark = cf.get("previous_messages_comment_ids") or []
+            seen = set(watermark) if isinstance(watermark, list) else set()
+            new_comments = [
+                c for c in self._user_comments(ticket) if c.get("id") not in seen
+            ]
+            if new_comments:
+                content = (
+                    "\n## Comments Since the Saved Conversation\n"
+                    "These arrived after the conversation snapshot above; "
+                    "the newest one is the instruction that resumed you.\n"
+                )
+                for comment in new_comments:
+                    content += (
+                        f"\n**{comment.get('author', 'user')}:** "
+                        f"{comment.get('body', '')}\n"
+                    )
+                messages.append({"role": "user", "content": content})
             await self._update_fields(
                 ticket_id,
                 {
                     "remember_previous": None,
                     "previous_messages": None,
+                    "previous_messages_comment_ids": None,
                 },
             )
         else:
@@ -1387,6 +1419,25 @@ class AgentBase(ABC):
                         t.name.startswith("submit_") for t in (self.tools or [])
                     )
                     if has_submit_tool:
+                        text_fallback = await self._handle_text_completion_before_hitl(
+                            ticket_id, response
+                        )
+                        if text_fallback is not None:
+                            if text_fallback:
+                                messages.append(
+                                    {
+                                        "role": "assistant",
+                                        "content": response.raw_content,
+                                    }
+                                )
+                                messages.append(
+                                    {"role": "user", "content": text_fallback}
+                                )
+                                await self._save_messages(
+                                    ticket_id, messages, required=True
+                                )
+                                continue
+                            break
                         if self._hitl_just_resumed and not self._post_hitl_nudge_used:
                             self._post_hitl_nudge_used = True
                             self._hitl_just_resumed = False
@@ -1446,7 +1497,14 @@ class AgentBase(ABC):
                         self._hitl_just_resumed = True
                         self._post_hitl_nudge_used = False
                         continue
-                    await self._handle_completion(ticket_id, response)
+                    retry_message = await self._handle_completion(ticket_id, response)
+                    if isinstance(retry_message, str) and retry_message:
+                        messages.append(
+                            {"role": "assistant", "content": response.raw_content}
+                        )
+                        messages.append({"role": "user", "content": retry_message})
+                        await self._save_messages(ticket_id, messages, required=True)
+                        continue
                     break
 
                 # LLM responded with tool calls — HITL nudge
@@ -1606,7 +1664,9 @@ class AgentBase(ABC):
                         raw_content=response.raw_content,
                     )
                     try:
-                        await self._handle_completion(ticket_id, submit_response)
+                        retry_message = await self._handle_completion(
+                            ticket_id, submit_response
+                        )
                     except asyncio.CancelledError:
                         self._trace_terminal_state = LifecycleState.CANCELLED
                         self._trace.record(
@@ -1637,6 +1697,13 @@ class AgentBase(ABC):
                         duration_ms=submit_timer.elapsed_ms(),
                         outcome=OperationOutcome.SUCCESS,
                     )
+                    if isinstance(retry_message, str) and retry_message:
+                        messages.append(
+                            {"role": "assistant", "content": response.raw_content}
+                        )
+                        messages.append({"role": "user", "content": retry_message})
+                        await self._save_messages(ticket_id, messages, required=True)
+                        continue
                     break
 
                 messages.append({"role": "assistant", "content": response.raw_content})
@@ -1920,7 +1987,19 @@ class AgentBase(ABC):
     @abstractmethod
     async def _handle_completion(
         self, ticket_id: str, response: LLMResponse
-    ) -> None: ...
+    ) -> str | None: ...
+
+    async def _handle_text_completion_before_hitl(
+        self, ticket_id: str, response: LLMResponse
+    ) -> str | None:
+        """Optionally handle a parseable text completion before generic HITL.
+
+        Return ``None`` when the completion is not handled and the normal
+        no-submit-tool escalation should run. Return a non-empty string as a
+        retry prompt to continue the LLM loop, or an empty string when the
+        handler completed the work (including requesting HITL itself).
+        """
+        return None
 
     @staticmethod
     def _parse_json_response(text: str | None) -> dict[str, Any]:
@@ -2029,13 +2108,29 @@ class AgentBase(ABC):
         return "\n\n".join(parts)
 
     @staticmethod
-    def _user_comments(ticket: dict[str, Any]) -> list[dict[str, Any]]:
-        """Return only user-authored comments from a ticket.
+    def _is_machine_comment_author(author: Any) -> bool:
+        """True for pipeline-generated comments, never for a human's.
+
+        This delegates to the shared low-level classifier so host-candidate
+        extraction and agent context filtering cannot drift in their definition
+        of machine authorship.
+        """
+        return is_machine_comment_author(author)
+
+    @classmethod
+    def _user_comments(cls, ticket: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return only human-authored comments from a ticket.
 
         Agent and system handoff messages are pipeline noise and should
-        not be injected into any agent's initial context.
+        not be injected into any agent's initial context. Human comments
+        carry author "user" (single-user) or the submitting user's name
+        (multi-user).
         """
-        return [c for c in (ticket.get("comments") or []) if c.get("author") == "user"]
+        return [
+            c
+            for c in (ticket.get("comments") or [])
+            if not cls._is_machine_comment_author(c.get("author"))
+        ]
 
     @staticmethod
     def _effective_harness(
@@ -2929,10 +3024,16 @@ class AgentBase(ABC):
         *,
         required: bool = False,
     ) -> None:
+        fields: dict[str, Any] = {"previous_messages": messages}
+        # Snapshot watermark (#1377): lets a remembered resume deliver only
+        # the comments that arrived after this snapshot.
+        watermark = getattr(self, "_snapshot_comment_ids", None)
+        if watermark is not None:
+            fields["previous_messages_comment_ids"] = watermark
         try:
             await self._update_fields(
                 ticket_id,
-                {"previous_messages": messages},
+                fields,
             )
         except Exception:
             logger.debug(f"Failed to save messages for {ticket_id}")

@@ -44,8 +44,8 @@ Your job is to analyze a performance test request ticket and:
 
    Attach any hardware requirements the user specified to the relevant host entries.
    Available optional fields: nic_speed (int, Gbps), min_cores (int),
-   min_memory_gb (int), os (string), host (string). Only include specs the
-   user actually requested.
+   min_memory_gb (int), os (string), host_ref (string), host (string). Only
+   include specs the user actually requested.
 
    An explicit post-allocation OS reinstall is a separate platform operation.
    For example, "reserve a QUADS host without specifying an OS, then reinstall
@@ -61,20 +61,24 @@ Your job is to analyze a performance test request ticket and:
    names existing hosts from such an assignment and supplies its assignment
    ticket and cloud, set directives.quads = {"cloud": "<cloud>", "ticket":
    "<ticket>"} with both values copied verbatim, and keep those hosts in
-   required_hosts with their exact `host` identities. Never infer a cloud or
-   ticket from an Agentic Perf ticket id or any other unrelated field.
+   required_hosts by selecting their `host_ref` values. Never infer a cloud
+   or ticket from an Agentic Perf ticket id or any other unrelated field.
 
-   **Existing hosts:** When the user names specific existing hosts (FQDNs or
-   IP addresses), set the `host` field on the corresponding required_hosts
-   entry to the EXACT string the user provided — character-for-character,
-   preserving case, domain suffixes, and hyphens. Never paraphrase,
-   truncate, resolve, or "correct" identities. Omit `host` for entries
-   where a provider will allocate the machine.
+   **Existing hosts:** The ticket message contains a `Host Candidates` table
+   built by code from the description, summary, and human comments. Each row
+   has an exact identity and a short reference such as `H1`. When the user
+   names a specific existing host, set `host_ref` on the corresponding
+   required_hosts entry to the matching row.
+   Do NOT copy the FQDN or IP into `host` when a candidate row exists: the
+   model must never reproduce a hostname from memory. Use free-text `host`
+   only when the candidate table is empty, and then copy the user's identity
+   exactly. Omit both fields for entries where a provider will allocate the
+   machine.
 
    Example: uperf with user-provided controller and provider-allocated endpoints:
-   [{"roles": ["controller"], "host": "ctrl-01.lab.example.com"},
+   [{"roles": ["controller"], "host_ref": "H1"},
     {"roles": ["client"], "nic_speed": 25, "os": "RHEL9"},
-    {"roles": ["server"], "host": "node-42.lab.example.com"}]
+    {"roles": ["server"], "host_ref": "H2"}]
 
    Example: uperf on AWS with 25Gb NICs, 16GB controller, RHEL9:
    [{"roles": ["controller"], "min_memory_gb": 16},
@@ -336,6 +340,14 @@ The execution_plan is a list of steps. Each step has an agent_type and params:
 
 - **benchmark**: Run a benchmark.
   params: {label, mv_params (run-file parameter overrides)}
+
+  When the user explicitly assigns multiplex roles to parameters ("X and Y are
+  the only shared params", "Z is server-only", "W is client-only"), encode the
+  contract on the mv_params entries as a `role` field (client, server, or all).
+  Emit one entry per (arg, role) — the same arg may appear twice, once per
+  role. The benchmark run file is then validated mechanically against these
+  roles; without them, a role the user requested can be silently dropped from
+  the run file while the approval text still claims it is honored.
 
 - **review**: Analyze and compare benchmark results.
   params: {}

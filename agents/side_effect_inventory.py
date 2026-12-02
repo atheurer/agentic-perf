@@ -8,6 +8,10 @@ to be consumed.  Each tuple is (relative path, enclosing symbol, category).
 from __future__ import annotations
 
 INVENTORIED_SIDE_EFFECTS = (
+    # Audited: the skill gateway probes the controller over ssh ONLY to decide whether
+    # installed Crucible context should win over upstream context. Read-only, hosts the
+    # ticket already targets, no writes; the result only picks a context source.
+    ("agents/skill_gateway.py", "_controller_install_state", "ssh"),
     ("providers/resource/quads.py", "normalize_availability_inputs", "cloud_resource"),
     ("providers/resource/quads.py", "without_os", "cloud_resource"),
     ("agents/platform/agent.py", "_handle_completion", "mcp"),
@@ -46,6 +50,7 @@ INVENTORIED_SIDE_EFFECTS = (
         "filesystem",
     ),
     ("agents/benchmark/harnesses/boot_time.py", "_drain_stream", "filesystem"),
+    ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"),
     ("agents/benchmark/server.py", "_prepare_operation_result", "filesystem"),
     ("agents/benchmark/server.py", "_persist_validated_runfile", "mutating_http_state"),
     (
@@ -78,6 +83,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "execute_benchmark", "mcp"),
     ("agents/benchmark/server.py", "execute_benchmark", "mutating_http_state"),
     ("agents/benchmark/server.py", "execute_benchmark", "ssh"),
+    ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"),
     ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"),
     (
         "agents/benchmark/harnesses/boot_time.py",
@@ -96,6 +102,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "validate_benchmark", "mcp"),
     ("agents/crucible_mcp.py", "call_tool", "mcp"),
     ("agents/crucible_mcp.py", "connect", "mcp"),
+    ("agents/crucible_mcp.py", "health_check", "mcp"),
     ("agents/chat/agent.py", "_handle_message", "filesystem"),
     ("agents/chat/agent.py", "clear_session", "mutating_http_state"),
     ("agents/chat/tools.py", "_create_ticket", "mutating_http_state"),
@@ -159,10 +166,21 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/provisioning/agent.py", "_apply_system_config", "filesystem"),
     ("agents/provisioning/agent.py", "_ssh_run", "subprocess"),
     ("agents/provisioning/server.py", "_check_existing_install_one", "ssh"),
+    (
+        "agents/provisioning/server.py",
+        "_record_harness_install_provenance",
+        "mutating_http_state",
+    ),
     ("agents/provisioning/server.py", "_check_host_prerequisites_one", "ssh"),
     ("agents/provisioning/server.py", "_configure_flow_steering_one", "ssh"),
     ("agents/provisioning/server.py", "_discover_crucible_token_files", "ssh"),
     ("agents/provisioning/server.py", "_discover_irqs", "ssh"),
+    ("agents/provisioning/server.py", "_configure_xps_one", "ssh"),
+    ("agents/provisioning/server.py", "_get_irq_affinity_one", "ssh"),
+    ("agents/provisioning/server.py", "_get_nic_state_one", "ssh"),
+    ("agents/provisioning/server.py", "_irq_name_table", "ssh"),
+    ("agents/provisioning/server.py", "_possible_cpu_count", "ssh"),
+    ("agents/provisioning/server.py", "_read_xps", "ssh"),
     ("agents/provisioning/server.py", "_read_flow_steering_rules_one", "ssh"),
     ("agents/provisioning/server.py", "_ensure_prerequisites_one", "filesystem"),
     ("agents/provisioning/server.py", "_ensure_prerequisites_one", "ssh"),
@@ -212,6 +230,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/resource/agent.py", "_auto_reservation_selection", "cloud_resource"),
     ("agents/resource/agent.py", "_ssh_cleanup_provider", "cloud_resource"),
     ("agents/resource/agent.py", "_duration_requirement_changed", "cloud_resource"),
+    ("agents/resource/agent.py", "_harness_removal_allowed", "cloud_resource"),
     ("agents/resource/agent.py", "_explicit_provider_selection", "cloud_resource"),
     ("agents/resource/agent.py", "_jumpstarter_selector_changed", "cloud_resource"),
     ("agents/resource/agent.py", "__init__", "cloud_resource"),
@@ -346,6 +365,9 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/resource/server.py", "validate_host", "cloud_resource"),
     ("agents/resource/server.py", "validate_host", "ssh"),
     ("agents/review/agent.py", "_handle_completion", "filesystem"),
+    ("agents/server_utils.py", "_inspect_controller_path_ssh", "ssh"),
+    ("agents/server_utils.py", "_list_controller_directory_ssh", "ssh"),
+    ("agents/server_utils.py", "_read_controller_document_ssh", "ssh"),
     ("agents/server_utils.py", "read_artifact_file_impl", "filesystem"),
     ("agents/server_utils.py", "assert_ticket_active", "filesystem"),
     ("agents/server_utils.py", "tool_progress", "mutating_http_state"),
@@ -827,7 +849,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/ssh.py", "run", "subprocess"),
     ("providers/ssh.py", "run_with_progress", "ssh"),
     ("providers/tracing/client.py", "_operation_post", "mutating_http_state"),
-    ("providers/tracing/client.py", "_send_batch", "mutating_http_state"),
+    ("providers/tracing/client.py", "_deliver_batch", "mutating_http_state"),
     ("providers/tracing/client.py", "record_critical", "mutating_http_state"),
     ("providers/tracing/fingerprints.py", "_fsync_directory", "filesystem"),
     ("providers/tracing/fingerprints.py", "_read_existing", "filesystem"),
@@ -892,6 +914,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("state_store/api/tickets.py", "create_ticket", "mutating_http_state"),
     ("state_store/api/tickets.py", "extend_iterations", "mutating_http_state"),
     ("state_store/api/tickets.py", "kernel_control", "mutating_http_state"),
+    ("state_store/api/tickets.py", "record_harness_installs", "mutating_http_state"),
     ("state_store/api/tickets.py", "release_claim", "mutating_http_state"),
     ("state_store/api/tickets.py", "renew_claim", "mutating_http_state"),
     ("state_store/api/tickets.py", "update_fields", "mutating_http_state"),
@@ -949,6 +972,16 @@ INVENTORIED_SIDE_EFFECTS = (
 
 # Exact review disposition for every checked-in boundary.
 INVENTORY_DISPOSITIONS = {
+    (
+        "agents/skill_gateway.py",
+        "_controller_install_state",
+        "ssh",
+    ): (
+        "system_only",
+        "skill-gateway-maintainers",
+        "agents/skill_gateway.py:_controller_install_state",
+        "2027-12-31",
+    ),
     (
         "providers/resource/quads.py",
         "normalize_availability_inputs",
@@ -1247,6 +1280,18 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/server.py:execute_benchmark",
         "2027-12-31",
     ),
+    ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:_ensure_crucible_mcp_available",
+        "2027-12-31",
+    ),
+    ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:_endpoint_failure_diagnostics",
+        "2027-12-31",
+    ),
     ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"): (
         "audited",
         "observability-maintainers",
@@ -1337,6 +1382,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/crucible_mcp.py:connect",
+        "2027-12-31",
+    ),
+    ("agents/crucible_mcp.py", "health_check", "mcp"): (
+        "audited",
+        "observability-maintainers",
+        "agents/crucible_mcp.py:health_check",
         "2027-12-31",
     ),
     ("agents/chat/agent.py", "_handle_message", "filesystem"): (
@@ -1717,6 +1768,16 @@ INVENTORY_DISPOSITIONS = {
         "agents/provisioning/server.py:_check_existing_install_one",
         "2027-12-31",
     ),
+    (
+        "agents/provisioning/server.py",
+        "_record_harness_install_provenance",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_record_harness_install_provenance",
+        "2027-12-31",
+    ),
     ("agents/provisioning/server.py", "_check_host_prerequisites_one", "ssh"): (
         "audited",
         "observability-maintainers",
@@ -1745,6 +1806,42 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/provisioning/server.py:_discover_irqs",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_configure_xps_one", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_configure_xps_one",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_get_irq_affinity_one", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_get_irq_affinity_one",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_get_nic_state_one", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_get_nic_state_one",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_irq_name_table", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_irq_name_table",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_possible_cpu_count", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_possible_cpu_count",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_read_xps", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_read_xps",
         "2027-12-31",
     ),
     ("agents/provisioning/server.py", "_ensure_prerequisites_one", "filesystem"): (
@@ -2033,6 +2130,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/resource/agent.py:_auto_reservation_selection",
+        "2027-12-31",
+    ),
+    ("agents/resource/agent.py", "_harness_removal_allowed", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/agent.py:_harness_removal_allowed",
         "2027-12-31",
     ),
     ("agents/resource/agent.py", "_ssh_cleanup_provider", "cloud_resource"): (
@@ -2553,6 +2656,24 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/review/agent.py:_handle_completion",
+        "2027-12-31",
+    ),
+    ("agents/server_utils.py", "_inspect_controller_path_ssh", "ssh"): (
+        "system_only",
+        "observability-maintainers",
+        "agents/server_utils.py:_inspect_controller_path_ssh",
+        "2027-12-31",
+    ),
+    ("agents/server_utils.py", "_list_controller_directory_ssh", "ssh"): (
+        "system_only",
+        "observability-maintainers",
+        "agents/server_utils.py:_list_controller_directory_ssh",
+        "2027-12-31",
+    ),
+    ("agents/server_utils.py", "_read_controller_document_ssh", "ssh"): (
+        "system_only",
+        "observability-maintainers",
+        "agents/server_utils.py:_read_controller_document_ssh",
         "2027-12-31",
     ),
     ("agents/server_utils.py", "read_artifact_file_impl", "filesystem"): (
@@ -4463,10 +4584,10 @@ INVENTORY_DISPOSITIONS = {
         "providers/tracing/client.py:_operation_post",
         "2027-12-31",
     ),
-    ("providers/tracing/client.py", "_send_batch", "mutating_http_state"): (
+    ("providers/tracing/client.py", "_deliver_batch", "mutating_http_state"): (
         "audited",
         "observability-maintainers",
-        "providers/tracing/client.py:_send_batch",
+        "providers/tracing/client.py:_deliver_batch",
         "2027-12-31",
     ),
     ("providers/tracing/client.py", "record_critical", "mutating_http_state"): (
@@ -4835,6 +4956,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "state_store/api/tickets.py:kernel_control",
+        "2027-12-31",
+    ),
+    ("state_store/api/tickets.py", "record_harness_installs", "mutating_http_state"): (
+        "audited",
+        "observability-maintainers",
+        "state_store/api/tickets.py:record_harness_installs",
         "2027-12-31",
     ),
     ("state_store/api/tickets.py", "release_claim", "mutating_http_state"): (

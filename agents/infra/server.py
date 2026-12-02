@@ -32,7 +32,12 @@ if _project_root not in sys.path:
 from fastmcp.tools.base import ToolResult
 
 from agents.crucible_mcp import CrucibleMCPAdapter
-from agents.ethtool import flow_rule_is_verifiable, parse_ethtool_flow_rules
+from agents.ethtool import (
+    flow_rule_is_verifiable,
+    parse_ethtool_channels,
+    parse_ethtool_coalesce,
+    parse_ethtool_flow_rules,
+)
 from agents.infra.topology import discover_cache_topology
 from agents.mcp_audit import create_ticket_mcp
 from agents.server_utils import (
@@ -515,11 +520,14 @@ async def get_ethtool_info(
     the original flow-type/action text and each qualifier's label, value, and
     mask alongside the unmodified command output. Partial or unsupported rule
     details remain visible and are marked with ``partial=true``.
+    mode='channels' returns current vs maximum channel counts (ethtool -l) and
+    mode='coalesce' returns interrupt coalescing state (ethtool -c), so tuning
+    can be recorded and verified without shelling out by hand.
 
     Args:
         host: IP to SSH into
         iface: Network interface name (e.g. eth0)
-        mode: 'features', 'stats', or 'flow_rules'
+        mode: 'features', 'stats', 'flow_rules', 'channels', or 'coalesce'
         pattern: Case-insensitive regex to filter feature/stat keys (e.g.
             'rx|tx' returns only keys matching that pattern). Empty = all keys.
         active_only: (features mode only) When True (the default), return
@@ -529,7 +537,7 @@ async def get_ethtool_info(
     """
     compiled = None
     if pattern:
-        if mode == "flow_rules":
+        if mode not in ("features", "stats"):
             return json.dumps(
                 {
                     "success": False,
@@ -554,17 +562,22 @@ async def get_ethtool_info(
         flag = "-S"
     elif mode == "flow_rules":
         flag = "-u"
+    elif mode == "channels":
+        flag = "-l"
+    elif mode == "coalesce":
+        flag = "-c"
     else:
         return json.dumps(
             {
                 "success": False,
                 "error": (
-                    f"Unknown mode {mode!r}. Use 'features', 'stats', or 'flow_rules'."
+                    f"Unknown mode {mode!r}. Use 'features', 'stats', "
+                    "'flow_rules', 'channels', or 'coalesce'."
                 ),
             }
         )
 
-    if mode == "flow_rules":
+    if mode in ("flow_rules", "channels", "coalesce"):
         result = await ssh.run(host, f"ethtool {flag} {quoted}", timeout=30)
     else:
         # Try native JSON output first
@@ -579,6 +592,10 @@ async def get_ethtool_info(
     try:
         if mode == "flow_rules":
             parsed_data = {"rules": parse_ethtool_flow_rules(result.stdout)}
+        elif mode == "channels":
+            parsed_data = parse_ethtool_channels(result.stdout)
+        elif mode == "coalesce":
+            parsed_data = parse_ethtool_coalesce(result.stdout)
         else:
             parsed_data = _parse_ethtool_output(result.stdout, mode)
     except ValueError as exc:
@@ -599,7 +616,7 @@ async def get_ethtool_info(
             rule["partial"] = bool(rule.get("partial")) or not flow_rule_is_verifiable(
                 rule
             )
-    if mode == "flow_rules":
+    if mode in ("flow_rules", "channels", "coalesce"):
         filtered_data = parsed_data
     else:
         filtered_data = _filter_ethtool_data(
