@@ -131,7 +131,7 @@ index 0fba776..08a2f20 100644
 +        decision: ModerationDecision,
 +        usage: dict[str, Any] | None = None,
 +    ) -> None:
-+        self.decision = decision
+        self.decision = decision
 +        self.usage = usage
          reason = decision.failure_reason or "policy"
          super().__init__(f"Content blocked by moderation ({reason})")
@@ -193,8 +193,8 @@ index 0fba776..08a2f20 100644
 +                    rule.pattern.search(normalized)
 +                    for normalized in normalized_variants
 +                ):
-                     categories.add(rule.category)
-                     rule_ids.add(rule.rule_id)
+                    categories.add(rule.category)
+                    rule_ids.add(rule.rule_id)
          except Exception:
 @@ -241,6 +247,20 @@ class ContentModerator:
          )
