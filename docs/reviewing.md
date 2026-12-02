@@ -11,6 +11,10 @@ producer and consumer. Check the related configuration, schema, prompt,
 handoff, API, and test code rather than reviewing only the first changed
 function.
 
+`trace-contract NAME` (in `.agents/skills/agentic-perf-orchestration/scripts`)
+lists every tracked mention of a field, key, or tool name grouped by role and
+reports a role with no mention, such as a name no test refers to.
+
 Pay particular attention to:
 
 - user-authored and agent-specific directives being preserved as intended;
@@ -82,6 +86,18 @@ from each registered fragment and assert that each marker appears only in its
 matching assembled prompt. This catches literal line leakage; CI cannot decide
 whether a paraphrase has moved harness-specific meaning into shared guidance,
 so the semantic scope review in this checklist still applies.
+
+## Evaluate prompt and orchestration changes
+
+- Establish a baseline or control run before attributing a measured
+  improvement to a directive or code change. Preserve enough metadata to
+  compare configuration, received context, actions, and results.
+- For hypothesis sweeps, state the variables and stopping criteria instead of
+  relying on unbounded manual reruns.
+- Prefer fixes in shared message-building or state-transition code when the
+  same defect affects several agents.
+- Verify the running service version before attributing observed behavior to a
+  change: a stale process can explain it.
 
 ## Final review checklist
 

@@ -115,6 +115,9 @@ cd agentic-perf
 pip install -e .
 ```
 
+To contribute (hooks, lint, scoped tests), run `./scripts/dev-setup.sh` once
+after cloning. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Configuration
 
 Create `~/.agentic-perf/config.json`:

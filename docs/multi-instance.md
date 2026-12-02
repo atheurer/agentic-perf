@@ -39,6 +39,17 @@ Never recursively copy a live `~/.agentic-perf` or managed runtime home into
 another instance. That copies credentials, leases, claims, logs, and process
 state and can make an operator act on the wrong endpoint.
 
+`prepare` mirrors `private-skills`, `skill-cache`, and `secrets` from
+`$HOME/.agentic-perf` (or `AGENTIC_PERF_CAPABILITY_SOURCE`) with
+`rsync -a --delete`. An entry missing from the source is removed from the
+instance, and a missing source directory clears that capability there. Check
+that the source exists and is complete before running it.
+
+For authenticated CLI commands, enter the instance with
+`scripts/dev-instance.sh shell --name NAME`. It sets `AGENTIC_PERF_HOME` and
+`STATE_STORE_URL` together, so keep related commands in that one session
+instead of mixing variables from different instances.
+
 To reproduce a ticket safely, select explicit source and destination managed
 instances and ticket IDs. The command is a dry-run unless `--apply` is present:
 

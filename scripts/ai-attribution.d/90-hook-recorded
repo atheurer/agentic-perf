@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Adapter for harnesses that report the model through hooks (Claude Code,
+# Codex). See docs/development.md § AI attribution for the contract.
+#
+# Prints the model last stored by `scripts/ai-attribution record-model`, unless
+# it is older than AGENTIC_PERF_AI_RECORDED_TTL seconds (default 43200) or has
+# no timestamp: a model recorded in an earlier session must not be attributed
+# to today's work, so it falls through to asking the developer.
+set -euo pipefail
+
+recorded="$(git rev-parse --path-format=absolute --git-path ai-current-model 2>/dev/null)" || exit 3
+[[ -r "${recorded}" ]] || exit 3
+stamp="$(sed -n 's/^recorded=//p' "${recorded}" | head -n1)"
+[[ "${stamp}" =~ ^[0-9]+$ ]] || exit 3
+ttl="${AGENTIC_PERF_AI_RECORDED_TTL:-43200}"
+[[ "${ttl}" =~ ^[0-9]+$ ]] || ttl=43200
+(( $(date +%s) - stamp <= ttl )) || exit 3
+sed -n 's/^model=//p' "${recorded}"

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Inventory every tracked mention of a contract name, grouped by role, so a
+# change to a ticket field, directive key, tool name, or message key can be
+# traced through its producers, consumers, prompts, skills, docs, and tests
+# (docs/reviewing.md, "Review the complete contract").
+#
+# Usage:
+#   trace-contract NAME [--max N] [--substring]
+#       --max N      lines shown per group (default 40)
+#       --substring  match NAME inside longer identifiers (default: whole word)
+#
+# A group with no mention is reported as "none": a name no test mentions has
+# no regression coverage that refers to it. This is a starting inventory, not
+# proof: a line shows where a name appears, not whether it is read or written.
+#
+# Exit codes: 0 found, 1 no mentions, 2 usage.
+set -euo pipefail
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d;s/^# \{0,1\}//' >&2; exit 2; }
+
+name="" max=40 word="-w"
+while (( $# )); do
+    case "$1" in
+        --max) max="${2:-}"; shift 2 || usage ;;
+        --substring) word=""; shift ;;
+        -*) usage ;;
+        *) [[ -z "${name}" ]] || usage; name="$1"; shift ;;
+    esac
+done
+[[ -n "${name}" && "${max}" =~ ^[0-9]+$ ]] || usage
+
+cd "$(git rev-parse --show-toplevel)"
+
+rc=0
+# shellcheck disable=SC2086  # ${word} is intentionally empty or -w
+git -c core.quotePath=false grep --no-color -n -I -F ${word} -e "${name}" -- . 2> /dev/null | awk -v max="${max}" '
+function category(path) {
+    if (path ~ /^tests\//) return "tests"
+    if (path ~ /(^|\/)prompts(\.py|\/)/) return "prompts"
+    if (path ~ /^skills\// || path ~ /^providers\/skills\//) return "skills"
+    if (path ~ /^docs\// || path ~ /\.md$/) return "docs"
+    if (path ~ /^(agents|orchestrator|providers|state_store|scripts|tui)\// || path !~ /\//) return "code"
+    return "other"
+}
+{
+    split($0, parts, ":")
+    path = parts[1]; line = parts[2]
+    text = substr($0, length(path) + length(line) + 3)
+    sub(/^[ \t]+/, "", text)
+    if (length(text) > 110) text = substr(text, 1, 107) "..."
+    cat = category(path)
+    total++; count[cat]++
+    if (!((cat SUBSEP path) in seen)) { seen[cat, path] = 1; files[cat]++ }
+    if (count[cat] <= max) out[cat] = out[cat] "  " path ":" line ": " text "\n"
+}
+END {
+    n = split("code prompts skills tests docs other", order, " ")
+    for (i = 1; i <= n; i++) {
+        c = order[i]
+        if (c == "other" && !count[c]) continue
+        if (!count[c]) { printf "== %s: none ==\n", c; continue }
+        printf "== %s (%d matches in %d files) ==\n%s", c, count[c], files[c], out[c]
+        if (count[c] > max) printf "  ... %d more\n", count[c] - max
+    }
+    if (!total) exit 1
+}' || rc=$?
+if (( rc == 1 )); then echo "trace-contract: no tracked file mentions '${name}'" >&2; fi
+exit "${rc}"

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Add and check AI attribution trailers. The logic is in scripts/ai-attribution
+# so it can be tested and reused; this hook only calls it. If the script is
+# missing the hook does nothing, and attribution plumbing never blocks a commit
+# except to reject an AI-assisted-by value that is not a real identity.
+set -euo pipefail
+
+msg_file="${1:-}"
+[[ -n "${msg_file}" ]] || exit 0
+repo="$(git rev-parse --show-toplevel)"
+script="${repo}/scripts/ai-attribution"
+
+# Soft checks that consult the commit message run here, where it exists:
+# test-guard (an existing test that lost lines) and guidance-check (a guidance
+# file changed). They warn and never block the commit.
+for check in test-guard.py guidance-check.py; do
+    if [[ -x "${repo}/scripts/${check}" ]]; then
+        "${repo}/scripts/${check}" --staged --message-file "${msg_file}" || true
+    fi
+done
+
+if [[ -x "${script}" ]]; then
+    "${script}" apply-marker "${msg_file}" || true
+    exec "${script}" check-message "${msg_file}"
+fi

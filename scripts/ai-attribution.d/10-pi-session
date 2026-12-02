@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Adapter for Pi. See docs/development.md § AI attribution for the contract.
+#
+# PI_SESSION_FILE records the resolved model of every assistant message,
+# including through a model router, where PI_MODEL only names the router.
+# Prints every distinct model since the window start, plus the latest.
+set -euo pipefail
+
+[[ -n "${PI_SESSION_FILE:-}" && -r "${PI_SESSION_FILE}" ]] || exit 3
+
+PI_START_MS="$(( ${1:?window start (epoch seconds) required} * 1000 ))" exec python3 -c '
+import json, os
+start = int(os.environ["PI_START_MS"])
+models, latest = [], None
+with open(os.environ["PI_SESSION_FILE"], errors="replace") as fh:
+    for raw in fh:
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or rec.get("type") != "message":
+            continue
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            continue
+        model = msg.get("model")
+        if msg.get("role") != "assistant" or not isinstance(model, str) or not model:
+            continue
+        # The router layer writes synthetic records (provider "router", api
+        # "pi-virtual") whose model field is the router label, not a model.
+        if msg.get("provider") == "router" or msg.get("api") == "pi-virtual":
+            continue
+        # A model name goes into git trailers and a terminal: skip anything
+        # with control characters or an implausible length.
+        if len(model) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in model):
+            continue
+        latest = model
+        ts = msg.get("timestamp")
+        if isinstance(ts, (int, float)) and ts >= start and model not in models:
+            models.append(model)
+if latest and latest not in models:
+    models.append(latest)
+print("\n".join(models))
+'

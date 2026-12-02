@@ -18,6 +18,16 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
+# Soft checks, so a mistake is reported while it is cheap to fix: scope-check
+# (modularity of new code) and context-check (guidance size budgets). They warn
+# and never block the commit. test-guard and guidance-check run from the
+# commit-msg hook, where the commit message they consult is available.
+for check in scope-check.py context-check.py; do
+    if [[ -x "${repo_root}/scripts/${check}" ]]; then
+        "${repo_root}/scripts/${check}" --staged || true
+    fi
+done
+
 # Collect staged Python files
 STAGED_PY=$(git diff --cached --name-only --diff-filter=ACM -- '*.py')
 
