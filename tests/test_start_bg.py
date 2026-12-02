@@ -2411,14 +2411,32 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
     # A supervisor that exists immediately but acquires its lock 2s later —
     # the exact race window from #1399.
     slow_supervisor = tmp_path / "slow-supervisor"
+    slow_child = tmp_path / "slow-supervisor-child.py"
+    slow_child.write_text(
+        textwrap.dedent(
+            """
+            import fcntl, os, time
+
+            lock = os.environ["AGENTIC_PERF_HOME"] + "/orchestrator-supervisor.lock"
+            # The supervisor process is already visible (and matches the
+            # orchestrator-supervisor cmdline) for two seconds before it owns
+            # its lock: the #1399 race window.
+            time.sleep(2)
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(0)
+            with open(lock, "w") as stream:
+                stream.write(str(os.getpid()))
+            time.sleep(600)
+            """
+        )
+    )
     slow_supervisor.write_text(
         "#!/usr/bin/env bash\n"
-        "sleep 2\n"
-        'exec 9>>"$AGENTIC_PERF_HOME/orchestrator-supervisor.lock"\n'
-        "flock -n 9 || exit 0\n"
-        'printf \'%s\\n\' "$$" > "$AGENTIC_PERF_HOME/orchestrator-supervisor.lock"\n'
         'exec -a "bash start-bg.sh __supervise-orchestrator" '
-        "sleep 600\n"
+        f"{shlex.quote(sys.executable)} {shlex.quote(str(slow_child))}\n"
     )
     slow_supervisor.chmod(slow_supervisor.stat().st_mode | stat.S_IXUSR)
     nohup = fake_bin / "nohup"
@@ -2465,6 +2483,7 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
     restarted = run_launcher("restart")
     assert restarted.returncode == 0, restarted.stdout + restarted.stderr
     assert "Services stopped" in restarted.stdout
+    assert "Orchestrator started" in restarted.stdout
     # By the time restart reports success, the new supervisor must own its
     # lock, so an immediate stop reaches it.
     stopped = run_launcher("stop")
