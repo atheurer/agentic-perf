@@ -14,6 +14,9 @@ Usage:
   pr-cycle.py backlog [-R OWNER/REPO] [--limit N] [--checks]
       List open PRs smallest first: size, age, author, review and merge state,
       and with --checks the check verdict per PR (ok, FAIL, pend, part, none).
+      --limit N caps how many PRs gh fetches (most recently updated first),
+      so it is not the N smallest; the fetched list is then sorted smallest
+      first.
 
 Exit codes: 0 green or listed, 1 not green, 2 usage or gh failure.
 """

@@ -83,6 +83,9 @@ HOME = re.compile(
 NEVER_CHECKED = re.compile(r"^(skills/|tests/|docs/)")
 PROMPT_FRAGMENT = re.compile(r"^agents/[^/]+/prompts/.*\.md$")
 IMPORT = re.compile(r"^\s*(?:from|import)\s+providers\.(?:resource|skills)\.(\w+)")
+IMPORT_FROM = re.compile(
+    r"^\s*from\s+providers\.(?:resource|skills)\s+import\s+([\w,\s]+)"
+)
 SCOPE_OK = re.compile(r"scope-ok:\s*(\S.*)$")
 LITERALS = (
     ("ticket ID", re.compile(r"\bPERF-[0-9A-F]{8}\b")),
@@ -167,6 +170,22 @@ def check_line(
                 "the registry or a registered hook",
                 module,
             )
+    # `from providers.resource import name` imports a specific module without
+    # naming it in a dotted path, so IMPORT misses it.
+    from_import = IMPORT_FROM.match(text)
+    if is_py and not in_home and CORE_IMPORT.match(path) and from_import:
+        for name in re.split(r"[,\s]+", from_import.group(1).strip()):
+            if not name or name == "(":
+                continue
+            name = name.rstrip("()")
+            if name in raw_names or any(name.startswith(n + "_") for n in raw_names):
+                add(
+                    "imports-specific",
+                    f"core imports the specific module {name}; reach it through "
+                    "the registry or a registered hook",
+                    name,
+                )
+                break
     if is_py and not in_home and CORE.match(path) and not imported:
         for name, pattern in patterns.items():
             if pattern.search(text):

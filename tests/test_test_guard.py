@@ -120,20 +120,41 @@ def test_removing_lines_warned(repo: Scratch) -> None:
     assert "test_example.py" in result.stdout
 
 
-def test_guard_ok_suppresses_warning(repo: Scratch) -> None:
+def test_guard_ok_suppresses_warning(repo: Scratch, tmp_path: Path) -> None:
     repo.write({"tests/test_example.py": "def test_one():\n    assert 1 == 2\n"})
     repo.git("add", "tests/test_example.py")
-    # Create a commit with guard-ok message
-    repo.git(
-        "commit",
-        "-q",
-        "-m",
-        "intentional change\n\ntest-guard-ok: behavior intentionally changed for new API",
+    message = tmp_path / "msg.txt"
+    message.write_text(
+        "intentional change\n\ntest-guard-ok: behavior changed for new API\n"
     )
-    # Now check --base: should be suppressed because HEAD commit has guard-ok
-    result = repo.check("--base", "HEAD~1")
+    result = repo.check("--message-file", str(message))
     assert result.returncode == 0
     assert result.stdout == "" or "suppressed" in result.stdout
+
+
+def test_a_previous_commit_message_cannot_silence_this_one(repo: Scratch) -> None:
+    repo.write({"tests/test_example.py": "def test_one():\n    assert 1 == 2\n"})
+    repo.git("add", "tests/test_example.py")
+    repo.git("commit", "-q", "-m", "prior\n\ntest-guard-ok: leftover from earlier")
+    repo.write({"tests/test_example.py": "def test_one():\n    assert 1 == 3\n"})
+    repo.git("add", "tests/test_example.py")
+    result = repo.check()
+    assert result.returncode == 0
+    assert "existing test file" in result.stdout  # not suppressed
+
+
+def test_prose_containing_the_token_does_not_silence(
+    repo: Scratch, tmp_path: Path
+) -> None:
+    repo.write({"tests/test_example.py": "def test_one():\n    assert 1 == 2\n"})
+    repo.git("add", "tests/test_example.py")
+    message = tmp_path / "msg.txt"
+    message.write_text(
+        "subject\n\nThe docs say to use test-guard-ok: in the message.\n"
+    )
+    result = repo.check("--message-file", str(message))
+    assert result.returncode == 0
+    assert "existing test file" in result.stdout  # not suppressed
 
 
 def test_strict_fails_on_modification(repo: Scratch) -> None:

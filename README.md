@@ -112,8 +112,11 @@ and the [setup and verification how-to](docs/context-gateway-howto.md).
 ```bash
 git clone https://github.com/atheurer/agentic-perf.git
 cd agentic-perf
-./scripts/dev-setup.sh    # hooks + development dependencies
+pip install -e .
 ```
+
+To contribute (hooks, lint, scoped tests), run `./scripts/dev-setup.sh` once
+after cloning. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Configuration
 

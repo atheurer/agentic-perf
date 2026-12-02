@@ -36,6 +36,8 @@ HELPERS = sorted(
         ROOT / "scripts" / "ai-attribution",
         ROOT / "scripts" / "scope-check.py",
         ROOT / "scripts" / "context-check.py",
+        ROOT / "scripts" / "test-guard.py",
+        ROOT / "scripts" / "guidance-check.py",
     ]
 )
 

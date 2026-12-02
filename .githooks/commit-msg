@@ -7,8 +7,19 @@ set -euo pipefail
 
 msg_file="${1:-}"
 [[ -n "${msg_file}" ]] || exit 0
-script="$(git rev-parse --show-toplevel)/scripts/ai-attribution"
-[[ -x "${script}" ]] || exit 0
+repo="$(git rev-parse --show-toplevel)"
+script="${repo}/scripts/ai-attribution"
 
-"${script}" apply-marker "${msg_file}" || true
-exec "${script}" check-message "${msg_file}"
+# Soft checks that consult the commit message run here, where it exists:
+# test-guard (an existing test that lost lines) and guidance-check (a guidance
+# file changed). They warn and never block the commit.
+for check in test-guard.py guidance-check.py; do
+    if [[ -x "${repo}/scripts/${check}" ]]; then
+        "${repo}/scripts/${check}" --staged --message-file "${msg_file}" || true
+    fi
+done
+
+if [[ -x "${script}" ]]; then
+    "${script}" apply-marker "${msg_file}" || true
+    exec "${script}" check-message "${msg_file}"
+fi

@@ -31,10 +31,11 @@ from __future__ import annotations
 import os
 import re
 import sys
+from pathlib import Path
 
 import gitdiff
 
-GUIDANCE_OK = re.compile(r"guidance-ok:\s*(\S.*)", re.I)
+GUIDANCE_OK = re.compile(r"^\s*guidance-ok:\s*(\S.*)$", re.I | re.M)
 CANDIDATES = (
     "AGENTS.md",
     "CONTRIBUTING.md",
@@ -52,8 +53,15 @@ def usage() -> None:
     sys.exit(2)
 
 
-def parse_args(argv: list[str]) -> tuple[str, str, bool, bool, int]:
-    mode, base, strict, verbose, limit = "staged", "", False, False, 10
+def parse_args(argv: list[str]) -> tuple[str, str, bool, bool, int, str]:
+    mode, base, strict, verbose, limit, message_file = (
+        "staged",
+        "",
+        False,
+        False,
+        10,
+        "",
+    )
     args = list(argv)
     while args:
         arg = args.pop(0)
@@ -67,28 +75,34 @@ def parse_args(argv: list[str]) -> tuple[str, str, bool, bool, int]:
             strict = True
         elif arg == "--verbose":
             verbose = True
+        elif arg == "--message-file" and args:
+            message_file = args.pop(0)
         elif arg == "--max" and args and args[0].isdigit():
             limit = int(args.pop(0))
         else:
             usage()
-    return mode, base, strict, verbose, limit
+    return mode, base, strict, verbose, limit, message_file
 
 
-def commit_message_for_mode(mode: str, base: str) -> str:
+def suppression_reason(message_file: str) -> str | None:
+    """The `GUIDANCE_OK` reason, given on its own line in the message being committed.
+
+    Only an explicit message file is trusted. Reading HEAD would consult a commit
+    that is not the one being made, so a previous commit's prose could silence
+    this one, and before `git commit` the message does not exist yet.
+    """
+    if not message_file:
+        return None
     try:
-        if mode == "staged":
-            return gitdiff.git("log", "--format=%B", "-n", "1", "HEAD", check=False)
-        if mode == "base" and base:
-            return gitdiff.git("log", "--format=%B", f"{base}..HEAD", check=False)
-        if mode == "worktree":
-            return gitdiff.git("log", "--format=%B", "-n", "1", "HEAD", check=False)
-    except gitdiff.GitError:
-        pass
-    return ""
+        text = Path(message_file).read_text(errors="replace")
+    except OSError:
+        return None
+    match = GUIDANCE_OK.search(text)
+    return match.group(1).strip() if match else None
 
 
 def main(argv: list[str]) -> int:
-    mode, base, strict, verbose, limit = parse_args(argv)
+    mode, base, strict, verbose, limit, message_file = parse_args(argv)
     try:
         os.chdir(gitdiff.toplevel())
         if mode == "base" and not gitdiff.has_commit(base):
@@ -113,14 +127,10 @@ def main(argv: list[str]) -> int:
             print("guidance-check: no agent guidance changes")
         return 0
 
-    # Check for suppressor in commit message
-    commit_msg = commit_message_for_mode(mode, base)
-    guard = GUIDANCE_OK.search(commit_msg)
-    if guard:
+    reason = suppression_reason(message_file)
+    if reason:
         if verbose:
-            print(
-                f'guidance-check: suppressed by guidance-ok: "{guard.group(1).strip()}"'
-            )
+            print(f'guidance-check: suppressed by guidance-ok: "{reason}"')
         return 0
 
     sorted_files = sorted(changed.items())

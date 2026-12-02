@@ -120,14 +120,37 @@ def test_provider_skill_file_reported(repo: Scratch) -> None:
     assert "example.py" in result.stdout
 
 
-def test_guard_ok_suppresses(repo: Scratch) -> None:
+def test_guard_ok_suppresses(repo: Scratch, tmp_path: Path) -> None:
     repo.write({"AGENTS.md": "original\nYou must do X\n"})
     repo.git("add", "AGENTS.md")
-    repo.git("commit", "-q", "-m", "change\n\nguidance-ok: intentional prose update")
-    # After commit, base mode should check the committed range and be suppressed
-    result = repo.check("--base", "HEAD~1")
+    message = tmp_path / "msg.txt"
+    message.write_text("intentional change\n\nguidance-ok: prose update\n")
+    result = repo.check("--message-file", str(message))
     assert result.returncode == 0
     assert result.stdout == "" or "suppressed" in result.stdout
+
+
+def test_a_previous_commit_message_cannot_silence_this_one(repo: Scratch) -> None:
+    repo.write({"AGENTS.md": "original\nYou must do X\n"})
+    repo.git("add", "AGENTS.md")
+    repo.git("commit", "-q", "-m", "prior\n\nguidance-ok: leftover from earlier")
+    repo.write({"AGENTS.md": "original\nYou must do Y\n"})
+    repo.git("add", "AGENTS.md")
+    result = repo.check()
+    assert result.returncode == 0
+    assert "guidance file" in result.stdout  # not suppressed
+
+
+def test_prose_containing_the_token_does_not_silence(
+    repo: Scratch, tmp_path: Path
+) -> None:
+    repo.write({"AGENTS.md": "original\nYou must do X\n"})
+    repo.git("add", "AGENTS.md")
+    message = tmp_path / "msg.txt"
+    message.write_text("subject\n\nThe docs say to use guidance-ok: in the message.\n")
+    result = repo.check("--message-file", str(message))
+    assert result.returncode == 0
+    assert "guidance file" in result.stdout  # not suppressed
 
 
 def test_worktree_mode_sees_unstaged(repo: Scratch) -> None:

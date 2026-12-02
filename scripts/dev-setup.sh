@@ -2,8 +2,8 @@
 # Install git hooks and verify development environment.
 # Run this once after cloning the repository.
 #
-# Installs the git hooks (deterministic checks: lint, scoped tests, and the
-# soft guidance checks), then the development dependencies, and verifies both
+# Installs the development dependencies, then the git hooks (deterministic
+# checks: lint, scoped tests, and the soft guidance checks), and verifies both
 # before declaring success. A failure at any step reports what is missing and
 # what to do next, so a half-set-up environment is never silent.
 set -euo pipefail
