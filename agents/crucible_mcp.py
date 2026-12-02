@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from agents.mcp_client import AgentMCPClient
+from agents.mcp_client import AgentMCPClient, MCPToolCallError, _exception_leaf_text
 from providers.tracing import TraceContext, current_trace_context
 
 
@@ -353,6 +353,20 @@ class CrucibleMCPAdapter:
             )
         return self._client
 
+    async def _ensure_connected(self) -> None:
+        """Connect on first use and surface transport init as one leaf cause."""
+        if self._connected:
+            return
+        try:
+            await self.connect()
+        except (CrucibleMCPError, MCPToolCallError):
+            raise
+        except Exception as exc:
+            raise MCPToolCallError(
+                _exception_leaf_text(exc),
+                "transport_before_send",
+            ) from exc
+
     async def health_check(self) -> None:
         """Call ``crucible_info`` regardless of cached connection state.
 
@@ -384,8 +398,7 @@ class CrucibleMCPAdapter:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """Call one Crucible MCP tool through the private client."""
-        if not self._connected:
-            await self.connect()
+        await self._ensure_connected()
         client = self._require_client()
         return await client.call_tool(
             name,
@@ -415,15 +428,13 @@ class CrucibleMCPAdapter:
 
     async def list_resources(self) -> list[dict[str, Any]]:
         """List Crucible MCP resources through the audited client API."""
-        if not self._connected:
-            await self.connect()
+        await self._ensure_connected()
         client = self._require_client()
         return await client.list_resources(self.SERVER_NAME)
 
     async def read_resource(self, uri: str) -> str:
         """Read one scoped Crucible MCP resource."""
-        if not self._connected:
-            await self.connect()
+        await self._ensure_connected()
         client = self._require_client()
         return await client.read_resource(self.SERVER_NAME, uri)
 

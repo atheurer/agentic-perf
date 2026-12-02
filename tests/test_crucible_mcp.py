@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 import agents.benchmark.server as benchmark
@@ -291,3 +292,33 @@ async def test_health_check_discards_stale_connection_and_reconnects():
     # Initial connect, the failed reconnect attempt, and the healthy
     # reconnect after the service came back.
     assert len(client.connect_calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_call_tool_unwraps_initial_connect_exception_group():
+    class _FailingConnectClient(FakeMCPClient):
+        async def connect_streamable_http(self, **kwargs: Any) -> None:
+            raise ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [httpx.ConnectError("connection refused")],
+            )
+
+    client = _FailingConnectClient(
+        json.dumps({"mcp_contract_version": "3", "execution_supported": True})
+    )
+    instance = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-MCP",
+        agent_id="benchmark-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=SecretProvider(),
+        client=client,
+    )
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await instance.call_tool("crucible_info", {})
+
+    rendered = str(exc_info.value)
+    assert "connection refused" in rendered
+    assert "TaskGroup" not in rendered
+    assert exc_info.value.retry_classification == "transport_before_send"

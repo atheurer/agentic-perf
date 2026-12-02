@@ -127,14 +127,55 @@ _DISCONNECT_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+def _exception_leaves(exc: BaseException) -> list[BaseException]:
+    """Flatten a (possibly nested) exception group into its visible leaves.
+
+    Group children are visited first.  For each visited exception, an explicit
+    ``__cause__`` wins over the implicit ``__context__``; the latter is skipped
+    when ``raise ... from None`` set ``__suppress_context__``.
+    """
+    leaves: list[BaseException] = []
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup) and current.exceptions:
+            pending[0:0] = list(current.exceptions)
+        else:
+            leaves.append(current)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        elif not current.__suppress_context__ and current.__context__ is not None:
+            pending.append(current.__context__)
+    return leaves
+
+
+def _exception_leaf_text(exc: BaseException) -> str:
+    """Render the root cause rather than "unhandled errors in a TaskGroup"."""
+    texts: list[str] = []
+    for leaf in _exception_leaves(exc):
+        text = str(leaf).strip() or type(leaf).__name__
+        if text not in texts:
+            texts.append(text)
+    return "; ".join(texts) if texts else str(exc)
+
+
+def _group_cancellation(exc: BaseException) -> asyncio.CancelledError | None:
+    """Return a cancellation leaf hidden inside an exception group, if any."""
+    for leaf in _exception_leaves(exc):
+        if isinstance(leaf, asyncio.CancelledError):
+            return leaf
+    return None
+
+
 def _is_disconnect_error(exc: BaseException) -> bool:
-    """Return True if *exc* looks like a transport-level disconnection."""
+    """Return True if *exc* or any group leaf looks like a disconnection."""
     # MCP reports an abruptly closed stdio peer as a JSON-RPC error instead
     # of letting the underlying stream exception escape from call_tool.
-    current: BaseException | None = exc
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in _exception_leaves(exc):
         if isinstance(current, _DISCONNECT_ERRORS):
             return True
         if isinstance(current, McpError) and current.error.code == CONNECTION_CLOSED:
@@ -147,7 +188,6 @@ def _is_disconnect_error(exc: BaseException) -> bool:
             "EndOfStream",
         }:
             return True
-        current = current.__cause__ or current.__context__
     return False
 
 
@@ -1721,7 +1761,46 @@ class AgentMCPClient:
             if terminal_recorded:
                 setattr(exc, "mcp_audit_recorded", True)
             raise
-        except Exception as exc:
+        except (Exception, BaseExceptionGroup) as exc:
+            cancellation = _group_cancellation(exc)
+            if cancellation is not None:
+                cancellation_state = (
+                    LifecycleState.TIMED_OUT
+                    if cancellation.args == (_MCP_TIMEOUT_CANCELLATION,)
+                    else LifecycleState.CANCELLED
+                )
+                terminal_recorded = self._record_boundary(
+                    conn,
+                    cancellation_state,
+                    context=context,
+                    tool_name=name,
+                    outcome=(
+                        OperationOutcome.TIMED_OUT
+                        if cancellation_state == LifecycleState.TIMED_OUT
+                        else OperationOutcome.CANCELLED
+                    ),
+                    retry_kind=RetryKind.NONE,
+                    error=exc,
+                )
+                if audit_state is not None and terminal_recorded:
+                    audit_state.terminal_recorded = terminal_recorded
+                    audit_state.request_sent = True
+                    audit_state.retry_classification = "ambiguous_after_send"
+                if terminal_recorded:
+                    setattr(exc, "mcp_audit_recorded", True)
+                raise
+            fatal = next(
+                (
+                    leaf
+                    for leaf in _exception_leaves(exc)
+                    if isinstance(leaf, BaseException)
+                    and not isinstance(leaf, Exception)
+                    and not isinstance(leaf, asyncio.CancelledError)
+                ),
+                None,
+            )
+            if fatal is not None:
+                raise
             # Detect transport-level disconnection and attempt reconnect
             # before reporting a terminal failure.
             if _is_disconnect_error(exc) and conn._connect_params is not None:
@@ -1762,7 +1841,7 @@ class AgentMCPClient:
                 else:
                     message = (
                         f"MCP server {conn.name!r} disconnected and "
-                        f"reconnection failed: {exc}"
+                        f"reconnection failed: {_exception_leaf_text(exc)}"
                     )
                 terminal_recorded = self._record_boundary(
                     conn,
@@ -1799,7 +1878,9 @@ class AgentMCPClient:
             if audit_state is not None:
                 audit_state.terminal_recorded = terminal_recorded
             return MCPHookResult(
-                content=self._redact_client_message(conn, context, str(exc)),
+                content=self._redact_client_message(
+                    conn, context, _exception_leaf_text(exc)
+                ),
                 is_error=True,
                 request_sent=True,
                 retry_classification="ambiguous_after_send",
@@ -2010,7 +2091,9 @@ class AgentMCPClient:
                     retry_kind=RetryKind.AMBIGUOUS_AFTER_SEND,
                     error=e,
                 )
-                message = self._redact_client_message(conn, context, str(e))
+                message = self._redact_client_message(
+                    conn, context, _exception_leaf_text(e)
+                )
                 raise MCPToolCallError(message, "ambiguous_after_send") from e
             finally:
                 reset_trace_context(hook_token)
@@ -2107,14 +2190,19 @@ class AgentMCPClient:
         ) -> TraceEventV1:
             error_descriptor = None
             if error is not None:
+                if isinstance(error, str):
+                    error_type = "MCPError"
+                    error_message = error
+                else:
+                    leaves = _exception_leaves(error)
+                    error_type = (
+                        type(leaves[0]).__name__ if leaves else type(error).__name__
+                    )
+                    error_message = _exception_leaf_text(error)
                 error_descriptor = ErrorDescriptor(
-                    type=(
-                        type(error).__name__
-                        if not isinstance(error, str)
-                        else "MCPError"
-                    ),
+                    type=error_type,
                     message=self._redact_client_message(
-                        conn, event_context, str(error)
+                        conn, event_context, error_message
                     ),
                     retryable=False,
                 )
