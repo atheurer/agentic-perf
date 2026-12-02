@@ -25,7 +25,7 @@ jobs:
       - name: Reassemble and apply patch
         run: |
           cat .github/workflows/moderation-review-fixes.patch.part?? > /tmp/moderation-review-fixes.patch
-          git apply --recount /tmp/moderation-review-fixes.patch
+          git apply --3way --recount /tmp/moderation-review-fixes.patch
 
       - name: Remove transport files
         run: |
