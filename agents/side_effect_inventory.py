@@ -82,6 +82,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "execute_benchmark", "filesystem"),
     ("agents/benchmark/server.py", "execute_benchmark", "mcp"),
     ("agents/benchmark/server.py", "execute_benchmark", "mutating_http_state"),
+    ("agents/benchmark/server.py", "_crucible_identity_preflight", "ssh"),
     ("agents/benchmark/server.py", "execute_benchmark", "ssh"),
     ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"),
     ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"),
@@ -1272,6 +1273,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/benchmark/server.py:execute_benchmark",
+        "2027-12-31",
+    ),
+    ("agents/benchmark/server.py", "_crucible_identity_preflight", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:_crucible_identity_preflight",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "execute_benchmark", "ssh"): (

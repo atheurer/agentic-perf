@@ -1,10 +1,11 @@
 """Shared read-only Crucible identity probes.
 
-Crucible's post-processing requires ``/root/.crucible/identity`` to carry
-non-empty ``CRUCIBLE_NAME`` and ``CRUCIBLE_EMAIL`` values (the run schema
-validates ``email`` against ``^.+$``). A crucible install does not create the
-file, so without a preflight a benchmark completes all of its samples and then
-discards post-processing with a schema error that never names the identity
+Crucible's post-processing requires ``/root/.crucible/identity`` to carry a
+non-empty ``CRUCIBLE_EMAIL`` (the run schema validates ``email`` against
+``^.+$``); ``CRUCIBLE_NAME`` is conventionally set alongside it but is not what
+the schema checks. A crucible install does not create the file, so without a
+preflight a benchmark completes all of its samples and then discards
+post-processing with a schema error that never names the identity
 (observed on PERF-AFD1570F and PERF-8C8B42B6: two full 27-test runs lost).
 
 The probe is read-only shell over SSH and shared by the provisioning
