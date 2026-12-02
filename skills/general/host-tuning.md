@@ -168,16 +168,21 @@ Example (AMD R7725, ConnectX-7 NIC on NUMA node 1):
        # Declared contract, not the tool's own output: every live IRQ must
        # sit inside this CPU set or verification fails the host.
        "irq_cpus": <from_ticket>,  # e.g. "192-207" or [192, ..., 207]
-       "irq_assignments": result["assignments"],  # e.g. [{"irq": 42, "cpu": 194}]
+       # Each assignment includes the irq/cpu pair plus smp/effective masks:
+       # [{"irq": 42, "cpu": 194, "smp": "194", "effective": "194", ...}]
+       "irq_assignments": result["assignments"],
    })
 ```
 
 `irq_cpus` is the check that catches a pin wider than the ticket allows;
 `irq_assignments` alone only re-confirms what `pin_irq` just did, so never
 pass it as the only IRQ expectation. `pin_irq` also echoes `requested_cpus`
-and `applied_cpus` and returns status=error if an explicit request cannot be
-applied exactly. An inactive irqbalance is reported as `not_running`, not an
-error — there is nothing that could override the pin.
+and `applied_cpus` and returns status=error if the writable `smp_affinity_list`
+mask cannot satisfy an explicit request exactly. Managed IRQs can legitimately
+report a wider `effective_affinity_list`; `pin_irq` records it in each
+assignment and reports a mismatch in `warnings` without failing the pin. An
+inactive irqbalance is reported as `not_running`, not an error — there is
+nothing that could override the pin.
 
 `verify_host_tuning` also checks every per-queue qdisc leaf (not just the `mq`
 root), the declared coalescing keys (`n/a` fields are reported as

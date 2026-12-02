@@ -1865,7 +1865,10 @@ async def _possible_cpu_count(host: str) -> int | None:
         return None
 
 
-async def _read_xps(host: str, interface: str, possible: int | None) -> list[dict]:
+async def _read_xps(
+    host: str, interface: str, possible: int | None
+) -> tuple[list[dict], int, int]:
+    """Read XPS masks, returning (queues, malformed_lines, nonempty_lines)."""
     quoted = shlex.quote(interface)
     r = await _ssh.run(
         host,
@@ -1875,21 +1878,28 @@ async def _read_xps(host: str, interface: str, possible: int | None) -> list[dic
         '2>/dev/null)"; done',
     )
     queues = []
+    malformed_lines = 0
+    nonempty_lines = 0
     for line in r.stdout.splitlines():
         if not line.strip():
             continue
+        nonempty_lines += 1
         try:
             item = json.loads(line)
         except (json.JSONDecodeError, TypeError):
+            malformed_lines += 1
             continue
         if not isinstance(item, dict):
+            malformed_lines += 1
             continue
         try:
             queue = int(item.get("queue"))
         except (TypeError, ValueError):
+            malformed_lines += 1
             continue
         raw_mask = item.get("cpus")
         if not isinstance(raw_mask, str):
+            malformed_lines += 1
             continue
         mask = raw_mask.strip()
         queues.append(
@@ -1900,7 +1910,7 @@ async def _read_xps(host: str, interface: str, possible: int | None) -> list[dic
             }
         )
     queues.sort(key=lambda item: item["queue"])
-    return queues
+    return queues, malformed_lines, nonempty_lines
 
 
 @mcp.tool()
@@ -1943,6 +1953,7 @@ async def _configure_xps_one(
 ) -> dict:
     errors: list[str] = []
     warnings: list[str] = []
+    malformed_lines = 0
     if not interface:
         return {
             "host": host,
@@ -1950,6 +1961,7 @@ async def _configure_xps_one(
             "errors": ["interface is required"],
             "warnings": warnings,
             "queues": [],
+            "malformed_lines": malformed_lines,
         }
     if mapping is None:
         return {
@@ -1959,6 +1971,7 @@ async def _configure_xps_one(
             "errors": ["mapping is required; pass [] to clear all XPS masks"],
             "warnings": warnings,
             "queues": [],
+            "malformed_lines": malformed_lines,
         }
 
     possible = await _possible_cpu_count(host)
@@ -2007,6 +2020,7 @@ async def _configure_xps_one(
             "errors": errors,
             "warnings": warnings,
             "queues": [],
+            "malformed_lines": malformed_lines,
         }
     for queue, _mask, _cpus in entries:
         if queue not in tx_queues:
@@ -2053,6 +2067,7 @@ async def _configure_xps_one(
             "errors": errors,
             "warnings": warnings,
             "queues": [],
+            "malformed_lines": malformed_lines,
         }
 
     mask_by_queue = {queue: mask for queue, mask, _cpus in entries}
@@ -2067,7 +2082,16 @@ async def _configure_xps_one(
         if rw.exit_code != 0:
             errors.append(f"xps write failed for queue {queue}: {rw.stdout.strip()}")
 
-    readback = await _read_xps(host, interface, possible)
+    readback, malformed_lines, nonempty_lines = await _read_xps(
+        host, interface, possible
+    )
+    if nonempty_lines and not readback:
+        errors.append(
+            "xps readback contained no parseable queue entries "
+            f"({malformed_lines} malformed line(s))"
+        )
+    elif malformed_lines:
+        warnings.append(f"{malformed_lines} malformed xps readback line(s) skipped")
     by_queue = {item["queue"]: item for item in readback}
     for queue, _mask, cpus in entries:
         actual = by_queue.get(queue)
@@ -2094,6 +2118,7 @@ async def _configure_xps_one(
         "possible_cpus": possible,
         "device_numa_node": device_node,
         "queues": readback,
+        "malformed_lines": malformed_lines,
         "status": "error" if errors else "ok",
         "errors": errors,
         "warnings": warnings,
@@ -2120,6 +2145,7 @@ async def get_nic_state(
 
 async def _get_nic_state_one(host: str, interface: str) -> dict:
     errors: list[str] = []
+    warnings: list[str] = []
     result: dict[str, Any] = {
         "host": host,
         "interface": interface,
@@ -2153,7 +2179,16 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     result["possible_cpus"] = possible
     if possible is None:
         errors.append("could not determine host possible CPU count")
-    result["xps"] = await _read_xps(host, interface, possible)
+    xps, malformed_lines, nonempty_lines = await _read_xps(host, interface, possible)
+    result["xps"] = xps
+    result["malformed_lines"] = malformed_lines
+    if nonempty_lines and not xps:
+        errors.append(
+            "xps readback contained no parseable queue entries "
+            f"({malformed_lines} malformed line(s))"
+        )
+    elif malformed_lines:
+        warnings.append(f"{malformed_lines} malformed xps readback line(s) skipped")
 
     r = await _ssh.run(host, f"cat /sys/class/net/{quoted}/mtu 2>/dev/null")
     try:
@@ -2189,6 +2224,7 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
                     addresses.append({"family": family, "address": fields[index + 1]})
                 break
     result["addresses"] = addresses
+    result["warnings"] = warnings
     result["status"] = "error" if errors else "ok"
     return result
 
@@ -2873,7 +2909,9 @@ def _parse_irq_affinity_json(text: str) -> tuple[str, str] | None:
         return None
     smp = payload.get("smp")
     effective = payload.get("effective")
-    if not isinstance(smp, str) or not isinstance(effective, str):
+    if not isinstance(effective, str):
+        effective = ""
+    if not isinstance(smp, str):
         return None
     return smp.strip(), effective.strip()
 
@@ -3111,6 +3149,7 @@ async def _pin_irq_one(
     name_pattern: str = "",
 ) -> dict:
     errors: list[str] = []
+    warnings: list[str] = []
     applied: list[str] = []
 
     if not interface and not pci and not irqs and not name_pattern:
@@ -3121,10 +3160,16 @@ async def _pin_irq_one(
                 "Must provide interface, pci, or irqs to identify the device "
                 "(or name_pattern to select a vector by name)"
             ],
+            "warnings": warnings,
         }
     pattern_error = _validate_name_pattern(name_pattern)
     if pattern_error:
-        return {"host": host, "status": "error", "errors": [pattern_error]}
+        return {
+            "host": host,
+            "status": "error",
+            "errors": [pattern_error],
+            "warnings": warnings,
+        }
 
     irq_names: dict[int, str] = {}
     if name_pattern:
@@ -3145,6 +3190,7 @@ async def _pin_irq_one(
             "errors": [
                 f"No IRQs found for {ident} (checked msi_irqs and /proc/interrupts)"
             ],
+            "warnings": warnings,
         }
 
     cpu_list, target_mode, cpu_errors = await _resolve_target_cpus(
@@ -3158,6 +3204,7 @@ async def _pin_irq_one(
             "irq_numbers": irq_numbers,
             "status": "error",
             "errors": cpu_errors,
+            "warnings": warnings,
         }
 
     # Only an explicit CPU list is a contract we can hold pin_irq to exactly.
@@ -3279,22 +3326,27 @@ async def _pin_irq_one(
                     f"requested {requested_cpus}"
                 )
                 smp_ok = False
-        effective_ok = set(effective_cpus) == {cpu}
-        if not effective_ok:
-            errors.append(
-                f"effective_affinity_list verify failed for IRQ {irq}: "
-                f"pinned {cpu}, effective '{actual_effective}'"
-            )
-        if smp_ok and effective_ok:
-            applied.append(f"IRQ {irq} → CPU {cpu}")
-            assignments.append(
-                {
-                    "irq": irq,
-                    "cpu": cpu,
-                    "smp": actual,
-                    "effective": actual_effective,
-                }
-            )
+        if not smp_ok:
+            continue
+        effective = actual_effective or None
+        effective_matches: bool | None = None
+        if effective is not None:
+            effective_matches = set(effective_cpus) == {cpu}
+            if not effective_matches:
+                warnings.append(
+                    f"effective_affinity_list differs for IRQ {irq}: "
+                    f"pinned {cpu}, effective '{effective}'"
+                )
+        applied.append(f"IRQ {irq} → CPU {cpu}")
+        assignments.append(
+            {
+                "irq": irq,
+                "cpu": cpu,
+                "smp": actual,
+                "effective": effective,
+                "effective_matches": effective_matches,
+            }
+        )
 
     applied_cpus = sorted({a["cpu"] for a in assignments})
     if requested_cpus is not None:
@@ -3354,6 +3406,7 @@ async def _pin_irq_one(
         "status": "error" if errors else "ok",
         "applied": applied,
         "errors": errors,
+        "warnings": warnings,
     }
 
 
@@ -3387,7 +3440,9 @@ async def get_irq_affinity(
     masks: `irq`, `name`, `chip`, `cpus`/`smp_affinity_list` and
     `effective_cpus`/`effective_affinity_list`, plus `active`. Use this table to
     produce the "identify by name" evidence a tuning contract asks for, and
-    pass `name_pattern` to pin_irq to pin a single named vector."""
+    pass `name_pattern` to pin_irq to pin a single named vector. Malformed
+    affinity lines are counted in `malformed_lines` and reported in `warnings`;
+    the remaining vectors are still returned with status=ok."""
     await _ensure_init()
     return json.dumps(await _get_irq_affinity_one(host, interface, pci, name_pattern))
 
@@ -3399,12 +3454,15 @@ async def _get_irq_affinity_one(
     name_pattern: str = "",
 ) -> dict:
     errors: list[str] = []
+    warnings: list[str] = []
     if not interface and not pci and not name_pattern:
         return {
             "host": host,
             "status": "error",
             "errors": ["provide interface, pci, or name_pattern"],
             "vectors": [],
+            "malformed_lines": 0,
+            "warnings": warnings,
         }
     pattern_error = _validate_name_pattern(name_pattern)
     if pattern_error:
@@ -3413,6 +3471,8 @@ async def _get_irq_affinity_one(
             "status": "error",
             "errors": [pattern_error],
             "vectors": [],
+            "malformed_lines": 0,
+            "warnings": warnings,
         }
 
     resolved_pci, vectors = await _irq_name_table(
@@ -3427,6 +3487,8 @@ async def _get_irq_affinity_one(
             "status": "error",
             "errors": [f"No IRQ names matched {ident} in /proc/interrupts"],
             "vectors": [],
+            "malformed_lines": 0,
+            "warnings": warnings,
         }
 
     irq_ids = sorted({int(v["irq"]) for v in vectors})
@@ -3440,24 +3502,34 @@ async def _get_irq_affinity_one(
     )
     ra = await _ssh.run(host, command)
     affinity: dict[int, tuple[str, str]] = {}
+    malformed_lines = 0
     for line in ra.stdout.splitlines():
         if not line.strip():
             continue
         try:
             item = json.loads(line)
         except (json.JSONDecodeError, TypeError):
+            malformed_lines += 1
             continue
         if not isinstance(item, dict):
+            malformed_lines += 1
             continue
         try:
             irq = int(item.get("irq"))
         except (TypeError, ValueError):
+            malformed_lines += 1
             continue
         smp = item.get("smp")
         effective = item.get("effective")
         if not isinstance(smp, str) or not isinstance(effective, str):
+            malformed_lines += 1
             continue
         affinity[irq] = (smp.strip(), effective.strip())
+
+    if malformed_lines:
+        warnings.append(
+            f"{malformed_lines} malformed affinity readback line(s) skipped"
+        )
 
     table = []
     seen = set()
@@ -3488,6 +3560,8 @@ async def _get_irq_affinity_one(
         "vectors": [v for v in vectors if int(v["irq"]) in seen],
         "status": "ok" if not errors else "error",
         "errors": errors,
+        "malformed_lines": malformed_lines,
+        "warnings": warnings,
     }
 
 
@@ -3524,12 +3598,14 @@ async def pin_irq(
       round-robins across its CPUs.
 
     With an explicit `cpus` list the applied CPU set must equal the requested
-    set. The result echoes the requested CPU set, the applied CPU set, and each
-    successful assignment's `smp` and `effective` affinity-list readback. The
-    call returns status=error if a live affinity includes a CPU outside the
-    list, the effective affinity is not exactly the pinned CPU, or not every
-    requested CPU is used. An inactive irqbalance is reported as `not_running`,
-    not as an error.
+    set. The writable `smp_affinity_list` mask is the enforced contract: the
+    call returns status=error if it does not contain the pinned CPU, includes a
+    CPU outside the requested list, or not every requested CPU is used. Each
+    successful assignment records both the `smp` and `effective` affinity-list
+    readbacks plus `effective_matches`. The effective mask is reported for
+    managed-IRQ visibility; when it is known and differs from the pinned CPU,
+    it is listed in `warnings` without changing status. An inactive irqbalance
+    is reported as `not_running`, not as an error.
 
     irqbalance_mode: 'ban_irq' (default) adds the pinned IRQs to
     IRQBALANCE_BANNED_INTERRUPTS so irqbalance keeps running for other IRQs
@@ -3612,16 +3688,20 @@ async def _reset_irq_pinning_one(
                 )
             else:
                 smp, effective = parsed
-                readback.append({"irq": irq, "smp": smp, "effective": effective})
-                if not smp or not effective:
-                    errors.append(
-                        f"affinity readback empty for IRQ {irq}: "
-                        f"smp='{smp}', effective='{effective}'"
-                    )
+                readback.append(
+                    {
+                        "irq": irq,
+                        "smp": smp,
+                        "effective": effective or None,
+                    }
+                )
+                if not smp:
+                    errors.append(f"affinity readback empty for IRQ {irq}: smp='{smp}'")
                 else:
+                    effective_text = f"'{effective}'" if effective else "unknown"
                     applied.append(
                         f"IRQ {irq} affinity readback: smp='{smp}', "
-                        f"effective='{effective}'"
+                        f"effective={effective_text}"
                     )
         else:
             errors.append(
@@ -3704,7 +3784,7 @@ async def reset_irq_pinning(
     user: str = "root",
     ssh_key_path: str = "",
 ) -> str:
-    """Undo a previous pin_irq call: restores default smp_affinity for the device's IRQs, removes them from IRQBALANCE_BANNED_INTERRUPTS, and unmasks+restarts irqbalance. Pass `cpus` (the CPU list previously used) to also clear IRQBALANCE_BANNED_CPUS entries for a prior ban_cpu pin. The result includes each IRQ's read-back smp_affinity and effective_affinity_list. Safe to call unconditionally regardless of which irqbalance_mode was previously used — use this before re-tuning a host that may carry a stale pin from a previous ticket."""
+    """Undo a previous pin_irq call: restores default smp_affinity for the device's IRQs, removes them from IRQBALANCE_BANNED_INTERRUPTS, and unmasks+restarts irqbalance. Pass `cpus` (the CPU list previously used) to also clear IRQBALANCE_BANNED_CPUS entries for a prior ban_cpu pin. The result includes each IRQ's read-back smp_affinity and effective_affinity_list; effective is None/unknown when the kernel does not expose it. Safe to call unconditionally regardless of which irqbalance_mode was previously used — use this before re-tuning a host that may carry a stale pin from a previous ticket."""
     await _ensure_init()
     return json.dumps(
         await _reset_irq_pinning_one(
@@ -3809,7 +3889,15 @@ async def _verify_host_tuning_one(
     expected_xps = exp.get("xps")
     if expected_xps is not None:
         possible = await _possible_cpu_count(host)
-        xps_actual = await _read_xps(host, interface, possible)
+        xps_actual, xps_malformed_lines, xps_nonempty_lines = await _read_xps(
+            host, interface, possible
+        )
+        xps_readback_error = None
+        if xps_nonempty_lines and not xps_actual:
+            xps_readback_error = (
+                "xps readback contained no parseable queue entries "
+                f"({xps_malformed_lines} malformed line(s))"
+            )
         if isinstance(expected_xps, dict):
             wanted = [
                 {"queue": int(q), "cpus": list(cpus)}
@@ -3840,12 +3928,14 @@ async def _verify_host_tuning_one(
                 xps_mismatches.append(
                     {"queue": queue, "expected": expected_cpus, "actual": None}
                 )
-        xps_ok = not xps_mismatches
+        xps_ok = not xps_mismatches and xps_readback_error is None
         all_ok = all_ok and xps_ok
         checks["xps"] = {
             "expected": wanted,
             "actual": xps_actual,
             "mismatches": xps_mismatches,
+            "malformed_lines": xps_malformed_lines,
+            "readback_error": xps_readback_error,
             "unlisted_queues_expect_empty": True,
             "ok": xps_ok,
         }

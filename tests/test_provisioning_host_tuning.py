@@ -375,8 +375,15 @@ class TestPinIrq:
         assert result["status"] == "ok"
         assert result["irq_numbers"] == [42]
         assert result["assignments"] == [
-            {"irq": 42, "cpu": 194, "smp": "194", "effective": "194"}
+            {
+                "irq": 42,
+                "cpu": 194,
+                "smp": "194",
+                "effective": "194",
+                "effective_matches": True,
+            }
         ]
+        assert result["warnings"] == []
         assert result["irqbalance"]["mode"] == "ban_irq"
         assert result["irqbalance"]["status"] == "banned"
 
@@ -403,17 +410,32 @@ class TestPinIrq:
         )
         assert result["status"] == "ok"
         assert result["assignments"] == [
-            {"irq": 407, "cpu": 194, "smp": "194", "effective": "194"},
-            {"irq": 408, "cpu": 195, "smp": "195", "effective": "195"},
+            {
+                "irq": 407,
+                "cpu": 194,
+                "smp": "194",
+                "effective": "194",
+                "effective_matches": True,
+            },
+            {
+                "irq": 408,
+                "cpu": 195,
+                "smp": "195",
+                "effective": "195",
+                "effective_matches": True,
+            },
         ]
         readback_cmds = [
             command for command in commands if JSON_IRQ_AFFINITY_READBACK in command
         ]
         assert readback_cmds
         assert all("effective_affinity_list" in cmd for cmd in readback_cmds)
+        assert all(
+            '{"smp":"%s","effective":"%s"}' in command for command in readback_cmds
+        )
 
     @pytest.mark.asyncio
-    async def test_errors_when_effective_affinity_differs(self):
+    async def test_wider_effective_affinity_is_warning_not_error(self):
         async def tracking_run(host, command, timeout=300):
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
@@ -431,12 +453,59 @@ class TestPinIrq:
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="eno16695np0", cpus=[193]
         )
-        assert result["status"] == "error"
-        assert result["assignments"] == []
-        assert (
-            "effective_affinity_list verify failed for IRQ 407: "
-            "pinned 193, effective '0-767'"
-        ) in result["errors"]
+        assert result["status"] == "ok"
+        assert result["errors"] == []
+        assert result["applied_cpus"] == [193]
+        assert result["assignments"] == [
+            {
+                "irq": 407,
+                "cpu": 193,
+                "smp": "193",
+                "effective": "0-767",
+                "effective_matches": False,
+            }
+        ]
+        assert any(
+            "effective_affinity_list differs for IRQ 407" in warning
+            and "pinned 193" in warning
+            for warning in result["warnings"]
+        )
+
+    @pytest.mark.parametrize(
+        "readback",
+        [_affinity_readback("193", ""), '{"smp":"193"}'],
+        ids=["empty", "absent"],
+    )
+    @pytest.mark.asyncio
+    async def test_empty_or_absent_effective_affinity_is_unavailable(self, readback):
+        async def tracking_run(host, command, timeout=300):
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if "base64" in command:
+                return SSHResult(stdout="407")
+            if JSON_IRQ_AFFINITY_READBACK in command:
+                return SSHResult(stdout=readback)
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1", interface="eno16695np0", cpus=[193]
+        )
+        assert result["status"] == "ok"
+        assert result["errors"] == []
+        assert result["warnings"] == []
+        assert result["applied_cpus"] == [193]
+        assert result["assignments"] == [
+            {
+                "irq": 407,
+                "cpu": 193,
+                "smp": "193",
+                "effective": None,
+                "effective_matches": None,
+            }
+        ]
 
     @pytest.mark.asyncio
     async def test_uses_smp_affinity_list_not_hex_mask(self):
@@ -641,9 +710,27 @@ class TestPinIrq:
         )
         assert result["status"] == "ok"
         assert result["assignments"] == [
-            {"irq": 407, "cpu": 2, "smp": "2", "effective": "2"},
-            {"irq": 408, "cpu": 3, "smp": "3", "effective": "3"},
-            {"irq": 409, "cpu": 2, "smp": "2", "effective": "2"},
+            {
+                "irq": 407,
+                "cpu": 2,
+                "smp": "2",
+                "effective": "2",
+                "effective_matches": True,
+            },
+            {
+                "irq": 408,
+                "cpu": 3,
+                "smp": "3",
+                "effective": "3",
+                "effective_matches": True,
+            },
+            {
+                "irq": 409,
+                "cpu": 2,
+                "smp": "2",
+                "effective": "2",
+                "effective_matches": True,
+            },
         ]
 
     @pytest.mark.asyncio
@@ -665,7 +752,13 @@ class TestPinIrq:
         assert result["status"] == "ok"
         assert result["target_mode"].startswith("numa_node:1")
         assert result["assignments"] == [
-            {"irq": 407, "cpu": 192, "smp": "192", "effective": "192"}
+            {
+                "irq": 407,
+                "cpu": 192,
+                "smp": "192",
+                "effective": "192",
+                "effective_matches": True,
+            }
         ]
 
     @pytest.mark.asyncio
@@ -694,8 +787,20 @@ class TestPinIrq:
         assert not any("cat" in c and "/device/numa_node" in c for c in commands_run)
         assert result["target_mode"] == "numa_node:2"
         assert result["assignments"] == [
-            {"irq": 407, "cpu": 64, "smp": "64", "effective": "64"},
-            {"irq": 408, "cpu": 65, "smp": "65", "effective": "65"},
+            {
+                "irq": 407,
+                "cpu": 64,
+                "smp": "64",
+                "effective": "64",
+                "effective_matches": True,
+            },
+            {
+                "irq": 408,
+                "cpu": 65,
+                "smp": "65",
+                "effective": "65",
+                "effective_matches": True,
+            },
         ]
 
     @pytest.mark.asyncio
@@ -997,6 +1102,32 @@ class TestResetIrqPinning:
         )
         assert "/proc/irq/407/smp_affinity" in readback_cmd
         assert "/proc/irq/407/effective_affinity_list" in readback_cmd
+        assert '{"smp":"%s","effective":"%s"}' in readback_cmd
+
+    @pytest.mark.asyncio
+    async def test_reset_allows_missing_effective_readback(self):
+        async def tracking_run(host, command, timeout=300):
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if "default_smp_affinity" in command:
+                return SSHResult(stdout="ffffffff")
+            if JSON_IRQ_AFFINITY_READBACK in command:
+                return SSHResult(stdout=_affinity_readback("ff", ""))
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0"
+        )
+        assert result["status"] == "ok"
+        assert result["errors"] == []
+        assert result["readback"] == [{"irq": 407, "smp": "ff", "effective": None}]
+        assert any(
+            "readback: smp='ff', effective=unknown" in item
+            for item in result["applied"]
+        )
 
     @pytest.mark.asyncio
     async def test_reset_errors_on_unparseable_readback(self):
@@ -1561,6 +1692,10 @@ class TestGetIrqAffinity:
         assert result["vectors"][0]["effective_cpus"] == [193]
         assert result["vectors"][1]["smp_affinity_list"] == ""
         assert result["vectors"][1]["active"] is False
+        assert result["malformed_lines"] == 1
+        assert any(
+            "1 malformed affinity readback line" in w for w in result["warnings"]
+        )
 
     @pytest.mark.asyncio
     async def test_name_pattern_narrows_to_single_vector(self):
@@ -1877,6 +2012,46 @@ class TestConfigureXps:
         xps_cmd = next(c["command"] for c in ssh.calls if "for d in" in c["command"])
         assert '"queue":%s' in xps_cmd
         assert '"cpus":"%s"' in xps_cmd
+
+    @pytest.mark.asyncio
+    async def test_counts_partially_malformed_readback_lines(self):
+        ssh = MockSSHExecutor(
+            results={
+                "for d in": SSHResult(stdout=_xps_readback({0: [192]}) + "not-json\n"),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "ls /sys/class/net/eno16695np0/queues/": SSHResult(stdout="tx-0\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["configure_xps"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            mapping=[{"queue": 0, "cpus": [192]}],
+        )
+        assert result["status"] == "ok"
+        assert result["malformed_lines"] == 1
+        assert result["queues"][0]["cpus"] == [192]
+        assert any("1 malformed xps readback line" in w for w in result["warnings"])
+
+    @pytest.mark.asyncio
+    async def test_all_malformed_readback_lines_is_error(self):
+        ssh = MockSSHExecutor(
+            results={
+                "for d in": SSHResult(stdout="not-json\n"),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "ls /sys/class/net/eno16695np0/queues/": SSHResult(stdout="tx-0\n"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["configure_xps"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            mapping=[{"queue": 0, "cpus": [192]}],
+        )
+        assert result["status"] == "error"
+        assert result["malformed_lines"] == 1
+        assert result["queues"] == []
+        assert any("no parseable queue entries" in e for e in result["errors"])
 
     @pytest.mark.asyncio
     async def test_rejects_cpu_beyond_possible(self):
