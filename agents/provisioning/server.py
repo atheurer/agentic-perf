@@ -1870,18 +1870,31 @@ async def _read_xps(host: str, interface: str, possible: int | None) -> list[dic
     r = await _ssh.run(
         host,
         f"for d in /sys/class/net/{quoted}/queues/tx-*; do "
-        'n=${d##*tx-}; printf \'%s\\t%s\\n\' "$n" "$(cat "$d"/xps_cpus '
+        'n=${d##*tx-}; printf \'{"queue":%s,"cpus":"%s"}\\n\' '
+        '"$n" "$(cat "$d"/xps_cpus '
         '2>/dev/null)"; done',
     )
     queues = []
     for line in r.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 2 or not parts[0].strip().isdigit():
+        if not line.strip():
             continue
-        mask = parts[1].strip()
+        try:
+            item = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        try:
+            queue = int(item.get("queue"))
+        except (TypeError, ValueError):
+            continue
+        raw_mask = item.get("cpus")
+        if not isinstance(raw_mask, str):
+            continue
+        mask = raw_mask.strip()
         queues.append(
             {
-                "queue": int(parts[0]),
+                "queue": queue,
                 "mask": mask,
                 "cpus": decode_cpu_mask(mask, possible),
             }
@@ -2850,6 +2863,21 @@ def _parse_affinity_list(text: str) -> list[int]:
         return []
 
 
+def _parse_irq_affinity_json(text: str) -> tuple[str, str] | None:
+    """Parse one smp/effective affinity readback object, or None if malformed."""
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    smp = payload.get("smp")
+    effective = payload.get("effective")
+    if not isinstance(smp, str) or not isinstance(effective, str):
+        return None
+    return smp.strip(), effective.strip()
+
+
 def _validate_name_pattern(pattern: str) -> str | None:
     """Return an error message for an invalid vector-name regex, else None."""
     if not pattern:
@@ -3222,16 +3250,26 @@ async def _pin_irq_one(
                 f"smp_affinity_list write failed for IRQ {irq}: {r2.stdout.strip()}"
             )
             continue
-        # Verify the write actually landed — read back and confirm the CPU
-        # appears (managed IRQs on some drivers silently ignore the write).
-        rv = await _ssh.run(host, f"cat /proc/irq/{int(irq)}/smp_affinity_list 2>&1")
-        actual = rv.stdout.strip()
+        # Verify the write actually landed. Read both masks in one call so the
+        # result records what the kernel reports for smp and effective affinity
+        # (managed IRQs on some drivers silently ignore or redirect the write).
+        rv = await _ssh.run(
+            host,
+            f'printf \'{{"smp":"%s","effective":"%s"}}\' '
+            f'"$(cat /proc/irq/{int(irq)}/smp_affinity_list 2>/dev/null)" '
+            f'"$(cat /proc/irq/{int(irq)}/effective_affinity_list 2>/dev/null)"',
+        )
+        readback = _parse_irq_affinity_json(rv.stdout)
+        actual, actual_effective = readback if readback is not None else ("", "")
         actual_cpus = _parse_affinity_list(actual)
+        effective_cpus = _parse_affinity_list(actual_effective)
+        smp_ok = True
         if cpu not in actual_cpus:
             errors.append(
                 f"smp_affinity_list verify failed for IRQ {irq}: "
                 f"wrote {cpu}, got '{actual}'"
             )
+            smp_ok = False
         elif allowed_cpus is not None:
             outside = sorted(c for c in actual_cpus if c not in allowed_cpus)
             if outside:
@@ -3240,12 +3278,23 @@ async def _pin_irq_one(
                     f"live mask '{actual}' includes CPU(s) {outside} outside "
                     f"requested {requested_cpus}"
                 )
-            else:
-                applied.append(f"IRQ {irq} → CPU {cpu}")
-                assignments.append({"irq": irq, "cpu": cpu})
-        else:
+                smp_ok = False
+        effective_ok = set(effective_cpus) == {cpu}
+        if not effective_ok:
+            errors.append(
+                f"effective_affinity_list verify failed for IRQ {irq}: "
+                f"pinned {cpu}, effective '{actual_effective}'"
+            )
+        if smp_ok and effective_ok:
             applied.append(f"IRQ {irq} → CPU {cpu}")
-            assignments.append({"irq": irq, "cpu": cpu})
+            assignments.append(
+                {
+                    "irq": irq,
+                    "cpu": cpu,
+                    "smp": actual,
+                    "effective": actual_effective,
+                }
+            )
 
     applied_cpus = sorted({a["cpu"] for a in assignments})
     if requested_cpus is not None:
@@ -3334,8 +3383,9 @@ async def get_irq_affinity(
     driver's naming scheme (mlx5 uses `mlx5_compN@pci:...`; other drivers use
     `<iface>-TxRx-N`).
 
-    Each vector reports `irq`, `name`, `chip`, `cpus` (smp_affinity_list),
-    `effective_cpus` (effective_affinity_list), and `active`. Use this table to
+    The host emits one JSON object per line and each vector reports both affinity
+    masks: `irq`, `name`, `chip`, `cpus`/`smp_affinity_list` and
+    `effective_cpus`/`effective_affinity_list`, plus `active`. Use this table to
     produce the "identify by name" evidence a tuning contract asks for, and
     pass `name_pattern` to pin_irq to pin a single named vector."""
     await _ensure_init()
@@ -3385,15 +3435,29 @@ async def _get_irq_affinity_one(
         f"for n in {loop}; do "
         'a=$(cat "/proc/irq/$n/smp_affinity_list" 2>/dev/null); '
         'e=$(cat "/proc/irq/$n/effective_affinity_list" 2>/dev/null); '
-        'printf \'%s\\t%s\\t%s\\n\' "$n" "$a" "$e"; done'
+        'printf \'{"irq":%s,"smp":"%s","effective":"%s"}\\n\' '
+        '"$n" "$a" "$e"; done'
     )
     ra = await _ssh.run(host, command)
     affinity: dict[int, tuple[str, str]] = {}
     for line in ra.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 3 or not parts[0].strip().isdigit():
+        if not line.strip():
             continue
-        affinity[int(parts[0])] = (parts[1].strip(), parts[2].strip())
+        try:
+            item = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        try:
+            irq = int(item.get("irq"))
+        except (TypeError, ValueError):
+            continue
+        smp = item.get("smp")
+        effective = item.get("effective")
+        if not isinstance(smp, str) or not isinstance(effective, str):
+            continue
+        affinity[irq] = (smp.strip(), effective.strip())
 
     table = []
     seen = set()
@@ -3460,10 +3524,12 @@ async def pin_irq(
       round-robins across its CPUs.
 
     With an explicit `cpus` list the applied CPU set must equal the requested
-    set. The result echoes both (`requested_cpus`, `applied_cpus`) and the
+    set. The result echoes the requested CPU set, the applied CPU set, and each
+    successful assignment's `smp` and `effective` affinity-list readback. The
     call returns status=error if a live affinity includes a CPU outside the
-    list or if not every requested CPU is used. An inactive irqbalance is
-    reported as `not_running`, not as an error.
+    list, the effective affinity is not exactly the pinned CPU, or not every
+    requested CPU is used. An inactive irqbalance is reported as `not_running`,
+    not as an error.
 
     irqbalance_mode: 'ban_irq' (default) adds the pinned IRQs to
     IRQBALANCE_BANNED_INTERRUPTS so irqbalance keeps running for other IRQs
@@ -3493,8 +3559,10 @@ async def _reset_irq_pinning_one(
     cpus: list[int] | None = None,
     name_pattern: str = "",
 ) -> dict:
+    """Restore default affinity and report both post-reset mask readbacks."""
     errors: list[str] = []
     applied: list[str] = []
+    readback: list[dict] = []
 
     if not interface and not pci and not irqs and not name_pattern:
         return {
@@ -3529,6 +3597,32 @@ async def _reset_irq_pinning_one(
         )
         if r2.exit_code == 0:
             applied.append(f"IRQ {irq} affinity restored to default ({default_mask})")
+            rv = await _ssh.run(
+                host,
+                f'printf \'{{"smp":"%s","effective":"%s"}}\' '
+                f'"$(cat /proc/irq/{int(irq)}/smp_affinity 2>/dev/null)" '
+                f'"$(cat /proc/irq/{int(irq)}/effective_affinity_list '
+                '2>/dev/null)"',
+            )
+            parsed = _parse_irq_affinity_json(rv.stdout)
+            if parsed is None:
+                errors.append(
+                    f"affinity readback failed for IRQ {irq}: "
+                    f"unparseable '{rv.stdout.strip()}'"
+                )
+            else:
+                smp, effective = parsed
+                readback.append({"irq": irq, "smp": smp, "effective": effective})
+                if not smp or not effective:
+                    errors.append(
+                        f"affinity readback empty for IRQ {irq}: "
+                        f"smp='{smp}', effective='{effective}'"
+                    )
+                else:
+                    applied.append(
+                        f"IRQ {irq} affinity readback: smp='{smp}', "
+                        f"effective='{effective}'"
+                    )
         else:
             errors.append(
                 f"restore smp_affinity failed for IRQ {irq}: {r2.stdout.strip()}"
@@ -3594,6 +3688,7 @@ async def _reset_irq_pinning_one(
         "irq_numbers": irq_numbers,
         "status": "error" if errors else "ok",
         "applied": applied,
+        "readback": readback,
         "errors": errors,
     }
 
@@ -3609,7 +3704,7 @@ async def reset_irq_pinning(
     user: str = "root",
     ssh_key_path: str = "",
 ) -> str:
-    """Undo a previous pin_irq call: restores default smp_affinity for the device's IRQs, removes them from IRQBALANCE_BANNED_INTERRUPTS, and unmasks+restarts irqbalance. Pass `cpus` (the CPU list previously used) to also clear IRQBALANCE_BANNED_CPUS entries for a prior ban_cpu pin. Safe to call unconditionally regardless of which irqbalance_mode was previously used — use this before re-tuning a host that may carry a stale pin from a previous ticket."""
+    """Undo a previous pin_irq call: restores default smp_affinity for the device's IRQs, removes them from IRQBALANCE_BANNED_INTERRUPTS, and unmasks+restarts irqbalance. Pass `cpus` (the CPU list previously used) to also clear IRQBALANCE_BANNED_CPUS entries for a prior ban_cpu pin. The result includes each IRQ's read-back smp_affinity and effective_affinity_list. Safe to call unconditionally regardless of which irqbalance_mode was previously used — use this before re-tuning a host that may carry a stale pin from a previous ticket."""
     await _ensure_init()
     return json.dumps(
         await _reset_irq_pinning_one(
