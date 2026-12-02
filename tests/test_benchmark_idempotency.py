@@ -739,9 +739,12 @@ class TestControllerMcpHealthCheck:
 
         class _StartSSH:
             async def run(self, host, command, timeout=300, mutating=None, **kw):
-                start_calls.append((host, command))
                 from types import SimpleNamespace as _NS
 
+                if "crucible start mcp-server" not in command:
+                    # #1404 identity preflight: the controller is ready.
+                    return _NS(exit_code=0, stdout="identity=1", stderr="")
+                start_calls.append((host, command))
                 return _NS(exit_code=0, stdout="", stderr="")
 
         benchmark_server._ssh = _StartSSH()

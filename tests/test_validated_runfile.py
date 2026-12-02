@@ -144,7 +144,9 @@ async def test_crucible_execution_does_not_use_local_validation_result():
 
     assert result["status"] == "completed"
     assert "result_summary" in result
-    assert ssh.calls == []
+    # #1404: the read-only Crucible identity preflight may run over SSH;
+    # execution itself must not.
+    assert [c for c in ssh.calls if ".crucible/identity" not in c["command"]] == []
 
 
 @pytest.mark.asyncio
@@ -200,7 +202,9 @@ async def test_valid_runfile_proceeds():
     )
 
     assert result["status"] in ("completed", "failed")
-    assert ssh.calls == []
+    # #1404: the read-only Crucible identity preflight may run over SSH;
+    # execution itself must not.
+    assert [c for c in ssh.calls if ".crucible/identity" not in c["command"]] == []
 
 
 # ── Persist tests ────────────────────────────────────────
@@ -221,7 +225,9 @@ async def test_persist_no_ticket_id():
         )
 
     assert result["status"] in ("completed", "failed")
-    assert ssh.calls == []
+    # #1404: the read-only Crucible identity preflight may run over SSH;
+    # execution itself must not.
+    assert [c for c in ssh.calls if ".crucible/identity" not in c["command"]] == []
 
 
 # ── _build_messages injection tests ──────────────────────
