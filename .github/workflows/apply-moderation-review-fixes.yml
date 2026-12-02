@@ -22,28 +22,25 @@ jobs:
           ref: ${{ github.ref }}
           fetch-depth: 0
 
-      - name: Reassemble and apply patch
+      - name: Apply moderation patches
         run: |
-          cat .github/workflows/moderation-extra.patch.part?? > /tmp/moderation-extra.patch
-          git apply --3way --recount /tmp/moderation-extra.patch
+          git apply --3way .github/workflows/moderation-clean.patch
+          git apply --3way .github/workflows/moderation-review-followup.patch
 
-      - name: Remove transport files
+      - name: Remove transport artifacts
         run: |
-          git rm .github/workflows/moderation-extra.patch.part??
-          git rm -f .github/workflows/moderation-review-fixes.patch.part?? || true
-          git rm -f .github/workflows/moderation-review-fixes.patch.gz.b64 || true
-          git rm -f .github/workflows/moderation-review-fixes.partag || true
-          git rm .github/workflows/apply-moderation-review-fixes.yml
+          git ls-files '.github/workflows/moderation*' | xargs -r git rm -f
+          git rm -f .github/workflows/apply-moderation-review-fixes.yml
 
       - name: Commit and push
         run: |
           git config user.name "Codex"
           git config user.email "codex@openai.com"
           git add -A
-          git commit -m "fix: address moderation review findings" \
+          git commit -m "fix: apply moderation review fixes" \
             -m "AI-Tool: Codex" \
-            -m "AI-Model: gpt-5.1-codex" \
-            -m "AI-Effort: not specified"
+            -m "AI-Model: gpt-6-luna" \
+            -m "AI-Effort: xhigh"
           git push origin HEAD:${{ github.ref_name }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

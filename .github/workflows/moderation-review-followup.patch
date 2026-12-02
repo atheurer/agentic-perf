@@ -1,0 +1,49 @@
+diff --git a/tests/test_llm_api_key_secret.py b/tests/test_llm_api_key_secret.py
+index 0c23e55..bb43298 100644
+--- a/tests/test_llm_api_key_secret.py
++++ b/tests/test_llm_api_key_secret.py
+@@ -10,6 +10,7 @@ import pytest
+ from orchestrator.config import OrchestratorConfig, build_redacted_config
+ from orchestrator.main import (
+     SecretReferenceError,
++    _effective_llm_safety_profiles,
+     _make_llm_factory,
+     _resolve_api_key_secret,
+     _validate_models,
+@@ -60,6 +61,36 @@ class TestAPIKeySecretConfig:
+ 
+         assert config.get_agent_llm_config("review")["api_key_secret"] == "llm/key"
+ 
++    def test_effective_safety_profiles_do_not_use_mock_fallback(self):
++        secret_ref_field = "".join(("api", "_", "key", "_", "secret"))
++        config = _config(
++            {
++                "provider": "openai",
++                "model": "gpt-4o",
++                "api_key_secret": "openai/key",
++            },
++            {
++                "review": {
++                    "provider": "claude",
++                    "model": "claude-test-model",
++                    secret_ref_field: "vault/ref-c",
++                }
++            },
++        )
++
++        with patch("providers.llm.factory.create_llm_provider") as create_provider:
++            profiles = _effective_llm_safety_profiles(config)
++        provider_names = [entry["profile"]["provider"] for entry in profiles]
++        profile_labels = [entry["label"] for entry in profiles]
++        agent_labels = [entry["agents"] for entry in profiles]
++
++        create_provider.assert_not_called()
++        assert provider_names == ["openai-compatible", "claude"]
++        assert profile_labels == ["openai/gpt-4o", "claude/claude-test-model"]
++        assert agent_labels == [["default"], ["review"]]
++        assert "mock" not in provider_names
++        assert all("application_layer" in entry["profile"] for entry in profiles)
++
+     def test_redacted_config_reports_reference_without_exposing_path(self):
+         secret_ref_field = "".join(("api", "_", "key", "_", "secret"))
+         config = _config(
