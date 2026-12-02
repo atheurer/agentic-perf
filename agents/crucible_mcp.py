@@ -353,6 +353,16 @@ class CrucibleMCPAdapter:
             )
         return self._client
 
+    def _redact_error_text(self, text: str) -> str:
+        try:
+            from providers.redaction import get_shared_redactor
+
+            return get_shared_redactor().redact_string(
+                self.ticket_id or "unscoped", text
+            )
+        except Exception:
+            return "[REDACTED:redaction_unavailable]"
+
     async def _ensure_connected(self) -> None:
         """Connect on first use and surface transport init as one leaf cause."""
         if self._connected:
@@ -363,7 +373,7 @@ class CrucibleMCPAdapter:
             raise
         except Exception as exc:
             raise MCPToolCallError(
-                _exception_leaf_text(exc),
+                self._redact_error_text(_exception_leaf_text(exc)),
                 "transport_before_send",
             ) from exc
 
@@ -394,7 +404,7 @@ class CrucibleMCPAdapter:
                     await self._client.disconnect()
                 except Exception:
                     pass
-        await self.connect()
+        await self._ensure_connected()
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """Call one Crucible MCP tool through the private client."""

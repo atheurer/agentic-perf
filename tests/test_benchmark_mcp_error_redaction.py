@@ -5,11 +5,13 @@ from __future__ import annotations
 import agents.benchmark.server as benchmark
 
 
-def test_redact_ticket_text_uses_ticket_scoped_redactor(monkeypatch) -> None:
+def test_redact_ticket_text_uses_ticket_scoped_string_redactor(monkeypatch) -> None:
+    seen: list[tuple[str, str]] = []
+
     class _Redactor:
-        def redact(self, ticket_id: str, value: str) -> str:
-            assert ticket_id == "PERF-TEST"
-            return value.replace("SECRET-TOKEN", "[REDACTED]")
+        def redact_string(self, ticket_id: str, text: str) -> str:
+            seen.append((ticket_id, text))
+            return text.replace("SECRET-TOKEN", "[REDACTED]")
 
     monkeypatch.setattr(
         "providers.redaction.get_shared_redactor",
@@ -18,10 +20,148 @@ def test_redact_ticket_text_uses_ticket_scoped_redactor(monkeypatch) -> None:
     monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
 
     assert benchmark._redact_ticket_text("bearer SECRET-TOKEN") == "bearer [REDACTED]"
+    assert seen == [("PERF-TEST", "bearer SECRET-TOKEN")]
 
 
-def test_redact_ticket_text_without_ticket_returns_unchanged(monkeypatch) -> None:
+def test_redact_ticket_text_without_ticket_uses_unscoped_scope(monkeypatch) -> None:
+    seen: list[tuple[str, str]] = []
+
+    class _Redactor:
+        def redact_string(self, ticket_id: str, text: str) -> str:
+            seen.append((ticket_id, text))
+            return text.replace("SECRET-TOKEN", "[REDACTED]")
+
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: _Redactor(),
+    )
     monkeypatch.setattr(benchmark, "_ticket", {})
     monkeypatch.delenv("TICKET_ID", raising=False)
 
-    assert benchmark._redact_ticket_text("SECRET-TOKEN") == "SECRET-TOKEN"
+    assert benchmark._redact_ticket_text("SECRET-TOKEN") == "[REDACTED]"
+    assert seen == [("unscoped", "SECRET-TOKEN")]
+
+
+def test_redact_ticket_text_fails_closed_when_redactor_raises(monkeypatch) -> None:
+    class _Redactor:
+        def redact_string(self, ticket_id: str, text: str) -> str:
+            raise RuntimeError("redactor unavailable")
+
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: _Redactor(),
+    )
+    monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
+
+    assert (
+        benchmark._redact_ticket_text("bearer SECRET-TOKEN")
+        == "[REDACTED:redaction_unavailable]"
+    )
+
+
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+
+class _Redactor:
+    def redact_string(self, ticket_id: str, text: str) -> str:
+        assert ticket_id == "PERF-TEST"
+        return text.replace("SECRET-TOKEN", "[REDACTED]")
+
+
+class _ReachableAdapter:
+    controller = "controller.example"
+
+    def endpoint(self) -> str:
+        return "http://controller.example:8889/mcp"
+
+    async def health_check(self) -> None:
+        raise ExceptionGroup(
+            "unhandled errors in a TaskGroup",
+            [httpx.ConnectError("Bearer SECRET-TOKEN")],
+        )
+
+
+@pytest.mark.asyncio
+async def test_crucible_unavailable_message_redacts_health_check_leaf(monkeypatch):
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: _Redactor(),
+    )
+    monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _ReachableAdapter())
+    monkeypatch.setattr(benchmark, "_ssh", None)
+
+    result = json.loads(
+        await benchmark._ensure_crucible_mcp_available(allow_start=False)
+    )
+
+    message = result["message"]
+    assert "SECRET-TOKEN" not in message
+    assert "[REDACTED]" in message
+    assert "TaskGroup" not in message
+
+
+@pytest.mark.asyncio
+async def test_crucible_start_failure_redacts_stderr_before_truncation(monkeypatch):
+    class _StartSSH:
+        async def run(self, host, command, timeout=30, mutating=None, **kwargs):
+            return SimpleNamespace(
+                exit_code=1,
+                stderr="Bearer SECRET-TOKEN failed",
+            )
+
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: _Redactor(),
+    )
+    monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _ReachableAdapter())
+    monkeypatch.setattr(benchmark, "_ssh", _StartSSH())
+
+    result = json.loads(
+        await benchmark._ensure_crucible_mcp_available(allow_start=True)
+    )
+
+    message = result["message"]
+    assert "SECRET-TOKEN" not in message
+    assert "[REDACTED]" in message
+
+
+@pytest.mark.asyncio
+async def test_crucible_post_start_failure_redacts_leaf(monkeypatch):
+    class _PostStartAdapter(_ReachableAdapter):
+        checks = 0
+
+        async def health_check(self) -> None:
+            self.checks += 1
+            if self.checks == 1:
+                raise httpx.ConnectError("connection refused")
+            raise ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [RuntimeError("Bearer SECRET-TOKEN")],
+            )
+
+    class _StartSSH:
+        async def run(self, host, command, timeout=30, mutating=None, **kwargs):
+            return SimpleNamespace(exit_code=0, stderr="")
+
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: _Redactor(),
+    )
+    monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _PostStartAdapter())
+    monkeypatch.setattr(benchmark, "_ssh", _StartSSH())
+
+    result = json.loads(
+        await benchmark._ensure_crucible_mcp_available(allow_start=True)
+    )
+
+    message = result["message"]
+    assert "SECRET-TOKEN" not in message
+    assert "[REDACTED]" in message
+    assert "TaskGroup" not in message

@@ -282,8 +282,10 @@ async def test_health_check_discards_stale_connection_and_reconnects():
     )
     await instance.connect()
     client.stale = True
-    with pytest.raises(ConnectionError):
+    with pytest.raises(MCPToolCallError) as exc_info:
         await instance.health_check()
+    assert "connection refused" in str(exc_info.value)
+    assert exc_info.value.retry_classification == "transport_before_send"
     # The stale connection was discarded; the next attempt reconnects.
     assert not instance.connected
     client.stale = False
@@ -317,6 +319,76 @@ async def test_call_tool_unwraps_initial_connect_exception_group():
 
     with pytest.raises(MCPToolCallError) as exc_info:
         await instance.call_tool("crucible_info", {})
+
+    rendered = str(exc_info.value)
+    assert "connection refused" in rendered
+    assert "TaskGroup" not in rendered
+    assert exc_info.value.retry_classification == "transport_before_send"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_redacts_initial_connect_error(monkeypatch):
+    class _Redactor:
+        def redact_string(self, ticket_id: str, text: str) -> str:
+            assert ticket_id == "PERF-MCP"
+            return text.replace("SECRET-TOKEN", "[REDACTED]")
+
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: _Redactor(),
+    )
+
+    class _FailingConnectClient(FakeMCPClient):
+        async def connect_streamable_http(self, **kwargs: Any) -> None:
+            raise ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [RuntimeError("Bearer SECRET-TOKEN")],
+            )
+
+    client = _FailingConnectClient(
+        json.dumps({"mcp_contract_version": "3", "execution_supported": True})
+    )
+    instance = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-MCP",
+        agent_id="benchmark-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=SecretProvider(),
+        client=client,
+    )
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await instance.call_tool("crucible_info", {})
+
+    rendered = str(exc_info.value)
+    assert "SECRET-TOKEN" not in rendered
+    assert "[REDACTED]" in rendered
+    assert "TaskGroup" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_health_check_normalizes_initial_connect_exception_group():
+    class _FailingConnectClient(FakeMCPClient):
+        async def connect_streamable_http(self, **kwargs: Any) -> None:
+            raise ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [httpx.ConnectError("connection refused")],
+            )
+
+    client = _FailingConnectClient(
+        json.dumps({"mcp_contract_version": "3", "execution_supported": True})
+    )
+    instance = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-MCP",
+        agent_id="benchmark-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=SecretProvider(),
+        client=client,
+    )
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await instance.health_check()
 
     rendered = str(exc_info.value)
     assert "connection refused" in rendered

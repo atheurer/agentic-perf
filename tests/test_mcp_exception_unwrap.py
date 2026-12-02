@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -9,6 +10,7 @@ import httpx
 import pytest
 
 from agents.mcp_client import (
+    _MCP_TIMEOUT_CANCELLATION,
     AgentMCPClient,
     MCPToolCallError,
     _ConnectParams,
@@ -18,7 +20,7 @@ from agents.mcp_client import (
     _ServerConnection,
 )
 from providers.ssh import annotate_host_key_error
-from providers.tracing import TraceContext
+from providers.tracing import LifecycleState, RetryKind, TraceContext
 
 
 def _trace_context() -> TraceContext:
@@ -230,4 +232,124 @@ async def test_call_tool_reports_grouped_disconnect_leaf_on_reconnect_failure(
     assert "reconnection failed: pipe gone" in rendered
     assert "TaskGroup" not in rendered
     assert exc_info.value.retry_classification == "ambiguous_after_send"
+    assert session.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_call_tool_grouped_timeout_records_one_terminal_event() -> None:
+    timeout = asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION)
+    error = BaseExceptionGroup(
+        "timeout cleanup",
+        [timeout, RuntimeError("cleanup failed")],
+    )
+    client, session = _make_client(error)
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    assert session.call_count == 1
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+    assert terminal[0].lifecycle.retry_kind == RetryKind.AMBIGUOUS_AFTER_SEND
+
+
+@pytest.mark.asyncio
+async def test_call_tool_fatal_group_is_reraised_without_terminal_failure() -> None:
+    error = BaseExceptionGroup("fatal", [SystemExit(2)])
+    client, session = _make_client(error)
+
+    with pytest.raises(BaseExceptionGroup):
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    assert session.call_count == 1
+    assert not any(
+        event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+        for event in client.audit_events
+    )
+
+
+@pytest.mark.asyncio
+async def test_call_tool_pre_hook_mixed_group_propagates_cancellation() -> None:
+    client, _session = _make_client(RuntimeError("unused"))
+    client.pre_call_hook = AsyncMock(
+        side_effect=BaseExceptionGroup(
+            "hook cancellation",
+            [
+                asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                RuntimeError("hook cleanup failed"),
+            ],
+        )
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+
+@pytest.mark.asyncio
+async def test_call_tool_host_key_annotation_survives_to_audit() -> None:
+    fingerprint = "SHA256:" + "B" * 43
+    stderr = (
+        "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED\n"
+        "Host key for controller.example has changed\n"
+        f"SHA256:{fingerprint.split(':', 1)[1]}\n"
+    )
+    annotation = annotate_host_key_error(stderr)
+    error = ExceptionGroup(
+        "unhandled errors in a TaskGroup",
+        [RuntimeError(annotation)],
+    )
+    client, _session = _make_client(error)
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    rendered = str(exc_info.value)
+    assert "Host key changed for controller.example" in rendered
+    assert fingerprint in rendered
+    assert "host-key replacement tool" in rendered
+    audit_error = client.audit_events[-1].error
+    assert audit_error is not None
+    assert "Host key changed for controller.example" in (audit_error.message or "")
+    assert fingerprint in (audit_error.message or "")
+
+
+@pytest.mark.asyncio
+async def test_call_tool_reconnect_success_keeps_leaf_diagnostic(monkeypatch) -> None:
+    error = ExceptionGroup(
+        "unhandled errors in a TaskGroup",
+        [BrokenPipeError("pipe gone")],
+    )
+    client, session = _make_client(
+        error,
+        connect_params=_default_connect_params(),
+    )
+
+    async def _reconnected(_conn):
+        return True
+
+    monkeypatch.setattr(client, "_reconnect_server", _reconnected)
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    rendered = str(exc_info.value)
+    assert "disconnected during tool" in rendered
+    assert "pipe gone" in rendered
+    assert "Reconnected for future calls" in rendered
+    assert "TaskGroup" not in rendered
     assert session.call_count == 1

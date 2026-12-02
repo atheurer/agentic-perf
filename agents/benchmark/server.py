@@ -118,15 +118,12 @@ def _is_run_document_too_large(exc: MCPToolCallError) -> bool:
 def _redact_ticket_text(text: str) -> str:
     """Redact ticket-scoped secrets from an operator-facing message."""
     ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
-    if not ticket_id:
-        return text
     try:
         from providers.redaction import get_shared_redactor
 
-        redacted = get_shared_redactor().redact(ticket_id, text)
+        return get_shared_redactor().redact_string(ticket_id or "unscoped", text)
     except Exception:
-        return text
-    return redacted if isinstance(redacted, str) else text
+        return "[REDACTED:redaction_unavailable]"
 
 
 def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
@@ -1292,7 +1289,7 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
                     remediation = (
                         f"Attempting to start it on the controller failed "
                         f"(exit {started.exit_code}: "
-                        f"{_redact_ticket_text((started.stderr or '').strip()[:300])}). "
+                        f"{_redact_ticket_text((started.stderr or '').strip())[:300]}). "
                         f"{remediation}"
                     )
             except Exception as start_exc:

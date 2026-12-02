@@ -163,11 +163,28 @@ def _exception_leaf_text(exc: BaseException) -> str:
     return "; ".join(texts) if texts else str(exc)
 
 
+def _group_members(exc: BaseException) -> list[BaseException]:
+    """Flatten group members without following cause/context chains."""
+    members: list[BaseException] = []
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup) and current.exceptions:
+            pending[0:0] = list(current.exceptions)
+        else:
+            members.append(current)
+    return members
+
+
 def _group_cancellation(exc: BaseException) -> asyncio.CancelledError | None:
-    """Return a cancellation leaf hidden inside an exception group, if any."""
-    for leaf in _exception_leaves(exc):
-        if isinstance(leaf, asyncio.CancelledError):
-            return leaf
+    """Return a cancellation member hidden inside an exception group, if any."""
+    for member in _group_members(exc):
+        if isinstance(member, asyncio.CancelledError):
+            return member
     return None
 
 
@@ -1447,7 +1464,22 @@ class AgentMCPClient:
             )
             try:
                 await connect_task
-            except Exception as exc:
+            except (Exception, BaseExceptionGroup) as exc:
+                cancellation = _group_cancellation(exc)
+                if cancellation is not None:
+                    raise cancellation
+                fatal = next(
+                    (
+                        member
+                        for member in _group_members(exc)
+                        if isinstance(member, BaseException)
+                        and not isinstance(member, Exception)
+                        and not isinstance(member, asyncio.CancelledError)
+                    ),
+                    None,
+                )
+                if fatal is not None:
+                    raise
                 logger.warning(
                     "Failed to reconnect MCP server %s (error_type=%s)",
                     conn.name,
@@ -1779,7 +1811,11 @@ class AgentMCPClient:
                         if cancellation_state == LifecycleState.TIMED_OUT
                         else OperationOutcome.CANCELLED
                     ),
-                    retry_kind=RetryKind.NONE,
+                    retry_kind=(
+                        RetryKind.AMBIGUOUS_AFTER_SEND
+                        if cancellation_state == LifecycleState.TIMED_OUT
+                        else RetryKind.NONE
+                    ),
                     error=exc,
                 )
                 if audit_state is not None and terminal_recorded:
@@ -1787,15 +1823,15 @@ class AgentMCPClient:
                     audit_state.request_sent = True
                     audit_state.retry_classification = "ambiguous_after_send"
                 if terminal_recorded:
-                    setattr(exc, "mcp_audit_recorded", True)
-                raise
+                    setattr(cancellation, "mcp_audit_recorded", True)
+                raise cancellation
             fatal = next(
                 (
-                    leaf
-                    for leaf in _exception_leaves(exc)
-                    if isinstance(leaf, BaseException)
-                    and not isinstance(leaf, Exception)
-                    and not isinstance(leaf, asyncio.CancelledError)
+                    member
+                    for member in _group_members(exc)
+                    if isinstance(member, BaseException)
+                    and not isinstance(member, Exception)
+                    and not isinstance(member, asyncio.CancelledError)
                 ),
                 None,
             )
@@ -1835,8 +1871,9 @@ class AgentMCPClient:
                 if reconnected:
                     message = (
                         f"MCP server {conn.name!r} disconnected during "
-                        f"tool {name!r}. Reconnected for future calls, "
-                        f"but this call was not retried (ambiguous state)."
+                        f"tool {name!r} ({_exception_leaf_text(exc)}). "
+                        f"Reconnected for future calls, but this call was "
+                        f"not retried (ambiguous state)."
                     )
                 else:
                     message = (
@@ -2079,7 +2116,31 @@ class AgentMCPClient:
                 if message != str(exc):
                     raise MCPToolCallError(message, exc.retry_classification) from exc
                 raise
-            except Exception as e:
+            except (Exception, BaseExceptionGroup) as e:
+                cancellation = _group_cancellation(e)
+                if cancellation is not None:
+                    if not getattr(cancellation, "mcp_audit_recorded", False):
+                        self._record_boundary(
+                            conn,
+                            LifecycleState.CANCELLED,
+                            context=context,
+                            tool_name=name,
+                            outcome=OperationOutcome.CANCELLED,
+                            error=e,
+                        )
+                    raise cancellation
+                fatal = next(
+                    (
+                        member
+                        for member in _group_members(e)
+                        if isinstance(member, BaseException)
+                        and not isinstance(member, Exception)
+                        and not isinstance(member, asyncio.CancelledError)
+                    ),
+                    None,
+                )
+                if fatal is not None:
+                    raise
                 # Ordinary hooks do not have an audited dispatch contract. If
                 # one raises, preserve the existing ambiguous classification.
                 self._record_boundary(
