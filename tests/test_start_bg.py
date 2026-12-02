@@ -2478,12 +2478,26 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
     assert first_start.returncode == 0, first_start.stdout + first_start.stderr
     assert "Orchestrator started" in first_start.stdout
 
+    def supervisor_lock_owner() -> int | None:
+        """PID named by the supervisor lock, only when that PID is alive."""
+        try:
+            text = (home / "orchestrator-supervisor.lock").read_text().strip()
+        except OSError:
+            return None
+        if not text.isdigit():
+            return None
+        pid = int(text)
+        return pid if Path(f"/proc/{pid}").exists() else None
+
     # The supervisor exists (process matches) but has NOT acquired its lock
     # yet; restart must block until it does.
     restarted = run_launcher("restart")
     assert restarted.returncode == 0, restarted.stdout + restarted.stderr
     assert "Services stopped" in restarted.stdout
     assert "Orchestrator started" in restarted.stdout
+    # Restart may report success only once the replacement supervisor owns
+    # its lock; otherwise a subsequent stop can miss it (#1399).
+    assert supervisor_lock_owner() is not None
     # By the time restart reports success, the new supervisor must own its
     # lock, so an immediate stop reaches it.
     stopped = run_launcher("stop")
