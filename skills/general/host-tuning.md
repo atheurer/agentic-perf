@@ -94,7 +94,9 @@ restore default `smp_affinity`, clear the IRQ from
 often reused across ticket iterations without teardown — if a previous
 ticket pinned IRQs differently (different NUMA node, different CPU count),
 call `reset_irq_pinning` before re-tuning rather than layering a new pin on
-top of stale bans.
+top of stale bans. Each `readback` entry uses `smp_affinity` for the hex mask
+and `effective_affinity_list` for the decimal CPU list; the latter is `null`
+when the kernel does not expose it.
 
 ## Recording the Baseline
 
@@ -107,7 +109,9 @@ Do not ask the operator for state a getter can read:
   ones stay on `fq_codel`, and a flow only ever hits one leaf.
 - `get_irq_affinity(host, interface | pci, name_pattern)` — the bounded
   NAME -> IRQ -> CPU table. Filtering happens on the host, so the payload does
-  not depend on CPU count and does not truncate on large hosts.
+  not depend on CPU count and does not truncate on large hosts. If every
+  affinity readback line is unparseable, the result is an error rather than an
+  all-inactive table.
 
 Use these to record before/after state, to produce the "identify by name"
 evidence a contract asks for, and after a benchmark or reboot to detect drift.
@@ -168,16 +172,21 @@ Example (AMD R7725, ConnectX-7 NIC on NUMA node 1):
        # Declared contract, not the tool's own output: every live IRQ must
        # sit inside this CPU set or verification fails the host.
        "irq_cpus": <from_ticket>,  # e.g. "192-207" or [192, ..., 207]
-       "irq_assignments": result["assignments"],  # e.g. [{"irq": 42, "cpu": 194}]
+       # Each assignment includes the irq/cpu pair plus smp/effective masks:
+       # [{"irq": 42, "cpu": 194, "smp": "194", "effective": "194", ...}]
+       "irq_assignments": result["assignments"],
    })
 ```
 
 `irq_cpus` is the check that catches a pin wider than the ticket allows;
 `irq_assignments` alone only re-confirms what `pin_irq` just did, so never
 pass it as the only IRQ expectation. `pin_irq` also echoes `requested_cpus`
-and `applied_cpus` and returns status=error if an explicit request cannot be
-applied exactly. An inactive irqbalance is reported as `not_running`, not an
-error — there is nothing that could override the pin.
+and `applied_cpus` and returns status=error if the writable `smp_affinity_list`
+mask cannot satisfy an explicit request exactly. Managed IRQs can legitimately
+report a wider `effective_affinity_list`; `pin_irq` records it in each
+assignment and reports a mismatch in `warnings` without failing the pin. An
+inactive irqbalance is reported as `not_running`, not an error — there is
+nothing that could override the pin.
 
 `verify_host_tuning` also checks every per-queue qdisc leaf (not just the `mq`
 root), the declared coalescing keys (`n/a` fields are reported as
