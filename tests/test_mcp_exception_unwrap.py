@@ -17,6 +17,7 @@ from agents.mcp_client import (
     _exception_leaf_text,
     _exception_leaves,
     _is_disconnect_error,
+    _MCPRegistrationRefreshError,
     _ServerConnection,
 )
 from providers.ssh import annotate_host_key_error
@@ -548,11 +549,14 @@ async def test_streamable_connect_grouped_fatal_is_reraised(monkeypatch) -> None
 
 @pytest.mark.asyncio
 async def test_streamable_list_tools_group_cleans_up_connection(monkeypatch) -> None:
+    exited = {"value": False}
+
     class _GoodTransport:
         async def __aenter__(self):
             return (object(), object())
 
         async def __aexit__(self, *_args):
+            exited["value"] = True
             return False
 
     class _BadSession:
@@ -599,6 +603,7 @@ async def test_streamable_list_tools_group_cleans_up_connection(monkeypatch) -> 
         reset_trace_context(token)
 
     assert "controller" not in client._servers
+    assert exited["value"] is True
     terminal = [
         event
         for event in client.audit_events
@@ -612,3 +617,30 @@ async def test_streamable_list_tools_group_cleans_up_connection(monkeypatch) -> 
     ]
     assert len(terminal) == 1
     assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+
+
+@pytest.mark.asyncio
+async def test_reconnected_policy_refresh_group_becomes_registration_error() -> None:
+    client, _session = _make_client(RuntimeError("unused"))
+    conn = client._servers["test-server"]
+
+    class _BadSession:
+        async def list_tools(self):
+            raise BaseExceptionGroup(
+                "list",
+                [
+                    asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                    httpx.ReadError("read failed"),
+                ],
+            )
+
+    conn.session = _BadSession()  # type: ignore[assignment]
+
+    with pytest.raises(_MCPRegistrationRefreshError) as exc_info:
+        await client._reconnected_tool_policy_error(
+            conn,
+            "check_host",
+            internal_dispatch=False,
+        )
+
+    assert exc_info.value.timed_out is True

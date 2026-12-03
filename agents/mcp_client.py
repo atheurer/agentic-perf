@@ -1666,18 +1666,42 @@ class AgentMCPClient:
 
         try:
             result = await session.list_tools()
-        except Exception as exc:
+        except (Exception, BaseExceptionGroup) as exc:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError() from exc
+            leaves = _exception_leaves(exc)
+            fatal = next(
+                (
+                    leaf
+                    for leaf in _group_members(exc)
+                    if isinstance(leaf, BaseException)
+                    and not isinstance(leaf, Exception)
+                    and not isinstance(leaf, asyncio.CancelledError)
+                ),
+                None,
+            )
+            if fatal is not None:
+                raise
+            error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
             logger.warning(
                 "Could not refresh MCP tools for %s after reconnect (error_type=%s)",
                 conn.name,
-                type(exc).__name__,
+                error_type,
             )
             raise _MCPRegistrationRefreshError(
                 name,
-                timed_out=isinstance(exc, TimeoutError)
-                or (
-                    isinstance(exc, McpError)
-                    and exc.error.code == httpx.codes.REQUEST_TIMEOUT
+                timed_out=any(
+                    isinstance(leaf, TimeoutError)
+                    or (
+                        isinstance(leaf, McpError)
+                        and leaf.error.code == httpx.codes.REQUEST_TIMEOUT
+                    )
+                    or (
+                        isinstance(leaf, asyncio.CancelledError)
+                        and leaf.args == (_MCP_TIMEOUT_CANCELLATION,)
+                    )
+                    for leaf in leaves
                 ),
             ) from None
 

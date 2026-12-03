@@ -44,14 +44,14 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
     except asyncio.CancelledError:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
-            raise
+            raise asyncio.CancelledError() from None
         if not task.cancelled():
             raise
         return
     except BaseExceptionGroup as exc:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
-            raise
+            raise asyncio.CancelledError() from exc
         fatal = next(
             (
                 member
@@ -178,7 +178,12 @@ class _JmpCallHook:
             )
         except asyncio.TimeoutError:
             dispatch_task.cancel(_MCP_TIMEOUT_CANCELLATION)
-            await _await_cancelled_task(dispatch_task)
+            try:
+                await _await_cancelled_task(dispatch_task)
+            except asyncio.CancelledError as drained_exc:
+                if audit_state.terminal_recorded:
+                    setattr(drained_exc, "mcp_audit_recorded", True)
+                raise
             request_sent = audit_state.request_sent
             retry_classification = audit_state.retry_classification
             if request_sent is None or retry_classification is None:
@@ -209,6 +214,10 @@ class _JmpCallHook:
                     dispatch_task.cancel(_MCP_PROVIDER_CANCELLATION)
                 try:
                     await _await_cancelled_task(dispatch_task)
+                except asyncio.CancelledError as drained_exc:
+                    if audit_state.terminal_recorded:
+                        setattr(drained_exc, "mcp_audit_recorded", True)
+                    raise
                 finally:
                     # _dispatch_mcp_request owns the terminal audit event for
                     # every completed dispatch, including success and failure.

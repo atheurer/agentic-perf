@@ -286,3 +286,46 @@ async def test_jmp_connect_grouped_timeout_records_one_terminal_event(monkeypatc
     assert len(terminal) == 1
     assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
     assert terminal[0].lifecycle.retry_kind == RetryKind.AMBIGUOUS_AFTER_SEND
+
+
+@pytest.mark.asyncio
+async def test_await_cancelled_task_preserves_caller_cancellation(monkeypatch):
+    from agents.jumpstarter_mcp import _await_cancelled_task
+
+    class _FakeCurrentTask:
+        def cancelling(self):
+            return 1
+
+    class _ChildAwaitable:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def __await__(self):
+            async def _raise():
+                raise self.exc
+
+            return _raise().__await__()
+
+        def cancelled(self):
+            return True
+
+    monkeypatch.setattr(
+        "agents.jumpstarter_mcp.asyncio.current_task",
+        lambda: _FakeCurrentTask(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await _await_cancelled_task(_ChildAwaitable(asyncio.CancelledError("child")))
+
+    with pytest.raises(asyncio.CancelledError):
+        await _await_cancelled_task(
+            _ChildAwaitable(
+                BaseExceptionGroup(
+                    "child",
+                    [
+                        asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                        RuntimeError("cleanup failed"),
+                    ],
+                )
+            )
+        )
