@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import traceback
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,17 @@ _POOL_KEY = "pool"
 _NAME_SELECTOR_KEY = "name"
 # Legacy selector key — auto-translated to name=.
 _DEVICE_SELECTOR_KEY = "device"
+
+
+def _call_site(depth: int = 6) -> str:
+    """Render the calling frames that led to a lease deletion.
+
+    A lease release is destructive and easy to trigger from an unexpected
+    caller, so the audit line carries the stack instead of only the lease
+    name.
+    """
+    frames = traceback.extract_stack()[:-2][-depth:]
+    return " <- ".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in frames)
 
 
 def _lease_already_released(exc: BaseException) -> bool:
@@ -988,6 +1000,14 @@ class JumpstarterResourceProvider(ResourceProvider):
         assert self._service is not None
 
         try:
+            # Deleting a lease ends the board allocation and cannot be undone.
+            # Log it at WARNING with the calling frames so a release that no
+            # agent reports intent for can be traced back to its caller.
+            logger.warning(
+                "[lease-audit] delete lease=%s caller=%s",
+                reservation_id,
+                _call_site(),
+            )
             await self._service.DeleteLease(name=reservation_id)
             self._active_leases.pop(reservation_id, None)
             logger.info(f"[jumpstarter] Lease deleted: {reservation_id}")
