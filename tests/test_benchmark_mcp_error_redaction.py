@@ -257,3 +257,4 @@ async def test_grouped_http_rejection_never_triggers_service_start(monkeypatch):
 
     assert ssh.calls == 0
     assert "rejected the request" in result["message"]
+    assert "not reachable" not in result["message"]

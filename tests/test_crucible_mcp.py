@@ -467,3 +467,42 @@ async def test_call_tool_http_503_is_ambiguous_not_validation():
         await instance.call_tool("crucible_info", {})
 
     assert exc_info.value.retry_classification == "ambiguous_after_send"
+
+
+@pytest.mark.asyncio
+async def test_call_tool_http_status_precedence_is_order_independent():
+    class _FailingConnectClient(FakeMCPClient):
+        def __init__(self, info: str, statuses: list[int]) -> None:
+            super().__init__(info)
+            self.statuses = statuses
+
+        async def connect_streamable_http(self, **kwargs: Any) -> None:
+            request = httpx.Request("GET", "http://controller.example:8889/mcp")
+            leaves = [
+                httpx.HTTPStatusError(
+                    "status",
+                    request=request,
+                    response=httpx.Response(status, request=request),
+                )
+                for status in self.statuses
+            ]
+            raise ExceptionGroup("unhandled errors in a TaskGroup", leaves)
+
+    for statuses in ([401, 503], [503, 401]):
+        client = _FailingConnectClient(
+            json.dumps({"mcp_contract_version": "3", "execution_supported": True}),
+            statuses,
+        )
+        instance = CrucibleMCPAdapter(
+            controller="controller.example",
+            ticket_id="PERF-MCP",
+            agent_id="benchmark-agent",
+            settings=CrucibleMCPSettings(),
+            secrets_provider=SecretProvider(),
+            client=client,
+        )
+
+        with pytest.raises(MCPToolCallError) as exc_info:
+            await instance.call_tool("crucible_info", {})
+
+        assert exc_info.value.retry_classification == "ambiguous_after_send"

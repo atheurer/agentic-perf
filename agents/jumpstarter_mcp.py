@@ -42,8 +42,16 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
     try:
         await task
     except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise
+        if not task.cancelled():
+            raise
         return
     except BaseExceptionGroup as exc:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise
         fatal = next(
             (
                 member

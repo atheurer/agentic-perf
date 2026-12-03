@@ -363,11 +363,13 @@ class CrucibleMCPAdapter:
         from httpx import HTTPStatusError, TransportError
 
         leaves = _exception_leaves(exc)
-        for leaf in leaves:
-            if not isinstance(leaf, HTTPStatusError):
-                continue
-            status = leaf.response.status_code
-            if status in {408, 425, 429} or status >= 500:
+        statuses = [
+            leaf.response.status_code
+            for leaf in leaves
+            if isinstance(leaf, HTTPStatusError)
+        ]
+        if statuses:
+            if any(status in {408, 425, 429} or status >= 500 for status in statuses):
                 return "ambiguous_after_send"
             return "validation"
         if any(

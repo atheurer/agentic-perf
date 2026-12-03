@@ -1306,14 +1306,17 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
                     f"Attempting to start it on the controller failed "
                     f"({_redact_ticket_text(_exception_leaf_text(start_exc))}). {remediation}"
                 )
+        detail = _redact_ticket_text(_exception_leaf_text(exc))
+        lead = (
+            f"The controller's Crucible MCP service is not reachable ({detail})."
+            if remediable
+            else f"The controller's Crucible MCP service rejected the request ({detail})."
+        )
         return json.dumps(
             {
                 "status": "failed",
                 "reason_code": "controller_mcp_unavailable",
-                "message": (
-                    f"The controller's Crucible MCP service is not "
-                    f"reachable ({_redact_ticket_text(_exception_leaf_text(exc))}). {remediation}"
-                ),
+                "message": f"{lead} {remediation}",
             }
         )
 

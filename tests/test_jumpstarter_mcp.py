@@ -20,8 +20,16 @@ from agents.mcp_client import (
     _MCP_TIMEOUT_CANCELLATION,
     AgentMCPClient,
     MCPHookResult,
+    MCPToolCallError,
+    _ServerConnection,
 )
-from providers.tracing import TraceContext, bind_trace_context, reset_trace_context
+from providers.tracing import (
+    LifecycleState,
+    RetryKind,
+    TraceContext,
+    bind_trace_context,
+    reset_trace_context,
+)
 
 
 class TestToolSets:
@@ -225,3 +233,56 @@ async def test_jmp_connect_grouped_timeout_returns_hook_result(monkeypatch):
     assert result.is_error is True
     assert result.request_sent is True
     assert result.audit_recorded is True
+
+
+@pytest.mark.asyncio
+async def test_jmp_connect_grouped_timeout_records_one_terminal_event(monkeypatch):
+    monkeypatch.setattr("agents.jumpstarter_mcp._JMP_CONNECT_TIMEOUT", 0.01)
+
+    class _TimeoutSession:
+        async def call_tool(self, name, arguments, meta=None):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                raise BaseExceptionGroup(
+                    "timeout cleanup",
+                    [
+                        asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                        RuntimeError("cleanup failed"),
+                    ],
+                ) from None
+
+    client = AgentMCPClient()
+    conn = _ServerConnection(
+        name="jumpstarter",
+        session=_TimeoutSession(),  # type: ignore[arg-type]
+        transport="stdio",
+        endpoint="jmp",
+        ticket_id="PERF-TEST",
+        agent_id="benchmark",
+        connected=True,
+    )
+    client._servers["jumpstarter"] = conn
+    client._tool_routing["jmp_connect"] = "jumpstarter"
+    client.pre_call_hook = _JmpCallHook(client).pre_call
+
+    with pytest.raises(MCPToolCallError):
+        await client.call_tool(
+            "jmp_connect",
+            {},
+            trace_context=TraceContext(ticket_id="PERF-TEST", agent_id="benchmark"),
+        )
+
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+    assert terminal[0].lifecycle.retry_kind == RetryKind.AMBIGUOUS_AFTER_SEND

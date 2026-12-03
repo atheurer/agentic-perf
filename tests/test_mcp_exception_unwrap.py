@@ -20,7 +20,13 @@ from agents.mcp_client import (
     _ServerConnection,
 )
 from providers.ssh import annotate_host_key_error
-from providers.tracing import LifecycleState, RetryKind, TraceContext
+from providers.tracing import (
+    LifecycleState,
+    RetryKind,
+    TraceContext,
+    bind_trace_context,
+    reset_trace_context,
+)
 
 
 def _trace_context() -> TraceContext:
@@ -563,7 +569,13 @@ async def test_streamable_list_tools_group_cleans_up_connection(monkeypatch) -> 
             return None
 
         async def list_tools(self):
-            raise BaseExceptionGroup("list", [httpx.ReadError("read failed")])
+            raise BaseExceptionGroup(
+                "list",
+                [
+                    asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                    httpx.ReadError("read failed"),
+                ],
+            )
 
     monkeypatch.setattr(
         "mcp.client.streamable_http.streamablehttp_client",
@@ -571,14 +583,32 @@ async def test_streamable_list_tools_group_cleans_up_connection(monkeypatch) -> 
     )
     monkeypatch.setattr("agents.mcp_client.ClientSession", _BadSession)
     client = AgentMCPClient()
-
-    with pytest.raises(BaseExceptionGroup):
-        await asyncio.wait_for(
-            client.connect_streamable_http(
-                url="http://controller:8889/mcp",
-                name="controller",
-            ),
-            timeout=2,
-        )
+    token = bind_trace_context(
+        TraceContext(ticket_id="PERF-TEST", agent_id="test-agent")
+    )
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(
+                client.connect_streamable_http(
+                    url="http://controller:8889/mcp",
+                    name="controller",
+                ),
+                timeout=2,
+            )
+    finally:
+        reset_trace_context(token)
 
     assert "controller" not in client._servers
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+        and event.action.phase == "list_tools"
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
