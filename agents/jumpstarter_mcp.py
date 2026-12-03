@@ -38,6 +38,12 @@ from providers.tracing import current_trace_context
 logger = logging.getLogger(__name__)
 
 
+def _is_internal_cancellation(args: tuple[Any, ...]) -> bool:
+    return len(args) == 1 and (
+        args[0] == _MCP_TIMEOUT_CANCELLATION or args[0] == _MCP_PROVIDER_CANCELLATION
+    )
+
+
 async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
     """Drain a cancelled task, tolerating cancellation-bearing groups."""
     try:
@@ -46,18 +52,12 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
             caller = _caller_cancellation_error()
-            if caller.args:
+            if caller.args and not _is_internal_cancellation(caller.args):
                 raise caller
             fallback = _caller_cancellation_error(fallback_task=task)
-            if fallback.args:
+            if fallback.args and not _is_internal_cancellation(fallback.args):
                 raise fallback
-            internal_markers = {
-                _MCP_TIMEOUT_CANCELLATION,
-                _MCP_PROVIDER_CANCELLATION,
-            }
-            if exc.args and not (
-                len(exc.args) == 1 and exc.args[0] in internal_markers
-            ):
+            if exc.args and not _is_internal_cancellation(exc.args):
                 raise
             raise asyncio.CancelledError() from None
         if not task.cancelled():
@@ -79,23 +79,16 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
             caller = _caller_cancellation_error()
-            if caller.args:
+            if caller.args and not _is_internal_cancellation(caller.args):
                 raise caller
             fallback = _caller_cancellation_error(fallback_task=task)
-            if fallback.args:
+            if fallback.args and not _is_internal_cancellation(fallback.args):
                 raise fallback
             cancellation = _group_cancellation(exc)
-            internal_markers = {
-                _MCP_TIMEOUT_CANCELLATION,
-                _MCP_PROVIDER_CANCELLATION,
-            }
             if (
                 cancellation is not None
                 and cancellation.args
-                and not (
-                    len(cancellation.args) == 1
-                    and cancellation.args[0] in internal_markers
-                )
+                and not _is_internal_cancellation(cancellation.args)
             ):
                 raise cancellation
             raise asyncio.CancelledError() from exc

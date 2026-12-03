@@ -265,7 +265,7 @@ class Redactor:
         exception rather than propagating the raw text.
         """
         try:
-            return self._redact_string_inner(ticket_id, text)
+            return self.redact_string_scopes([ticket_id], text)
         except Exception as exc:
             logger.error(
                 "redact_string failed for %s: %s", ticket_id, type(exc).__name__
