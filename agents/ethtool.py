@@ -598,7 +598,9 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
                 values[key] = match.group(2).lower()
             continue
         if line.lower().startswith("cqe mode"):
-            for match in re.finditer(r"CQE mode (RX|TX):\s*(\S+)", line, re.IGNORECASE):
+            for match in re.finditer(
+                r"(?:CQE mode\s+)?(RX|TX):\s*(\S+)", line, re.IGNORECASE
+            ):
                 direction = match.group(1).upper()
                 key = "cqe_mode_rx" if direction == "RX" else "cqe_mode_tx"
                 values[key] = match.group(2).lower()

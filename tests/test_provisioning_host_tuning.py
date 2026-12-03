@@ -1971,6 +1971,8 @@ class TestVerifyExtended:
                 "awk -v pat=": SSHResult(
                     stdout="1473\tIR-PCI-MSIX-0001:3f:00.0\t"
                     "mlx5_comp0@pci:0001:3f:00.0\n"
+                    "1474\tIR-PCI-MSIX-0001:3f:00.1\t"
+                    "mlx5_async0@pci:0001:3f:00.1\n"
                 ),
                 "smp_affinity_list": SSHResult(stdout="193"),
             }
@@ -1982,6 +1984,9 @@ class TestVerifyExtended:
             expected={"irq_name_pattern": "mlx5_comp0@", "irq_cpus": [193]},
         )
         assert result["checks"]["irq"]["irq_numbers"] == [1473]
+        assert result["checks"]["irq"]["excluded_vectors"] == [
+            {"name": "mlx5_async0@pci:0001:3f:00.1", "irq": 1474}
+        ]
         assert result["checks"]["irq"]["ok"] is True
         assert result["all_ok"] is True
 
@@ -2014,3 +2019,19 @@ class TestDeviceHelpers:
             _device_path("/abs", "")
         with pytest.raises(ValueError):
             _device_path("", "0000:21:00.0/../../x")
+
+
+COALESCE_TEXT_ONE_LINE_CQE = """\
+Coalesce parameters for eno16695np0:
+Adaptive RX: on  TX: off
+rx-usecs: 8
+rx-frames: 128
+CQE mode RX: on  TX: off
+"""
+
+
+def test_parses_one_line_cqe_mode_rx_tx():
+    result = parse_ethtool_coalesce(COALESCE_TEXT_ONE_LINE_CQE)
+
+    assert result["values"]["cqe_mode_rx"] == "on"
+    assert result["values"]["cqe_mode_tx"] == "off"

@@ -195,6 +195,14 @@ def _effective_controller_host(controller_host: str) -> str:
     explicit = str(controller_host or "").strip()
     if explicit:
         return explicit
+    fields = _ticket.get("custom_fields", {}) if isinstance(_ticket, dict) else {}
+    for key in ("assigned_hardware_ips", "ssh_hardware_ips"):
+        addresses = fields.get(key)
+        if not isinstance(addresses, dict):
+            continue
+        value = addresses.get("controller")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
     return ticket_controller_host(_ticket) or ""
 
 
@@ -1361,8 +1369,8 @@ async def ensure_prerequisites(
         extra_packages: Additional packages to install on all hosts
             beyond the endpoint-specific base host packages
         controller_host: The controller IP — harness prereqs are only
-            installed here. If empty, harness prereqs are skipped on
-            all hosts (only extra_packages are installed).
+            installed here. If omitted, the controller is resolved from
+            the ticket's assigned controller role.
     """
     await _ensure_init()
     custom_fields = _ticket.get("custom_fields", {})
@@ -1373,7 +1381,7 @@ async def ensure_prerequisites(
     extras = extra_packages or []
     # Normalize before exact comparison — whitespace-padded controller
     # addresses would otherwise target a bogus host.
-    controller = str(controller_host or "").strip()
+    controller = _effective_controller_host(controller_host)
     targets = [h for h in hosts if str(h).strip()]
     if controller and controller not in targets:
         # #1402: harness prerequisites live in controller scope
@@ -3869,18 +3877,40 @@ async def _verify_host_tuning_one(
         )
     else:
         irq_numbers, _resolved_pci = await _discover_irqs(host, interface=interface)
-    _resolved_pci, irq_vectors = await _irq_name_table(
+    _resolved_pci, all_irq_vectors = await _irq_name_table(
         host,
         interface=interface,
         pci=_resolved_pci,
-        name_pattern=irq_name_pattern,
     )
+    excluded_vectors: list[dict[str, Any]] = []
+    irq_vectors = all_irq_vectors
+    if irq_name_pattern and not pattern_error:
+        try:
+            compiled_pattern = re.compile(irq_name_pattern)
+        except re.error:
+            compiled_pattern = None
+        if compiled_pattern is not None:
+            irq_vectors = [
+                vector
+                for vector in all_irq_vectors
+                if compiled_pattern.search(str(vector.get("name", "")))
+            ]
+            excluded_vectors = [
+                vector
+                for vector in all_irq_vectors
+                if not compiled_pattern.search(str(vector.get("name", "")))
+            ]
     irq_names = {int(vector["irq"]): vector["name"] for vector in irq_vectors}
 
     irq_ok = True
     irq_check: dict = {"irq_numbers": irq_numbers}
     if irq_name_pattern:
         irq_check["name_pattern"] = irq_name_pattern
+    if excluded_vectors:
+        irq_check["excluded_vectors"] = [
+            {"name": vector["name"], "irq": int(vector["irq"])}
+            for vector in excluded_vectors
+        ]
     if pattern_error:
         irq_check["contract_error"] = pattern_error
         irq_ok = False

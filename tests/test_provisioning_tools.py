@@ -1484,3 +1484,20 @@ def test_summarize_skipped_not_double_counted():
         }
     )
     assert "1 success, 1 skipped, 0 failed" in summary["summary"]
+
+
+def test_effective_controller_host_prefers_allocation_over_stale_context(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "current-controller"},
+                "crucible_controller_context": {"host": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == "current-controller"
