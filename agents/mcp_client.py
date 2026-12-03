@@ -1808,8 +1808,18 @@ class AgentMCPClient:
                 for leaf in leaves
             )
             current = asyncio.current_task()
-            if current is not None and current.cancelling() and not mcp_timeout:
-                raise _caller_cancellation_error() from exc
+            if current is not None and current.cancelling():
+                cancellation = _group_cancellation(exc)
+                external = None
+                if (
+                    cancellation is not None
+                    and cancellation.args
+                    and not _is_internal_cancellation_args(cancellation.args)
+                ):
+                    external = cancellation
+                propagated = external or _caller_cancellation_error()
+                setattr(propagated, "mcp_timeout", mcp_timeout)
+                raise propagated from exc
             error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
             logger.warning(
                 "Could not refresh MCP tools for %s after reconnect (error_type=%s)",
