@@ -20,8 +20,19 @@ user-provided hostname under this policy also trusts the key presented via
 the network path to that hostname. The tool targets that host's entry and
 refuses a key that changes between inspection and replacement.
 
-**Orchestrator to controller:** this tool does not update the orchestrator's
-host records. Ask the operator for help if that connection has a changed key.
+**Orchestrator to controller (agentic-perf host):** this tool does not update
+the orchestrator's host records. That trust domain is owned by the operator
+running the agentic-perf instance. If a changed key blocks every controller
+call, the operator can refresh both the hostname and resolved-IP entries:
+
+```bash
+ssh-keygen -R <controller-host>
+ssh-keygen -R <controller-ip>
+ssh-keyscan -T 5 -t ecdsa,ed25519 <controller-host> <controller-ip> \
+  >> /root/.ssh/known_hosts   # or the instance user's known_hosts
+```
+
+Treat this as a fallback for a real changed-key failure, not routine setup.
 
 Also re-establish the trust the workflow needs after a reimage:
 

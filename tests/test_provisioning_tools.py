@@ -1594,3 +1594,53 @@ def test_effective_controller_host_ignores_stale_ssh_for_targets_only_allocation
     )
 
     assert _effective_controller_host("") == ""
+
+
+@pytest.mark.asyncio
+async def test_verify_crucible_connectivity_failure_blocks(mock_ssh, monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+    mock_ssh._results = {
+        "/opt/crucible/bin/crucible help": SSHResult(stdout="crucible help"),
+        "if [ -r": SSHResult(stdout="available=1\nbytes=1234\n"),
+        "/root/.crucible/identity": SSHResult(stdout="identity=1"),
+        "for t in": SSHResult(stdout="FAIL client:6379\nOK client:9200\n"),
+    }
+
+    result = await _verify_harness_install_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+        connectivity_targets=["client"],
+    )
+
+    assert result["verified"] is False
+    assert result["connectivity"]["ok"] is False
+    assert {
+        (item["target"], item["port"], item["reachable"])
+        for item in result["connectivity"]["checks"]
+    } == {("client", 6379, False), ("client", 9200, True)}
+
+
+@pytest.mark.asyncio
+async def test_verify_crucible_connectivity_success(mock_ssh, monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+    mock_ssh._results = {
+        "/opt/crucible/bin/crucible help": SSHResult(stdout="crucible help"),
+        "if [ -r": SSHResult(stdout="available=1\nbytes=1234\n"),
+        "/root/.crucible/identity": SSHResult(stdout="identity=1"),
+        "for t in": SSHResult(stdout="OK client:6379\nOK client:9200\n"),
+    }
+
+    result = await _verify_harness_install_one(
+        "controller",
+        "crucible",
+        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
+        connectivity_targets=["client"],
+    )
+
+    assert result["verified"] is True
+    assert result["connectivity"]["ok"] is True

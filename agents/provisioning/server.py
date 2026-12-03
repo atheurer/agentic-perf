@@ -961,6 +961,7 @@ async def _verify_harness_install_one(
     harness_name: str,
     provisioning: dict,
     install_path: str = "",
+    connectivity_targets: list[str] | None = None,
 ) -> dict:
     """Verify harness installation and required controller context read-only.
 
@@ -1059,8 +1060,52 @@ async def _verify_harness_install_one(
                 if probe_lines and probe_lines[-1] in {"identity=0", "identity=1"}:
                     identity_ready = probe_lines[-1] == "identity=1"
 
+    connectivity: dict[str, Any] | None = None
+    if harness_name == "crucible" and connectivity_targets:
+        targets = [
+            target
+            for target in connectivity_targets
+            if target and str(target).strip() != host
+        ]
+        ports = provisioning.get("coordination_ports", [6379, 9200, 8000, 8001])
+        if not isinstance(ports, list):
+            ports = [6379, 9200, 8000, 8001]
+        clean_ports = [int(port) for port in ports if isinstance(port, int)]
+        checks: list[dict[str, Any]] = []
+        if targets and clean_ports:
+            target_list = " ".join(shlex.quote(str(t)) for t in targets)
+            port_list = " ".join(str(p) for p in clean_ports)
+            script = (
+                f"for t in {target_list}; do "
+                f"for p in {port_list}; do "
+                'if timeout 3 bash -c "</dev/tcp/$t/$p" 2>/dev/null; then '
+                'echo "OK $t:$p"; else echo "FAIL $t:$p"; fi; '
+                "done; done"
+            )
+            probe = await _ssh.run(host, script, timeout=30)
+            for line in (probe.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) != 2 or ":" not in parts[1]:
+                    continue
+                target, port_text = parts[1].rsplit(":", 1)
+                try:
+                    port = int(port_text)
+                except ValueError:
+                    continue
+                checks.append(
+                    {
+                        "target": target,
+                        "port": port,
+                        "reachable": parts[0] == "OK",
+                    }
+                )
+        connectivity = {
+            "ok": bool(checks) and all(item["reachable"] for item in checks),
+            "checks": checks,
+        }
     context_ready = context is None or context["ready"]
-    verified = harness_verified and context_ready
+    connectivity_ready = connectivity is None or connectivity["ok"]
+    verified = harness_verified and context_ready and connectivity_ready
     # A changed remote host key (lab reimage) surfaces here as a failed
     # verification; annotate the stderr with the refresh recipe so the
     # operator guidance reaches the agent and the comment verbatim.
@@ -1096,6 +1141,7 @@ async def _verify_harness_install_one(
         "output": result.stdout[:500] if result.stdout else "",
         "error": error_output[:500] if error_output else "",
         "context": context,
+        "connectivity": connectivity,
         "message": message,
     }
 
@@ -1484,15 +1530,18 @@ async def verify_harness_install(
     await _ensure_init()
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
+    controller = _effective_controller_host(controller_host)
     filtered, skipped = _filter_controller_only(
-        hosts, _effective_controller_host(controller_host), provisioning, harness_name
+        hosts, controller, provisioning, harness_name
     )
+    connectivity_targets = [h for h in hosts if str(h).strip() != controller]
     results = await _gather_for_hosts(
         filtered,
         _verify_harness_install_one,
         harness_name,
         provisioning,
         install_path,
+        connectivity_targets,
     )
     results.update(skipped)
     return json.dumps(_summarize(results))
