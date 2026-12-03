@@ -961,7 +961,6 @@ async def _verify_harness_install_one(
     harness_name: str,
     provisioning: dict,
     install_path: str = "",
-    connectivity_targets: list[str] | None = None,
 ) -> dict:
     """Verify harness installation and required controller context read-only.
 
@@ -1060,52 +1059,8 @@ async def _verify_harness_install_one(
                 if probe_lines and probe_lines[-1] in {"identity=0", "identity=1"}:
                     identity_ready = probe_lines[-1] == "identity=1"
 
-    connectivity: dict[str, Any] | None = None
-    if harness_name == "crucible" and connectivity_targets:
-        targets = [
-            target
-            for target in connectivity_targets
-            if target and str(target).strip() != host
-        ]
-        ports = provisioning.get("coordination_ports", [6379, 9200, 8000, 8001])
-        if not isinstance(ports, list):
-            ports = [6379, 9200, 8000, 8001]
-        clean_ports = [int(port) for port in ports if isinstance(port, int)]
-        checks: list[dict[str, Any]] = []
-        if targets and clean_ports:
-            target_list = " ".join(shlex.quote(str(t)) for t in targets)
-            port_list = " ".join(str(p) for p in clean_ports)
-            script = (
-                f"for t in {target_list}; do "
-                f"for p in {port_list}; do "
-                'if timeout 3 bash -c "</dev/tcp/$t/$p" 2>/dev/null; then '
-                'echo "OK $t:$p"; else echo "FAIL $t:$p"; fi; '
-                "done; done"
-            )
-            probe = await _ssh.run(host, script, timeout=30)
-            for line in (probe.stdout or "").splitlines():
-                parts = line.split()
-                if len(parts) != 2 or ":" not in parts[1]:
-                    continue
-                target, port_text = parts[1].rsplit(":", 1)
-                try:
-                    port = int(port_text)
-                except ValueError:
-                    continue
-                checks.append(
-                    {
-                        "target": target,
-                        "port": port,
-                        "reachable": parts[0] == "OK",
-                    }
-                )
-        connectivity = {
-            "ok": bool(checks) and all(item["reachable"] for item in checks),
-            "checks": checks,
-        }
     context_ready = context is None or context["ready"]
-    connectivity_ready = connectivity is None or connectivity["ok"]
-    verified = harness_verified and context_ready and connectivity_ready
+    verified = harness_verified and context_ready
     # A changed remote host key (lab reimage) surfaces here as a failed
     # verification; annotate the stderr with the refresh recipe so the
     # operator guidance reaches the agent and the comment verbatim.
@@ -1141,7 +1096,6 @@ async def _verify_harness_install_one(
         "output": result.stdout[:500] if result.stdout else "",
         "error": error_output[:500] if error_output else "",
         "context": context,
-        "connectivity": connectivity,
         "message": message,
     }
 
@@ -1530,21 +1484,93 @@ async def verify_harness_install(
     await _ensure_init()
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
-    controller = _effective_controller_host(controller_host)
     filtered, skipped = _filter_controller_only(
-        hosts, controller, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
-    connectivity_targets = [h for h in hosts if str(h).strip() != controller]
     results = await _gather_for_hosts(
         filtered,
         _verify_harness_install_one,
         harness_name,
         provisioning,
         install_path,
-        connectivity_targets,
     )
     results.update(skipped)
     return json.dumps(_summarize(results))
+
+
+@mcp.tool()
+async def check_crucible_coordination_ports(
+    hosts: list[str],
+    controller_host: str = "",
+    ports: list[int] | None = None,
+) -> str:
+    """Check SUT → controller reachability for Crucible coordination ports."""
+    await _ensure_init()
+    controller = str(controller_host or "").strip()
+    if not controller:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "controller_host_required",
+                "message": "controller_host is required.",
+            }
+        )
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", controller):
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "invalid_controller_host",
+                "message": "controller_host is not a valid hostname or IP.",
+            }
+        )
+    port_list = ports or [6379, 9200, 8000, 8001]
+    clean_ports = sorted({int(port) for port in port_list if 0 < int(port) < 65536})
+    results: dict[str, dict[str, Any]] = {}
+    for sut in hosts:
+        checks = []
+        for port in clean_ports:
+            target = f"</dev/tcp/{controller}/{port}"
+            command = (
+                f"timeout 3 bash -c {shlex.quote(target)} >/dev/null 2>&1; echo $?"
+            )
+            result = await _ssh.run(sut, command, timeout=10, mutating=False)
+            try:
+                connect_code = int((result.stdout or "").strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                connect_code = None
+            # 0 = listener open; 1 = refused (firewall allowed, service idle);
+            # 124 = timeout / blocked path.
+            state = (
+                "open"
+                if connect_code == 0
+                else "closed"
+                if connect_code == 1
+                else "blocked"
+                if connect_code == 124
+                else "error"
+            )
+            checks.append(
+                {
+                    "port": port,
+                    "state": state,
+                    "reachable": state in {"open", "closed"},
+                    "connect_code": connect_code,
+                    "exit_code": result.exit_code,
+                }
+            )
+        results[str(sut)] = {
+            "ok": bool(checks) and all(item["reachable"] for item in checks),
+            "checks": checks,
+        }
+    return json.dumps(
+        {
+            "controller": controller,
+            "ports": clean_ports,
+            "results": results,
+            "ok": bool(results) and all(item["ok"] for item in results.values()),
+        },
+        sort_keys=True,
+    )
 
 
 @mcp.tool()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 from unittest.mock import AsyncMock, patch
 
@@ -1597,50 +1598,63 @@ def test_effective_controller_host_ignores_stale_ssh_for_targets_only_allocation
 
 
 @pytest.mark.asyncio
-async def test_verify_crucible_connectivity_failure_blocks(mock_ssh, monkeypatch):
+async def test_check_crucible_coordination_ports_reports_failure(mock_ssh, monkeypatch):
     from agents.provisioning import server
 
+    monkeypatch.setattr(server, "_initialized", True)
     monkeypatch.setattr(server, "_ssh", mock_ssh)
     mock_ssh._results = {
-        "/opt/crucible/bin/crucible help": SSHResult(stdout="crucible help"),
-        "if [ -r": SSHResult(stdout="available=1\nbytes=1234\n"),
-        "/root/.crucible/identity": SSHResult(stdout="identity=1"),
-        "for t in": SSHResult(stdout="FAIL client:6379\nOK client:9200\n"),
+        "</dev/tcp/controller/6379": SSHResult(stdout="124\n"),
     }
 
-    result = await _verify_harness_install_one(
-        "controller",
-        "crucible",
-        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
-        connectivity_targets=["client"],
+    result = json.loads(
+        await server.check_crucible_coordination_ports(
+            ["sut"], "controller", ports=[6379]
+        )
     )
 
-    assert result["verified"] is False
-    assert result["connectivity"]["ok"] is False
-    assert {
-        (item["target"], item["port"], item["reachable"])
-        for item in result["connectivity"]["checks"]
-    } == {("client", 6379, False), ("client", 9200, True)}
+    assert result["ok"] is False
+    assert result["results"]["sut"]["checks"][0]["state"] == "blocked"
+    assert result["results"]["sut"]["checks"][0]["reachable"] is False
 
 
 @pytest.mark.asyncio
-async def test_verify_crucible_connectivity_success(mock_ssh, monkeypatch):
+async def test_check_crucible_coordination_ports_reports_success(mock_ssh, monkeypatch):
     from agents.provisioning import server
 
+    monkeypatch.setattr(server, "_initialized", True)
     monkeypatch.setattr(server, "_ssh", mock_ssh)
     mock_ssh._results = {
-        "/opt/crucible/bin/crucible help": SSHResult(stdout="crucible help"),
-        "if [ -r": SSHResult(stdout="available=1\nbytes=1234\n"),
-        "/root/.crucible/identity": SSHResult(stdout="identity=1"),
-        "for t in": SSHResult(stdout="OK client:6379\nOK client:9200\n"),
+        "</dev/tcp/controller/6379": SSHResult(stdout="0\n"),
     }
 
-    result = await _verify_harness_install_one(
-        "controller",
-        "crucible",
-        CRUCIBLE_PRIVATE_CONFIG["provisioning"],
-        connectivity_targets=["client"],
+    result = json.loads(
+        await server.check_crucible_coordination_ports(
+            ["sut"], "controller", ports=[6379]
+        )
     )
 
-    assert result["verified"] is True
-    assert result["connectivity"]["ok"] is True
+    assert result["ok"] is True
+    assert result["results"]["sut"]["checks"][0]["reachable"] is True
+
+
+@pytest.mark.asyncio
+async def test_check_crucible_coordination_ports_refused_is_firewall_open(
+    mock_ssh, monkeypatch
+):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_initialized", True)
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+    mock_ssh._results = {
+        "</dev/tcp/controller/6379": SSHResult(stdout="1\n"),
+    }
+
+    result = json.loads(
+        await server.check_crucible_coordination_ports(
+            ["sut"], "controller", ports=[6379]
+        )
+    )
+
+    assert result["ok"] is True
+    assert result["results"]["sut"]["checks"][0]["state"] == "closed"
