@@ -35,7 +35,11 @@ if _project_root not in sys.path:
 from agents.benchmark.harnesses.boot_time import BootTimeContext, run_boot_time_test
 from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
 from agents.mcp_audit import create_ticket_mcp
-from agents.mcp_client import MCPToolCallError
+from agents.mcp_client import (
+    MCPToolCallError,
+    _exception_leaf_text,
+    _exception_leaves,
+)
 from agents.server_utils import (
     FORBIDDEN_REBOOT_HOSTS,
     _emit_context_audit_event,
@@ -111,24 +115,15 @@ def _is_run_document_too_large(exc: MCPToolCallError) -> bool:
     return isinstance(payload, dict) and payload.get("code") == "too_large"
 
 
-def _exception_leaves(exc: BaseException) -> list[BaseException]:
-    """Flatten a (possibly nested) exception group into its leaves."""
-    leaves: list[BaseException] = []
-    pending: list[BaseException] = [exc]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop(0)
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if isinstance(current, BaseExceptionGroup) and current.exceptions:
-            pending[0:0] = list(current.exceptions)
-            continue
-        leaves.append(current)
-        cause = current.__cause__ or current.__context__
-        if cause is not None:
-            pending.append(cause)
-    return leaves
+def _redact_ticket_text(text: str) -> str:
+    """Redact ticket-scoped secrets from an operator-facing message."""
+    ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
+    try:
+        from providers.redaction import get_shared_redactor
+
+        return get_shared_redactor().redact_string(ticket_id or "unscoped", text)
+    except Exception:
+        return "[REDACTED:redaction_unavailable]"
 
 
 def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
@@ -141,18 +136,21 @@ def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
     service is down and are worth one start attempt; anything else means
     something answered.
     """
-    for leaf in _exception_leaves(exc):
+    leaves = _exception_leaves(exc)
+    if any(isinstance(leaf, httpx.HTTPStatusError) for leaf in leaves):
+        return False
+    if any(
+        getattr(leaf, "retry_classification", None)
+        in {"validation", "ambiguous_after_send"}
+        for leaf in leaves
+    ):
+        return False
+    for leaf in leaves:
         if isinstance(leaf, (ConnectionError, OSError, httpx.TransportError)):
             return True
         if getattr(leaf, "retry_classification", None) == "transport_before_send":
             return True
     return False
-
-
-def _exception_leaf_text(exc: BaseException) -> str:
-    """Render the root cause rather than "unhandled errors in a TaskGroup"."""
-    leaves = _exception_leaves(exc)
-    return str(leaves[0]) if leaves else str(exc)
 
 
 def _execution_result_blob_store(ticket_id: str):
@@ -1246,7 +1244,7 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
                 "reason_code": "controller_mcp_unavailable",
                 "message": (
                     f"The controller's Crucible MCP service failed its "
-                    f"contract check: {exc}. Check the crucible_mcp "
+                    f"contract check: {_redact_ticket_text(str(exc))}. Check the crucible_mcp "
                     f"configuration (URL, port, secret) for the controller."
                 ),
             }
@@ -1293,29 +1291,32 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
                     except Exception as post_start_exc:
                         remediation = (
                             "The controller MCP service was started but is "
-                            f"still unhealthy ({_exception_leaf_text(post_start_exc)}). "
+                            f"still unhealthy ({_redact_ticket_text(_exception_leaf_text(post_start_exc))}). "
                             "Check its log on the controller."
                         )
                 else:
                     remediation = (
                         f"Attempting to start it on the controller failed "
                         f"(exit {started.exit_code}: "
-                        f"{(started.stderr or '').strip()[:300]}). "
+                        f"{_redact_ticket_text((started.stderr or '').strip())[:300]}). "
                         f"{remediation}"
                     )
             except Exception as start_exc:
                 remediation = (
                     f"Attempting to start it on the controller failed "
-                    f"({start_exc}). {remediation}"
+                    f"({_redact_ticket_text(_exception_leaf_text(start_exc))}). {remediation}"
                 )
+        detail = _redact_ticket_text(_exception_leaf_text(exc))
+        lead = (
+            f"The controller's Crucible MCP service is not reachable ({detail})."
+            if remediable
+            else f"The controller's Crucible MCP service rejected the request ({detail})."
+        )
         return json.dumps(
             {
                 "status": "failed",
                 "reason_code": "controller_mcp_unavailable",
-                "message": (
-                    f"The controller's Crucible MCP service is not "
-                    f"reachable ({_exception_leaf_text(exc)}). {remediation}"
-                ),
+                "message": f"{lead} {remediation}",
             }
         )
 

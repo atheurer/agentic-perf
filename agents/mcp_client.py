@@ -72,9 +72,19 @@ class MCPToolCallError(RuntimeError):
 class _MCPRegistrationRefreshError(RuntimeError):
     """Tool registration could not be checked before a reconnected call."""
 
-    def __init__(self, tool_name: str, *, timed_out: bool) -> None:
-        super().__init__(f"Could not verify tool {tool_name!r} after MCP reconnect")
+    def __init__(
+        self,
+        tool_name: str,
+        *,
+        timed_out: bool,
+        detail: str | None = None,
+    ) -> None:
+        message = f"Could not verify tool {tool_name!r} after MCP reconnect"
+        if detail:
+            message = f"{message}: {detail}"
+        super().__init__(message)
         self.timed_out = timed_out
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -127,14 +137,115 @@ _DISCONNECT_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+def _exception_leaves(exc: BaseException) -> list[BaseException]:
+    """Flatten a (possibly nested) exception group into its visible leaves.
+
+    Group children are visited first.  For each visited exception, an explicit
+    ``__cause__`` wins over the implicit ``__context__``; the latter is skipped
+    when ``raise ... from None`` set ``__suppress_context__``.
+    """
+    leaves: list[BaseException] = []
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup) and current.exceptions:
+            pending[0:0] = list(current.exceptions)
+        else:
+            leaves.append(current)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        elif not current.__suppress_context__ and current.__context__ is not None:
+            pending.append(current.__context__)
+    return leaves
+
+
+def _exception_leaf_text(exc: BaseException) -> str:
+    """Render the root cause rather than "unhandled errors in a TaskGroup"."""
+    texts: list[str] = []
+    for leaf in _exception_leaves(exc):
+        text = str(leaf).strip() or type(leaf).__name__
+        if text not in texts:
+            texts.append(text)
+    return "; ".join(texts) if texts else str(exc)
+
+
+def _caller_cancellation_error(
+    *,
+    fallback_task: asyncio.Task[Any] | None = None,
+) -> asyncio.CancelledError:
+    """Recreate the current task cancellation, preserving its message."""
+    task = asyncio.current_task()
+    message = getattr(task, "_cancel_message", None) if task is not None else None
+    if message is None and fallback_task is not None:
+        message = getattr(fallback_task, "_cancel_message", None)
+    return (
+        asyncio.CancelledError(message)
+        if message is not None
+        else asyncio.CancelledError()
+    )
+
+
+def _group_members(exc: BaseException) -> list[BaseException]:
+    """Flatten group members without following cause/context chains."""
+    members: list[BaseException] = []
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, BaseExceptionGroup) and current.exceptions:
+            pending[0:0] = list(current.exceptions)
+        else:
+            members.append(current)
+    return members
+
+
+def _is_internal_cancellation_args(args: tuple[Any, ...]) -> bool:
+    return len(args) == 1 and (
+        args[0] == _MCP_TIMEOUT_CANCELLATION or args[0] == _MCP_PROVIDER_CANCELLATION
+    )
+
+
+def _group_has_timeout_marker(exc: BaseException) -> bool:
+    return any(
+        isinstance(member, asyncio.CancelledError)
+        and member.args == (_MCP_TIMEOUT_CANCELLATION,)
+        for member in _group_members(exc)
+    )
+
+
+def _group_cancellation(exc: BaseException) -> asyncio.CancelledError | None:
+    """Return the best cancellation member hidden inside an exception group.
+
+    A cancellation carrying an external message wins over an internal timeout
+    or provider marker.  Otherwise the timeout marker wins over a plain
+    cancellation, so nested task-group cleanup cannot hide the timeout.
+    """
+    timeout: asyncio.CancelledError | None = None
+    fallback: asyncio.CancelledError | None = None
+    for member in _group_members(exc):
+        if not isinstance(member, asyncio.CancelledError):
+            continue
+        if member.args and not _is_internal_cancellation_args(member.args):
+            return member
+        if member.args == (_MCP_TIMEOUT_CANCELLATION,):
+            timeout = timeout or member
+        elif fallback is None:
+            fallback = member
+    return timeout or fallback
+
+
 def _is_disconnect_error(exc: BaseException) -> bool:
-    """Return True if *exc* looks like a transport-level disconnection."""
+    """Return True if *exc* or any group leaf looks like a disconnection."""
     # MCP reports an abruptly closed stdio peer as a JSON-RPC error instead
     # of letting the underlying stream exception escape from call_tool.
-    current: BaseException | None = exc
-    seen: set[int] = set()
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
+    for current in _exception_leaves(exc):
         if isinstance(current, _DISCONNECT_ERRORS):
             return True
         if isinstance(current, McpError) and current.error.code == CONNECTION_CLOSED:
@@ -147,7 +258,6 @@ def _is_disconnect_error(exc: BaseException) -> bool:
             "EndOfStream",
         }:
             return True
-        current = current.__cause__ or current.__context__
     return False
 
 
@@ -193,6 +303,7 @@ class _ServerConnection:
     _task: asyncio.Task[None] | None = None
     _connect_params: _ConnectParams | None = None
     _reconnect_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _last_reconnect_error: str | None = field(default=None, repr=False)
 
 
 class AgentMCPClient:
@@ -715,7 +826,7 @@ class AgentMCPClient:
             )
 
         async def _hold_connection() -> None:
-            nonlocal startup_terminal_recorded
+            nonlocal startup_terminal_recorded, startup_cancellation_state
             try:
                 async with transport_cm as streams:
                     read_stream = streams[0]
@@ -736,7 +847,7 @@ class AgentMCPClient:
                         )
                         ready.set_result(session)
                         await shutdown.wait()
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as cancellation:
                 if not ready.done():
                     startup_terminal_recorded = True
                     self._record_boundary(
@@ -748,9 +859,9 @@ class AgentMCPClient:
                             if startup_cancellation_state == LifecycleState.TIMED_OUT
                             else OperationOutcome.CANCELLED
                         ),
-                        error=asyncio.CancelledError(),
+                        error=cancellation,
                     )
-                    ready.cancel()
+                    ready.cancel(cancellation.args[0] if cancellation.args else None)
                 elif self._servers.get(name) is conn:
                     startup_terminal_recorded = True
                     self._record_boundary(
@@ -759,6 +870,102 @@ class AgentMCPClient:
                         outcome=OperationOutcome.CANCELLED,
                         tool_name="server_exit",
                         error=asyncio.CancelledError(),
+                    )
+                raise
+            except BaseExceptionGroup as exc:
+                fatal = next(
+                    (
+                        member
+                        for member in _group_members(exc)
+                        if isinstance(member, BaseException)
+                        and not isinstance(member, Exception)
+                        and not isinstance(member, asyncio.CancelledError)
+                    ),
+                    None,
+                )
+                if fatal is not None:
+                    if not ready.done():
+                        startup_terminal_recorded = True
+                        self._record_boundary(
+                            conn,
+                            LifecycleState.FAILED,
+                            outcome=OperationOutcome.FAILURE,
+                            tool_name="initialize",
+                            error=exc,
+                        )
+                        ready.set_exception(exc)
+                    elif self._servers.get(name) is conn:
+                        startup_terminal_recorded = True
+                        self._record_boundary(
+                            conn,
+                            LifecycleState.FAILED,
+                            outcome=OperationOutcome.FAILURE,
+                            tool_name="server_exit",
+                            error=exc,
+                        )
+                    raise
+                cancellation = _group_cancellation(exc)
+                if cancellation is not None:
+                    startup_cancellation_state = (
+                        LifecycleState.TIMED_OUT
+                        if _group_has_timeout_marker(exc)
+                        else LifecycleState.CANCELLED
+                    )
+                    if not ready.done():
+                        startup_terminal_recorded = True
+                        self._record_boundary(
+                            conn,
+                            startup_cancellation_state,
+                            tool_name="initialize",
+                            outcome=(
+                                OperationOutcome.TIMED_OUT
+                                if startup_cancellation_state
+                                == LifecycleState.TIMED_OUT
+                                else OperationOutcome.CANCELLED
+                            ),
+                            error=exc,
+                        )
+                        ready.cancel(
+                            cancellation.args[0] if cancellation.args else None
+                        )
+                    elif self._servers.get(name) is conn:
+                        startup_terminal_recorded = True
+                        self._record_boundary(
+                            conn,
+                            startup_cancellation_state,
+                            outcome=(
+                                OperationOutcome.TIMED_OUT
+                                if startup_cancellation_state
+                                == LifecycleState.TIMED_OUT
+                                else OperationOutcome.CANCELLED
+                            ),
+                            tool_name="server_exit",
+                            error=exc,
+                        )
+                    setattr(
+                        cancellation,
+                        "mcp_timeout",
+                        startup_cancellation_state == LifecycleState.TIMED_OUT,
+                    )
+                    raise cancellation
+                if not ready.done():
+                    startup_terminal_recorded = True
+                    self._record_boundary(
+                        conn,
+                        LifecycleState.FAILED,
+                        outcome=OperationOutcome.FAILURE,
+                        tool_name="initialize",
+                        error=exc,
+                    )
+                    ready.set_exception(exc)
+                elif self._servers.get(name) is conn:
+                    startup_terminal_recorded = True
+                    self._record_boundary(
+                        conn,
+                        LifecycleState.FAILED,
+                        outcome=OperationOutcome.FAILURE,
+                        tool_name="server_exit",
+                        error=exc,
                     )
                 raise
             except Exception as exc:
@@ -806,7 +1013,13 @@ class AgentMCPClient:
         try:
             session = await ready
         except asyncio.CancelledError as exc:
-            startup_cancellation_state = _cancellation_state(exc)
+            if startup_cancellation_state != LifecycleState.TIMED_OUT:
+                startup_cancellation_state = _cancellation_state(exc)
+            setattr(
+                exc,
+                "mcp_timeout",
+                startup_cancellation_state == LifecycleState.TIMED_OUT,
+            )
             if not startup_terminal_recorded:
                 startup_terminal_recorded = True
                 self._record_boundary(
@@ -907,6 +1120,61 @@ class AgentMCPClient:
                     if cancellation_state == LifecycleState.TIMED_OUT
                     else OperationOutcome.CANCELLED
                 ),
+                error=exc,
+            )
+            await _cleanup_connection()
+            raise
+        except BaseExceptionGroup as exc:
+            fatal = next(
+                (
+                    member
+                    for member in _group_members(exc)
+                    if isinstance(member, BaseException)
+                    and not isinstance(member, Exception)
+                    and not isinstance(member, asyncio.CancelledError)
+                ),
+                None,
+            )
+            if fatal is not None:
+                self._record_boundary(
+                    conn,
+                    LifecycleState.FAILED,
+                    tool_name="list_tools",
+                    outcome=OperationOutcome.FAILURE,
+                    error=exc,
+                )
+                await _cleanup_connection()
+                raise
+            cancellation = _group_cancellation(exc)
+            if cancellation is not None:
+                cancellation_state = (
+                    LifecycleState.TIMED_OUT
+                    if _group_has_timeout_marker(exc)
+                    else LifecycleState.CANCELLED
+                )
+                self._record_boundary(
+                    conn,
+                    cancellation_state,
+                    tool_name="list_tools",
+                    outcome=(
+                        OperationOutcome.TIMED_OUT
+                        if cancellation_state == LifecycleState.TIMED_OUT
+                        else OperationOutcome.CANCELLED
+                    ),
+                    error=exc,
+                )
+                setattr(
+                    cancellation,
+                    "mcp_timeout",
+                    cancellation_state == LifecycleState.TIMED_OUT,
+                )
+                await _cleanup_connection()
+                raise cancellation
+            self._record_boundary(
+                conn,
+                LifecycleState.FAILED,
+                tool_name="list_tools",
+                outcome=OperationOutcome.FAILURE,
                 error=exc,
             )
             await _cleanup_connection()
@@ -1194,10 +1462,23 @@ class AgentMCPClient:
         context: TraceContext | None,
         message: str,
     ) -> str:
-        return get_shared_redactor().redact_string(
-            self._context_ticket_id(context) or conn.ticket_id or "unknown",
-            message,
-        )[:4096]
+        return self._redact_client_message_multi_scope(conn, context, message)
+
+    def _redact_client_message_multi_scope(
+        self,
+        conn: _ServerConnection,
+        context: TraceContext | None,
+        message: str,
+    ) -> str:
+        scopes: list[str] = []
+        context_ticket = self._context_ticket_id(context)
+        if context_ticket:
+            scopes.append(context_ticket)
+        if conn.ticket_id and conn.ticket_id not in scopes:
+            scopes.append(conn.ticket_id)
+        if not scopes:
+            scopes.append("unknown")
+        return get_shared_redactor().redact_string_scopes(scopes, message)[:4096]
 
     def _redact_unscoped_message(
         self,
@@ -1334,6 +1615,8 @@ class AgentMCPClient:
     async def _reconnect_server(
         self,
         conn: _ServerConnection,
+        *,
+        context: TraceContext | None = None,
     ) -> bool:
         """Attempt to re-establish a broken stdio subprocess connection.
 
@@ -1343,20 +1626,28 @@ class AgentMCPClient:
         not stored or the subprocess cannot be relaunched.
         """
         async with conn._reconnect_lock:
+            conn._last_reconnect_error = None
             async with self._lifecycle_lock:
                 if self._closing:
+                    conn._last_reconnect_error = "client is closing"
                     return False
 
                 current = self._servers.get(conn.name)
                 if current is not conn:
-                    return (
+                    reconnected = (
                         current is not None
                         and current._reconnect_origin_session_id == conn.session_id
                         and current.connected
                         and current.session is not None
                     )
+                    if not reconnected:
+                        conn._last_reconnect_error = (
+                            "connection changed during reconnect"
+                        )
+                    return reconnected
                 params = conn._connect_params
                 if params is None:
+                    conn._last_reconnect_error = "no stored connection parameters"
                     logger.warning(
                         "Cannot reconnect MCP server %s: no stored connection parameters",
                         conn.name,
@@ -1374,16 +1665,22 @@ class AgentMCPClient:
 
             async with self._lifecycle_lock:
                 if self._closing:
+                    conn._last_reconnect_error = "client is closing"
                     return False
 
                 current = self._servers.get(conn.name)
                 if current is not conn:
-                    return (
+                    reconnected = (
                         current is not None
                         and current._reconnect_origin_session_id == conn.session_id
                         and current.connected
                         and current.session is not None
                     )
+                    if not reconnected:
+                        conn._last_reconnect_error = (
+                            "connection changed during reconnect"
+                        )
+                    return reconnected
 
                 connect_task = asyncio.create_task(
                     self.connect_command(
@@ -1407,11 +1704,36 @@ class AgentMCPClient:
             )
             try:
                 await connect_task
-            except Exception as exc:
+            except (Exception, BaseExceptionGroup) as exc:
+                fatal = next(
+                    (
+                        member
+                        for member in _group_members(exc)
+                        if isinstance(member, BaseException)
+                        and not isinstance(member, Exception)
+                        and not isinstance(member, asyncio.CancelledError)
+                    ),
+                    None,
+                )
+                if fatal is not None:
+                    raise
+                cancellation = _group_cancellation(exc)
+                if cancellation is not None:
+                    setattr(
+                        cancellation,
+                        "mcp_timeout",
+                        _group_has_timeout_marker(exc),
+                    )
+                    raise cancellation
+                leaves = _exception_leaves(exc)
+                error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
+                conn._last_reconnect_error = self._redact_client_message_multi_scope(
+                    conn, context, _exception_leaf_text(exc)
+                )
                 logger.warning(
                     "Failed to reconnect MCP server %s (error_type=%s)",
                     conn.name,
-                    type(exc).__name__,
+                    error_type,
                 )
                 return False
             finally:
@@ -1420,6 +1742,7 @@ class AgentMCPClient:
 
             async with self._lifecycle_lock:
                 if self._closing:
+                    conn._last_reconnect_error = "client is closing"
                     return False
                 new_conn = self._servers.get(conn.name)
                 if (
@@ -1428,8 +1751,10 @@ class AgentMCPClient:
                     or not new_conn.connected
                     or new_conn.session is None
                 ):
+                    conn._last_reconnect_error = "reconnected server is not usable"
                     return False
 
+                conn._last_reconnect_error = None
                 logger.info(
                     "Successfully reconnected MCP server %s (generation %d)",
                     new_conn.name,
@@ -1455,19 +1780,60 @@ class AgentMCPClient:
 
         try:
             result = await session.list_tools()
-        except Exception as exc:
+        except (Exception, BaseExceptionGroup) as exc:
+            leaves = _exception_leaves(exc)
+            fatal = next(
+                (
+                    leaf
+                    for leaf in _group_members(exc)
+                    if isinstance(leaf, BaseException)
+                    and not isinstance(leaf, Exception)
+                    and not isinstance(leaf, asyncio.CancelledError)
+                ),
+                None,
+            )
+            if fatal is not None:
+                raise
+            mcp_timeout = _group_has_timeout_marker(exc)
+            timed_out = any(
+                isinstance(leaf, TimeoutError)
+                or (
+                    isinstance(leaf, McpError)
+                    and leaf.error.code == httpx.codes.REQUEST_TIMEOUT
+                )
+                or (
+                    isinstance(leaf, asyncio.CancelledError)
+                    and leaf.args == (_MCP_TIMEOUT_CANCELLATION,)
+                )
+                for leaf in leaves
+            )
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                cancellation = _group_cancellation(exc)
+                external = None
+                if (
+                    cancellation is not None
+                    and cancellation.args
+                    and not _is_internal_cancellation_args(cancellation.args)
+                ):
+                    external = cancellation
+                caller = _caller_cancellation_error()
+                if caller.args and not _is_internal_cancellation_args(caller.args):
+                    propagated = caller
+                else:
+                    propagated = external or caller
+                setattr(propagated, "mcp_timeout", mcp_timeout)
+                raise propagated from exc
+            error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
             logger.warning(
                 "Could not refresh MCP tools for %s after reconnect (error_type=%s)",
                 conn.name,
-                type(exc).__name__,
+                error_type,
             )
             raise _MCPRegistrationRefreshError(
                 name,
-                timed_out=isinstance(exc, TimeoutError)
-                or (
-                    isinstance(exc, McpError)
-                    and exc.error.code == httpx.codes.REQUEST_TIMEOUT
-                ),
+                timed_out=timed_out,
+                detail=_exception_leaf_text(exc),
             ) from None
 
         if (
@@ -1522,7 +1888,8 @@ class AgentMCPClient:
         ) -> None:
             cancellation_state = (
                 LifecycleState.TIMED_OUT
-                if exc.args == (_MCP_TIMEOUT_CANCELLATION,)
+                if getattr(exc, "mcp_timeout", False)
+                or exc.args == (_MCP_TIMEOUT_CANCELLATION,)
                 else LifecycleState.CANCELLED
             )
             terminal_recorded = self._record_boundary(
@@ -1561,7 +1928,7 @@ class AgentMCPClient:
                     name,
                 )
                 try:
-                    reconnected = await self._reconnect_server(conn)
+                    reconnected = await self._reconnect_server(conn, context=context)
                 except asyncio.CancelledError as exc:
                     record_reconnect_cancellation(
                         exc,
@@ -1592,7 +1959,15 @@ class AgentMCPClient:
                             reconnected_route=True,
                         )
 
-            error = RuntimeError("MCP session closed before tool dispatch")
+            reconnect_detail = conn._last_reconnect_error
+            error = RuntimeError(
+                "MCP session closed before tool dispatch"
+                + (
+                    f"; reconnect failed: {reconnect_detail}"
+                    if reconnect_detail
+                    else ""
+                )
+            )
             terminal_recorded = self._record_boundary(
                 conn,
                 LifecycleState.FAILED,
@@ -1721,7 +2096,50 @@ class AgentMCPClient:
             if terminal_recorded:
                 setattr(exc, "mcp_audit_recorded", True)
             raise
-        except Exception as exc:
+        except (Exception, BaseExceptionGroup) as exc:
+            fatal = next(
+                (
+                    member
+                    for member in _group_members(exc)
+                    if isinstance(member, BaseException)
+                    and not isinstance(member, Exception)
+                    and not isinstance(member, asyncio.CancelledError)
+                ),
+                None,
+            )
+            if fatal is not None:
+                raise
+            cancellation = _group_cancellation(exc)
+            if cancellation is not None:
+                cancellation_state = (
+                    LifecycleState.TIMED_OUT
+                    if _group_has_timeout_marker(exc)
+                    else LifecycleState.CANCELLED
+                )
+                terminal_recorded = self._record_boundary(
+                    conn,
+                    cancellation_state,
+                    context=context,
+                    tool_name=name,
+                    outcome=(
+                        OperationOutcome.TIMED_OUT
+                        if cancellation_state == LifecycleState.TIMED_OUT
+                        else OperationOutcome.CANCELLED
+                    ),
+                    retry_kind=(
+                        RetryKind.AMBIGUOUS_AFTER_SEND
+                        if cancellation_state == LifecycleState.TIMED_OUT
+                        else RetryKind.NONE
+                    ),
+                    error=exc,
+                )
+                if audit_state is not None and terminal_recorded:
+                    audit_state.terminal_recorded = terminal_recorded
+                    audit_state.request_sent = True
+                    audit_state.retry_classification = "ambiguous_after_send"
+                if terminal_recorded:
+                    setattr(cancellation, "mcp_audit_recorded", True)
+                raise cancellation
             # Detect transport-level disconnection and attempt reconnect
             # before reporting a terminal failure.
             if _is_disconnect_error(exc) and conn._connect_params is not None:
@@ -1746,7 +2164,7 @@ class AgentMCPClient:
                 # ambiguous (AMBIGUOUS_AFTER_SEND) and retrying
                 # non-idempotent tools could duplicate side effects.
                 try:
-                    reconnected = await self._reconnect_server(conn)
+                    reconnected = await self._reconnect_server(conn, context=context)
                 except asyncio.CancelledError as cancel_exc:
                     record_reconnect_cancellation(
                         cancel_exc,
@@ -1756,13 +2174,14 @@ class AgentMCPClient:
                 if reconnected:
                     message = (
                         f"MCP server {conn.name!r} disconnected during "
-                        f"tool {name!r}. Reconnected for future calls, "
-                        f"but this call was not retried (ambiguous state)."
+                        f"tool {name!r} ({_exception_leaf_text(exc)}). "
+                        f"Reconnected for future calls, but this call was "
+                        f"not retried (ambiguous state)."
                     )
                 else:
                     message = (
                         f"MCP server {conn.name!r} disconnected and "
-                        f"reconnection failed: {exc}"
+                        f"reconnection failed: {_exception_leaf_text(exc)}"
                     )
                 terminal_recorded = self._record_boundary(
                     conn,
@@ -1799,7 +2218,9 @@ class AgentMCPClient:
             if audit_state is not None:
                 audit_state.terminal_recorded = terminal_recorded
             return MCPHookResult(
-                content=self._redact_client_message(conn, context, str(exc)),
+                content=self._redact_client_message(
+                    conn, context, _exception_leaf_text(exc)
+                ),
                 is_error=True,
                 request_sent=True,
                 retry_classification="ambiguous_after_send",
@@ -1998,7 +2419,40 @@ class AgentMCPClient:
                 if message != str(exc):
                     raise MCPToolCallError(message, exc.retry_classification) from exc
                 raise
-            except Exception as e:
+            except (Exception, BaseExceptionGroup) as e:
+                fatal = next(
+                    (
+                        member
+                        for member in _group_members(e)
+                        if isinstance(member, BaseException)
+                        and not isinstance(member, Exception)
+                        and not isinstance(member, asyncio.CancelledError)
+                    ),
+                    None,
+                )
+                if fatal is not None:
+                    raise
+                cancellation = _group_cancellation(e)
+                if cancellation is not None:
+                    if not getattr(cancellation, "mcp_audit_recorded", False):
+                        state = (
+                            LifecycleState.TIMED_OUT
+                            if _group_has_timeout_marker(e)
+                            else LifecycleState.CANCELLED
+                        )
+                        self._record_boundary(
+                            conn,
+                            state,
+                            context=context,
+                            tool_name=name,
+                            outcome=(
+                                OperationOutcome.TIMED_OUT
+                                if state == LifecycleState.TIMED_OUT
+                                else OperationOutcome.CANCELLED
+                            ),
+                            error=e,
+                        )
+                    raise cancellation
                 # Ordinary hooks do not have an audited dispatch contract. If
                 # one raises, preserve the existing ambiguous classification.
                 self._record_boundary(
@@ -2010,7 +2464,9 @@ class AgentMCPClient:
                     retry_kind=RetryKind.AMBIGUOUS_AFTER_SEND,
                     error=e,
                 )
-                message = self._redact_client_message(conn, context, str(e))
+                message = self._redact_client_message(
+                    conn, context, _exception_leaf_text(e)
+                )
                 raise MCPToolCallError(message, "ambiguous_after_send") from e
             finally:
                 reset_trace_context(hook_token)
@@ -2107,14 +2563,19 @@ class AgentMCPClient:
         ) -> TraceEventV1:
             error_descriptor = None
             if error is not None:
+                if isinstance(error, str):
+                    error_type = "MCPError"
+                    error_message = error
+                else:
+                    leaves = _exception_leaves(error)
+                    error_type = (
+                        type(leaves[0]).__name__ if leaves else type(error).__name__
+                    )
+                    error_message = _exception_leaf_text(error)
                 error_descriptor = ErrorDescriptor(
-                    type=(
-                        type(error).__name__
-                        if not isinstance(error, str)
-                        else "MCPError"
-                    ),
+                    type=error_type,
                     message=self._redact_client_message(
-                        conn, event_context, str(error)
+                        conn, event_context, error_message
                     ),
                     retryable=False,
                 )

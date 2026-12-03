@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import threading
+from collections.abc import Iterable
 from urllib.parse import quote as url_quote
 
 logger = logging.getLogger(__name__)
@@ -264,37 +265,65 @@ class Redactor:
         exception rather than propagating the raw text.
         """
         try:
-            return self._redact_string_inner(ticket_id, text)
+            return self.redact_string_scopes([ticket_id], text)
         except Exception as exc:
             logger.error(
                 "redact_string failed for %s: %s", ticket_id, type(exc).__name__
             )
             return "[REDACTED:redaction_error]"
 
-    def _redact_string_inner(self, ticket_id: str, text: str) -> str:
-        with self._lock:
-            registry = self._registries.get(ticket_id)
-            compiled = registry.compiled if registry else None
-            reverse_map: dict[str, str] = {}
-            if registry:
-                for path, value in sorted(registry.values.items()):
-                    reverse_map.setdefault(value, path)
-        if compiled:
+    def redact_string_scopes(self, ticket_ids: Iterable[str], text: str) -> str:
+        """Apply value and pattern redaction from multiple ticket scopes.
 
-            def _value_replacer(m: re.Match[str]) -> str:
-                matched = m.group(0)
-                field = reverse_map.get(matched, "value")
-                return f"[REDACTED:{field}]"
-
-            text = compiled.sub(_value_replacer, text)
-
-        for name, pattern in self._patterns:
-            text = pattern.sub(
-                _make_pattern_replacer(name, pattern),
-                text,
-            )
-
-        return text
+        Every registered value from every scope is matched against the original
+        text, and overlapping spans are merged before replacement. This keeps
+        a shorter credential from exposing the prefix/suffix of a longer one
+        and preserves distinct values registered under the same path.
+        """
+        try:
+            scopes = list(dict.fromkeys(t for t in ticket_ids if t))
+            if not scopes:
+                return self.redact_string("unknown", text)
+            with self._lock:
+                pairs: list[tuple[str, str]] = []
+                for scope in scopes:
+                    registry = self._registries.get(scope)
+                    if registry:
+                        pairs.extend(registry.values.items())
+                spans: list[tuple[int, int, str]] = []
+                for path, value in pairs:
+                    if not value:
+                        continue
+                    start = 0
+                    while True:
+                        index = text.find(value, start)
+                        if index < 0:
+                            break
+                        spans.append((index, index + len(value), path))
+                        start = index + 1
+                if spans:
+                    spans.sort(key=lambda span: (span[0], -span[1], span[2]))
+                    merged: list[tuple[int, int, str]] = []
+                    for start, end, path in spans:
+                        if merged and start < merged[-1][1]:
+                            prev_start, prev_end, prev_path = merged[-1]
+                            merged[-1] = (prev_start, max(prev_end, end), prev_path)
+                        else:
+                            merged.append((start, end, path))
+                    chunks: list[str] = []
+                    cursor = 0
+                    for start, end, path in merged:
+                        chunks.append(text[cursor:start])
+                        chunks.append(f"[REDACTED:{path}]")
+                        cursor = end
+                    chunks.append(text[cursor:])
+                    text = "".join(chunks)
+                for name, pattern in self._patterns:
+                    text = pattern.sub(_make_pattern_replacer(name, pattern), text)
+            return text
+        except Exception as exc:
+            logger.error("redact_string_scopes failed: %s", type(exc).__name__)
+            return "[REDACTED:redaction_error]"
 
     @staticmethod
     def _cap_redact(data: object, reason: str) -> object:

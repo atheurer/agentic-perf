@@ -331,7 +331,7 @@ class TestFailClosed:
         redactor.register(TICKET, SECRET_PATH, SECRET)
         with patch.object(
             redactor,
-            "_redact_string_inner",
+            "redact_string_scopes",
             side_effect=RuntimeError("regex blow up"),
         ):
             result = redactor.redact_string(TICKET, f"secret: {SECRET}")
