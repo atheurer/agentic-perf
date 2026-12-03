@@ -1420,6 +1420,25 @@ class AgentMCPClient:
             message,
         )[:4096]
 
+    def _redact_client_message_multi_scope(
+        self,
+        conn: _ServerConnection,
+        context: TraceContext | None,
+        message: str,
+    ) -> str:
+        scopes: list[str] = []
+        context_ticket = self._context_ticket_id(context)
+        if context_ticket:
+            scopes.append(context_ticket)
+        if conn.ticket_id and conn.ticket_id not in scopes:
+            scopes.append(conn.ticket_id)
+        if not scopes:
+            scopes.append("unknown")
+        redacted = message
+        for scope in scopes:
+            redacted = get_shared_redactor().redact_string(scope, redacted)
+        return redacted[:4096]
+
     def _redact_unscoped_message(
         self,
         context: TraceContext | None,
@@ -1662,7 +1681,7 @@ class AgentMCPClient:
                     raise cancellation
                 leaves = _exception_leaves(exc)
                 error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
-                conn._last_reconnect_error = self._redact_client_message(
+                conn._last_reconnect_error = self._redact_client_message_multi_scope(
                     conn, context, _exception_leaf_text(exc)
                 )
                 logger.warning(

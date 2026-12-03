@@ -42,9 +42,11 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
     """Drain a cancelled task, tolerating cancellation-bearing groups."""
     try:
         await task
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
+            if exc.args:
+                raise
             raise _caller_cancellation_error(fallback_task=task) from None
         if not task.cancelled():
             raise
@@ -64,6 +66,9 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
             raise
         current = asyncio.current_task()
         if current is not None and current.cancelling():
+            cancellation = _group_cancellation(exc)
+            if cancellation is not None and cancellation.args:
+                raise cancellation
             raise _caller_cancellation_error(fallback_task=task) from exc
         if _group_cancellation(exc) is None:
             raise

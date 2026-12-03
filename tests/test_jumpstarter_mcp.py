@@ -315,7 +315,7 @@ async def test_await_cancelled_task_preserves_caller_cancellation(monkeypatch):
     )
 
     with pytest.raises(asyncio.CancelledError) as exc_info:
-        await _await_cancelled_task(_ChildAwaitable(asyncio.CancelledError("child")))
+        await _await_cancelled_task(_ChildAwaitable(asyncio.CancelledError()))
     assert exc_info.value.args == ()
 
     with pytest.raises(asyncio.CancelledError) as exc_info:
@@ -324,7 +324,7 @@ async def test_await_cancelled_task_preserves_caller_cancellation(monkeypatch):
                 BaseExceptionGroup(
                     "child",
                     [
-                        asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                        asyncio.CancelledError(),
                         RuntimeError("cleanup failed"),
                     ],
                 )
@@ -373,7 +373,7 @@ async def test_await_cancelled_task_preserves_caller_message(monkeypatch):
     class _ChildAwaitable:
         def __await__(self):
             async def _raise():
-                raise asyncio.CancelledError("child")
+                raise asyncio.CancelledError()
 
             return _raise().__await__()
 
@@ -404,7 +404,7 @@ async def test_await_cancelled_task_uses_drained_task_message(monkeypatch):
 
         def __await__(self):
             async def _raise():
-                raise asyncio.CancelledError("child")
+                raise asyncio.CancelledError()
 
             return _raise().__await__()
 
