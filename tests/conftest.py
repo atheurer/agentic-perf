@@ -206,7 +206,14 @@ class MockSSHExecutor:
         self._default = SSHResult(exit_code=0, stdout="ok")
         self.calls: list[dict[str, Any]] = []
 
-    async def run(self, host: str, command: str, timeout: int = 300) -> SSHResult:
+    async def run(
+        self,
+        host: str,
+        command: str,
+        timeout: int = 300,
+        mutating: bool | None = None,
+        **_kwargs: object,
+    ) -> SSHResult:
         self.calls.append({"method": "run", "host": host, "command": command})
         for pattern, result in self._results.items():
             if pattern in command:

@@ -24,6 +24,7 @@ from contextlib import AsyncExitStack
 from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
@@ -52,11 +53,13 @@ from agents.server_utils import (
 from agents.server_utils import (
     ticket_controller_host as _ticket_controller_host,
 )
+from providers.crucible_service import CrucibleServiceProbe
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
     durable_filesystem_emitter,
 )
+from providers.redaction import get_shared_redactor
 from providers.ssh import _PID_SENTINEL, SSHExecutor, SSHResult, parse_pid_sentinel
 
 logger = logging.getLogger(__name__)
@@ -384,7 +387,50 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         adapter = await _crucible_mcp_adapter(controller)
     except _ControllerContextMismatchError:
         return _controller_mismatch_result()
-    result = await adapter.list_userenvs()
+    try:
+        result = await adapter.list_userenvs()
+    except Exception as exc:
+        probe = None
+        probe_error = None
+        try:
+            await _ensure_ssh_context()
+            (
+                _probe_adapter,
+                probe_client,
+                token,
+                scheme,
+                health_host,
+                port,
+                trust,
+            ) = await _crucible_service_context(controller)
+            probe = await probe_client.probe(
+                controller,
+                health_host=health_host,
+                port=port,
+                token=token,
+                scheme=scheme,
+                trust=trust,
+            )
+        except Exception as probe_exc:
+            probe_error = type(probe_exc).__name__
+        ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+        message = get_shared_redactor().redact_string(ticket_id or "unknown", str(exc))
+        payload = {
+            "status": "failed",
+            "reason_code": "controller_mcp_unavailable",
+            "controller": controller,
+            "message": message,
+            "classification": (
+                probe.get("classification") if probe else "probe_unavailable"
+            ),
+            "service_probe": probe,
+            "probe_error": probe_error,
+        }
+        return ToolResult(
+            content=json.dumps(payload, sort_keys=True),
+            structured_content=payload,
+            is_error=True,
+        )
     return json.dumps(
         {
             "controller": controller,
@@ -393,6 +439,122 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         },
         indent=2,
     )
+
+
+async def _crucible_service_token() -> str | None:
+    try:
+        provider = _secrets_provider or _build_secrets()
+        token = await provider.get_secret("crucible-mcp/token")
+    except Exception:
+        return None
+    return token if isinstance(token, str) and token.strip() else None
+
+
+def _infra_failure_result(reason_code: str, message: str) -> ToolResult:
+    ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+    safe = get_shared_redactor().redact_string(ticket_id or "unknown", message)
+    payload = {
+        "status": "failed",
+        "reason_code": reason_code,
+        "message": safe,
+    }
+    return ToolResult(
+        content=json.dumps(payload, sort_keys=True),
+        structured_content=payload,
+        is_error=True,
+    )
+
+
+def _crucible_service_probe_for(controller: str) -> CrucibleServiceProbe:
+    return CrucibleServiceProbe(
+        _get_ssh(),
+        ticket_id=_ticket_id or os.environ.get("TICKET_ID"),
+    )
+
+
+async def _crucible_service_context(controller: str):
+    adapter = await _crucible_mcp_adapter(controller)
+    parsed = urlparse(adapter.endpoint())
+    token = await adapter.bearer_token()
+    probe = _crucible_service_probe_for(controller)
+    scheme = parsed.scheme or "http"
+    default_port = 443 if scheme == "https" else 80
+    return (
+        adapter,
+        probe,
+        token,
+        scheme,
+        parsed.hostname or controller,
+        parsed.port or default_port,
+        adapter.trust(),
+    )
+
+
+@mcp.tool()
+@_requires_ssh_context
+async def crucible_service_probe(controller: str) -> str | ToolResult:
+    """Independently probe a controller's Crucible MCP service."""
+    try:
+        trusted = await _trusted_ticket_controller(
+            _ticket_id or os.environ.get("TICKET_ID", "")
+        )
+    except Exception as exc:
+        return _infra_failure_result("controller_resolution_failed", str(exc))
+    if controller.lower().strip("[]") != trusted.lower().strip("[]"):
+        return _controller_mismatch_result()
+    try:
+        (
+            _adapter,
+            probe,
+            token,
+            scheme,
+            health_host,
+            port,
+            trust,
+        ) = await _crucible_service_context(controller)
+        result = await probe.probe(
+            controller,
+            health_host=health_host,
+            port=port,
+            token=token,
+            scheme=scheme,
+            trust=trust,
+        )
+    except _ControllerContextMismatchError:
+        return _controller_mismatch_result()
+    except Exception as exc:
+        return _infra_failure_result("service_probe_failed", str(exc))
+    return json.dumps(result, sort_keys=True)
+
+
+@mcp.tool()
+@_requires_ssh_context
+async def crucible_service_logs(controller: str, lines: int = 200) -> str | ToolResult:
+    """Retrieve bounded Crucible MCP service logs from a controller."""
+    try:
+        trusted = await _trusted_ticket_controller(
+            _ticket_id or os.environ.get("TICKET_ID", "")
+        )
+    except Exception as exc:
+        return _infra_failure_result("controller_resolution_failed", str(exc))
+    if controller.lower().strip("[]") != trusted.lower().strip("[]"):
+        return _controller_mismatch_result()
+    try:
+        (
+            _adapter,
+            probe,
+            token,
+            _scheme,
+            _health_host,
+            _port,
+            _trust,
+        ) = await _crucible_service_context(controller)
+        result = await probe.logs(controller, lines=lines, token=token)
+    except _ControllerContextMismatchError:
+        return _controller_mismatch_result()
+    except Exception as exc:
+        return _infra_failure_result("service_logs_failed", str(exc))
+    return json.dumps(result, sort_keys=True)
 
 
 @mcp.tool()

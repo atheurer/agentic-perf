@@ -170,7 +170,7 @@ async def test_call_tool_unwraps_task_group_connect_error() -> None:
     rendered = str(exc_info.value)
     assert "connection refused" in rendered
     assert "TaskGroup" not in rendered
-    assert exc_info.value.retry_classification == "ambiguous_after_send"
+    assert exc_info.value.retry_classification == "service_unavailable"
     assert session.call_count == 1
     audit_error = client.audit_events[-1].error
     assert audit_error is not None

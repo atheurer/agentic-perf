@@ -248,6 +248,10 @@ class CrucibleMCPAdapter:
         override = overrides.get(self.controller, {})
         return override if isinstance(override, dict) else {}
 
+    def trust(self) -> bool:
+        """Whether the configured MCP endpoint disables TLS verification."""
+        return self._trust()
+
     def endpoint(self) -> str:
         override = self._controller_override()
         configured_url = override.get("url")
@@ -277,6 +281,10 @@ class CrucibleMCPAdapter:
                 "The Crucible MCP trust setting is invalid",
             )
         return trust
+
+    async def bearer_token(self) -> str:
+        """Return the controller bearer token for independent service probes."""
+        return await self._resolve_token()
 
     async def _resolve_token(self) -> str:
         if self._secrets_provider is None:
@@ -369,14 +377,15 @@ class CrucibleMCPAdapter:
             if isinstance(leaf, HTTPStatusError)
         ]
         if statuses:
-            if any(status in {408, 425, 429} or status >= 500 for status in statuses):
+            if any(status in {408, 425} or status >= 500 for status in statuses):
                 return "ambiguous_after_send"
-            return "validation"
+            if any(400 <= status < 500 for status in statuses):
+                return "request_rejected"
         if any(
             isinstance(leaf, (ConnectionError, OSError, TimeoutError, TransportError))
             for leaf in leaves
         ):
-            return "transport_before_send"
+            return "service_unavailable"
         return "ambiguous_after_send"
 
     def _redact_error_text(self, text: str) -> str:
@@ -436,11 +445,26 @@ class CrucibleMCPAdapter:
         """Call one Crucible MCP tool through the private client."""
         await self._ensure_connected()
         client = self._require_client()
-        return await client.call_tool(
-            name,
-            arguments,
-            trace_context=self._trace_context(),
-        )
+        try:
+            return await client.call_tool(
+                name,
+                arguments,
+                trace_context=self._trace_context(),
+            )
+        except MCPToolCallError as exc:
+            self._connected = False
+            if exc.retry_classification not in {
+                "service_unavailable",
+                "transport_before_send",
+            }:
+                raise
+            await self._ensure_connected()
+            client = self._require_client()
+            return await client.call_tool(
+                name,
+                arguments,
+                trace_context=self._trace_context(),
+            )
 
     async def list_userenvs(self) -> dict[str, Any]:
         """Return Crucible userenvs from the controller MCP server."""

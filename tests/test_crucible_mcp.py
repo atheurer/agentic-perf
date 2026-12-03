@@ -285,7 +285,7 @@ async def test_health_check_discards_stale_connection_and_reconnects():
     with pytest.raises(MCPToolCallError) as exc_info:
         await instance.health_check()
     assert "connection refused" in str(exc_info.value)
-    assert exc_info.value.retry_classification == "transport_before_send"
+    assert exc_info.value.retry_classification == "service_unavailable"
     # The stale connection was discarded; the next attempt reconnects.
     assert not instance.connected
     client.stale = False
@@ -323,7 +323,7 @@ async def test_call_tool_unwraps_initial_connect_exception_group():
     rendered = str(exc_info.value)
     assert "connection refused" in rendered
     assert "TaskGroup" not in rendered
-    assert exc_info.value.retry_classification == "transport_before_send"
+    assert exc_info.value.retry_classification == "service_unavailable"
 
 
 @pytest.mark.asyncio
@@ -393,7 +393,7 @@ async def test_health_check_normalizes_initial_connect_exception_group():
     rendered = str(exc_info.value)
     assert "connection refused" in rendered
     assert "TaskGroup" not in rendered
-    assert exc_info.value.retry_classification == "transport_before_send"
+    assert exc_info.value.retry_classification == "service_unavailable"
 
 
 @pytest.mark.asyncio
@@ -431,7 +431,7 @@ async def test_call_tool_http_401_is_not_classified_as_unreachable():
     rendered = str(exc_info.value)
     assert "unauthorized" in rendered
     assert "TaskGroup" not in rendered
-    assert exc_info.value.retry_classification == "validation"
+    assert exc_info.value.retry_classification == "request_rejected"
 
 
 @pytest.mark.asyncio
@@ -505,4 +505,4 @@ async def test_call_tool_http_status_precedence_is_order_independent():
         with pytest.raises(MCPToolCallError) as exc_info:
             await instance.call_tool("crucible_info", {})
 
-        assert exc_info.value.retry_classification == "ambiguous_after_send"
+    assert exc_info.value.retry_classification == "ambiguous_after_send"

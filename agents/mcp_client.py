@@ -63,6 +63,8 @@ class MCPToolCallError(RuntimeError):
             "intentional_agent_retry",
             "transport_before_send",
             "ambiguous_after_send",
+            "service_unavailable",
+            "request_rejected",
         ],
     ) -> None:
         super().__init__(message)
@@ -104,6 +106,8 @@ class MCPHookResult:
         "intentional_agent_retry",
         "transport_before_send",
         "ambiguous_after_send",
+        "service_unavailable",
+        "request_rejected",
     ] = "intentional_agent_retry"
     audit_recorded: bool = False
 
@@ -120,6 +124,8 @@ class _MCPDispatchAuditState:
             "intentional_agent_retry",
             "transport_before_send",
             "ambiguous_after_send",
+            "service_unavailable",
+            "request_rejected",
         ]
         | None
     ) = None
@@ -187,6 +193,43 @@ def _caller_cancellation_error(
         if message is not None
         else asyncio.CancelledError()
     )
+
+
+def _classify_tool_exception(exc: BaseException) -> str:
+    """Classify a tool failure for retry and audit metadata."""
+    leaves = _exception_leaves(exc)
+    statuses = [
+        leaf.response.status_code
+        for leaf in leaves
+        if isinstance(leaf, httpx.HTTPStatusError)
+    ]
+    if statuses:
+        if any(status in {408, 425} or status >= 500 for status in statuses):
+            return "ambiguous_after_send"
+        if any(400 <= status < 500 for status in statuses):
+            return "request_rejected"
+    if any(
+        isinstance(leaf, (httpx.ConnectError, httpx.ConnectTimeout)) for leaf in leaves
+    ):
+        return "service_unavailable"
+    if any(
+        isinstance(
+            leaf,
+            (
+                httpx.ReadError,
+                httpx.ReadTimeout,
+                httpx.WriteError,
+                httpx.RemoteProtocolError,
+            ),
+        )
+        for leaf in leaves
+    ):
+        return "ambiguous_after_send"
+    if any(isinstance(leaf, (ConnectionError, OSError)) for leaf in leaves):
+        return "service_unavailable"
+    if any(isinstance(leaf, McpError) for leaf in leaves):
+        return "request_rejected"
+    return "ambiguous_after_send"
 
 
 def _group_members(exc: BaseException) -> list[BaseException]:
@@ -2206,13 +2249,14 @@ class AgentMCPClient:
                     audit_recorded=terminal_recorded,
                 )
 
+            classification = _classify_tool_exception(exc)
             terminal_recorded = self._record_boundary(
                 conn,
                 LifecycleState.FAILED,
                 context=context,
                 tool_name=name,
                 outcome=OperationOutcome.FAILURE,
-                retry_kind=RetryKind.AMBIGUOUS_AFTER_SEND,
+                retry_kind=RetryKind(classification),
                 error=exc,
             )
             if audit_state is not None:
@@ -2222,8 +2266,8 @@ class AgentMCPClient:
                     conn, context, _exception_leaf_text(exc)
                 ),
                 is_error=True,
-                request_sent=True,
-                retry_classification="ambiguous_after_send",
+                request_sent=classification != "service_unavailable",
+                retry_classification=classification,
                 audit_recorded=terminal_recorded,
             )
 
@@ -2235,7 +2279,7 @@ class AgentMCPClient:
                 context=context,
                 tool_name=name,
                 outcome=OperationOutcome.FAILURE,
-                retry_kind=RetryKind.INTENTIONAL_AGENT_RETRY,
+                retry_kind=RetryKind.REQUEST_REJECTED,
                 error=content,
             )
             if audit_state is not None:
@@ -2244,7 +2288,7 @@ class AgentMCPClient:
                 content=self._redact_client_message(conn, context, content),
                 is_error=True,
                 request_sent=True,
-                retry_classification="intentional_agent_retry",
+                retry_classification="request_rejected",
                 audit_recorded=terminal_recorded,
             )
 

@@ -75,6 +75,7 @@ from providers.benchmark_identity import (
     comparison_step_requested,
 )
 from providers.crucible_identity import crucible_identity_probe_command
+from providers.crucible_service import CrucibleServiceProbe
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -141,14 +142,17 @@ def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
         return False
     if any(
         getattr(leaf, "retry_classification", None)
-        in {"validation", "ambiguous_after_send"}
+        in {"validation", "request_rejected", "ambiguous_after_send"}
         for leaf in leaves
     ):
         return False
     for leaf in leaves:
         if isinstance(leaf, (ConnectionError, OSError, httpx.TransportError)):
             return True
-        if getattr(leaf, "retry_classification", None) == "transport_before_send":
+        if getattr(leaf, "retry_classification", None) in {
+            "transport_before_send",
+            "service_unavailable",
+        }:
             return True
     return False
 
@@ -1277,35 +1281,68 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
             _crucible_mcp.controller.lower().strip("[]")
         )
         if allow_start and remediable and endpoint_is_controller and _ssh is not None:
-            try:
-                started = await _ssh.run(
+            if callable(getattr(_crucible_mcp, "trust", None)) and callable(
+                getattr(_crucible_mcp, "bearer_token", None)
+            ):
+                token = None
+                try:
+                    token = await _crucible_mcp.bearer_token()
+                except Exception:
+                    token = None
+                parsed_endpoint = urlparse(_crucible_mcp.endpoint())
+                scheme = parsed_endpoint.scheme or "http"
+                default_port = 443 if scheme == "https" else 80
+                restart = await CrucibleServiceProbe(
+                    _ssh,
+                    ticket_id=str(
+                        (_ticket or {}).get("id") or os.environ.get("TICKET_ID", "")
+                    ),
+                ).restart(
                     _crucible_mcp.controller,
-                    CRUCIBLE_MCP_SERVICE_START_COMMAND,
-                    timeout=30,
-                    mutating=True,
+                    approval_granted=True,
+                    health_host=(parsed_endpoint.hostname or _crucible_mcp.controller),
+                    port=parsed_endpoint.port or default_port,
+                    token=token,
+                    scheme=scheme,
+                    trust=_crucible_mcp.trust(),
                 )
-                if started.exit_code == 0:
-                    try:
-                        await _crucible_mcp.health_check()
-                        return None
-                    except Exception as post_start_exc:
+                if restart.get("status") == "ok":
+                    return None
+                remediation = (
+                    f"Restart attempt status {restart.get('status')!r}; "
+                    f"probe={_redact_ticket_text(json.dumps(restart.get('probe')))}. "
+                    f"{remediation}"
+                )
+            else:
+                try:
+                    started = await _ssh.run(
+                        _crucible_mcp.controller,
+                        CRUCIBLE_MCP_SERVICE_START_COMMAND,
+                        timeout=30,
+                        mutating=True,
+                    )
+                    if started.exit_code == 0:
+                        try:
+                            await _crucible_mcp.health_check()
+                            return None
+                        except Exception as post_start_exc:
+                            remediation = (
+                                "The controller MCP service was started but is "
+                                f"still unhealthy ({_redact_ticket_text(_exception_leaf_text(post_start_exc))}). "
+                                "Check its log on the controller."
+                            )
+                    else:
                         remediation = (
-                            "The controller MCP service was started but is "
-                            f"still unhealthy ({_redact_ticket_text(_exception_leaf_text(post_start_exc))}). "
-                            "Check its log on the controller."
+                            f"Attempting to start it on the controller failed "
+                            f"(exit {started.exit_code}: "
+                            f"{_redact_ticket_text((started.stderr or '').strip())[:300]}). "
+                            f"{remediation}"
                         )
-                else:
+                except Exception as start_exc:
                     remediation = (
                         f"Attempting to start it on the controller failed "
-                        f"(exit {started.exit_code}: "
-                        f"{_redact_ticket_text((started.stderr or '').strip())[:300]}). "
-                        f"{remediation}"
+                        f"({_redact_ticket_text(_exception_leaf_text(start_exc))}). {remediation}"
                     )
-            except Exception as start_exc:
-                remediation = (
-                    f"Attempting to start it on the controller failed "
-                    f"({_redact_ticket_text(_exception_leaf_text(start_exc))}). {remediation}"
-                )
         detail = _redact_ticket_text(_exception_leaf_text(exc))
         lead = (
             f"The controller's Crucible MCP service is not reachable ({detail})."

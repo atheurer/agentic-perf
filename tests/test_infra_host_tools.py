@@ -280,6 +280,24 @@ class TestGetEthtoolInfo:
 # ---------------------------------------------------------------------------
 
 
+class FailingCrucibleMCPAdapter:
+    async def list_userenvs(self) -> dict:
+        raise RuntimeError("MCP service is down")
+
+    def endpoint(self) -> str:
+        return "http://controller.example:8889/mcp"
+
+    async def bearer_token(self) -> str:
+        return "token"
+
+    def trust(self) -> bool:
+        return False
+
+    @classmethod
+    def from_config(cls, **kwargs: object) -> "FailingCrucibleMCPAdapter":
+        return cls()
+
+
 class FakeCrucibleMCPAdapter:
     created: list["FakeCrucibleMCPAdapter"] = []
 
@@ -328,15 +346,20 @@ class TestListControllerUserenvs:
         assert json.loads(second) == data
 
     @pytest.mark.asyncio
-    async def test_does_not_use_ssh(self, monkeypatch, patch_ssh):
+    async def test_runs_independent_service_probe_after_adapter_failure(
+        self, monkeypatch, patch_ssh
+    ):
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_crucible_mcp", {})
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
-        monkeypatch.setattr(srv, "CrucibleMCPAdapter", FakeCrucibleMCPAdapter)
+        monkeypatch.setattr(srv, "CrucibleMCPAdapter", FailingCrucibleMCPAdapter)
 
-        await srv.list_controller_userenvs("controller.example")
+        result = await srv.list_controller_userenvs("controller.example")
 
-        assert patch_ssh.calls == []
+        assert result.is_error is True
+        commands = [call["command"] for call in patch_ssh.calls]
+        assert any("ss -ltnp" in command for command in commands)
+        assert any("podman inspect" in command for command in commands)
 
     @pytest.mark.asyncio
     async def test_rejects_controller_mismatch_before_adapter_resolution(
@@ -700,3 +723,72 @@ class TestGetHardwareTopology:
         assert data["nic"]["iface"] == "eth0"
         assert data["nic"]["numa_node_int"] == 0
         assert data["nic"]["pci_address"] == "0000:c1:00.0"
+
+
+class _FakeCrucibleServiceProbe:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def probe(self, controller: str, **kwargs):
+        self.calls.append(("probe", {"controller": controller, **kwargs}))
+        return {
+            "controller": controller,
+            "classification": "service_unavailable",
+            "healthy": False,
+        }
+
+    async def logs(self, controller: str, **kwargs):
+        self.calls.append(("logs", {"controller": controller, **kwargs}))
+        return {
+            "controller": controller,
+            "status": "privilege_unavailable",
+            "attempts": [],
+        }
+
+    async def restart(self, controller: str, **kwargs):
+        self.calls.append(("restart", {"controller": controller, **kwargs}))
+        return {
+            "controller": controller,
+            "status": "rejected",
+            "reason": "approval_required",
+        }
+
+
+class TestCrucibleServiceTools:
+    @pytest.mark.asyncio
+    async def test_probe_returns_json_classification(self, monkeypatch):
+        fake = _FakeCrucibleServiceProbe()
+
+        async def context(_controller):
+            return (None, fake, "token", "https", "proxy.example", 9443, True)
+
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
+        monkeypatch.setattr(srv, "_crucible_service_context", context)
+
+        result = json.loads(await srv.crucible_service_probe("controller.example"))
+
+        assert result["classification"] == "service_unavailable"
+        assert fake.calls[0][1]["token"] == "token"
+        assert fake.calls[0][1]["port"] == 9443
+        assert fake.calls[0][1]["scheme"] == "https"
+        assert fake.calls[0][1]["trust"] is True
+
+    @pytest.mark.asyncio
+    async def test_logs_returns_json(self, monkeypatch):
+        fake = _FakeCrucibleServiceProbe()
+
+        async def context(_controller):
+            return (None, fake, "token", "https", "proxy.example", 9443, True)
+
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
+        monkeypatch.setattr(srv, "_crucible_service_context", context)
+
+        result = json.loads(
+            await srv.crucible_service_logs("controller.example", lines=25)
+        )
+
+        assert result["status"] == "privilege_unavailable"
+        assert fake.calls[0][1]["lines"] == 25
+        assert fake.calls[0][1]["token"] == "token"
