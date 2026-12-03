@@ -28,6 +28,7 @@ from agents.mcp_client import (
     _MCP_TIMEOUT_CANCELLATION,
     AgentMCPClient,
     MCPHookResult,
+    _caller_cancellation_error,
     _group_cancellation,
     _group_members,
     _MCPDispatchAuditState,
@@ -44,7 +45,7 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
     except asyncio.CancelledError:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
-            raise asyncio.CancelledError() from None
+            raise _caller_cancellation_error() from None
         if not task.cancelled():
             raise
         return
@@ -63,7 +64,7 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
             raise
         current = asyncio.current_task()
         if current is not None and current.cancelling():
-            raise asyncio.CancelledError() from exc
+            raise _caller_cancellation_error() from exc
         if _group_cancellation(exc) is None:
             raise
 

@@ -673,3 +673,61 @@ async def test_reconnected_policy_refresh_fatal_group_beats_caller_cancellation(
             "check_host",
             internal_dispatch=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_reconnected_policy_refresh_timeout_records_timed_out() -> None:
+    client, _session = _make_client(RuntimeError("unused"))
+    conn = client._servers["test-server"]
+
+    class _BadSession:
+        async def list_tools(self):
+            raise BaseExceptionGroup(
+                "list",
+                [
+                    asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                    httpx.ReadError("read failed"),
+                ],
+            )
+
+    conn.session = _BadSession()  # type: ignore[assignment]
+
+    result = await client._dispatch_mcp_request(
+        conn,
+        "check_host",
+        {},
+        _trace_context(),
+        reconnected_route=True,
+    )
+
+    assert result.is_error is True
+    assert result.retry_classification == "transport_before_send"
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state == LifecycleState.TIMED_OUT
+    ]
+    assert len(terminal) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconnect_failure_detail_reaches_error_and_audit(monkeypatch) -> None:
+    client, _session = _make_client(
+        RuntimeError("unused"),
+        connect_params=_default_connect_params(),
+    )
+    conn = client._servers["test-server"]
+    conn.session = None
+
+    async def _fail(*_args, **_kwargs):
+        raise BaseExceptionGroup("connect", [httpx.ConnectError("connection refused")])
+
+    monkeypatch.setattr(client, "connect_command", _fail)
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    assert "connection refused" in str(exc_info.value)
+    audit_error = client.audit_events[-1].error
+    assert audit_error is not None
+    assert "connection refused" in (audit_error.message or "")

@@ -173,6 +173,17 @@ def _exception_leaf_text(exc: BaseException) -> str:
     return "; ".join(texts) if texts else str(exc)
 
 
+def _caller_cancellation_error() -> asyncio.CancelledError:
+    """Recreate the current task cancellation, preserving its message."""
+    task = asyncio.current_task()
+    message = getattr(task, "_cancel_message", None) if task is not None else None
+    return (
+        asyncio.CancelledError(message)
+        if message is not None
+        else asyncio.CancelledError()
+    )
+
+
 def _group_members(exc: BaseException) -> list[BaseException]:
     """Flatten group members without following cause/context chains."""
     members: list[BaseException] = []
@@ -269,6 +280,7 @@ class _ServerConnection:
     _task: asyncio.Task[None] | None = None
     _connect_params: _ConnectParams | None = None
     _reconnect_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _last_reconnect_error: str | None = None
 
 
 class AgentMCPClient:
@@ -1547,20 +1559,28 @@ class AgentMCPClient:
         not stored or the subprocess cannot be relaunched.
         """
         async with conn._reconnect_lock:
+            conn._last_reconnect_error = None
             async with self._lifecycle_lock:
                 if self._closing:
+                    conn._last_reconnect_error = "client is closing"
                     return False
 
                 current = self._servers.get(conn.name)
                 if current is not conn:
-                    return (
+                    reconnected = (
                         current is not None
                         and current._reconnect_origin_session_id == conn.session_id
                         and current.connected
                         and current.session is not None
                     )
+                    if not reconnected:
+                        conn._last_reconnect_error = (
+                            "connection changed during reconnect"
+                        )
+                    return reconnected
                 params = conn._connect_params
                 if params is None:
+                    conn._last_reconnect_error = "no stored connection parameters"
                     logger.warning(
                         "Cannot reconnect MCP server %s: no stored connection parameters",
                         conn.name,
@@ -1578,16 +1598,22 @@ class AgentMCPClient:
 
             async with self._lifecycle_lock:
                 if self._closing:
+                    conn._last_reconnect_error = "client is closing"
                     return False
 
                 current = self._servers.get(conn.name)
                 if current is not conn:
-                    return (
+                    reconnected = (
                         current is not None
                         and current._reconnect_origin_session_id == conn.session_id
                         and current.connected
                         and current.session is not None
                     )
+                    if not reconnected:
+                        conn._last_reconnect_error = (
+                            "connection changed during reconnect"
+                        )
+                    return reconnected
 
                 connect_task = asyncio.create_task(
                     self.connect_command(
@@ -1629,6 +1655,7 @@ class AgentMCPClient:
                     raise cancellation
                 leaves = _exception_leaves(exc)
                 error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
+                conn._last_reconnect_error = _exception_leaf_text(exc)
                 logger.warning(
                     "Failed to reconnect MCP server %s (error_type=%s)",
                     conn.name,
@@ -1649,8 +1676,10 @@ class AgentMCPClient:
                     or not new_conn.connected
                     or new_conn.session is None
                 ):
+                    conn._last_reconnect_error = "reconnected server is not usable"
                     return False
 
+                conn._last_reconnect_error = None
                 logger.info(
                     "Successfully reconnected MCP server %s (generation %d)",
                     new_conn.name,
@@ -1690,9 +1719,21 @@ class AgentMCPClient:
             )
             if fatal is not None:
                 raise
+            timed_out = any(
+                isinstance(leaf, TimeoutError)
+                or (
+                    isinstance(leaf, McpError)
+                    and leaf.error.code == httpx.codes.REQUEST_TIMEOUT
+                )
+                or (
+                    isinstance(leaf, asyncio.CancelledError)
+                    and leaf.args == (_MCP_TIMEOUT_CANCELLATION,)
+                )
+                for leaf in leaves
+            )
             current = asyncio.current_task()
-            if current is not None and current.cancelling():
-                raise asyncio.CancelledError() from exc
+            if current is not None and current.cancelling() and not timed_out:
+                raise _caller_cancellation_error() from exc
             error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
             logger.warning(
                 "Could not refresh MCP tools for %s after reconnect (error_type=%s)",
@@ -1701,18 +1742,7 @@ class AgentMCPClient:
             )
             raise _MCPRegistrationRefreshError(
                 name,
-                timed_out=any(
-                    isinstance(leaf, TimeoutError)
-                    or (
-                        isinstance(leaf, McpError)
-                        and leaf.error.code == httpx.codes.REQUEST_TIMEOUT
-                    )
-                    or (
-                        isinstance(leaf, asyncio.CancelledError)
-                        and leaf.args == (_MCP_TIMEOUT_CANCELLATION,)
-                    )
-                    for leaf in leaves
-                ),
+                timed_out=timed_out,
                 detail=_exception_leaf_text(exc),
             ) from None
 
@@ -1838,7 +1868,15 @@ class AgentMCPClient:
                             reconnected_route=True,
                         )
 
-            error = RuntimeError("MCP session closed before tool dispatch")
+            reconnect_detail = conn._last_reconnect_error
+            error = RuntimeError(
+                "MCP session closed before tool dispatch"
+                + (
+                    f"; reconnect failed: {reconnect_detail}"
+                    if reconnect_detail
+                    else ""
+                )
+            )
             terminal_recorded = self._record_boundary(
                 conn,
                 LifecycleState.FAILED,
