@@ -39,3 +39,10 @@ tool does the period time math. For a single period, `get_cdm_metric` accepts a
 Use read_run_results only for data that is not indexed in CDM or when CDM
 cannot provide the requested evidence. Prefer bounded queries and cite the
 returned values and period IDs in the review.
+
+## Breakout and aggregation notes
+
+- When a metric query with no breakout returns a single unlabeled series (key `""` in the `values` map, or an unlabeled breakdown in the aggregation output), that value is the fully-aggregated total for the period. Do not treat it as missing, unlabeled, or requiring a different breakout to become usable.
+- Interrupts of interest are the device interrupts for the data-plane NIC under test (the interface carrying the benchmark traffic), not aggregate system interrupts. Use `procstat` with breakouts that isolate the data-plane device/IRQ where available, and document which NIC/IRQ you queried.
+- When comparing `mpstat::Busy-CPU` (or any continuously sampled tool metric) across runs or samples, ensure the query is identical: same source, type, breakout, filter, and period scope. A whole-run or differently filtered query is not comparable to a per-period, filtered query.
+

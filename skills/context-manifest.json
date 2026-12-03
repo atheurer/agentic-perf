@@ -151,6 +151,21 @@
         "kernel-transitions"
       ],
       "entrypoint": true
+    },
+    {
+      "id": "general-network-perf-investigation",
+      "path": "skills/general/network-perf-investigation.md",
+      "harness": "general",
+      "phase": "review",
+      "agent": "review-agent",
+      "subjects": [
+        "network",
+        "perf",
+        "mpstat",
+        "interrupts",
+        "numa"
+      ],
+      "entrypoint": true
     }
   ]
 }
