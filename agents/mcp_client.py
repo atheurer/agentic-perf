@@ -195,6 +195,28 @@ def _caller_cancellation_error(
     )
 
 
+def _classify_tool_exception(exc: BaseException) -> str:
+    """Classify a tool failure for retry and audit metadata."""
+    leaves = _exception_leaves(exc)
+    statuses = [
+        leaf.response.status_code
+        for leaf in leaves
+        if isinstance(leaf, httpx.HTTPStatusError)
+    ]
+    if statuses:
+        if any(status in {408, 425, 429} or status >= 500 for status in statuses):
+            return "service_unavailable"
+        return "request_rejected"
+    if any(
+        isinstance(leaf, (ConnectionError, OSError, httpx.TransportError))
+        for leaf in leaves
+    ):
+        return "service_unavailable"
+    if any(isinstance(leaf, McpError) for leaf in leaves):
+        return "request_rejected"
+    return "ambiguous_after_send"
+
+
 def _group_members(exc: BaseException) -> list[BaseException]:
     """Flatten group members without following cause/context chains."""
     members: list[BaseException] = []
@@ -2212,13 +2234,14 @@ class AgentMCPClient:
                     audit_recorded=terminal_recorded,
                 )
 
+            classification = _classify_tool_exception(exc)
             terminal_recorded = self._record_boundary(
                 conn,
                 LifecycleState.FAILED,
                 context=context,
                 tool_name=name,
                 outcome=OperationOutcome.FAILURE,
-                retry_kind=RetryKind.AMBIGUOUS_AFTER_SEND,
+                retry_kind=RetryKind(classification),
                 error=exc,
             )
             if audit_state is not None:
@@ -2229,7 +2252,7 @@ class AgentMCPClient:
                 ),
                 is_error=True,
                 request_sent=True,
-                retry_classification="ambiguous_after_send",
+                retry_classification=classification,
                 audit_recorded=terminal_recorded,
             )
 

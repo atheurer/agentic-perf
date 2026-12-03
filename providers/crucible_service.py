@@ -304,10 +304,27 @@ class CrucibleServiceProbe:
             )
         attempts: list[dict[str, Any]] = []
         commands = [
-            ("podman_logs", f"podman logs --tail {lines} --timestamps {_CONTAINER}"),
+            (
+                "podman_logs",
+                f'bash -o pipefail -c "podman logs --tail {lines} '
+                f'--timestamps {_CONTAINER} 2>&1 | head -c {_MAX_LOG_BYTES}"',
+            ),
             (
                 "journalctl",
-                f"journalctl -u {_CONTAINER} -n {lines} --no-pager",
+                f'bash -o pipefail -c "journalctl -u {_CONTAINER} -n {lines} '
+                f'--no-pager 2>&1 | head -c {_MAX_LOG_BYTES}"',
+            ),
+            (
+                "audit_log",
+                f'bash -o pipefail -c "tail -n {lines} '
+                f"/var/log/crucible/crucible-mcp-server.log 2>&1 "
+                f'| head -c {_MAX_LOG_BYTES}"',
+            ),
+            (
+                "crucible_log",
+                f'bash -o pipefail -c "tail -n {lines} '
+                f"/opt/crucible/logs/crucible-mcp-server.log 2>&1 "
+                f'| head -c {_MAX_LOG_BYTES}"',
             ),
         ]
         for source, command in commands:
@@ -332,7 +349,9 @@ class CrucibleServiceProbe:
             stdout = self._redact(getattr(result, "stdout", ""))
             stderr = self._redact(getattr(result, "stderr", ""))
             if exit_code == 0:
-                truncated = len(stdout) > _MAX_LOG_BYTES
+                truncated = (
+                    len(getattr(result, "stdout", "").encode()) >= _MAX_LOG_BYTES
+                )
                 return {
                     "controller": controller,
                     "status": "ok",
@@ -389,6 +408,52 @@ class CrucibleServiceProbe:
                 "controller": controller,
                 "status": "rejected",
                 "reason": "approval_required",
+            }
+        initial = await self.probe(
+            controller,
+            port=port,
+            token=token,
+            scheme=scheme,
+            trust=trust,
+        )
+        if initial["classification"] not in {
+            "service_unavailable",
+            "ambiguous_after_send",
+        }:
+            return {
+                "controller": controller,
+                "status": "rejected",
+                "reason": "service_not_confirmed_unavailable",
+                "probe": initial,
+            }
+        try:
+            root_check = await self._ssh.run(
+                controller,
+                "id -u",
+                timeout=self._timeout,
+                mutating=False,
+            )
+        except Exception as exc:
+            return {
+                "controller": controller,
+                "status": "rejected",
+                "reason": "root_check_failed",
+                "error_type": type(exc).__name__,
+                "message": self._redact(str(exc))[:1000],
+                "probe": initial,
+            }
+        root_stdout = getattr(root_check, "stdout", "").strip()
+        if getattr(root_check, "exit_code", 1) != 0 or root_stdout != "0":
+            return {
+                "controller": controller,
+                "status": "rejected",
+                "reason": "root_ssh_required",
+                "root_check": {
+                    "exit_code": getattr(root_check, "exit_code", None),
+                    "stdout": self._redact(root_stdout)[:200],
+                    "stderr": self._redact(getattr(root_check, "stderr", ""))[:1000],
+                },
+                "probe": initial,
             }
         mutations: list[dict[str, Any]] = []
         for command in (

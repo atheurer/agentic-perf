@@ -444,11 +444,26 @@ class CrucibleMCPAdapter:
         """Call one Crucible MCP tool through the private client."""
         await self._ensure_connected()
         client = self._require_client()
-        return await client.call_tool(
-            name,
-            arguments,
-            trace_context=self._trace_context(),
-        )
+        try:
+            return await client.call_tool(
+                name,
+                arguments,
+                trace_context=self._trace_context(),
+            )
+        except MCPToolCallError as exc:
+            self._connected = False
+            if exc.retry_classification not in {
+                "service_unavailable",
+                "transport_before_send",
+            }:
+                raise
+            await self._ensure_connected()
+            client = self._require_client()
+            return await client.call_tool(
+                name,
+                arguments,
+                trace_context=self._trace_context(),
+            )
 
     async def list_userenvs(self) -> dict[str, Any]:
         """Return Crucible userenvs from the controller MCP server."""

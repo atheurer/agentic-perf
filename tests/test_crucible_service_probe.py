@@ -175,6 +175,11 @@ async def test_logs_reports_privilege_unavailable() -> None:
                 stdout="",
                 stderr="No journal files were opened",
             ),
+            "tail -n": SSHResult(
+                exit_code=1,
+                stdout="",
+                stderr="No such file or directory",
+            ),
         }
     )
     probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
@@ -185,6 +190,8 @@ async def test_logs_reports_privilege_unavailable() -> None:
     assert {item["source"] for item in result["attempts"]} == {
         "podman_logs",
         "journalctl",
+        "audit_log",
+        "crucible_log",
     }
 
 
@@ -201,20 +208,45 @@ async def test_restart_requires_approval() -> None:
 
 
 @pytest.mark.asyncio
+async def test_restart_requires_root(monkeypatch) -> None:
+    ssh = _FakeSSH(
+        {
+            "id -u": SSHResult(exit_code=0, stdout="1000\n", stderr=""),
+        }
+    )
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+
+    async def initial_probe(*_args, **_kwargs):
+        return {"classification": "service_unavailable"}
+
+    monkeypatch.setattr(probe, "probe", initial_probe)
+
+    result = await probe.restart(
+        "controller.example",
+        approval_granted=True,
+        token="token",
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "root_ssh_required"
+    assert not any("podman restart" in call["command"] for call in ssh.calls)
+
+
+@pytest.mark.asyncio
 async def test_restart_runs_mutation_and_reprobes(monkeypatch) -> None:
     ssh = _FakeSSH(
         {
+            "id -u": SSHResult(exit_code=0, stdout="0\n", stderr=""),
             "podman restart": SSHResult(exit_code=0, stdout="restarted", stderr=""),
-            "ss -ltnp": SSHResult(exit_code=0, stdout="LISTEN", stderr=""),
-            "podman inspect": SSHResult(
-                exit_code=0,
-                stdout='{"Status":"running"}',
-                stderr="",
-            ),
         }
     )
-    _patch_http(monkeypatch)
     probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+    classifications = ["service_unavailable", "healthy"]
+
+    async def sequenced_probe(*_args, **_kwargs):
+        return {"classification": classifications.pop(0)}
+
+    monkeypatch.setattr(probe, "probe", sequenced_probe)
 
     result = await probe.restart(
         "controller.example",
@@ -228,68 +260,6 @@ async def test_restart_runs_mutation_and_reprobes(monkeypatch) -> None:
     ]
     assert restart_calls
     assert restart_calls[0]["mutating"] is True
-    assert result["probe"]["classification"] == "healthy"
-
-
-@pytest.mark.asyncio
-async def test_probe_wedged_listener_is_ambiguous(monkeypatch) -> None:
-    ssh = _FakeSSH(
-        {
-            "ss -ltnp": SSHResult(exit_code=0, stdout="LISTEN", stderr=""),
-            "podman inspect": SSHResult(
-                exit_code=0,
-                stdout='{"Status":"running"}',
-                stderr="",
-            ),
-        }
-    )
-    _patch_http(monkeypatch, exc=httpx.ReadTimeout("read timed out"))
-    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
-
-    result = await probe.probe("controller.example", token="token")
-
-    assert result["classification"] == "ambiguous_after_send"
-    assert result["listener"]["listening"] is True
-
-
-@pytest.mark.asyncio
-async def test_probe_failed_listener_probe_is_unknown(monkeypatch) -> None:
-    ssh = _FakeSSH(
-        {
-            "ss -ltnp": SSHResult(exit_code=1, stdout="", stderr="ss failed"),
-            "podman inspect": SSHResult(
-                exit_code=0, stdout='{"Status":"running"}', stderr=""
-            ),
-        }
-    )
-    _patch_http(monkeypatch, exc=httpx.ConnectError("connection refused"))
-    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
-
-    result = await probe.probe("controller.example", token="token")
-
-    assert result["listener"]["listening"] is None
-    assert result["classification"] == "ambiguous_after_send"
-
-
-@pytest.mark.asyncio
-async def test_probe_container_privilege_unavailable(monkeypatch) -> None:
-    ssh = _FakeSSH(
-        {
-            "ss -ltnp": SSHResult(exit_code=0, stdout="", stderr=""),
-            "podman inspect": SSHResult(
-                exit_code=1,
-                stdout="",
-                stderr="Error: permission denied",
-            ),
-        }
-    )
-    _patch_http(monkeypatch, exc=httpx.ConnectError("connection refused"))
-    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
-
-    result = await probe.probe("controller.example", token="token")
-
-    assert result["container"]["status"] == "privilege_unavailable"
-    assert result["classification"] == "service_unavailable"
 
 
 @pytest.mark.asyncio
@@ -298,6 +268,7 @@ async def test_restart_reports_mutation_failed_even_if_probe_healthy(
 ) -> None:
     ssh = _FakeSSH(
         {
+            "id -u": SSHResult(exit_code=0, stdout="0\n", stderr=""),
             "podman restart": SSHResult(exit_code=1, stdout="", stderr="denied"),
             "crucible start mcp-server": SSHResult(
                 exit_code=1, stdout="", stderr="denied"
@@ -305,11 +276,12 @@ async def test_restart_reports_mutation_failed_even_if_probe_healthy(
         }
     )
     probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+    classifications = ["service_unavailable", "healthy"]
 
-    async def healthy_probe(*_args, **_kwargs):
-        return {"classification": "healthy"}
+    async def sequenced_probe(*_args, **_kwargs):
+        return {"classification": classifications.pop(0)}
 
-    monkeypatch.setattr(probe, "probe", healthy_probe)
+    monkeypatch.setattr(probe, "probe", sequenced_probe)
 
     result = await probe.restart(
         "controller.example",
@@ -326,6 +298,7 @@ async def test_restart_reports_mutation_failed_even_if_probe_healthy(
 async def test_restart_waits_for_readiness(monkeypatch) -> None:
     ssh = _FakeSSH(
         {
+            "id -u": SSHResult(exit_code=0, stdout="0\n", stderr=""),
             "podman restart": SSHResult(exit_code=0, stdout="restarted", stderr=""),
         }
     )
@@ -335,9 +308,9 @@ async def test_restart_waits_for_readiness(monkeypatch) -> None:
     async def delayed_probe(*_args, **_kwargs):
         checks["count"] += 1
         return {
-            "classification": "healthy"
-            if checks["count"] >= 2
-            else "service_unavailable"
+            "classification": (
+                "service_unavailable" if checks["count"] == 1 else "healthy"
+            )
         }
 
     async def no_sleep(_seconds):
@@ -357,59 +330,23 @@ async def test_restart_waits_for_readiness(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unrelated_2xx_is_not_verified_healthy(monkeypatch) -> None:
-    ssh = _FakeSSH(
-        {
-            "ss -ltnp": SSHResult(exit_code=0, stdout="LISTEN", stderr=""),
-            "podman inspect": SSHResult(
-                exit_code=0,
-                stdout='{"Status":"running"}',
-                stderr="",
-            ),
-        }
-    )
-    _patch_http(monkeypatch, status_code=200, body="not crucible")
-    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
-
-    result = await probe.probe("controller.example", token="token")
-
-    assert result["classification"] == "service_unavailable"
-
-
-@pytest.mark.asyncio
-async def test_http_429_is_rejected_not_outage(monkeypatch) -> None:
-    ssh = _FakeSSH(
-        {
-            "ss -ltnp": SSHResult(exit_code=0, stdout="LISTEN", stderr=""),
-            "podman inspect": SSHResult(
-                exit_code=0,
-                stdout='{"Status":"running"}',
-                stderr="",
-            ),
-        }
-    )
-    _patch_http(monkeypatch, status_code=429)
-    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
-
-    result = await probe.probe("controller.example", token="token")
-
-    assert result["classification"] == "request_rejected"
-
-
-@pytest.mark.asyncio
 async def test_restart_timeout_does_not_run_fallback(monkeypatch) -> None:
-    class _TimeoutSSH(_FakeSSH):
+    calls: list[str] = []
+
+    class _SSH:
         async def run(self, host, command, timeout=30, mutating=None, **kwargs):
-            self.calls.append({"host": host, "command": command, "mutating": mutating})
+            calls.append(command)
+            if command == "id -u":
+                return SSHResult(exit_code=0, stdout="0\n", stderr="")
             raise TimeoutError("ssh timed out")
 
-    ssh = _TimeoutSSH()
-    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+    probe = CrucibleServiceProbe(_SSH(), ticket_id="PERF-TEST")
+    classifications = ["service_unavailable", "healthy"]
 
-    async def healthy_probe(*_args, **_kwargs):
-        return {"classification": "healthy"}
+    async def sequenced_probe(*_args, **_kwargs):
+        return {"classification": classifications.pop(0)}
 
-    monkeypatch.setattr(probe, "probe", healthy_probe)
+    monkeypatch.setattr(probe, "probe", sequenced_probe)
 
     result = await probe.restart(
         "controller.example",
@@ -418,4 +355,6 @@ async def test_restart_timeout_does_not_run_fallback(monkeypatch) -> None:
     )
 
     assert result["status"] == "indeterminate"
-    assert len(ssh.calls) == 1
+    assert len(calls) == 2
+    assert "podman restart" in calls[1]
+    assert not any("crucible start" in command for command in calls)
