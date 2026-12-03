@@ -275,9 +275,10 @@ class Redactor:
     def redact_string_scopes(self, ticket_ids: Iterable[str], text: str) -> str:
         """Apply value and pattern redaction from multiple ticket scopes.
 
-        Values from all scopes are matched against the original text in one
-        pass, longest-first, so overlapping credentials cannot leave fragments
-        behind when one scope is redacted before another is examined.
+        Every registered value from every scope is matched against the original
+        text, and overlapping spans are merged before replacement. This keeps
+        a shorter credential from exposing the prefix/suffix of a longer one
+        and preserves distinct values registered under the same path.
         """
         try:
             scopes = list(dict.fromkeys(t for t in ticket_ids if t))
@@ -286,26 +287,39 @@ class Redactor:
             if len(scopes) == 1:
                 return self.redact_string(scopes[0], text)
             with self._lock:
-                values: dict[str, str] = {}
+                pairs: list[tuple[str, str]] = []
                 for scope in scopes:
                     registry = self._registries.get(scope)
                     if registry:
-                        values.update(registry.values)
-                if values:
-                    reverse_map: dict[str, str] = {}
-                    for path, value in sorted(values.items()):
-                        reverse_map.setdefault(value, path)
-                    escaped = [
-                        re.escape(value)
-                        for value in sorted(
-                            values.values(), key=lambda value: (-len(value), value)
-                        )
-                    ]
-                    compiled = re.compile("|".join(escaped))
-                    text = compiled.sub(
-                        lambda m: f"[REDACTED:{reverse_map.get(m.group(0), 'value')}]",
-                        text,
-                    )
+                        pairs.extend(registry.values.items())
+                spans: list[tuple[int, int, str]] = []
+                for path, value in pairs:
+                    if not value:
+                        continue
+                    start = 0
+                    while True:
+                        index = text.find(value, start)
+                        if index < 0:
+                            break
+                        spans.append((index, index + len(value), path))
+                        start = index + 1
+                if spans:
+                    spans.sort(key=lambda span: (span[0], -span[1]))
+                    merged: list[tuple[int, int, str]] = []
+                    for start, end, path in spans:
+                        if merged and start <= merged[-1][1]:
+                            prev_start, prev_end, prev_path = merged[-1]
+                            merged[-1] = (prev_start, max(prev_end, end), prev_path)
+                        else:
+                            merged.append((start, end, path))
+                    chunks: list[str] = []
+                    cursor = 0
+                    for start, end, path in merged:
+                        chunks.append(text[cursor:start])
+                        chunks.append(f"[REDACTED:{path}]")
+                        cursor = end
+                    chunks.append(text[cursor:])
+                    text = "".join(chunks)
                 for name, pattern in self._patterns:
                     text = pattern.sub(_make_pattern_replacer(name, pattern), text)
             return text

@@ -24,6 +24,7 @@ docs/.claude/
 # Test caches
 .pytest_cache/
 .coverage
+.coverage.*
 
 # TUI build artifacts
 tui/aptui
