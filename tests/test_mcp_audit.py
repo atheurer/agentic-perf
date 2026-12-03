@@ -2770,3 +2770,47 @@ def test_every_local_fastmcp_server_uses_the_shared_factory():
 
 def test_pinned_sdk_exposes_the_audited_mcp_contract():
     assert_fastmcp_audit_compatibility()
+
+
+@pytest.mark.asyncio
+async def test_jumpstarter_caller_cancellation_message_is_preserved():
+    reconnect_started = asyncio.Event()
+
+    async def block_reconnect(*args, **kwargs):
+        reconnect_started.set()
+        await asyncio.Event().wait()
+
+    client = AgentMCPClient()
+    client._tool_routing["jmp_connect"] = "jumpstarter"
+    client._servers["jumpstarter"] = _ServerConnection(
+        name="jumpstarter",
+        session=None,
+        transport="stdio",
+        session_id="session-1",
+        ticket_id="PERF-1",
+        _connect_params=_ConnectParams(
+            command="mcp-server",
+            args=["--api-token=secret"],
+            env={},
+            ticket_id="PERF-1",
+            agent_id="benchmark-agent",
+        ),
+    )
+    client.pre_call_hook = _JmpCallHook(client).pre_call
+
+    with patch.object(client, "connect_command", side_effect=block_reconnect):
+        task = asyncio.create_task(
+            client.call_tool(
+                "jmp_connect",
+                {"lease_id": "lease-1"},
+                TraceContext(ticket_id="PERF-1"),
+            )
+        )
+        await reconnect_started.wait()
+        task.cancel("operator abort")
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await task
+
+    assert "operator abort" in str(exc_info.value)
+    assert getattr(exc_info.value, "mcp_audit_recorded", False) is True

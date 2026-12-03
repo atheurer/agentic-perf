@@ -644,3 +644,32 @@ async def test_reconnected_policy_refresh_group_becomes_registration_error() -> 
         )
 
     assert exc_info.value.timed_out is True
+
+
+@pytest.mark.asyncio
+async def test_reconnected_policy_refresh_fatal_group_beats_caller_cancellation(
+    monkeypatch,
+) -> None:
+    client, _session = _make_client(RuntimeError("unused"))
+    conn = client._servers["test-server"]
+
+    class _BadSession:
+        async def list_tools(self):
+            raise BaseExceptionGroup("list", [SystemExit(1)])
+
+    class _FakeCurrentTask:
+        def cancelling(self):
+            return 1
+
+    conn.session = _BadSession()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        "agents.mcp_client.asyncio.current_task",
+        lambda: _FakeCurrentTask(),
+    )
+
+    with pytest.raises(BaseExceptionGroup):
+        await client._reconnected_tool_policy_error(
+            conn,
+            "check_host",
+            internal_dispatch=False,
+        )

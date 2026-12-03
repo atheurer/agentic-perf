@@ -72,9 +72,19 @@ class MCPToolCallError(RuntimeError):
 class _MCPRegistrationRefreshError(RuntimeError):
     """Tool registration could not be checked before a reconnected call."""
 
-    def __init__(self, tool_name: str, *, timed_out: bool) -> None:
-        super().__init__(f"Could not verify tool {tool_name!r} after MCP reconnect")
+    def __init__(
+        self,
+        tool_name: str,
+        *,
+        timed_out: bool,
+        detail: str | None = None,
+    ) -> None:
+        message = f"Could not verify tool {tool_name!r} after MCP reconnect"
+        if detail:
+            message = f"{message}: {detail}"
+        super().__init__(message)
         self.timed_out = timed_out
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -1667,9 +1677,6 @@ class AgentMCPClient:
         try:
             result = await session.list_tools()
         except (Exception, BaseExceptionGroup) as exc:
-            current = asyncio.current_task()
-            if current is not None and current.cancelling():
-                raise asyncio.CancelledError() from exc
             leaves = _exception_leaves(exc)
             fatal = next(
                 (
@@ -1683,6 +1690,9 @@ class AgentMCPClient:
             )
             if fatal is not None:
                 raise
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError() from exc
             error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
             logger.warning(
                 "Could not refresh MCP tools for %s after reconnect (error_type=%s)",
@@ -1703,6 +1713,7 @@ class AgentMCPClient:
                     )
                     for leaf in leaves
                 ),
+                detail=_exception_leaf_text(exc),
             ) from None
 
         if (

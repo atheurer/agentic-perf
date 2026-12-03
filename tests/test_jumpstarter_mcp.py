@@ -314,10 +314,11 @@ async def test_await_cancelled_task_preserves_caller_cancellation(monkeypatch):
         lambda: _FakeCurrentTask(),
     )
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as exc_info:
         await _await_cancelled_task(_ChildAwaitable(asyncio.CancelledError("child")))
+    assert exc_info.value.args == ()
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError) as exc_info:
         await _await_cancelled_task(
             _ChildAwaitable(
                 BaseExceptionGroup(
@@ -329,3 +330,31 @@ async def test_await_cancelled_task_preserves_caller_cancellation(monkeypatch):
                 )
             )
         )
+    assert exc_info.value.args == ()
+
+
+@pytest.mark.asyncio
+async def test_await_cancelled_task_fatal_group_beats_caller_cancellation(monkeypatch):
+    from agents.jumpstarter_mcp import _await_cancelled_task
+
+    class _FakeCurrentTask:
+        def cancelling(self):
+            return 1
+
+    class _ChildAwaitable:
+        def __await__(self):
+            async def _raise():
+                raise BaseExceptionGroup("child", [SystemExit(1)])
+
+            return _raise().__await__()
+
+        def cancelled(self):
+            return True
+
+    monkeypatch.setattr(
+        "agents.jumpstarter_mcp.asyncio.current_task",
+        lambda: _FakeCurrentTask(),
+    )
+
+    with pytest.raises(BaseExceptionGroup):
+        await _await_cancelled_task(_ChildAwaitable())
