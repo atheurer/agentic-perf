@@ -206,21 +206,31 @@ def _group_members(exc: BaseException) -> list[BaseException]:
     return members
 
 
-def _group_cancellation(exc: BaseException) -> asyncio.CancelledError | None:
-    """Return the cancellation member hidden inside an exception group, if any.
+def _is_internal_cancellation_args(args: tuple[Any, ...]) -> bool:
+    return len(args) == 1 and (
+        args[0] == _MCP_TIMEOUT_CANCELLATION or args[0] == _MCP_PROVIDER_CANCELLATION
+    )
 
-    A timeout-marked cancellation wins over a plain cancellation regardless of
-    member order, so a nested task-group cleanup cannot hide the timeout.
+
+def _group_cancellation(exc: BaseException) -> asyncio.CancelledError | None:
+    """Return the best cancellation member hidden inside an exception group.
+
+    A cancellation carrying an external message wins over an internal timeout
+    or provider marker.  Otherwise the timeout marker wins over a plain
+    cancellation, so nested task-group cleanup cannot hide the timeout.
     """
+    timeout: asyncio.CancelledError | None = None
     fallback: asyncio.CancelledError | None = None
     for member in _group_members(exc):
         if not isinstance(member, asyncio.CancelledError):
             continue
-        if member.args == (_MCP_TIMEOUT_CANCELLATION,):
+        if member.args and not _is_internal_cancellation_args(member.args):
             return member
-        if fallback is None:
+        if member.args == (_MCP_TIMEOUT_CANCELLATION,):
+            timeout = timeout or member
+        elif fallback is None:
             fallback = member
-    return fallback
+    return timeout or fallback
 
 
 def _is_disconnect_error(exc: BaseException) -> bool:
