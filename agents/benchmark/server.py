@@ -5953,6 +5953,9 @@ async def get_run_logs(
 async def _controller_diagnostic_context():
     if _crucible_mcp is None or _ssh is None:
         return None
+    assigned = _controller_host()
+    if not assigned or _crucible_mcp.controller != assigned:
+        return None
     parsed = urlparse(_crucible_mcp.endpoint())
     scheme = parsed.scheme or "http"
     default_port = 443 if scheme == "https" else 80
@@ -6028,6 +6031,7 @@ async def get_controller_diagnostics(
             f"journalctl --since '-{window} min' -u opensearch "
             f"-n {line_limit} --no-pager 2>&1",
             timeout=30,
+            mutating=False,
         )
         evidence["opensearch_journal"] = _redact_ticket_text(opensearch.stdout or "")[
             :65536
@@ -6040,17 +6044,13 @@ async def get_controller_diagnostics(
     try:
         oom = await _ssh.run(
             controller,
-            "dmesg -T 2>/dev/null | grep -i -E 'out of memory|oom-kill|killed process' | tail -n 50",
+            f"journalctl -k --since '-{window} min' --no-pager 2>&1 "
+            "| grep -i -E 'out of memory|oom-kill|killed process' | tail -n 50",
             timeout=30,
+            mutating=False,
         )
-        if not oom.stdout.strip():
-            oom = await _ssh.run(
-                controller,
-                f"journalctl -k --since '-{window} min' --no-pager 2>&1 "
-                "| grep -i -E 'out of memory|oom-kill|killed process' | tail -n 50",
-                timeout=30,
-            )
         evidence["oom_records"] = _redact_ticket_text(oom.stdout or "")[:65536]
+        evidence["oom_records_windowed"] = True
     except Exception as exc:
         evidence["oom_records"] = {
             "status": "unavailable",
@@ -6062,6 +6062,7 @@ async def get_controller_diagnostics(
             "podman inspect --format '{{.Name}} {{.HostConfig.Memory}} {{.State.Status}}' "
             "crucible-mcp-server opensearch 2>&1",
             timeout=30,
+            mutating=False,
         )
         evidence["service_memory"] = _redact_ticket_text(memory.stdout or "")[:65536]
     except Exception as exc:
@@ -6077,6 +6078,7 @@ async def get_controller_diagnostics(
                 f"ls -d /var/lib/crucible/run/*{shlex.quote(run_id)}* "
                 "2>/dev/null | head -1",
                 timeout=30,
+                mutating=False,
             )
             run_dir = (result.stdout or "").strip()
         except Exception:
@@ -6084,14 +6086,24 @@ async def get_controller_diagnostics(
     evidence["run_dir"] = run_dir or None
     evidence["run_dir_preserved"] = bool(run_dir)
     oom_text = str(evidence.get("oom_records", "")).lower()
-    observed = observed_error.lower()
-    if "opensearch" in oom_text or "index" in observed or "index" in oom_text:
+    observed = str(observed_error or "").lower()
+    probe_classification = (
+        str(service_probe.get("classification", ""))
+        if service_probe is not None
+        else ""
+    )
+    if (
+        "opensearch" in oom_text
+        or "indexing" in observed
+        or ("index" in observed and "fail" in observed)
+    ):
         classification = "indexing_failure"
-    elif service_probe is not None and service_probe.get("classification") not in {
-        "healthy",
-        "unknown",
-    }:
+    elif probe_classification == "service_unavailable":
         classification = "controller_service_failure"
+    elif probe_classification == "request_rejected":
+        classification = "result_query_failure"
+    elif probe_classification == "ambiguous_after_send":
+        classification = "unknown"
     elif "result" in observed or "mcp_transport" in observed:
         classification = "result_query_failure"
     elif observed:
@@ -6136,7 +6148,15 @@ async def reindex_benchmark_run(
                 "message": "Pass confirm=true to request re-indexing of the run.",
             }
         )
-    if _crucible_mcp is None:
+    if not run_id.strip():
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason": "missing_run_id",
+                "message": "A non-empty Crucible MCP job ID is required.",
+            }
+        )
+    if _crucible_mcp is None or _crucible_mcp.controller != assigned:
         return json.dumps(
             {
                 "status": "unsupported",
@@ -6149,13 +6169,25 @@ async def reindex_benchmark_run(
         try:
             result = await _ssh.run(
                 controller,
-                f"ls -d /var/lib/crucible/run/*{shlex.quote(run_id)}* "
-                "2>/dev/null | head -1",
+                f"test -d /var/lib/crucible/run/{shlex.quote(run_id)} "
+                f"&& printf %s /var/lib/crucible/run/{shlex.quote(run_id)}",
                 timeout=30,
+                mutating=False,
             )
             run_dir = (result.stdout or "").strip()
         except Exception:
             run_dir = ""
+    if not run_dir:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason": "run_dir_not_preserved",
+                "message": (
+                    "The Crucible run directory is not present; refusing "
+                    "to request reindexing."
+                ),
+            }
+        )
     try:
         raw = await _crucible_mcp.call_tool(
             "reindex_run",
@@ -6167,18 +6199,23 @@ async def reindex_benchmark_run(
                 "controller": controller,
                 "run_id": run_id,
                 "run_dir": run_dir or None,
-                "result": raw,
+                "result": _redact_ticket_text(raw)[:65536],
             },
             sort_keys=True,
         )
     except Exception as exc:
+        classification = getattr(exc, "retry_classification", None)
+        status = (
+            "indeterminate" if classification == "ambiguous_after_send" else "error"
+        )
         return json.dumps(
             {
-                "status": "unsupported",
+                "status": status,
                 "controller": controller,
                 "run_id": run_id,
                 "run_dir": run_dir or None,
                 "error_type": type(exc).__name__,
+                "retry_classification": classification,
                 "message": _redact_ticket_text(str(exc))[:2000],
             },
             sort_keys=True,

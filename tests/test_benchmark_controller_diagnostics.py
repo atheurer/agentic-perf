@@ -7,6 +7,7 @@ import json
 import pytest
 
 import agents.benchmark.server as benchmark
+from agents.mcp_client import MCPToolCallError
 from providers.ssh import SSHResult
 
 
@@ -29,7 +30,10 @@ class _FakeSSH:
                 stdout="opensearch 1073741824 running",
                 stderr="",
             )
-        if "ls -d /var/lib/crucible/run" in command:
+        if (
+            "test -d /var/lib/crucible/run" in command
+            or "ls -d /var/lib/crucible/run" in command
+        ):
             return SSHResult(
                 exit_code=0,
                 stdout="/var/lib/crucible/run/run-123\n",
@@ -150,3 +154,94 @@ async def test_reindex_calls_crucible_tool(monkeypatch):
 
     assert result["status"] == "ok"
     assert result["run_dir"] == "/var/lib/crucible/run/run-123"
+
+
+@pytest.mark.asyncio
+async def test_reindex_rejects_missing_run_id():
+    result = json.loads(
+        await benchmark.reindex_benchmark_run("controller.example", "   ", confirm=True)
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "missing_run_id"
+
+
+@pytest.mark.asyncio
+async def test_reindex_rejects_unpreserved_run_dir(monkeypatch):
+    class _NoDirSSH(_FakeSSH):
+        async def run(self, host, command, timeout=30, mutating=None, **kwargs):
+            return SSHResult(exit_code=0, stdout="", stderr="")
+
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _FakeAdapter())
+    monkeypatch.setattr(benchmark, "_ssh", _NoDirSSH())
+
+    result = json.loads(
+        await benchmark.reindex_benchmark_run(
+            "controller.example",
+            "run-123",
+            confirm=True,
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason"] == "run_dir_not_preserved"
+
+
+@pytest.mark.asyncio
+async def test_reindex_ambiguous_after_send_is_indeterminate(monkeypatch):
+    class _AmbiguousAdapter(_FakeAdapter):
+        async def call_tool(self, name, arguments):
+            raise MCPToolCallError("reindex reply lost", "ambiguous_after_send")
+
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _AmbiguousAdapter())
+    monkeypatch.setattr(benchmark, "_ssh", _FakeSSH())
+
+    result = json.loads(
+        await benchmark.reindex_benchmark_run(
+            "controller.example",
+            "run-123",
+            confirm=True,
+        )
+    )
+
+    assert result["status"] == "indeterminate"
+    assert result["retry_classification"] == "ambiguous_after_send"
+
+
+@pytest.mark.asyncio
+async def test_reindex_result_is_redacted(monkeypatch):
+    class _SecretAdapter(_FakeAdapter):
+        async def call_tool(self, name, arguments):
+            return "Bearer SECRET-TOKEN"
+
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _SecretAdapter())
+    monkeypatch.setattr(benchmark, "_ssh", _FakeSSH())
+
+    result = json.loads(
+        await benchmark.reindex_benchmark_run(
+            "controller.example",
+            "run-123",
+            confirm=True,
+        )
+    )
+
+    assert "SECRET-TOKEN" not in result["result"]
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_request_rejected_is_query_failure(monkeypatch):
+    class _Probe(_FakeProbe):
+        classification = "request_rejected"
+
+    monkeypatch.setattr(benchmark, "_crucible_mcp", _FakeAdapter())
+    monkeypatch.setattr(
+        benchmark,
+        "CrucibleServiceProbe",
+        lambda *_args, **_kwargs: _Probe(),
+    )
+
+    result = json.loads(
+        await benchmark.get_controller_diagnostics("controller.example")
+    )
+
+    assert result["classification"] == "result_query_failure"
