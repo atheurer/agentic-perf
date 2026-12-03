@@ -933,7 +933,12 @@ class AgentMCPClient:
                         self._record_boundary(
                             conn,
                             startup_cancellation_state,
-                            outcome=OperationOutcome.CANCELLED,
+                            outcome=(
+                                OperationOutcome.TIMED_OUT
+                                if startup_cancellation_state
+                                == LifecycleState.TIMED_OUT
+                                else OperationOutcome.CANCELLED
+                            ),
                             tool_name="server_exit",
                             error=exc,
                         )
@@ -1698,6 +1703,11 @@ class AgentMCPClient:
                     raise
                 cancellation = _group_cancellation(exc)
                 if cancellation is not None:
+                    setattr(
+                        cancellation,
+                        "mcp_timeout",
+                        _group_has_timeout_marker(exc),
+                    )
                     raise cancellation
                 leaves = _exception_leaves(exc)
                 error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
@@ -1768,10 +1778,7 @@ class AgentMCPClient:
             )
             if fatal is not None:
                 raise
-            cancellation = _group_cancellation(exc)
-            mcp_timeout = cancellation is not None and cancellation.args == (
-                _MCP_TIMEOUT_CANCELLATION,
-            )
+            mcp_timeout = _group_has_timeout_marker(exc)
             timed_out = any(
                 isinstance(leaf, TimeoutError)
                 or (
@@ -1851,7 +1858,8 @@ class AgentMCPClient:
         ) -> None:
             cancellation_state = (
                 LifecycleState.TIMED_OUT
-                if exc.args == (_MCP_TIMEOUT_CANCELLATION,)
+                if getattr(exc, "mcp_timeout", False)
+                or exc.args == (_MCP_TIMEOUT_CANCELLATION,)
                 else LifecycleState.CANCELLED
             )
             terminal_recorded = self._record_boundary(

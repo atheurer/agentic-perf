@@ -943,3 +943,59 @@ async def test_grouped_timeout_audits_timed_out_with_external_cancel_message() -
     assert len(terminal) == 1
     assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
     assert terminal[0].lifecycle.retry_kind == RetryKind.AMBIGUOUS_AFTER_SEND
+
+
+@pytest.mark.asyncio
+async def test_reconnect_server_preserves_timeout_marker_with_external_cancel(
+    monkeypatch,
+) -> None:
+    client, _session = _make_client(
+        RuntimeError("unused"),
+        connect_params=_default_connect_params(),
+    )
+    conn = client._servers["test-server"]
+
+    async def _fail(*_args, **_kwargs):
+        raise BaseExceptionGroup(
+            "connect",
+            [
+                asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                asyncio.CancelledError("operator abort"),
+            ],
+        )
+
+    monkeypatch.setattr(client, "connect_command", _fail)
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await client._reconnect_server(conn)
+
+    assert exc_info.value.args == ("operator abort",)
+    assert getattr(exc_info.value, "mcp_timeout", False) is True
+
+
+@pytest.mark.asyncio
+async def test_reconnected_policy_refresh_timeout_with_external_cancel() -> None:
+    client, _session = _make_client(RuntimeError("unused"))
+    conn = client._servers["test-server"]
+
+    class _BadSession:
+        async def list_tools(self):
+            raise BaseExceptionGroup(
+                "list",
+                [
+                    asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                    asyncio.CancelledError("operator abort"),
+                ],
+            )
+
+    conn.session = _BadSession()  # type: ignore[assignment]
+
+    with pytest.raises(_MCPRegistrationRefreshError) as exc_info:
+        await client._reconnected_tool_policy_error(
+            conn,
+            "check_host",
+            internal_dispatch=False,
+        )
+
+    assert exc_info.value.timed_out is True
+    assert "operator abort" in str(exc_info.value)
