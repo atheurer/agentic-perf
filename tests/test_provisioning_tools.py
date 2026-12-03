@@ -1574,3 +1574,22 @@ def test_effective_controller_host_treats_targets_only_allocation_as_no_controll
     )
 
     assert _effective_controller_host("") == ""
+
+
+def test_effective_controller_host_ignores_stale_ssh_for_targets_only_allocation(
+    monkeypatch,
+):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"client": "private-client"},
+                "ssh_hardware_ips": {"controller": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == ""

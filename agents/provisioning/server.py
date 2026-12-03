@@ -198,19 +198,11 @@ def _effective_controller_host(controller_host: str) -> str:
     fields = _ticket.get("custom_fields", {}) if isinstance(_ticket, dict) else {}
     assigned = fields.get("assigned_hardware_ips")
     ssh_addresses = fields.get("ssh_hardware_ips")
-    # The allocation decides whether a controller role exists at all. A stale
-    # SSH projection must not resurrect a role the current allocation removed.
-    has_allocation = bool(
-        (isinstance(assigned, dict) and assigned)
-        or (isinstance(ssh_addresses, dict) and ssh_addresses)
-    )
-    has_controller_key = bool(
-        (isinstance(assigned, dict) and "controller" in assigned)
-        or (isinstance(ssh_addresses, dict) and "controller" in ssh_addresses)
-    )
-    if has_allocation and not has_controller_key:
-        return ""
-    if isinstance(assigned, dict) and "controller" in assigned:
+    # A non-empty assigned map is authoritative for whether a controller role
+    # exists. A stale SSH projection must not resurrect a removed controller.
+    if isinstance(assigned, dict) and assigned:
+        if "controller" not in assigned:
+            return ""
         assigned_value = assigned.get("controller")
         assigned_text = (
             assigned_value.strip()
@@ -224,7 +216,9 @@ def _effective_controller_host(controller_host: str) -> str:
             if isinstance(ssh_value, str) and ssh_value.strip():
                 return ssh_value.strip()
         return assigned_text
-    if isinstance(ssh_addresses, dict) and "controller" in ssh_addresses:
+    if isinstance(ssh_addresses, dict) and ssh_addresses:
+        if "controller" not in ssh_addresses:
+            return ""
         ssh_value = ssh_addresses.get("controller")
         return (
             ssh_value.strip()
@@ -3079,13 +3073,13 @@ async def _irq_name_table(
         def _matches_device(vector: dict[str, Any]) -> bool:
             chip = str(vector.get("chip", ""))
             name = str(vector.get("name", ""))
-            if resolved_pci and resolved_pci in chip:
+            if resolved_pci:
+                return resolved_pci in chip or resolved_pci in name
+            if not interface:
+                return False
+            if name == interface:
                 return True
-            if resolved_pci and resolved_pci in name:
-                return True
-            if interface:
-                return name == interface or name.startswith(f"{interface}-")
-            return False
+            return bool(re.fullmatch(rf"{re.escape(interface)}-TxRx-\d+", name))
 
         vectors = [v for v in vectors if _matches_device(v)]
     if name_pattern:

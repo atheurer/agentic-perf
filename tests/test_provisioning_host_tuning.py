@@ -2045,7 +2045,7 @@ async def test_irq_name_table_interface_token_is_exact(monkeypatch):
         results={
             "readlink -f": SSHResult(stdout=""),
             "awk -v pat=": SSHResult(
-                stdout="101\tIR-PCI-MSIX\tnp0-TxRx-0\n102\tIR-PCI-MSIX\tnp00-TxRx-0\n"
+                stdout="101\tIR-PCI-MSIX\tnp0-TxRx-0\n102\tIR-PCI-MSIX\tnp00-TxRx-0\n103\tIR-PCI-MSIX\tnp0-backup-TxRx-0\n"
             ),
         }
     )
