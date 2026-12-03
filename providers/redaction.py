@@ -305,7 +305,7 @@ class Redactor:
                     spans.sort(key=lambda span: (span[0], -span[1], span[2]))
                     merged: list[tuple[int, int, str]] = []
                     for start, end, path in spans:
-                        if merged and start <= merged[-1][1]:
+                        if merged and start < merged[-1][1]:
                             prev_start, prev_end, prev_path = merged[-1]
                             merged[-1] = (prev_start, max(prev_end, end), prev_path)
                         else:
