@@ -58,6 +58,7 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
+from providers.redaction import get_shared_redactor
 from providers.ssh import _PID_SENTINEL, SSHExecutor, SSHResult, parse_pid_sentinel
 
 logger = logging.getLogger(__name__)
@@ -385,21 +386,36 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         adapter = await _crucible_mcp_adapter(controller)
     except _ControllerContextMismatchError:
         return _controller_mismatch_result()
-    probe = await _crucible_service_probe_for(controller).probe(
-        controller,
-        token=await _crucible_service_token(),
-    )
-    if probe["classification"] in {"service_unavailable", "request_rejected"}:
-        return json.dumps(
-            {
-                "controller": controller,
-                "source": "crucible_service_probe",
-                "classification": probe["classification"],
-                "probe": probe,
-            },
-            indent=2,
+    try:
+        result = await adapter.list_userenvs()
+    except Exception as exc:
+        probe = None
+        probe_error = None
+        try:
+            probe = await _crucible_service_probe_for(controller).probe(
+                controller,
+                token=await _crucible_service_token(),
+            )
+        except Exception as probe_exc:
+            probe_error = type(probe_exc).__name__
+        ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+        message = get_shared_redactor().redact_string(ticket_id or "unknown", str(exc))
+        payload = {
+            "status": "failed",
+            "reason_code": "controller_mcp_unavailable",
+            "controller": controller,
+            "message": message,
+            "classification": (
+                probe.get("classification") if probe else "probe_unavailable"
+            ),
+            "service_probe": probe,
+            "probe_error": probe_error,
+        }
+        return ToolResult(
+            content=json.dumps(payload, sort_keys=True),
+            structured_content=payload,
+            is_error=True,
         )
-    result = await adapter.list_userenvs()
     return json.dumps(
         {
             "controller": controller,
@@ -437,7 +453,7 @@ async def crucible_service_probe(controller: str) -> str:
     except Exception as exc:
         return json.dumps({"status": "failed", "message": str(exc)})
     if controller.lower().strip("[]") != trusted.lower().strip("[]"):
-        return json.dumps(_controller_mismatch_result().structured_content)
+        return _controller_mismatch_result()
     token = await _crucible_service_token()
     result = await _crucible_service_probe_for(controller).probe(
         controller,
@@ -457,10 +473,11 @@ async def crucible_service_logs(controller: str, lines: int = 200) -> str:
     except Exception as exc:
         return json.dumps({"status": "failed", "message": str(exc)})
     if controller.lower().strip("[]") != trusted.lower().strip("[]"):
-        return json.dumps(_controller_mismatch_result().structured_content)
+        return _controller_mismatch_result()
     result = await _crucible_service_probe_for(controller).logs(
         controller,
         lines=lines,
+        token=await _crucible_service_token(),
     )
     return json.dumps(result, sort_keys=True)
 

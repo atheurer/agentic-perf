@@ -75,7 +75,6 @@ from providers.benchmark_identity import (
     comparison_step_requested,
 )
 from providers.crucible_identity import crucible_identity_probe_command
-from providers.crucible_service import CrucibleServiceProbe
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -1307,22 +1306,6 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
                     f"Attempting to start it on the controller failed "
                     f"({_redact_ticket_text(_exception_leaf_text(start_exc))}). {remediation}"
                 )
-        probe_payload = None
-        if _ssh is not None and remediable:
-            token = None
-            try:
-                token = await _crucible_mcp.bearer_token()
-            except Exception:
-                token = None
-            probe_payload = await CrucibleServiceProbe(
-                _ssh,
-                ticket_id=str(
-                    (_ticket or {}).get("id") or os.environ.get("TICKET_ID", "")
-                ),
-            ).probe(
-                _crucible_mcp.controller,
-                token=token,
-            )
         detail = _redact_ticket_text(_exception_leaf_text(exc))
         lead = (
             f"The controller's Crucible MCP service is not reachable ({detail})."
@@ -1334,7 +1317,6 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
                 "status": "failed",
                 "reason_code": "controller_mcp_unavailable",
                 "message": f"{lead} {remediation}",
-                "service_probe": probe_payload,
             }
         )
 

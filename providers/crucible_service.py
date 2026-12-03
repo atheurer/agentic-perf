@@ -1,12 +1,13 @@
 """Independent Crucible MCP service probe, log, and restart support.
 
-This module intentionally does not import the Crucible MCP client.  It uses
-SSH and the controller's HTTP health endpoint so it remains usable when the
-MCP service itself is down or wedged.
+This module intentionally does not import the Crucible MCP client. It uses SSH
+and the controller's HTTP health endpoint so it remains usable when the MCP
+service itself is down or wedged.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Any
@@ -20,6 +21,18 @@ from providers.ssh import SSHExecutor
 
 _CONTAINER = "crucible-mcp-server"
 _MAX_LOG_LINES = 2000
+_MAX_LOG_BYTES = 64 * 1024
+_CONTAINER_STATE_FIELDS = (
+    "Status",
+    "Running",
+    "Paused",
+    "RestartCount",
+    "ExitCode",
+    "OOMKilled",
+    "Error",
+    "StartedAt",
+    "FinishedAt",
+)
 
 
 class CrucibleServiceProbe:
@@ -37,9 +50,7 @@ class CrucibleServiceProbe:
         self._timeout = timeout
 
     def _redact(self, text: str) -> str:
-        return get_shared_redactor().redact_string(self._ticket_id or "unknown", text)[
-            :4096
-        ]
+        return get_shared_redactor().redact_string(self._ticket_id or "unknown", text)
 
     async def _listener(self, controller: str, port: int) -> dict[str, Any]:
         command = f"ss -ltnp -H 'sport = :{int(port)}'"
@@ -55,14 +66,25 @@ class CrucibleServiceProbe:
                 "status": "error",
                 "listening": None,
                 "error_type": type(exc).__name__,
-                "message": self._redact(str(exc)),
+                "message": self._redact(str(exc))[:1000],
+            }
+        exit_code = getattr(result, "exit_code", 1)
+        stdout = getattr(result, "stdout", "")
+        stderr = getattr(result, "stderr", "")
+        if exit_code != 0:
+            return {
+                "status": "error",
+                "listening": None,
+                "exit_code": exit_code,
+                "stdout": self._redact(stdout.strip())[:2000],
+                "stderr": self._redact(stderr.strip())[:1000],
             }
         return {
-            "status": "ok" if result.exit_code == 0 else "error",
-            "listening": bool(getattr(result, "stdout", "").strip()),
-            "exit_code": getattr(result, "exit_code", None),
-            "stdout": self._redact(getattr(result, "stdout", "").strip())[:2000],
-            "stderr": self._redact(getattr(result, "stderr", "").strip())[:1000],
+            "status": "ok",
+            "listening": bool(stdout.strip()),
+            "exit_code": exit_code,
+            "stdout": self._redact(stdout.strip())[:2000],
+            "stderr": self._redact(stderr.strip())[:1000],
         }
 
     async def _container(self, controller: str) -> dict[str, Any]:
@@ -78,9 +100,10 @@ class CrucibleServiceProbe:
             return {
                 "status": "error",
                 "error_type": type(exc).__name__,
-                "message": self._redact(str(exc)),
+                "message": self._redact(str(exc))[:1000],
             }
-        if getattr(result, "exit_code", 1) != 0:
+        exit_code = getattr(result, "exit_code", 1)
+        if exit_code != 0:
             stderr = getattr(result, "stderr", "").strip()
             denied = any(
                 marker in stderr.lower()
@@ -92,20 +115,27 @@ class CrucibleServiceProbe:
             )
             return {
                 "status": "privilege_unavailable" if denied else "unavailable",
-                "exit_code": getattr(result, "exit_code", None),
+                "exit_code": exit_code,
                 "stderr": self._redact(stderr)[:1000],
             }
         try:
-            state = json.loads(getattr(result, "stdout", ""))
+            raw_state = json.loads(getattr(result, "stdout", ""))
         except json.JSONDecodeError:
             return {
                 "status": "invalid_response",
-                "stdout": self._redact(getattr(result, "stdout", "").strip())[:1000],
+                "stdout": self._redact(getattr(result, "stdout", ""))[:1000],
             }
-        return {
-            "status": "ok",
-            "state": state if isinstance(state, dict) else {"value": state},
-        }
+        if not isinstance(raw_state, dict):
+            return {"status": "invalid_response"}
+        state: dict[str, Any] = {}
+        for field in _CONTAINER_STATE_FIELDS:
+            if field not in raw_state:
+                continue
+            value = raw_state[field]
+            if isinstance(value, str):
+                value = self._redact(value)[:1000]
+            state[field] = value
+        return {"status": "ok", "state": state}
 
     async def _health(
         self,
@@ -117,10 +147,7 @@ class CrucibleServiceProbe:
         trust: bool,
     ) -> dict[str, Any]:
         if not token:
-            return {
-                "status": "skipped",
-                "reason": "token_unavailable",
-            }
+            return {"status": "skipped", "reason": "token_unavailable"}
         url = f"{scheme}://{controller}:{int(port)}/health"
         try:
             async with AuditedAsyncHTTPClient(
@@ -131,35 +158,50 @@ class CrucibleServiceProbe:
                     url,
                     headers={"Authorization": f"Bearer {token}"},
                 )
-        except httpx.HTTPStatusError as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             return {
-                "status": "rejected",
-                "http_status": exc.response.status_code,
-                "body": self._redact(exc.response.text[:1000]),
+                "status": "unreachable",
                 "error_type": type(exc).__name__,
+                "message": self._redact(str(exc))[:1000],
+            }
+        except (
+            httpx.ReadError,
+            httpx.ReadTimeout,
+            httpx.WriteError,
+            httpx.RemoteProtocolError,
+        ) as exc:
+            return {
+                "status": "ambiguous_after_send",
+                "error_type": type(exc).__name__,
+                "message": self._redact(str(exc))[:1000],
             }
         except httpx.TransportError as exc:
             return {
                 "status": "unreachable",
                 "error_type": type(exc).__name__,
-                "message": self._redact(str(exc)),
+                "message": self._redact(str(exc))[:1000],
             }
         except Exception as exc:
             return {
-                "status": "unreachable",
+                "status": "ambiguous_after_send",
                 "error_type": type(exc).__name__,
-                "message": self._redact(str(exc)),
+                "message": self._redact(str(exc))[:1000],
             }
+        body = self._redact(response.text)[:1000]
         if 200 <= response.status_code < 300:
             return {
                 "status": "ok",
                 "http_status": response.status_code,
-                "body": self._redact(response.text[:1000]),
+                "body": body,
             }
+        if response.status_code in {408, 425, 429} or response.status_code >= 500:
+            state = "unhealthy"
+        else:
+            state = "rejected"
         return {
-            "status": "rejected",
+            "status": state,
             "http_status": response.status_code,
-            "body": self._redact(response.text[:1000]),
+            "body": body,
         }
 
     @staticmethod
@@ -172,13 +214,21 @@ class CrucibleServiceProbe:
             return "healthy"
         if health.get("status") == "rejected":
             return "request_rejected"
+        if health.get("status") == "unhealthy":
+            return "service_unavailable"
         state = container.get("state")
         if isinstance(state, dict):
             status = str(state.get("Status") or state.get("status") or "").lower()
             if status in {"exited", "dead", "created"}:
                 return "service_unavailable"
+        if health.get("status") == "ambiguous_after_send":
+            return "ambiguous_after_send"
         if health.get("status") == "unreachable":
-            return "service_unavailable"
+            if listener.get("listening") is False:
+                return "service_unavailable"
+            if listener.get("listening") is True:
+                return "service_unavailable"
+            return "ambiguous_after_send"
         if listener.get("listening") is False:
             return "service_unavailable"
         return "ambiguous_after_send"
@@ -193,7 +243,7 @@ class CrucibleServiceProbe:
         trust: bool = False,
     ) -> dict[str, Any]:
         started = time.monotonic()
-        listener, container, health = await _gather(
+        listener, container, health = await asyncio.gather(
             self._listener(controller, port),
             self._container(controller),
             self._health(
@@ -229,8 +279,15 @@ class CrucibleServiceProbe:
         controller: str,
         *,
         lines: int = 200,
+        token: str | None = None,
     ) -> dict[str, Any]:
         lines = max(1, min(int(lines), _MAX_LOG_LINES))
+        if token:
+            get_shared_redactor().register(
+                self._ticket_id or "unknown",
+                "crucible_mcp/token",
+                token,
+            )
         attempts: list[dict[str, Any]] = []
         commands = [
             ("podman_logs", f"podman logs --tail {lines} --timestamps {_CONTAINER}"),
@@ -253,22 +310,25 @@ class CrucibleServiceProbe:
                         "source": source,
                         "status": "error",
                         "error_type": type(exc).__name__,
-                        "message": self._redact(str(exc)),
+                        "message": self._redact(str(exc))[:1000],
                     }
                 )
                 continue
-            if getattr(result, "exit_code", 1) == 0:
-                output = self._redact(getattr(result, "stdout", ""))
+            exit_code = getattr(result, "exit_code", 1)
+            stdout = self._redact(getattr(result, "stdout", ""))
+            stderr = self._redact(getattr(result, "stderr", ""))
+            if exit_code == 0:
+                truncated = len(stdout) > _MAX_LOG_BYTES
                 return {
                     "controller": controller,
                     "status": "ok",
                     "source": source,
                     "lines_requested": lines,
-                    "truncated": len(output) > 64 * 1024,
-                    "output": output[: 64 * 1024],
+                    "truncated": truncated,
+                    "output": stdout[:_MAX_LOG_BYTES],
+                    "stderr": stderr[:2000],
                     "attempts": attempts,
                 }
-            stderr = getattr(result, "stderr", "").strip()
             denied = any(
                 marker in stderr.lower()
                 for marker in (
@@ -282,13 +342,20 @@ class CrucibleServiceProbe:
                 {
                     "source": source,
                     "status": "privilege_unavailable" if denied else "error",
-                    "exit_code": getattr(result, "exit_code", None),
-                    "stderr": self._redact(stderr)[:1000],
+                    "exit_code": exit_code,
+                    "stderr": stderr[:1000],
                 }
             )
+        statuses = {item["status"] for item in attempts}
+        if "privilege_unavailable" in statuses:
+            status = "privilege_unavailable"
+        elif "error" in statuses:
+            status = "error"
+        else:
+            status = "unavailable"
         return {
             "controller": controller,
-            "status": "privilege_unavailable",
+            "status": status,
             "lines_requested": lines,
             "attempts": attempts,
         }
@@ -309,43 +376,66 @@ class CrucibleServiceProbe:
                 "status": "rejected",
                 "reason": "approval_required",
             }
-        command = f"podman restart {_CONTAINER} || {CRUCIBLE_MCP_SERVICE_START_COMMAND}"
-        try:
-            result = await self._ssh.run(
-                controller,
-                command,
-                timeout=60,
-                mutating=True,
+        mutations: list[dict[str, Any]] = []
+        for command in (
+            f"podman restart {_CONTAINER}",
+            CRUCIBLE_MCP_SERVICE_START_COMMAND,
+        ):
+            try:
+                result = await self._ssh.run(
+                    controller,
+                    command,
+                    timeout=60,
+                    mutating=True,
+                )
+            except Exception as exc:
+                mutations.append(
+                    {
+                        "command": command,
+                        "status": "error",
+                        "error_type": type(exc).__name__,
+                        "message": self._redact(str(exc))[:1000],
+                    }
+                )
+                continue
+            exit_code = getattr(result, "exit_code", 1)
+            mutations.append(
+                {
+                    "command": command,
+                    "status": "ok" if exit_code == 0 else "failed",
+                    "exit_code": exit_code,
+                    "stdout": self._redact(getattr(result, "stdout", ""))[:2000],
+                    "stderr": self._redact(getattr(result, "stderr", ""))[:2000],
+                }
             )
-        except Exception as exc:
-            return {
-                "controller": controller,
-                "status": "failed",
-                "error_type": type(exc).__name__,
-                "message": self._redact(str(exc)),
-            }
-        probe = await self.probe(
-            controller,
-            port=port,
-            token=token,
-            scheme=scheme,
-            trust=trust,
-        )
+            if exit_code == 0:
+                break
+        mutation_ok = bool(mutations and mutations[-1]["status"] == "ok")
+        probe: dict[str, Any] | None = None
+        for attempt in range(6):
+            probe = await self.probe(
+                controller,
+                port=port,
+                token=token,
+                scheme=scheme,
+                trust=trust,
+            )
+            if probe["classification"] == "healthy":
+                break
+            if attempt < 5:
+                await asyncio.sleep(2)
+        verified = probe is not None and probe["classification"] == "healthy"
+        if not mutation_ok:
+            status = "mutation_failed"
+        elif verified:
+            status = "ok"
+        else:
+            status = "failed"
         return {
             "controller": controller,
-            "status": "ok" if probe["classification"] == "healthy" else "failed",
-            "restart_exit_code": getattr(result, "exit_code", None),
-            "restart_stdout": self._redact(getattr(result, "stdout", "").strip())[
-                :2000
-            ],
-            "restart_stderr": self._redact(getattr(result, "stderr", "").strip())[
-                :2000
-            ],
+            "status": status,
+            "mutation_ok": mutation_ok,
+            "verified": verified,
+            "mutations": mutations,
             "probe": probe,
         }
-
-
-async def _gather(*aws):
-    import asyncio
-
-    return await asyncio.gather(*aws)

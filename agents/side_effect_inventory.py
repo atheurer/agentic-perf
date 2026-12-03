@@ -132,6 +132,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/infra/server.py", "_check_one", "ssh"),
     ("agents/infra/server.py", "_cleanup_connectivity_listener", "ssh"),
     ("agents/infra/server.py", "set_ssh_context", "mcp"),
+    ("agents/infra/server.py", "list_controller_userenvs", "mcp"),
     ("agents/crucible_mcp.py", "list_userenvs", "mcp"),
     ("agents/infra/server.py", "_ssh_context_required_result", "mcp"),
     ("agents/infra/server.py", "_controller_mismatch_result", "mcp"),
@@ -4557,6 +4558,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/ssh.py:_run_with_progress_impl",
+        "2027-12-31",
+    ),
+    ("agents/infra/server.py", "list_controller_userenvs", "mcp"): (
+        "audited",
+        "observability-maintainers",
+        "agents/infra/server.py:list_controller_userenvs",
         "2027-12-31",
     ),
     ("providers/crucible_service.py", "_container", "ssh"): (

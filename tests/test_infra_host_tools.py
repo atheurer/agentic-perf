@@ -280,6 +280,15 @@ class TestGetEthtoolInfo:
 # ---------------------------------------------------------------------------
 
 
+class FailingCrucibleMCPAdapter:
+    async def list_userenvs(self) -> dict:
+        raise RuntimeError("MCP service is down")
+
+    @classmethod
+    def from_config(cls, **kwargs: object) -> "FailingCrucibleMCPAdapter":
+        return cls()
+
+
 class FakeCrucibleMCPAdapter:
     created: list["FakeCrucibleMCPAdapter"] = []
 
@@ -328,14 +337,17 @@ class TestListControllerUserenvs:
         assert json.loads(second) == data
 
     @pytest.mark.asyncio
-    async def test_runs_independent_service_probe(self, monkeypatch, patch_ssh):
+    async def test_runs_independent_service_probe_after_adapter_failure(
+        self, monkeypatch, patch_ssh
+    ):
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_crucible_mcp", {})
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
-        monkeypatch.setattr(srv, "CrucibleMCPAdapter", FakeCrucibleMCPAdapter)
+        monkeypatch.setattr(srv, "CrucibleMCPAdapter", FailingCrucibleMCPAdapter)
 
-        await srv.list_controller_userenvs("controller.example")
+        result = await srv.list_controller_userenvs("controller.example")
 
+        assert result.is_error is True
         commands = [call["command"] for call in patch_ssh.calls]
         assert any("ss -ltnp" in command for command in commands)
         assert any("podman inspect" in command for command in commands)

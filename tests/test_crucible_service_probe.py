@@ -219,3 +219,128 @@ async def test_restart_runs_mutation_and_reprobes(monkeypatch) -> None:
     assert restart_calls
     assert restart_calls[0]["mutating"] is True
     assert result["probe"]["classification"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_probe_wedged_listener_is_ambiguous(monkeypatch) -> None:
+    ssh = _FakeSSH(
+        {
+            "ss -ltnp": SSHResult(exit_code=0, stdout="LISTEN", stderr=""),
+            "podman inspect": SSHResult(
+                exit_code=0,
+                stdout='{"Status":"running"}',
+                stderr="",
+            ),
+        }
+    )
+    _patch_http(monkeypatch, exc=httpx.ReadTimeout("read timed out"))
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+
+    result = await probe.probe("controller.example", token="token")
+
+    assert result["classification"] == "ambiguous_after_send"
+    assert result["listener"]["listening"] is True
+
+
+@pytest.mark.asyncio
+async def test_probe_failed_listener_probe_is_unknown(monkeypatch) -> None:
+    ssh = _FakeSSH(
+        {
+            "ss -ltnp": SSHResult(exit_code=1, stdout="", stderr="ss failed"),
+            "podman inspect": SSHResult(
+                exit_code=0, stdout='{"Status":"running"}', stderr=""
+            ),
+        }
+    )
+    _patch_http(monkeypatch, exc=httpx.ConnectError("connection refused"))
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+
+    result = await probe.probe("controller.example", token="token")
+
+    assert result["listener"]["listening"] is None
+    assert result["classification"] == "ambiguous_after_send"
+
+
+@pytest.mark.asyncio
+async def test_probe_container_privilege_unavailable(monkeypatch) -> None:
+    ssh = _FakeSSH(
+        {
+            "ss -ltnp": SSHResult(exit_code=0, stdout="", stderr=""),
+            "podman inspect": SSHResult(
+                exit_code=1,
+                stdout="",
+                stderr="Error: permission denied",
+            ),
+        }
+    )
+    _patch_http(monkeypatch, exc=httpx.ConnectError("connection refused"))
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+
+    result = await probe.probe("controller.example", token="token")
+
+    assert result["container"]["status"] == "privilege_unavailable"
+    assert result["classification"] == "service_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_restart_reports_mutation_failed_even_if_probe_healthy(
+    monkeypatch,
+) -> None:
+    ssh = _FakeSSH(
+        {
+            "podman restart": SSHResult(exit_code=1, stdout="", stderr="denied"),
+            "crucible start mcp-server": SSHResult(
+                exit_code=1, stdout="", stderr="denied"
+            ),
+        }
+    )
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+
+    async def healthy_probe(*_args, **_kwargs):
+        return {"classification": "healthy"}
+
+    monkeypatch.setattr(probe, "probe", healthy_probe)
+
+    result = await probe.restart(
+        "controller.example",
+        approval_granted=True,
+        token="token",
+    )
+
+    assert result["status"] == "mutation_failed"
+    assert result["mutation_ok"] is False
+    assert result["verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_restart_waits_for_readiness(monkeypatch) -> None:
+    ssh = _FakeSSH(
+        {
+            "podman restart": SSHResult(exit_code=0, stdout="restarted", stderr=""),
+        }
+    )
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+    checks = {"count": 0}
+
+    async def delayed_probe(*_args, **_kwargs):
+        checks["count"] += 1
+        return {
+            "classification": "healthy"
+            if checks["count"] >= 2
+            else "service_unavailable"
+        }
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(probe, "probe", delayed_probe)
+    monkeypatch.setattr(service.asyncio, "sleep", no_sleep)
+
+    result = await probe.restart(
+        "controller.example",
+        approval_granted=True,
+        token="token",
+    )
+
+    assert result["status"] == "ok"
+    assert checks["count"] == 2
