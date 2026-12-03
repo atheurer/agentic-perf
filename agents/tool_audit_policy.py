@@ -146,6 +146,8 @@ TOOL_AUDIT_POLICY = (
         "agents/infra/server.py:check_host",
         "agents/infra/server.py:read_remote_file",
         "agents/infra/server.py:list_controller_userenvs",
+        "agents/infra/server.py:crucible_service_probe",
+        "agents/infra/server.py:crucible_service_logs",
         "agents/infra/server.py:get_ethtool_info",
         "agents/infra/server.py:get_sysctl_values",
         "agents/infra/server.py:get_hardware_topology",
@@ -161,6 +163,7 @@ TOOL_AUDIT_POLICY = (
         "agents/infra/server.py:write_remote_file",
         "agents/infra/server.py:deploy_secret",
         "agents/infra/server.py:transfer_file",
+        "agents/infra/server.py:crucible_service_restart",
     ),
     *_side_effecting(
         "providers.execution.AuditedFilesystem",

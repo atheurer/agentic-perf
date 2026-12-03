@@ -278,6 +278,10 @@ class CrucibleMCPAdapter:
             )
         return trust
 
+    async def bearer_token(self) -> str:
+        """Return the controller bearer token for independent service probes."""
+        return await self._resolve_token()
+
     async def _resolve_token(self) -> str:
         if self._secrets_provider is None:
             from agents.server_utils import build_secrets_provider

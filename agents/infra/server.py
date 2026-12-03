@@ -52,6 +52,7 @@ from agents.server_utils import (
 from agents.server_utils import (
     ticket_controller_host as _ticket_controller_host,
 )
+from providers.crucible_service import CrucibleServiceProbe
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -384,6 +385,20 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         adapter = await _crucible_mcp_adapter(controller)
     except _ControllerContextMismatchError:
         return _controller_mismatch_result()
+    probe = await _crucible_service_probe_for(controller).probe(
+        controller,
+        token=await _crucible_service_token(),
+    )
+    if probe["classification"] in {"service_unavailable", "request_rejected"}:
+        return json.dumps(
+            {
+                "controller": controller,
+                "source": "crucible_service_probe",
+                "classification": probe["classification"],
+                "probe": probe,
+            },
+            indent=2,
+        )
     result = await adapter.list_userenvs()
     return json.dumps(
         {
@@ -393,6 +408,85 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         },
         indent=2,
     )
+
+
+async def _crucible_service_token() -> str | None:
+    try:
+        provider = _secrets_provider or _build_secrets()
+        token = await provider.get_secret("crucible-mcp/token")
+    except Exception:
+        return None
+    return token if isinstance(token, str) and token.strip() else None
+
+
+def _crucible_service_probe_for(controller: str) -> CrucibleServiceProbe:
+    return CrucibleServiceProbe(
+        _get_ssh(),
+        ticket_id=_ticket_id or os.environ.get("TICKET_ID"),
+    )
+
+
+@mcp.tool()
+@_requires_ssh_context
+async def crucible_service_probe(controller: str) -> str:
+    """Independently probe a controller's Crucible MCP service."""
+    try:
+        trusted = await _trusted_ticket_controller(
+            _ticket_id or os.environ.get("TICKET_ID", "")
+        )
+    except Exception as exc:
+        return json.dumps({"status": "failed", "message": str(exc)})
+    if controller.lower().strip("[]") != trusted.lower().strip("[]"):
+        return json.dumps(_controller_mismatch_result().structured_content)
+    token = await _crucible_service_token()
+    result = await _crucible_service_probe_for(controller).probe(
+        controller,
+        token=token,
+    )
+    return json.dumps(result, sort_keys=True)
+
+
+@mcp.tool()
+@_requires_ssh_context
+async def crucible_service_logs(controller: str, lines: int = 200) -> str:
+    """Retrieve bounded Crucible MCP service logs from a controller."""
+    try:
+        trusted = await _trusted_ticket_controller(
+            _ticket_id or os.environ.get("TICKET_ID", "")
+        )
+    except Exception as exc:
+        return json.dumps({"status": "failed", "message": str(exc)})
+    if controller.lower().strip("[]") != trusted.lower().strip("[]"):
+        return json.dumps(_controller_mismatch_result().structured_content)
+    result = await _crucible_service_probe_for(controller).logs(
+        controller,
+        lines=lines,
+    )
+    return json.dumps(result, sort_keys=True)
+
+
+@mcp.tool()
+@_requires_ssh_context
+async def crucible_service_restart(
+    controller: str,
+    approval_granted: bool = False,
+) -> str:
+    """Restart the controller's Crucible MCP service after approval."""
+    try:
+        trusted = await _trusted_ticket_controller(
+            _ticket_id or os.environ.get("TICKET_ID", "")
+        )
+    except Exception as exc:
+        return json.dumps({"status": "failed", "message": str(exc)})
+    if controller.lower().strip("[]") != trusted.lower().strip("[]"):
+        return json.dumps(_controller_mismatch_result().structured_content)
+    token = await _crucible_service_token()
+    result = await _crucible_service_probe_for(controller).restart(
+        controller,
+        approval_granted=approval_granted,
+        token=token,
+    )
+    return json.dumps(result, sort_keys=True)
 
 
 @mcp.tool()
