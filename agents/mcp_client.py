@@ -173,10 +173,15 @@ def _exception_leaf_text(exc: BaseException) -> str:
     return "; ".join(texts) if texts else str(exc)
 
 
-def _caller_cancellation_error() -> asyncio.CancelledError:
+def _caller_cancellation_error(
+    *,
+    fallback_task: asyncio.Task[Any] | None = None,
+) -> asyncio.CancelledError:
     """Recreate the current task cancellation, preserving its message."""
     task = asyncio.current_task()
     message = getattr(task, "_cancel_message", None) if task is not None else None
+    if message is None and fallback_task is not None:
+        message = getattr(fallback_task, "_cancel_message", None)
     return (
         asyncio.CancelledError(message)
         if message is not None
@@ -280,7 +285,7 @@ class _ServerConnection:
     _task: asyncio.Task[None] | None = None
     _connect_params: _ConnectParams | None = None
     _reconnect_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    _last_reconnect_error: str | None = None
+    _last_reconnect_error: str | None = field(default=None, repr=False)
 
 
 class AgentMCPClient:
@@ -1655,7 +1660,9 @@ class AgentMCPClient:
                     raise cancellation
                 leaves = _exception_leaves(exc)
                 error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
-                conn._last_reconnect_error = _exception_leaf_text(exc)
+                conn._last_reconnect_error = self._redact_client_message(
+                    conn, None, _exception_leaf_text(exc)
+                )
                 logger.warning(
                     "Failed to reconnect MCP server %s (error_type=%s)",
                     conn.name,
@@ -1668,6 +1675,7 @@ class AgentMCPClient:
 
             async with self._lifecycle_lock:
                 if self._closing:
+                    conn._last_reconnect_error = "client is closing"
                     return False
                 new_conn = self._servers.get(conn.name)
                 if (
@@ -1719,6 +1727,10 @@ class AgentMCPClient:
             )
             if fatal is not None:
                 raise
+            cancellation = _group_cancellation(exc)
+            mcp_timeout = cancellation is not None and cancellation.args == (
+                _MCP_TIMEOUT_CANCELLATION,
+            )
             timed_out = any(
                 isinstance(leaf, TimeoutError)
                 or (
@@ -1732,7 +1744,7 @@ class AgentMCPClient:
                 for leaf in leaves
             )
             current = asyncio.current_task()
-            if current is not None and current.cancelling() and not timed_out:
+            if current is not None and current.cancelling() and not mcp_timeout:
                 raise _caller_cancellation_error() from exc
             error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
             logger.warning(

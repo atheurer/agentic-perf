@@ -731,3 +731,46 @@ async def test_reconnect_failure_detail_reaches_error_and_audit(monkeypatch) -> 
     audit_error = client.audit_events[-1].error
     assert audit_error is not None
     assert "connection refused" in (audit_error.message or "")
+
+
+@pytest.mark.asyncio
+async def test_reconnected_policy_caller_cancel_beats_unrelated_timeout(
+    monkeypatch,
+) -> None:
+    client, _session = _make_client(RuntimeError("unused"))
+    conn = client._servers["test-server"]
+
+    class _BadSession:
+        async def list_tools(self):
+            raise ExceptionGroup(
+                "list",
+                [TimeoutError("cleanup"), httpx.ReadError("read failed")],
+            )
+
+    class _FakeCurrentTask:
+        def cancelling(self):
+            return 1
+
+    conn.session = _BadSession()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        "agents.mcp_client.asyncio.current_task",
+        lambda: _FakeCurrentTask(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await client._reconnected_tool_policy_error(
+            conn,
+            "check_host",
+            internal_dispatch=False,
+        )
+
+
+def test_last_reconnect_error_is_excluded_from_connection_repr() -> None:
+    conn = _ServerConnection(
+        name="ctrl",
+        session=None,
+        ticket_id="PERF-TEST",
+        _last_reconnect_error="Bearer SECRET-TOKEN",
+    )
+
+    assert "SECRET-TOKEN" not in repr(conn)
