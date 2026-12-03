@@ -811,8 +811,8 @@ def test_redact_client_message_applies_context_and_connection_scopes(
     seen: list[str] = []
 
     class _Redactor:
-        def redact_string(self, ticket_id: str, text: str) -> str:
-            seen.append(ticket_id)
+        def redact_string_scopes(self, ticket_ids, text: str) -> str:
+            seen.extend(ticket_ids)
             return text.replace("SECRET-TOKEN", "[REDACTED]")
 
     monkeypatch.setattr(
@@ -834,3 +834,31 @@ def test_redact_client_message_applies_context_and_connection_scopes(
 
     assert rendered == "[REDACTED]"
     assert seen == ["PERF-CALL", "PERF-CONN"]
+
+
+def test_redact_client_message_merges_overlapping_scopes() -> None:
+    from providers.redaction import get_shared_redactor
+
+    redactor = get_shared_redactor()
+    redactor.register("PERF-CALL-OVERLAP", "call/secret", "SECRET-TOKEN")
+    redactor.register("PERF-CONN-OVERLAP", "conn/secret", "prefix-SECRET-TOKEN-suffix")
+    try:
+        client = AgentMCPClient()
+        conn = _ServerConnection(
+            name="ctrl",
+            session=None,
+            ticket_id="PERF-CONN-OVERLAP",
+        )
+
+        rendered = client._redact_client_message(
+            conn,
+            TraceContext(ticket_id="PERF-CALL-OVERLAP"),
+            "before prefix-SECRET-TOKEN-suffix after",
+        )
+
+        assert "SECRET-TOKEN" not in rendered
+        assert "prefix-" not in rendered
+        assert "suffix" not in rendered
+    finally:
+        redactor.deregister_ticket("PERF-CALL-OVERLAP")
+        redactor.deregister_ticket("PERF-CONN-OVERLAP")

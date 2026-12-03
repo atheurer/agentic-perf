@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import threading
+from collections.abc import Iterable
 from urllib.parse import quote as url_quote
 
 logger = logging.getLogger(__name__)
@@ -269,6 +270,47 @@ class Redactor:
             logger.error(
                 "redact_string failed for %s: %s", ticket_id, type(exc).__name__
             )
+            return "[REDACTED:redaction_error]"
+
+    def redact_string_scopes(self, ticket_ids: Iterable[str], text: str) -> str:
+        """Apply value and pattern redaction from multiple ticket scopes.
+
+        Values from all scopes are matched against the original text in one
+        pass, longest-first, so overlapping credentials cannot leave fragments
+        behind when one scope is redacted before another is examined.
+        """
+        try:
+            scopes = list(dict.fromkeys(t for t in ticket_ids if t))
+            if not scopes:
+                return self.redact_string("unknown", text)
+            if len(scopes) == 1:
+                return self.redact_string(scopes[0], text)
+            with self._lock:
+                values: dict[str, str] = {}
+                for scope in scopes:
+                    registry = self._registries.get(scope)
+                    if registry:
+                        values.update(registry.values)
+                if values:
+                    reverse_map: dict[str, str] = {}
+                    for path, value in sorted(values.items()):
+                        reverse_map.setdefault(value, path)
+                    escaped = [
+                        re.escape(value)
+                        for value in sorted(
+                            values.values(), key=lambda value: (-len(value), value)
+                        )
+                    ]
+                    compiled = re.compile("|".join(escaped))
+                    text = compiled.sub(
+                        lambda m: f"[REDACTED:{reverse_map.get(m.group(0), 'value')}]",
+                        text,
+                    )
+                for name, pattern in self._patterns:
+                    text = pattern.sub(_make_pattern_replacer(name, pattern), text)
+            return text
+        except Exception as exc:
+            logger.error("redact_string_scopes failed: %s", type(exc).__name__)
             return "[REDACTED:redaction_error]"
 
     def _redact_string_inner(self, ticket_id: str, text: str) -> str:

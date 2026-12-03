@@ -1431,10 +1431,7 @@ class AgentMCPClient:
             scopes.append(conn.ticket_id)
         if not scopes:
             scopes.append("unknown")
-        redacted = message
-        for scope in scopes:
-            redacted = get_shared_redactor().redact_string(scope, redacted)
-        return redacted[:4096]
+        return get_shared_redactor().redact_string_scopes(scopes, message)[:4096]
 
     def _redact_unscoped_message(
         self,
