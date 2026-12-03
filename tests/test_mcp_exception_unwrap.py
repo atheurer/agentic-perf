@@ -913,3 +913,33 @@ def test_redact_client_message_merges_overlaps_within_one_ticket() -> None:
         assert rendered == "[REDACTED:same/path]"
     finally:
         redactor.deregister_ticket("PERF-ONE-OVERLAP")
+
+
+@pytest.mark.asyncio
+async def test_grouped_timeout_audits_timed_out_with_external_cancel_message() -> None:
+    error = BaseExceptionGroup(
+        "timeout",
+        [
+            asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+            asyncio.CancelledError("operator abort"),
+        ],
+    )
+    client, _session = _make_client(error)
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    assert exc_info.value.args == ("operator abort",)
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+    assert terminal[0].lifecycle.retry_kind == RetryKind.AMBIGUOUS_AFTER_SEND

@@ -212,6 +212,14 @@ def _is_internal_cancellation_args(args: tuple[Any, ...]) -> bool:
     )
 
 
+def _group_has_timeout_marker(exc: BaseException) -> bool:
+    return any(
+        isinstance(member, asyncio.CancelledError)
+        and member.args == (_MCP_TIMEOUT_CANCELLATION,)
+        for member in _group_members(exc)
+    )
+
+
 def _group_cancellation(exc: BaseException) -> asyncio.CancelledError | None:
     """Return the best cancellation member hidden inside an exception group.
 
@@ -898,7 +906,11 @@ class AgentMCPClient:
                     raise
                 cancellation = _group_cancellation(exc)
                 if cancellation is not None:
-                    startup_cancellation_state = _cancellation_state(cancellation)
+                    startup_cancellation_state = (
+                        LifecycleState.TIMED_OUT
+                        if _group_has_timeout_marker(exc)
+                        else LifecycleState.CANCELLED
+                    )
                     if not ready.done():
                         startup_terminal_recorded = True
                         self._record_boundary(
@@ -1119,7 +1131,11 @@ class AgentMCPClient:
                 raise
             cancellation = _group_cancellation(exc)
             if cancellation is not None:
-                cancellation_state = _cancellation_state(cancellation)
+                cancellation_state = (
+                    LifecycleState.TIMED_OUT
+                    if _group_has_timeout_marker(exc)
+                    else LifecycleState.CANCELLED
+                )
                 self._record_boundary(
                     conn,
                     cancellation_state,
@@ -2059,7 +2075,7 @@ class AgentMCPClient:
             if cancellation is not None:
                 cancellation_state = (
                     LifecycleState.TIMED_OUT
-                    if cancellation.args == (_MCP_TIMEOUT_CANCELLATION,)
+                    if _group_has_timeout_marker(exc)
                     else LifecycleState.CANCELLED
                 )
                 terminal_recorded = self._record_boundary(
@@ -2381,12 +2397,21 @@ class AgentMCPClient:
                 cancellation = _group_cancellation(e)
                 if cancellation is not None:
                     if not getattr(cancellation, "mcp_audit_recorded", False):
+                        state = (
+                            LifecycleState.TIMED_OUT
+                            if _group_has_timeout_marker(e)
+                            else LifecycleState.CANCELLED
+                        )
                         self._record_boundary(
                             conn,
-                            LifecycleState.CANCELLED,
+                            state,
                             context=context,
                             tool_name=name,
-                            outcome=OperationOutcome.CANCELLED,
+                            outcome=(
+                                OperationOutcome.TIMED_OUT
+                                if state == LifecycleState.TIMED_OUT
+                                else OperationOutcome.CANCELLED
+                            ),
                             error=e,
                         )
                     raise cancellation
