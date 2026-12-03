@@ -5950,6 +5950,283 @@ async def get_run_logs(
     )
 
 
+async def _controller_diagnostic_context():
+    if _crucible_mcp is None or _ssh is None:
+        return None
+    assigned = _controller_host()
+    if not assigned or _crucible_mcp.controller != assigned:
+        return None
+    parsed = urlparse(_crucible_mcp.endpoint())
+    scheme = parsed.scheme or "http"
+    default_port = 443 if scheme == "https" else 80
+    token = None
+    try:
+        token = await _crucible_mcp.bearer_token()
+    except Exception:
+        token = None
+    probe = CrucibleServiceProbe(
+        _ssh,
+        ticket_id=str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", "")),
+    )
+    return (
+        probe,
+        token,
+        scheme,
+        parsed.hostname or _crucible_mcp.controller,
+        parsed.port or default_port,
+        _crucible_mcp.trust(),
+    )
+
+
+@mcp.tool(meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
+async def get_controller_diagnostics(
+    controller: str,
+    run_id: str = "",
+    observed_error: str = "",
+    window_minutes: int = 30,
+    lines: int = 200,
+) -> str:
+    """Collect bounded controller evidence for a benchmark failure."""
+    await _ensure_init()
+    assigned = _controller_host()
+    if not assigned or controller != assigned:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "controller_mismatch",
+                "message": (
+                    "The controller must match the ticket's assigned Crucible "
+                    "controller."
+                ),
+            }
+        )
+    window = max(1, min(int(window_minutes), 240))
+    line_limit = max(1, min(int(lines), 2000))
+    evidence: dict[str, Any] = {
+        "controller": controller,
+        "run_id": run_id or None,
+        "window_minutes": window,
+    }
+    context = await _controller_diagnostic_context()
+    service_probe: dict[str, Any] | None = None
+    if context is not None:
+        probe, token, scheme, health_host, port, trust = context
+        service_probe = await probe.probe(
+            controller,
+            health_host=health_host,
+            port=port,
+            token=token,
+            scheme=scheme,
+            trust=trust,
+        )
+        evidence["service_probe"] = service_probe
+        evidence["service_logs"] = await probe.logs(
+            controller,
+            lines=line_limit,
+            token=token,
+        )
+    try:
+        opensearch = await _ssh.run(
+            controller,
+            f"journalctl --since '-{window} min' -u opensearch "
+            f"-n {line_limit} --no-pager 2>&1",
+            timeout=30,
+            mutating=False,
+        )
+        evidence["opensearch_journal"] = _redact_ticket_text(opensearch.stdout or "")[
+            :65536
+        ]
+    except Exception as exc:
+        evidence["opensearch_journal"] = {
+            "status": "unavailable",
+            "error_type": type(exc).__name__,
+        }
+    try:
+        oom = await _ssh.run(
+            controller,
+            f"journalctl -k --since '-{window} min' --no-pager 2>&1 "
+            "| grep -i -E 'out of memory|oom-kill|killed process' | tail -n 50",
+            timeout=30,
+            mutating=False,
+        )
+        evidence["oom_records"] = _redact_ticket_text(oom.stdout or "")[:65536]
+        evidence["oom_records_windowed"] = True
+    except Exception as exc:
+        evidence["oom_records"] = {
+            "status": "unavailable",
+            "error_type": type(exc).__name__,
+        }
+    try:
+        memory = await _ssh.run(
+            controller,
+            "podman inspect --format '{{.Name}} {{.HostConfig.Memory}} {{.State.Status}}' "
+            "crucible-mcp-server opensearch 2>&1",
+            timeout=30,
+            mutating=False,
+        )
+        evidence["service_memory"] = _redact_ticket_text(memory.stdout or "")[:65536]
+    except Exception as exc:
+        evidence["service_memory"] = {
+            "status": "unavailable",
+            "error_type": type(exc).__name__,
+        }
+    run_dir = ""
+    if run_id:
+        try:
+            result = await _ssh.run(
+                controller,
+                f"ls -d /var/lib/crucible/run/*{shlex.quote(run_id)}* "
+                "2>/dev/null | head -1",
+                timeout=30,
+                mutating=False,
+            )
+            run_dir = (result.stdout or "").strip()
+        except Exception:
+            run_dir = ""
+    evidence["run_dir"] = run_dir or None
+    evidence["run_dir_preserved"] = bool(run_dir)
+    oom_text = str(evidence.get("oom_records", "")).lower()
+    observed = str(observed_error or "").lower()
+    probe_classification = (
+        str(service_probe.get("classification", ""))
+        if service_probe is not None
+        else ""
+    )
+    if (
+        "opensearch" in oom_text
+        or "indexing_failure" in observed
+        or "indexing failed" in observed
+        or "index failed" in observed
+    ):
+        classification = "indexing_failure"
+    elif probe_classification == "service_unavailable":
+        classification = "controller_service_failure"
+    elif probe_classification == "request_rejected":
+        classification = "result_query_failure"
+    elif probe_classification == "ambiguous_after_send":
+        classification = "unknown"
+    elif (
+        "result_unavailable" in observed
+        or "result_query" in observed
+        or "mcp_transport" in observed
+    ):
+        classification = "result_query_failure"
+    elif observed:
+        classification = "benchmark_failure"
+    else:
+        classification = "unknown"
+    return json.dumps(
+        {
+            "status": "ok",
+            "classification": classification,
+            "evidence": evidence,
+        },
+        sort_keys=True,
+    )
+
+
+@mcp.tool(meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
+async def reindex_benchmark_run(
+    controller: str,
+    run_id: str,
+    confirm: bool = False,
+) -> str:
+    """Request a safe re-index of a preserved Crucible run."""
+    await _ensure_init()
+    assigned = _controller_host()
+    if not assigned or controller != assigned:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "controller_mismatch",
+                "message": (
+                    "The controller must match the ticket's assigned Crucible "
+                    "controller."
+                ),
+            }
+        )
+    if not confirm:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason": "confirmation_required",
+                "message": "Pass confirm=true to request re-indexing of the run.",
+            }
+        )
+    if not run_id.strip():
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason": "missing_run_id",
+                "message": "A non-empty Crucible MCP job ID is required.",
+            }
+        )
+    if _crucible_mcp is None or _crucible_mcp.controller != assigned:
+        return json.dumps(
+            {
+                "status": "unsupported",
+                "reason": "unsupported_controller",
+                "message": "The assigned Crucible controller does not support MCP.",
+            }
+        )
+    run_dir = ""
+    if _ssh is not None:
+        try:
+            result = await _ssh.run(
+                controller,
+                f"test -d /var/lib/crucible/run/{shlex.quote(run_id)} "
+                f"&& printf %s /var/lib/crucible/run/{shlex.quote(run_id)}",
+                timeout=30,
+                mutating=False,
+            )
+            run_dir = (result.stdout or "").strip()
+        except Exception:
+            run_dir = ""
+    if not run_dir:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason": "run_dir_not_preserved",
+                "message": (
+                    "The Crucible run directory is not present; refusing "
+                    "to request reindexing."
+                ),
+            }
+        )
+    try:
+        raw = await _crucible_mcp.call_tool(
+            "reindex_run",
+            {"mcp_job_id": run_id},
+        )
+        return json.dumps(
+            {
+                "status": "ok",
+                "controller": controller,
+                "run_id": run_id,
+                "run_dir": run_dir or None,
+                "result": _redact_ticket_text(raw)[:65536],
+            },
+            sort_keys=True,
+        )
+    except Exception as exc:
+        classification = getattr(exc, "retry_classification", None)
+        status = (
+            "indeterminate" if classification == "ambiguous_after_send" else "error"
+        )
+        return json.dumps(
+            {
+                "status": status,
+                "controller": controller,
+                "run_id": run_id,
+                "run_dir": run_dir or None,
+                "error_type": type(exc).__name__,
+                "retry_classification": classification,
+                "message": _redact_ticket_text(str(exc))[:2000],
+            },
+            sort_keys=True,
+        )
+
+
 @mcp.tool(meta=ownership_metadata(_BOOT_TIME_TOOL_OWNER))
 async def execute_boot_time_test(
     sut_host: str,

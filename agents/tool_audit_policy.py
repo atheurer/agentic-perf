@@ -119,6 +119,7 @@ TOOL_AUDIT_POLICY = (
         "agents/benchmark/server.py:read_artifact_file",
         "agents/platform/server.py:read_artifact_file",
         "agents/benchmark/server.py:get_run_logs",
+        "agents/benchmark/server.py:get_controller_diagnostics",
         "agents/benchmark/arcaflow_plugin_server.py:get_plugin_schema",
         "agents/benchmark/arcaflow_plugin_server.py:execute_arcaflow_plugin",
     ),
@@ -130,6 +131,7 @@ TOOL_AUDIT_POLICY = (
     *_side_effecting(
         "agents.crucible_mcp.CrucibleMCPAdapter",
         "agents/benchmark/server.py:validate_benchmark",
+        "agents/benchmark/server.py:reindex_benchmark_run",
     ),
     *_side_effecting(
         "agents.mcp_audit.MCPAuditMiddleware.operation_transition",
