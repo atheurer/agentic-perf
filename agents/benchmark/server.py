@@ -141,14 +141,17 @@ def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
         return False
     if any(
         getattr(leaf, "retry_classification", None)
-        in {"validation", "ambiguous_after_send"}
+        in {"validation", "request_rejected", "ambiguous_after_send"}
         for leaf in leaves
     ):
         return False
     for leaf in leaves:
         if isinstance(leaf, (ConnectionError, OSError, httpx.TransportError)):
             return True
-        if getattr(leaf, "retry_classification", None) == "transport_before_send":
+        if getattr(leaf, "retry_classification", None) in {
+            "transport_before_send",
+            "service_unavailable",
+        }:
             return True
     return False
 

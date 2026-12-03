@@ -248,6 +248,10 @@ class CrucibleMCPAdapter:
         override = overrides.get(self.controller, {})
         return override if isinstance(override, dict) else {}
 
+    def trust(self) -> bool:
+        """Whether the configured MCP endpoint disables TLS verification."""
+        return self._trust()
+
     def endpoint(self) -> str:
         override = self._controller_override()
         configured_url = override.get("url")
@@ -374,13 +378,13 @@ class CrucibleMCPAdapter:
         ]
         if statuses:
             if any(status in {408, 425, 429} or status >= 500 for status in statuses):
-                return "ambiguous_after_send"
-            return "validation"
+                return "service_unavailable"
+            return "request_rejected"
         if any(
             isinstance(leaf, (ConnectionError, OSError, TimeoutError, TransportError))
             for leaf in leaves
         ):
-            return "transport_before_send"
+            return "service_unavailable"
         return "ambiguous_after_send"
 
     def _redact_error_text(self, text: str) -> str:

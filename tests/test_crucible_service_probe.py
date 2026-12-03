@@ -37,9 +37,16 @@ class _FakeSSH:
 
 
 class _FakeHTTP:
-    def __init__(self, *, status_code: int = 200, exc: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        status_code: int = 200,
+        exc: Exception | None = None,
+        body: str = '{"status":"ok","service":"mcp-server"}',
+    ) -> None:
         self.status_code = status_code
         self.exc = exc
+        self.body = body
 
     async def __aenter__(self):
         return self
@@ -52,16 +59,19 @@ class _FakeHTTP:
             raise self.exc
         return httpx.Response(
             self.status_code,
-            text='{"status":"ok","service":"mcp-server"}',
+            text=self.body,
             request=httpx.Request("GET", url),
         )
 
 
-def _patch_http(monkeypatch, *, status_code=200, exc=None):
+def _patch_http(monkeypatch, *, status_code=200, exc=None, body=None):
+    kwargs = {"status_code": status_code, "exc": exc}
+    if body is not None:
+        kwargs["body"] = body
     monkeypatch.setattr(
         service,
         "AuditedAsyncHTTPClient",
-        lambda **_kwargs: _FakeHTTP(status_code=status_code, exc=exc),
+        lambda **_kwargs: _FakeHTTP(**kwargs),
     )
 
 
@@ -344,3 +354,68 @@ async def test_restart_waits_for_readiness(monkeypatch) -> None:
 
     assert result["status"] == "ok"
     assert checks["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_unrelated_2xx_is_not_verified_healthy(monkeypatch) -> None:
+    ssh = _FakeSSH(
+        {
+            "ss -ltnp": SSHResult(exit_code=0, stdout="LISTEN", stderr=""),
+            "podman inspect": SSHResult(
+                exit_code=0,
+                stdout='{"Status":"running"}',
+                stderr="",
+            ),
+        }
+    )
+    _patch_http(monkeypatch, status_code=200, body="not crucible")
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+
+    result = await probe.probe("controller.example", token="token")
+
+    assert result["classification"] == "service_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_http_429_is_rejected_not_outage(monkeypatch) -> None:
+    ssh = _FakeSSH(
+        {
+            "ss -ltnp": SSHResult(exit_code=0, stdout="LISTEN", stderr=""),
+            "podman inspect": SSHResult(
+                exit_code=0,
+                stdout='{"Status":"running"}',
+                stderr="",
+            ),
+        }
+    )
+    _patch_http(monkeypatch, status_code=429)
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+
+    result = await probe.probe("controller.example", token="token")
+
+    assert result["classification"] == "request_rejected"
+
+
+@pytest.mark.asyncio
+async def test_restart_timeout_does_not_run_fallback(monkeypatch) -> None:
+    class _TimeoutSSH(_FakeSSH):
+        async def run(self, host, command, timeout=30, mutating=None, **kwargs):
+            self.calls.append({"host": host, "command": command, "mutating": mutating})
+            raise TimeoutError("ssh timed out")
+
+    ssh = _TimeoutSSH()
+    probe = CrucibleServiceProbe(ssh, ticket_id="PERF-TEST")
+
+    async def healthy_probe(*_args, **_kwargs):
+        return {"classification": "healthy"}
+
+    monkeypatch.setattr(probe, "probe", healthy_probe)
+
+    result = await probe.restart(
+        "controller.example",
+        approval_granted=True,
+        token="token",
+    )
+
+    assert result["status"] == "indeterminate"
+    assert len(ssh.calls) == 1

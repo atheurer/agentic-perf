@@ -24,6 +24,7 @@ from contextlib import AsyncExitStack
 from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
@@ -435,6 +436,21 @@ async def _crucible_service_token() -> str | None:
     return token if isinstance(token, str) and token.strip() else None
 
 
+def _infra_failure_result(reason_code: str, message: str) -> ToolResult:
+    ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+    safe = get_shared_redactor().redact_string(ticket_id or "unknown", message)
+    payload = {
+        "status": "failed",
+        "reason_code": reason_code,
+        "message": safe,
+    }
+    return ToolResult(
+        content=json.dumps(payload, sort_keys=True),
+        structured_content=payload,
+        is_error=True,
+    )
+
+
 def _crucible_service_probe_for(controller: str) -> CrucibleServiceProbe:
     return CrucibleServiceProbe(
         _get_ssh(),
@@ -442,67 +458,77 @@ def _crucible_service_probe_for(controller: str) -> CrucibleServiceProbe:
     )
 
 
+async def _crucible_service_context(controller: str):
+    adapter = await _crucible_mcp_adapter(controller)
+    parsed = urlparse(adapter.endpoint())
+    token = await adapter.bearer_token()
+    probe = _crucible_service_probe_for(controller)
+    return (
+        adapter,
+        probe,
+        token,
+        parsed.scheme or "http",
+        parsed.port or 8889,
+        adapter.trust(),
+    )
+
+
 @mcp.tool()
 @_requires_ssh_context
-async def crucible_service_probe(controller: str) -> str:
+async def crucible_service_probe(controller: str) -> str | ToolResult:
     """Independently probe a controller's Crucible MCP service."""
     try:
         trusted = await _trusted_ticket_controller(
             _ticket_id or os.environ.get("TICKET_ID", "")
         )
     except Exception as exc:
-        return json.dumps({"status": "failed", "message": str(exc)})
+        return _infra_failure_result("controller_resolution_failed", str(exc))
     if controller.lower().strip("[]") != trusted.lower().strip("[]"):
         return _controller_mismatch_result()
-    token = await _crucible_service_token()
-    result = await _crucible_service_probe_for(controller).probe(
-        controller,
-        token=token,
-    )
+    try:
+        _adapter, probe, token, scheme, port, trust = await _crucible_service_context(
+            controller
+        )
+        result = await probe.probe(
+            controller,
+            port=port,
+            token=token,
+            scheme=scheme,
+            trust=trust,
+        )
+    except _ControllerContextMismatchError:
+        return _controller_mismatch_result()
+    except Exception as exc:
+        return _infra_failure_result("service_probe_failed", str(exc))
     return json.dumps(result, sort_keys=True)
 
 
 @mcp.tool()
 @_requires_ssh_context
-async def crucible_service_logs(controller: str, lines: int = 200) -> str:
+async def crucible_service_logs(controller: str, lines: int = 200) -> str | ToolResult:
     """Retrieve bounded Crucible MCP service logs from a controller."""
     try:
         trusted = await _trusted_ticket_controller(
             _ticket_id or os.environ.get("TICKET_ID", "")
         )
     except Exception as exc:
-        return json.dumps({"status": "failed", "message": str(exc)})
+        return _infra_failure_result("controller_resolution_failed", str(exc))
     if controller.lower().strip("[]") != trusted.lower().strip("[]"):
         return _controller_mismatch_result()
-    result = await _crucible_service_probe_for(controller).logs(
-        controller,
-        lines=lines,
-        token=await _crucible_service_token(),
-    )
-    return json.dumps(result, sort_keys=True)
-
-
-@mcp.tool()
-@_requires_ssh_context
-async def crucible_service_restart(
-    controller: str,
-    approval_granted: bool = False,
-) -> str:
-    """Restart the controller's Crucible MCP service after approval."""
     try:
-        trusted = await _trusted_ticket_controller(
-            _ticket_id or os.environ.get("TICKET_ID", "")
-        )
+        (
+            _adapter,
+            probe,
+            token,
+            _scheme,
+            _port,
+            _trust,
+        ) = await _crucible_service_context(controller)
+        result = await probe.logs(controller, lines=lines, token=token)
+    except _ControllerContextMismatchError:
+        return _controller_mismatch_result()
     except Exception as exc:
-        return json.dumps({"status": "failed", "message": str(exc)})
-    if controller.lower().strip("[]") != trusted.lower().strip("[]"):
-        return json.dumps(_controller_mismatch_result().structured_content)
-    token = await _crucible_service_token()
-    result = await _crucible_service_probe_for(controller).restart(
-        controller,
-        approval_granted=approval_granted,
-        token=token,
-    )
+        return _infra_failure_result("service_logs_failed", str(exc))
     return json.dumps(result, sort_keys=True)
 
 

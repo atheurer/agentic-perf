@@ -134,6 +134,8 @@ class CrucibleServiceProbe:
             value = raw_state[field]
             if isinstance(value, str):
                 value = self._redact(value)[:1000]
+            elif not isinstance(value, (int, float, bool, type(None))):
+                continue
             state[field] = value
         return {"status": "ok", "state": state}
 
@@ -189,12 +191,24 @@ class CrucibleServiceProbe:
             }
         body = self._redact(response.text)[:1000]
         if 200 <= response.status_code < 300:
-            return {
-                "status": "ok",
-                "http_status": response.status_code,
-                "body": body,
-            }
-        if response.status_code in {408, 425, 429} or response.status_code >= 500:
+            try:
+                payload = json.loads(response.text)
+            except json.JSONDecodeError:
+                payload = None
+            if (
+                isinstance(payload, dict)
+                and payload.get("status") == "ok"
+                and payload.get("service") == "mcp-server"
+            ):
+                return {
+                    "status": "ok",
+                    "http_status": response.status_code,
+                    "body": body,
+                }
+            state = "unhealthy"
+        elif response.status_code == 429:
+            state = "rejected"
+        elif response.status_code in {408, 425} or response.status_code >= 500:
             state = "unhealthy"
         else:
             state = "rejected"
@@ -392,12 +406,12 @@ class CrucibleServiceProbe:
                 mutations.append(
                     {
                         "command": command,
-                        "status": "error",
+                        "status": "indeterminate",
                         "error_type": type(exc).__name__,
                         "message": self._redact(str(exc))[:1000],
                     }
                 )
-                continue
+                break
             exit_code = getattr(result, "exit_code", 1)
             mutations.append(
                 {
@@ -425,7 +439,9 @@ class CrucibleServiceProbe:
             if attempt < 5:
                 await asyncio.sleep(2)
         verified = probe is not None and probe["classification"] == "healthy"
-        if not mutation_ok:
+        if any(item["status"] == "indeterminate" for item in mutations):
+            status = "indeterminate"
+        elif not mutation_ok:
             status = "mutation_failed"
         elif verified:
             status = "ok"

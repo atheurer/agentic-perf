@@ -63,6 +63,8 @@ class MCPToolCallError(RuntimeError):
             "intentional_agent_retry",
             "transport_before_send",
             "ambiguous_after_send",
+            "service_unavailable",
+            "request_rejected",
         ],
     ) -> None:
         super().__init__(message)
@@ -104,6 +106,8 @@ class MCPHookResult:
         "intentional_agent_retry",
         "transport_before_send",
         "ambiguous_after_send",
+        "service_unavailable",
+        "request_rejected",
     ] = "intentional_agent_retry"
     audit_recorded: bool = False
 
@@ -120,6 +124,8 @@ class _MCPDispatchAuditState:
             "intentional_agent_retry",
             "transport_before_send",
             "ambiguous_after_send",
+            "service_unavailable",
+            "request_rejected",
         ]
         | None
     ) = None

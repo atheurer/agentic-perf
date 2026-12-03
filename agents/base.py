@@ -2444,6 +2444,8 @@ class AgentBase(ABC):
             "intentional_agent_retry",
             "transport_before_send",
             "ambiguous_after_send",
+            "service_unavailable",
+            "request_rejected",
         ],
     ) -> str:
         """Return retry context without scheduling an automatic retry."""

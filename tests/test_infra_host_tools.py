@@ -750,25 +750,31 @@ class TestCrucibleServiceTools:
     async def test_probe_returns_json_classification(self, monkeypatch):
         fake = _FakeCrucibleServiceProbe()
 
-        async def token():
-            return "token"
+        async def context(_controller):
+            return (None, fake, "token", "https", 9443, True)
 
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
-        monkeypatch.setattr(srv, "_crucible_service_probe_for", lambda _c: fake)
-        monkeypatch.setattr(srv, "_crucible_service_token", token)
+        monkeypatch.setattr(srv, "_crucible_service_context", context)
 
         result = json.loads(await srv.crucible_service_probe("controller.example"))
 
         assert result["classification"] == "service_unavailable"
         assert fake.calls[0][1]["token"] == "token"
+        assert fake.calls[0][1]["port"] == 9443
+        assert fake.calls[0][1]["scheme"] == "https"
+        assert fake.calls[0][1]["trust"] is True
 
     @pytest.mark.asyncio
     async def test_logs_returns_json(self, monkeypatch):
         fake = _FakeCrucibleServiceProbe()
+
+        async def context(_controller):
+            return (None, fake, "token", "https", 9443, True)
+
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
-        monkeypatch.setattr(srv, "_crucible_service_probe_for", lambda _c: fake)
+        monkeypatch.setattr(srv, "_crucible_service_context", context)
 
         result = json.loads(
             await srv.crucible_service_logs("controller.example", lines=25)
@@ -776,20 +782,4 @@ class TestCrucibleServiceTools:
 
         assert result["status"] == "privilege_unavailable"
         assert fake.calls[0][1]["lines"] == 25
-
-    @pytest.mark.asyncio
-    async def test_restart_requires_explicit_approval(self, monkeypatch):
-        fake = _FakeCrucibleServiceProbe()
-
-        async def token():
-            return "token"
-
-        monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
-        monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
-        monkeypatch.setattr(srv, "_crucible_service_probe_for", lambda _c: fake)
-        monkeypatch.setattr(srv, "_crucible_service_token", token)
-
-        result = json.loads(await srv.crucible_service_restart("controller.example"))
-
-        assert result["status"] == "rejected"
-        assert fake.calls[0][1]["approval_granted"] is False
+        assert fake.calls[0][1]["token"] == "token"

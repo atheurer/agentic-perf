@@ -84,6 +84,8 @@ class RetryKind(str, Enum):
     TRANSPORT_BEFORE_SEND = "transport_before_send"
     AMBIGUOUS_AFTER_SEND = "ambiguous_after_send"
     TRANSPORT_REPLAY = "transport_replay"
+    SERVICE_UNAVAILABLE = "service_unavailable"
+    REQUEST_REJECTED = "request_rejected"
 
 
 class IdempotencyOutcome(str, Enum):

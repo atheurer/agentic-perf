@@ -163,7 +163,6 @@ TOOL_AUDIT_POLICY = (
         "agents/infra/server.py:write_remote_file",
         "agents/infra/server.py:deploy_secret",
         "agents/infra/server.py:transfer_file",
-        "agents/infra/server.py:crucible_service_restart",
     ),
     *_side_effecting(
         "providers.execution.AuditedFilesystem",
