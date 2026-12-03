@@ -1817,7 +1817,11 @@ class AgentMCPClient:
                     and not _is_internal_cancellation_args(cancellation.args)
                 ):
                     external = cancellation
-                propagated = external or _caller_cancellation_error()
+                caller = _caller_cancellation_error()
+                if caller.args and not _is_internal_cancellation_args(caller.args):
+                    propagated = caller
+                else:
+                    propagated = external or caller
                 setattr(propagated, "mcp_timeout", mcp_timeout)
                 raise propagated from exc
             error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__

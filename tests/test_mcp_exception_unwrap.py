@@ -1128,3 +1128,43 @@ async def test_reconnected_policy_caller_cancel_keeps_timeout_audit_flag(
 
     assert exc_info.value.args == ("operator abort",)
     assert getattr(exc_info.value, "mcp_timeout", False) is True
+
+
+@pytest.mark.asyncio
+async def test_reconnected_policy_prefers_caller_message_over_grouped_external(
+    monkeypatch,
+) -> None:
+    client, _session = _make_client(RuntimeError("unused"))
+    conn = client._servers["test-server"]
+
+    class _BadSession:
+        async def list_tools(self):
+            raise BaseExceptionGroup(
+                "list",
+                [
+                    asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                    asyncio.CancelledError("operator abort"),
+                ],
+            )
+
+    class _FakeCurrentTask:
+        _cancel_message = "caller abort"
+
+        def cancelling(self):
+            return 1
+
+    conn.session = _BadSession()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        "agents.mcp_client.asyncio.current_task",
+        lambda: _FakeCurrentTask(),
+    )
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await client._reconnected_tool_policy_error(
+            conn,
+            "check_host",
+            internal_dispatch=False,
+        )
+
+    assert exc_info.value.args == ("caller abort",)
+    assert getattr(exc_info.value, "mcp_timeout", False) is True
