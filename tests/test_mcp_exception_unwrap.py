@@ -1023,15 +1023,32 @@ async def test_streamable_startup_timeout_with_external_cancel_keeps_marker(
         lambda **_kwargs: _MixedTransport(),
     )
     client = AgentMCPClient()
-
-    with pytest.raises(asyncio.CancelledError) as exc_info:
-        await asyncio.wait_for(
-            client.connect_streamable_http(url="http://controller:8889/mcp"),
-            timeout=2,
-        )
+    token = bind_trace_context(
+        TraceContext(ticket_id="PERF-TEST", agent_id="test-agent")
+    )
+    try:
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await asyncio.wait_for(
+                client.connect_streamable_http(url="http://controller:8889/mcp"),
+                timeout=2,
+            )
+    finally:
+        reset_trace_context(token)
 
     assert exc_info.value.args == ("operator abort",)
     assert getattr(exc_info.value, "mcp_timeout", False) is True
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
 
 
 @pytest.mark.asyncio
@@ -1090,6 +1107,18 @@ async def test_list_tools_timeout_with_external_cancel_keeps_marker(
 
     assert exc_info.value.args == ("operator abort",)
     assert getattr(exc_info.value, "mcp_timeout", False) is True
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
 
 
 @pytest.mark.asyncio
@@ -1168,3 +1197,75 @@ async def test_reconnected_policy_prefers_caller_message_over_grouped_external(
 
     assert exc_info.value.args == ("caller abort",)
     assert getattr(exc_info.value, "mcp_timeout", False) is True
+
+
+@pytest.mark.asyncio
+async def test_pre_hook_timeout_with_external_cancel_message() -> None:
+    client, _session = _make_client(RuntimeError("unused"))
+    client.pre_call_hook = AsyncMock(
+        side_effect=BaseExceptionGroup(
+            "hook",
+            [
+                asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                asyncio.CancelledError("operator abort"),
+            ],
+        )
+    )
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    assert exc_info.value.args == ("operator abort",)
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+
+
+@pytest.mark.asyncio
+async def test_call_tool_reconnect_timeout_with_external_cancel_audits_timed_out(
+    monkeypatch,
+) -> None:
+    client, _session = _make_client(
+        RuntimeError("unused"),
+        connect_params=_default_connect_params(),
+    )
+    conn = client._servers["test-server"]
+    conn.session = None
+
+    async def _fail(*_args, **_kwargs):
+        raise BaseExceptionGroup(
+            "connect",
+            [
+                asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                asyncio.CancelledError("operator abort"),
+            ],
+        )
+
+    monkeypatch.setattr(client, "connect_command", _fail)
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    assert exc_info.value.args == ("operator abort",)
+    terminal = [
+        event
+        for event in client.audit_events
+        if event.lifecycle.state
+        in {
+            LifecycleState.TIMED_OUT,
+            LifecycleState.CANCELLED,
+            LifecycleState.FAILED,
+        }
+    ]
+    assert len(terminal) == 1
+    assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+    assert terminal[0].lifecycle.retry_kind == RetryKind.TRANSPORT_BEFORE_SEND
