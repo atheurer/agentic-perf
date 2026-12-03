@@ -221,6 +221,22 @@ def strip_board_selector_hosts(
             entry.pop("host_provenance", None)
 
 
+def existing_lease_is_reusable(existing: Any, target_exporter: str) -> bool:
+    """Whether a lease found on a name collision can be kept.
+
+    The lease name is derived from the ticket id, so a collision usually means
+    this ticket already holds a lease from another dispatch. Reuse it when it
+    has not ended and is bound to the requested exporter (or not yet bound);
+    an ended lease, or one bound to a different exporter, is stale.
+    """
+    if existing is None or getattr(existing, "ended", False):
+        return False
+    bound = getattr(existing, "exporter_name", "") or ""
+    if target_exporter and bound and bound != target_exporter:
+        return False
+    return True
+
+
 class JumpstarterResourceProvider(ResourceProvider):
     """Jumpstarter lab hardware resource provider."""
 
@@ -785,6 +801,40 @@ class JumpstarterResourceProvider(ResourceProvider):
                     break
                 except Exception as exc:
                     if "already exists" in str(exc):
+                        # The lease name is derived from the ticket id, so a
+                        # collision means this ticket already has a lease —
+                        # typically a second dispatch of the same ticket (or a
+                        # retry) rather than a stale reservation. Deleting it
+                        # would cancel an allocation another dispatch may
+                        # already be provisioning against, and the controller
+                        # would report it as released.
+                        #
+                        # Reuse the existing lease when it still satisfies the
+                        # request; only a lease that has ended, or that is
+                        # bound to a different exporter, is treated as stale.
+                        try:
+                            existing = await self._service.GetLease(name=lease_id)
+                        except Exception:
+                            existing = None
+                        if existing_lease_is_reusable(existing, target_exporter):
+                            logger.warning(
+                                "[jumpstarter] Reusing existing lease %s "
+                                "(exporter=%s) instead of deleting it",
+                                lease_id,
+                                getattr(existing, "exporter_name", "") or "pending",
+                            )
+                            lease = existing
+                            break
+                        if existing is not None:
+                            logger.warning(
+                                "[jumpstarter] Existing lease %s is stale "
+                                "(ended=%s, exporter=%s, requested=%s); "
+                                "replacing it",
+                                lease_id,
+                                getattr(existing, "ended", False),
+                                getattr(existing, "exporter_name", ""),
+                                target_exporter,
+                            )
                         # Release the stale lease before
                         # creating a new one. This is the
                         # natural cleanup point — we have
