@@ -1415,10 +1415,7 @@ class AgentMCPClient:
         context: TraceContext | None,
         message: str,
     ) -> str:
-        return get_shared_redactor().redact_string(
-            self._context_ticket_id(context) or conn.ticket_id or "unknown",
-            message,
-        )[:4096]
+        return self._redact_client_message_multi_scope(conn, context, message)
 
     def _redact_client_message_multi_scope(
         self,

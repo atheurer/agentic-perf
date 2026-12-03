@@ -803,3 +803,34 @@ async def test_reconnect_secret_is_redacted_in_field_error_and_audit(
     audit_error = client.audit_events[-1].error
     assert audit_error is not None
     assert "SECRET-TOKEN" not in (audit_error.message or "")
+
+
+def test_redact_client_message_applies_context_and_connection_scopes(
+    monkeypatch,
+) -> None:
+    seen: list[str] = []
+
+    class _Redactor:
+        def redact_string(self, ticket_id: str, text: str) -> str:
+            seen.append(ticket_id)
+            return text.replace("SECRET-TOKEN", "[REDACTED]")
+
+    monkeypatch.setattr(
+        "agents.mcp_client.get_shared_redactor",
+        lambda: _Redactor(),
+    )
+    client = AgentMCPClient()
+    conn = _ServerConnection(
+        name="ctrl",
+        session=None,
+        ticket_id="PERF-CONN",
+    )
+
+    rendered = client._redact_client_message(
+        conn,
+        TraceContext(ticket_id="PERF-CALL"),
+        "SECRET-TOKEN",
+    )
+
+    assert rendered == "[REDACTED]"
+    assert seen == ["PERF-CALL", "PERF-CONN"]

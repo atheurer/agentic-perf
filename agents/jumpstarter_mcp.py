@@ -45,6 +45,9 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
     except asyncio.CancelledError as exc:
         current = asyncio.current_task()
         if current is not None and current.cancelling():
+            caller = _caller_cancellation_error()
+            if caller.args:
+                raise caller
             if exc.args:
                 raise
             raise _caller_cancellation_error(fallback_task=task) from None
@@ -66,6 +69,9 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
             raise
         current = asyncio.current_task()
         if current is not None and current.cancelling():
+            caller = _caller_cancellation_error()
+            if caller.args:
+                raise caller
             cancellation = _group_cancellation(exc)
             if cancellation is not None and cancellation.args:
                 raise cancellation
