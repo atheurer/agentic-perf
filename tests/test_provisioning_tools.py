@@ -1501,3 +1501,38 @@ def test_effective_controller_host_prefers_allocation_over_stale_context(monkeyp
     )
 
     assert _effective_controller_host("") == "current-controller"
+
+
+def test_effective_controller_host_prefers_ssh_projection(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "ssh_hardware_ips": {"controller": "ssh-controller"},
+                "assigned_hardware_ips": {"controller": "private-controller"},
+                "crucible_controller_context": {"host": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == "ssh-controller"
+
+
+def test_effective_controller_host_respects_empty_allocation(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": ""},
+                "crucible_controller_context": {"host": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == ""

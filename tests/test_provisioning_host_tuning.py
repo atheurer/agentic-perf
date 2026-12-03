@@ -1972,7 +1972,7 @@ class TestVerifyExtended:
                     stdout="1473\tIR-PCI-MSIX-0001:3f:00.0\t"
                     "mlx5_comp0@pci:0001:3f:00.0\n"
                     "1474\tIR-PCI-MSIX-0001:3f:00.1\t"
-                    "mlx5_async0@pci:0001:3f:00.1\n"
+                    "mlx5_async0@pci:0001:3f:00.0\n"
                 ),
                 "smp_affinity_list": SSHResult(stdout="193"),
             }
@@ -1985,7 +1985,7 @@ class TestVerifyExtended:
         )
         assert result["checks"]["irq"]["irq_numbers"] == [1473]
         assert result["checks"]["irq"]["excluded_vectors"] == [
-            {"name": "mlx5_async0@pci:0001:3f:00.1", "irq": 1474}
+            {"name": "mlx5_async0@pci:0001:3f:00.0", "irq": 1474}
         ]
         assert result["checks"]["irq"]["ok"] is True
         assert result["all_ok"] is True

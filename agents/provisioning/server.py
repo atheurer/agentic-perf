@@ -196,13 +196,12 @@ def _effective_controller_host(controller_host: str) -> str:
     if explicit:
         return explicit
     fields = _ticket.get("custom_fields", {}) if isinstance(_ticket, dict) else {}
-    for key in ("assigned_hardware_ips", "ssh_hardware_ips"):
+    for key in ("ssh_hardware_ips", "assigned_hardware_ips"):
         addresses = fields.get(key)
-        if not isinstance(addresses, dict):
+        if not isinstance(addresses, dict) or "controller" not in addresses:
             continue
         value = addresses.get("controller")
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+        return value.strip() if isinstance(value, str) and value.strip() else ""
     return ticket_controller_host(_ticket) or ""
 
 
