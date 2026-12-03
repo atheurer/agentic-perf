@@ -389,3 +389,34 @@ async def test_await_cancelled_task_preserves_caller_message(monkeypatch):
         await _await_cancelled_task(_ChildAwaitable())
 
     assert exc_info.value.args == ("operator abort",)
+
+
+@pytest.mark.asyncio
+async def test_await_cancelled_task_uses_drained_task_message(monkeypatch):
+    from agents.jumpstarter_mcp import _await_cancelled_task
+
+    class _FakeCurrentTask:
+        def cancelling(self):
+            return 1
+
+    class _ChildAwaitable:
+        _cancel_message = "operator abort"
+
+        def __await__(self):
+            async def _raise():
+                raise asyncio.CancelledError("child")
+
+            return _raise().__await__()
+
+        def cancelled(self):
+            return True
+
+    monkeypatch.setattr(
+        "agents.jumpstarter_mcp.asyncio.current_task",
+        lambda: _FakeCurrentTask(),
+    )
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await _await_cancelled_task(_ChildAwaitable())
+
+    assert exc_info.value.args == ("operator abort",)

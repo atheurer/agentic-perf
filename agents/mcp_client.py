@@ -1555,6 +1555,8 @@ class AgentMCPClient:
     async def _reconnect_server(
         self,
         conn: _ServerConnection,
+        *,
+        context: TraceContext | None = None,
     ) -> bool:
         """Attempt to re-establish a broken stdio subprocess connection.
 
@@ -1661,7 +1663,7 @@ class AgentMCPClient:
                 leaves = _exception_leaves(exc)
                 error_type = type(leaves[0]).__name__ if leaves else type(exc).__name__
                 conn._last_reconnect_error = self._redact_client_message(
-                    conn, None, _exception_leaf_text(exc)
+                    conn, context, _exception_leaf_text(exc)
                 )
                 logger.warning(
                     "Failed to reconnect MCP server %s (error_type=%s)",
@@ -1849,7 +1851,7 @@ class AgentMCPClient:
                     name,
                 )
                 try:
-                    reconnected = await self._reconnect_server(conn)
+                    reconnected = await self._reconnect_server(conn, context=context)
                 except asyncio.CancelledError as exc:
                     record_reconnect_cancellation(
                         exc,
@@ -2085,7 +2087,7 @@ class AgentMCPClient:
                 # ambiguous (AMBIGUOUS_AFTER_SEND) and retrying
                 # non-idempotent tools could duplicate side effects.
                 try:
-                    reconnected = await self._reconnect_server(conn)
+                    reconnected = await self._reconnect_server(conn, context=context)
                 except asyncio.CancelledError as cancel_exc:
                     record_reconnect_cancellation(
                         cancel_exc,

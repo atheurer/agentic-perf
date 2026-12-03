@@ -227,7 +227,7 @@ async def test_call_tool_reports_grouped_disconnect_leaf_on_reconnect_failure(
         connect_params=_default_connect_params(),
     )
 
-    async def _no_reconnect(_conn):
+    async def _no_reconnect(_conn, **_kwargs):
         return False
 
     monkeypatch.setattr(client, "_reconnect_server", _no_reconnect)
@@ -346,7 +346,7 @@ async def test_call_tool_reconnect_success_keeps_leaf_diagnostic(monkeypatch) ->
         connect_params=_default_connect_params(),
     )
 
-    async def _reconnected(_conn):
+    async def _reconnected(_conn, **_kwargs):
         return True
 
     monkeypatch.setattr(client, "_reconnect_server", _reconnected)
@@ -774,3 +774,32 @@ def test_last_reconnect_error_is_excluded_from_connection_repr() -> None:
     )
 
     assert "SECRET-TOKEN" not in repr(conn)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_secret_is_redacted_in_field_error_and_audit(
+    monkeypatch,
+) -> None:
+    client, _session = _make_client(
+        RuntimeError("unused"),
+        connect_params=_default_connect_params(),
+    )
+    conn = client._servers["test-server"]
+    conn.session = None
+
+    async def _fail(*_args, **_kwargs):
+        raise ExceptionGroup(
+            "connect",
+            [RuntimeError("Bearer SECRET-TOKEN")],
+        )
+
+    monkeypatch.setattr(client, "connect_command", _fail)
+
+    with pytest.raises(MCPToolCallError) as exc_info:
+        await client.call_tool("check_host", {}, trace_context=_trace_context())
+
+    assert "SECRET-TOKEN" not in str(exc_info.value)
+    assert "SECRET-TOKEN" not in (conn._last_reconnect_error or "")
+    audit_error = client.audit_events[-1].error
+    assert audit_error is not None
+    assert "SECRET-TOKEN" not in (audit_error.message or "")
