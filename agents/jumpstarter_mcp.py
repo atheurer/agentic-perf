@@ -51,7 +51,13 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
             fallback = _caller_cancellation_error(fallback_task=task)
             if fallback.args:
                 raise fallback
-            if exc.args:
+            internal_markers = {
+                _MCP_TIMEOUT_CANCELLATION,
+                _MCP_PROVIDER_CANCELLATION,
+            }
+            if exc.args and not (
+                len(exc.args) == 1 and exc.args[0] in internal_markers
+            ):
                 raise
             raise asyncio.CancelledError() from None
         if not task.cancelled():
@@ -79,7 +85,18 @@ async def _await_cancelled_task(task: asyncio.Task[Any]) -> None:
             if fallback.args:
                 raise fallback
             cancellation = _group_cancellation(exc)
-            if cancellation is not None and cancellation.args:
+            internal_markers = {
+                _MCP_TIMEOUT_CANCELLATION,
+                _MCP_PROVIDER_CANCELLATION,
+            }
+            if (
+                cancellation is not None
+                and cancellation.args
+                and not (
+                    len(cancellation.args) == 1
+                    and cancellation.args[0] in internal_markers
+                )
+            ):
                 raise cancellation
             raise asyncio.CancelledError() from exc
         if _group_cancellation(exc) is None:

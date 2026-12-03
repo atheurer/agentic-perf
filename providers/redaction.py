@@ -284,8 +284,6 @@ class Redactor:
             scopes = list(dict.fromkeys(t for t in ticket_ids if t))
             if not scopes:
                 return self.redact_string("unknown", text)
-            if len(scopes) == 1:
-                return self.redact_string(scopes[0], text)
             with self._lock:
                 pairs: list[tuple[str, str]] = []
                 for scope in scopes:

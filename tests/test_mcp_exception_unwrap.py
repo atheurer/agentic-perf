@@ -888,3 +888,28 @@ def test_redact_client_message_merges_same_path_and_partial_overlaps() -> None:
     finally:
         redactor.deregister_ticket("PERF-A-OVERLAP")
         redactor.deregister_ticket("PERF-B-OVERLAP")
+
+
+def test_redact_client_message_merges_overlaps_within_one_ticket() -> None:
+    from providers.redaction import get_shared_redactor
+
+    redactor = get_shared_redactor()
+    redactor.register("PERF-ONE-OVERLAP", "same/path", "abcdefgh")
+    redactor.register("PERF-ONE-OVERLAP", "other/path", "cdefghij")
+    try:
+        client = AgentMCPClient()
+        conn = _ServerConnection(
+            name="ctrl",
+            session=None,
+            ticket_id="PERF-ONE-OVERLAP",
+        )
+
+        rendered = client._redact_client_message(
+            conn,
+            TraceContext(ticket_id="PERF-ONE-OVERLAP"),
+            "abcdefghij",
+        )
+
+        assert rendered == "[REDACTED:same/path]"
+    finally:
+        redactor.deregister_ticket("PERF-ONE-OVERLAP")
