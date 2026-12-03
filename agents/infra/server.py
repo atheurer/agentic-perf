@@ -393,6 +393,7 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         probe = None
         probe_error = None
         try:
+            await _ensure_ssh_context()
             (
                 _probe_adapter,
                 probe_client,

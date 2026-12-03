@@ -35,6 +35,16 @@ _CONTAINER_STATE_FIELDS = (
 )
 
 
+def _bounded_log_command(command: str) -> str:
+    err = "/tmp/crucible-log-$$.err"
+    return (
+        'bash -c "set +e; '
+        f"{command} 2>{err} | head -c {_MAX_LOG_BYTES}; "
+        f"rc=${{PIPESTATUS[0]}}; cat {err} >&2; rm -f {err}; "
+        '[ $rc -eq 141 ] && exit 0; exit $rc"'
+    )
+
+
 class CrucibleServiceProbe:
     """Probe and remediate one controller's Crucible MCP service."""
 
@@ -150,7 +160,10 @@ class CrucibleServiceProbe:
     ) -> dict[str, Any]:
         if not token:
             return {"status": "skipped", "reason": "token_unavailable"}
-        url = f"{scheme}://{host}:{int(port)}/health"
+        health_host = host
+        if ":" in health_host and not health_host.startswith("["):
+            health_host = f"[{health_host}]"
+        url = f"{scheme}://{health_host}:{int(port)}/health"
         try:
             async with AuditedAsyncHTTPClient(
                 timeout=self._timeout,
@@ -307,25 +320,27 @@ class CrucibleServiceProbe:
         commands = [
             (
                 "podman_logs",
-                f'bash -c "podman logs --tail {lines} '
-                f'--timestamps {_CONTAINER} 2>&1 | head -c {_MAX_LOG_BYTES}"',
+                _bounded_log_command(
+                    f"podman logs --tail {lines} --timestamps {_CONTAINER}"
+                ),
             ),
             (
                 "journalctl",
-                f'bash -c "journalctl -u {_CONTAINER} -n {lines} '
-                f'--no-pager 2>&1 | head -c {_MAX_LOG_BYTES}"',
+                _bounded_log_command(
+                    f"journalctl -u {_CONTAINER} -n {lines} --no-pager"
+                ),
             ),
             (
                 "audit_log",
-                f'bash -c "tail -n {lines} '
-                f"/var/log/crucible/crucible-mcp-server.log 2>&1 "
-                f'| head -c {_MAX_LOG_BYTES}"',
+                _bounded_log_command(
+                    f"tail -n {lines} /var/lib/crucible/logs/mcp-audit.jsonl"
+                ),
             ),
             (
                 "crucible_log",
-                f'bash -c "tail -n {lines} '
-                f"/opt/crucible/logs/crucible-mcp-server.log 2>&1 "
-                f'| head -c {_MAX_LOG_BYTES}"',
+                _bounded_log_command(
+                    f"tail -n {lines} /opt/crucible/logs/crucible-mcp-server.log"
+                ),
             ),
         ]
         for source, command in commands:

@@ -209,9 +209,23 @@ def _classify_tool_exception(exc: BaseException) -> str:
         if any(400 <= status < 500 for status in statuses):
             return "request_rejected"
     if any(
-        isinstance(leaf, (ConnectionError, OSError, httpx.TransportError))
+        isinstance(leaf, (httpx.ConnectError, httpx.ConnectTimeout)) for leaf in leaves
+    ):
+        return "service_unavailable"
+    if any(
+        isinstance(
+            leaf,
+            (
+                httpx.ReadError,
+                httpx.ReadTimeout,
+                httpx.WriteError,
+                httpx.RemoteProtocolError,
+            ),
+        )
         for leaf in leaves
     ):
+        return "ambiguous_after_send"
+    if any(isinstance(leaf, (ConnectionError, OSError)) for leaf in leaves):
         return "service_unavailable"
     if any(isinstance(leaf, McpError) for leaf in leaves):
         return "request_rejected"
@@ -2252,7 +2266,7 @@ class AgentMCPClient:
                     conn, context, _exception_leaf_text(exc)
                 ),
                 is_error=True,
-                request_sent=True,
+                request_sent=classification != "service_unavailable",
                 retry_classification=classification,
                 audit_recorded=terminal_recorded,
             )
