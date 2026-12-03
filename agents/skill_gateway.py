@@ -125,6 +125,8 @@ _VIEW_FIELDS = {
         "run_file_format",
         "run_file_location",
         "results_dir_pattern",
+        "pre_run",
+        "userenv_discovery",
     },
     "review": {
         "method",

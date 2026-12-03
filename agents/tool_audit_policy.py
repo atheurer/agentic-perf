@@ -112,6 +112,7 @@ TOOL_AUDIT_POLICY = (
         "agents/benchmark/server.py:list_harness_docs",
         "agents/benchmark/server.py:read_harness_doc",
         "agents/benchmark/server.py:get_execution_config",
+        "agents/benchmark/server.py:get_capability_catalog",
         "agents/benchmark/server.py:get_runfile_schema",
         "agents/benchmark/server.py:get_benchmark_params",
         "agents/benchmark/server.py:get_tool_params",
@@ -193,6 +194,7 @@ TOOL_AUDIT_POLICY = (
     *_read_only(
         "agents/provisioning/server.py:get_skill_context",
         "agents/provisioning/server.py:check_platform_contract",
+        "agents/provisioning/server.py:get_capability_catalog",
         "agents/provisioning/server.py:check_host_prerequisites",
         "agents/provisioning/server.py:verify_harness_install",
         "agents/provisioning/server.py:check_existing_install",

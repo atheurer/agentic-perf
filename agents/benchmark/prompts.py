@@ -44,8 +44,15 @@ gateway when available, otherwise the supported harness documentation tools.
 2. **Read harness documentation** to understand the execution
    requirements, run-file format, and any pre-run steps.
 
-3. **Execute pre-run steps** as documented by the harness (SSH key
-   setup, firewall configuration, tool installation, etc.).
+3. **Map declared requirements to capabilities** — Enumerate the
+   requirements the harness configuration declares for this phase
+   (`pre_run`, `userenv_discovery`, and the endpoint contract). For each
+   requirement, select a tool from the capability catalog whose
+   `satisfies` class matches, perform it, then run the declared
+   verification. If no tool satisfies the class, or verification fails,
+   stop and call `request_clarification`, quoting the requirement verbatim.
+   Never infer a requirement that was not declared, and never silently drop
+   a declared one.
 
 4. **Validate network path (remotehosts only)** — For network
    benchmarks using `endpoint_type: remotehosts`, use a preflight matching

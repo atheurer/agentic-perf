@@ -47,6 +47,7 @@ from agents.ethtool import (
     same_parsed_flow_rule,
 )
 from agents.mcp_audit import create_ticket_mcp
+from agents.requirement_catalog import REQUIREMENT_CLASSES, capability_catalog
 from agents.server_utils import (
     build_secrets_provider,
     build_skill_provider_async,
@@ -1349,6 +1350,18 @@ async def check_platform_contract(
         hosts, lambda h, *a: validate_platform_contract(_ssh, h, *a), private_config
     )
     return json.dumps(_summarize(results))
+
+
+@mcp.tool()
+async def get_capability_catalog() -> str:
+    """Return the closed requirement vocabulary and tool capabilities."""
+    return json.dumps(
+        {
+            "requirement_classes": sorted(REQUIREMENT_CLASSES),
+            "tools": capability_catalog(),
+        },
+        indent=2,
+    )
 
 
 @mcp.tool()
