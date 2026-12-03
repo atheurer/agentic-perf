@@ -220,6 +220,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/provisioning/server.py", "_verify_harness_install_one", "ssh"),
     ("agents/provisioning/server.py", "_verify_host_tuning_one", "ssh"),
     ("agents/provisioning/server.py", "cleanup_harness", "ssh"),
+    ("agents/provisioning/server.py", "check_crucible_coordination_ports", "ssh"),
     ("agents/provisioning/server.py", "disable_firewall", "ssh"),
     ("agents/provisioning/server.py", "nm_set_dhcp", "ssh"),
     ("agents/provisioning/server.py", "nm_set_ip", "ssh"),
@@ -2076,6 +2077,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/provisioning/server.py:cleanup_harness",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "check_crucible_coordination_ports", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:check_crucible_coordination_ports",
         "2027-12-31",
     ),
     ("agents/provisioning/server.py", "disable_firewall", "ssh"): (

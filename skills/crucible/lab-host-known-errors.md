@@ -20,8 +20,25 @@ user-provided hostname under this policy also trusts the key presented via
 the network path to that hostname. The tool targets that host's entry and
 refuses a key that changes between inspection and replacement.
 
-**Orchestrator to controller:** this tool does not update the orchestrator's
-host records. Ask the operator for help if that connection has a changed key.
+**Orchestrator to controller (agentic-perf host):** this tool does not update
+the orchestrator's host records. That trust domain is owned by the operator
+running the agentic-perf instance. If a changed key blocks every controller
+call, the operator can refresh both the hostname and resolved-IP entries:
+
+```bash
+KNOWN_HOSTS="${KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
+ssh-keygen -R <controller-host> -f "$KNOWN_HOSTS"
+ssh-keygen -R <controller-ip> -f "$KNOWN_HOSTS"
+ssh-keyscan -T 5 -t rsa,ecdsa,ed25519 <controller-host> <controller-ip> \
+  > /tmp/controller-keys
+# Compare /tmp/controller-keys fingerprints with an out-of-band trusted
+# source BEFORE appending. Never append unverified ssh-keyscan output.
+cat /tmp/controller-keys >> "$KNOWN_HOSTS"
+```
+
+Verify the scanned fingerprints against a trusted source before accepting
+them. Treat this as a fallback for a real changed-key failure, not routine
+setup.
 
 Also re-establish the trust the workflow needs after a reimage:
 
@@ -49,11 +66,12 @@ available, request operator assistance rather than broadening access.
 - 6379 = valkey (roadblock coordination — the run dies without it)
 - 9200 = opensearch, 8000/8001 = cdm-server
 
-**Preflight before executing:** verify from the SUT with
-`test_port_connectivity` (see `skills/general/connectivity-diagnostic.md`)
-against the controller's port 6379. These ports only listen while a run is
-active, so check reachability (firewall) rather than listening state before
-the run.
+**Preflight before executing:** use
+`check_crucible_coordination_ports` with the SUT host list and the
+controller's coordination address. It probes from each SUT to the controller
+and reports 6379/9200/8000/8001 separately. These ports only listen while a
+run is active, so this is an advisory firewall/path check; a refused
+connection on an idle controller does not by itself prove a firewall problem.
 
 ## 3. Missing crucible identity
 

@@ -1499,6 +1499,81 @@ async def verify_harness_install(
 
 
 @mcp.tool()
+async def check_crucible_coordination_ports(
+    hosts: list[str],
+    controller_host: str = "",
+    ports: list[int] | None = None,
+) -> str:
+    """Check SUT → controller reachability for Crucible coordination ports."""
+    await _ensure_init()
+    controller = str(controller_host or "").strip()
+    if not controller:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "controller_host_required",
+                "message": "controller_host is required.",
+            }
+        )
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", controller):
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "invalid_controller_host",
+                "message": "controller_host is not a valid hostname or IP.",
+            }
+        )
+    port_list = ports or [6379, 9200, 8000, 8001]
+    clean_ports = sorted({int(port) for port in port_list if 0 < int(port) < 65536})
+    results: dict[str, dict[str, Any]] = {}
+    for sut in hosts:
+        checks = []
+        for port in clean_ports:
+            target = f"</dev/tcp/{controller}/{port}"
+            command = (
+                f"timeout 3 bash -c {shlex.quote(target)} >/dev/null 2>&1; echo $?"
+            )
+            result = await _ssh.run(sut, command, timeout=10, mutating=False)
+            try:
+                connect_code = int((result.stdout or "").strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                connect_code = None
+            # 0 = listener open; 1 = refused (firewall allowed, service idle);
+            # 124 = timeout / blocked path.
+            state = (
+                "open"
+                if connect_code == 0
+                else "closed"
+                if connect_code == 1
+                else "blocked"
+                if connect_code == 124
+                else "error"
+            )
+            checks.append(
+                {
+                    "port": port,
+                    "state": state,
+                    "reachable": state in {"open", "closed"},
+                    "connect_code": connect_code,
+                    "exit_code": result.exit_code,
+                }
+            )
+        results[str(sut)] = {
+            "ok": bool(checks) and all(item["reachable"] for item in checks),
+            "checks": checks,
+        }
+    return json.dumps(
+        {
+            "controller": controller,
+            "ports": clean_ports,
+            "results": results,
+            "ok": bool(results) and all(item["ok"] for item in results.values()),
+        },
+        sort_keys=True,
+    )
+
+
+@mcp.tool()
 async def check_existing_install(
     hosts: list[str],
     harness_name: str,
