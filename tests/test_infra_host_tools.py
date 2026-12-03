@@ -284,6 +284,15 @@ class FailingCrucibleMCPAdapter:
     async def list_userenvs(self) -> dict:
         raise RuntimeError("MCP service is down")
 
+    def endpoint(self) -> str:
+        return "http://controller.example:8889/mcp"
+
+    async def bearer_token(self) -> str:
+        return "token"
+
+    def trust(self) -> bool:
+        return False
+
     @classmethod
     def from_config(cls, **kwargs: object) -> "FailingCrucibleMCPAdapter":
         return cls()
@@ -751,7 +760,7 @@ class TestCrucibleServiceTools:
         fake = _FakeCrucibleServiceProbe()
 
         async def context(_controller):
-            return (None, fake, "token", "https", 9443, True)
+            return (None, fake, "token", "https", "proxy.example", 9443, True)
 
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
@@ -770,7 +779,7 @@ class TestCrucibleServiceTools:
         fake = _FakeCrucibleServiceProbe()
 
         async def context(_controller):
-            return (None, fake, "token", "https", 9443, True)
+            return (None, fake, "token", "https", "proxy.example", 9443, True)
 
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)

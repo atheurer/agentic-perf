@@ -779,7 +779,7 @@ async def test_no_reconnect_without_connect_params():
         await client.call_tool("check_host", {}, trace_context=_trace_context())
 
     # Should fail but not mention reconnection
-    assert exc_info.value.retry_classification == "ambiguous_after_send"
+    assert exc_info.value.retry_classification == "service_unavailable"
 
 
 @pytest.mark.asyncio

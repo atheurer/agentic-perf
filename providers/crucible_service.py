@@ -141,7 +141,7 @@ class CrucibleServiceProbe:
 
     async def _health(
         self,
-        controller: str,
+        host: str,
         port: int,
         *,
         token: str | None,
@@ -150,7 +150,7 @@ class CrucibleServiceProbe:
     ) -> dict[str, Any]:
         if not token:
             return {"status": "skipped", "reason": "token_unavailable"}
-        url = f"{scheme}://{controller}:{int(port)}/health"
+        url = f"{scheme}://{host}:{int(port)}/health"
         try:
             async with AuditedAsyncHTTPClient(
                 timeout=self._timeout,
@@ -251,6 +251,7 @@ class CrucibleServiceProbe:
         self,
         controller: str,
         *,
+        health_host: str | None = None,
         port: int = 8889,
         token: str | None = None,
         scheme: str = "http",
@@ -261,7 +262,7 @@ class CrucibleServiceProbe:
             self._listener(controller, port),
             self._container(controller),
             self._health(
-                controller,
+                health_host or controller,
                 port,
                 token=token,
                 scheme=scheme,
@@ -306,23 +307,23 @@ class CrucibleServiceProbe:
         commands = [
             (
                 "podman_logs",
-                f'bash -o pipefail -c "podman logs --tail {lines} '
+                f'bash -c "podman logs --tail {lines} '
                 f'--timestamps {_CONTAINER} 2>&1 | head -c {_MAX_LOG_BYTES}"',
             ),
             (
                 "journalctl",
-                f'bash -o pipefail -c "journalctl -u {_CONTAINER} -n {lines} '
+                f'bash -c "journalctl -u {_CONTAINER} -n {lines} '
                 f'--no-pager 2>&1 | head -c {_MAX_LOG_BYTES}"',
             ),
             (
                 "audit_log",
-                f'bash -o pipefail -c "tail -n {lines} '
+                f'bash -c "tail -n {lines} '
                 f"/var/log/crucible/crucible-mcp-server.log 2>&1 "
                 f'| head -c {_MAX_LOG_BYTES}"',
             ),
             (
                 "crucible_log",
-                f'bash -o pipefail -c "tail -n {lines} '
+                f'bash -c "tail -n {lines} '
                 f"/opt/crucible/logs/crucible-mcp-server.log 2>&1 "
                 f'| head -c {_MAX_LOG_BYTES}"',
             ),
@@ -348,7 +349,7 @@ class CrucibleServiceProbe:
             exit_code = getattr(result, "exit_code", 1)
             stdout = self._redact(getattr(result, "stdout", ""))
             stderr = self._redact(getattr(result, "stderr", ""))
-            if exit_code == 0:
+            if exit_code == 0 and (stdout or not stderr):
                 truncated = (
                     len(getattr(result, "stdout", "").encode()) >= _MAX_LOG_BYTES
                 )
@@ -398,6 +399,7 @@ class CrucibleServiceProbe:
         controller: str,
         *,
         approval_granted: bool,
+        health_host: str | None = None,
         port: int = 8889,
         token: str | None = None,
         scheme: str = "http",
@@ -411,6 +413,7 @@ class CrucibleServiceProbe:
             }
         initial = await self.probe(
             controller,
+            health_host=health_host,
             port=port,
             token=token,
             scheme=scheme,
@@ -494,6 +497,7 @@ class CrucibleServiceProbe:
         for attempt in range(6):
             probe = await self.probe(
                 controller,
+                health_host=health_host,
                 port=port,
                 token=token,
                 scheme=scheme,

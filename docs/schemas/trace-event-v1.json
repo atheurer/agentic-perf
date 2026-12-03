@@ -576,7 +576,9 @@
         "intentional_agent_retry",
         "transport_before_send",
         "ambiguous_after_send",
-        "transport_replay"
+        "transport_replay",
+        "service_unavailable",
+        "request_rejected"
       ],
       "title": "RetryKind",
       "type": "string"

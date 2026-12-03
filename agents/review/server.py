@@ -408,7 +408,12 @@ def _mcp_controller_error(
     if (
         upstream_error is None
         and isinstance(exc, MCPToolCallError)
-        and retry_classification in {"transport_before_send", "ambiguous_after_send"}
+        and retry_classification
+        in {
+            "transport_before_send",
+            "ambiguous_after_send",
+            "service_unavailable",
+        }
     ):
         fallback_reason = "mcp_transport_error"
     if upstream_error is not None:

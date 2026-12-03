@@ -466,7 +466,7 @@ async def test_call_tool_http_503_is_ambiguous_not_validation():
     with pytest.raises(MCPToolCallError) as exc_info:
         await instance.call_tool("crucible_info", {})
 
-    assert exc_info.value.retry_classification == "service_unavailable"
+    assert exc_info.value.retry_classification == "ambiguous_after_send"
 
 
 @pytest.mark.asyncio
@@ -505,4 +505,4 @@ async def test_call_tool_http_status_precedence_is_order_independent():
         with pytest.raises(MCPToolCallError) as exc_info:
             await instance.call_tool("crucible_info", {})
 
-    assert exc_info.value.retry_classification == "service_unavailable"
+    assert exc_info.value.retry_classification == "ambiguous_after_send"

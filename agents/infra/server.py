@@ -393,9 +393,22 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         probe = None
         probe_error = None
         try:
-            probe = await _crucible_service_probe_for(controller).probe(
+            (
+                _probe_adapter,
+                probe_client,
+                token,
+                scheme,
+                health_host,
+                port,
+                trust,
+            ) = await _crucible_service_context(controller)
+            probe = await probe_client.probe(
                 controller,
-                token=await _crucible_service_token(),
+                health_host=health_host,
+                port=port,
+                token=token,
+                scheme=scheme,
+                trust=trust,
             )
         except Exception as probe_exc:
             probe_error = type(probe_exc).__name__
@@ -463,12 +476,15 @@ async def _crucible_service_context(controller: str):
     parsed = urlparse(adapter.endpoint())
     token = await adapter.bearer_token()
     probe = _crucible_service_probe_for(controller)
+    scheme = parsed.scheme or "http"
+    default_port = 443 if scheme == "https" else 80
     return (
         adapter,
         probe,
         token,
-        parsed.scheme or "http",
-        parsed.port or 8889,
+        scheme,
+        parsed.hostname or controller,
+        parsed.port or default_port,
         adapter.trust(),
     )
 
@@ -486,11 +502,18 @@ async def crucible_service_probe(controller: str) -> str | ToolResult:
     if controller.lower().strip("[]") != trusted.lower().strip("[]"):
         return _controller_mismatch_result()
     try:
-        _adapter, probe, token, scheme, port, trust = await _crucible_service_context(
-            controller
-        )
+        (
+            _adapter,
+            probe,
+            token,
+            scheme,
+            health_host,
+            port,
+            trust,
+        ) = await _crucible_service_context(controller)
         result = await probe.probe(
             controller,
+            health_host=health_host,
             port=port,
             token=token,
             scheme=scheme,
@@ -521,6 +544,7 @@ async def crucible_service_logs(controller: str, lines: int = 200) -> str | Tool
             probe,
             token,
             _scheme,
+            _health_host,
             _port,
             _trust,
         ) = await _crucible_service_context(controller)

@@ -851,16 +851,13 @@ async def test_jumpstarter_internal_mcp_error_is_not_a_success_short_circuit():
             ),
         )
 
-    assert exc_info.value.retry_classification == "intentional_agent_retry"
+    assert exc_info.value.retry_classification == "request_rejected"
     assert [event.lifecycle.state for event in client.audit_events] == [
         LifecycleState.REQUEST_SENT,
         LifecycleState.FAILED,
     ]
     assert len(client.audit_events) == 2
-    assert (
-        client.audit_events[-1].lifecycle.retry_kind
-        == RetryKind.INTENTIONAL_AGENT_RETRY
-    )
+    assert client.audit_events[-1].lifecycle.retry_kind == RetryKind.REQUEST_REJECTED
     assert session.call_tool.await_count == 1
 
 
@@ -2449,7 +2446,7 @@ async def test_client_records_retry_failure_and_disconnect_boundaries():
 
     with pytest.raises(MCPToolCallError) as exc_info:
         await client.call_tool("tool", {}, TraceContext(ticket_id="PERF-1"))
-    assert exc_info.value.retry_classification == "intentional_agent_retry"
+    assert exc_info.value.retry_classification == "request_rejected"
     assert [event.lifecycle.state for event in client.audit_events] == [
         LifecycleState.REQUEST_SENT,
         LifecycleState.FAILED,

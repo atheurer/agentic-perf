@@ -377,9 +377,10 @@ class CrucibleMCPAdapter:
             if isinstance(leaf, HTTPStatusError)
         ]
         if statuses:
-            if any(status in {408, 425, 429} or status >= 500 for status in statuses):
-                return "service_unavailable"
-            return "request_rejected"
+            if any(status in {408, 425} or status >= 500 for status in statuses):
+                return "ambiguous_after_send"
+            if any(400 <= status < 500 for status in statuses):
+                return "request_rejected"
         if any(
             isinstance(leaf, (ConnectionError, OSError, TimeoutError, TransportError))
             for leaf in leaves

@@ -204,9 +204,10 @@ def _classify_tool_exception(exc: BaseException) -> str:
         if isinstance(leaf, httpx.HTTPStatusError)
     ]
     if statuses:
-        if any(status in {408, 425, 429} or status >= 500 for status in statuses):
-            return "service_unavailable"
-        return "request_rejected"
+        if any(status in {408, 425} or status >= 500 for status in statuses):
+            return "ambiguous_after_send"
+        if any(400 <= status < 500 for status in statuses):
+            return "request_rejected"
     if any(
         isinstance(leaf, (ConnectionError, OSError, httpx.TransportError))
         for leaf in leaves
@@ -2264,7 +2265,7 @@ class AgentMCPClient:
                 context=context,
                 tool_name=name,
                 outcome=OperationOutcome.FAILURE,
-                retry_kind=RetryKind.INTENTIONAL_AGENT_RETRY,
+                retry_kind=RetryKind.REQUEST_REJECTED,
                 error=content,
             )
             if audit_state is not None:
@@ -2273,7 +2274,7 @@ class AgentMCPClient:
                 content=self._redact_client_message(conn, context, content),
                 is_error=True,
                 request_sent=True,
-                retry_classification="intentional_agent_retry",
+                retry_classification="request_rejected",
                 audit_recorded=terminal_recorded,
             )
 
