@@ -999,3 +999,94 @@ async def test_reconnected_policy_refresh_timeout_with_external_cancel() -> None
 
     assert exc_info.value.timed_out is True
     assert "operator abort" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_streamable_startup_timeout_with_external_cancel_keeps_marker(
+    monkeypatch,
+) -> None:
+    class _MixedTransport:
+        async def __aenter__(self):
+            raise BaseExceptionGroup(
+                "startup",
+                [
+                    asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                    asyncio.CancelledError("operator abort"),
+                ],
+            )
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(
+        "mcp.client.streamable_http.streamablehttp_client",
+        lambda **_kwargs: _MixedTransport(),
+    )
+    client = AgentMCPClient()
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await asyncio.wait_for(
+            client.connect_streamable_http(url="http://controller:8889/mcp"),
+            timeout=2,
+        )
+
+    assert exc_info.value.args == ("operator abort",)
+    assert getattr(exc_info.value, "mcp_timeout", False) is True
+
+
+@pytest.mark.asyncio
+async def test_list_tools_timeout_with_external_cancel_keeps_marker(
+    monkeypatch,
+) -> None:
+    class _GoodTransport:
+        async def __aenter__(self):
+            return (object(), object())
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class _BadSession:
+        def __init__(self, _read, _write):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def initialize(self):
+            return None
+
+        async def list_tools(self):
+            raise BaseExceptionGroup(
+                "list",
+                [
+                    asyncio.CancelledError(_MCP_TIMEOUT_CANCELLATION),
+                    asyncio.CancelledError("operator abort"),
+                ],
+            )
+
+    monkeypatch.setattr(
+        "mcp.client.streamable_http.streamablehttp_client",
+        lambda **_kwargs: _GoodTransport(),
+    )
+    monkeypatch.setattr("agents.mcp_client.ClientSession", _BadSession)
+    client = AgentMCPClient()
+    token = bind_trace_context(
+        TraceContext(ticket_id="PERF-TEST", agent_id="test-agent")
+    )
+    try:
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await asyncio.wait_for(
+                client.connect_streamable_http(
+                    url="http://controller:8889/mcp",
+                    name="controller",
+                ),
+                timeout=2,
+            )
+    finally:
+        reset_trace_context(token)
+
+    assert exc_info.value.args == ("operator abort",)
+    assert getattr(exc_info.value, "mcp_timeout", False) is True

@@ -942,6 +942,11 @@ class AgentMCPClient:
                             tool_name="server_exit",
                             error=exc,
                         )
+                    setattr(
+                        cancellation,
+                        "mcp_timeout",
+                        startup_cancellation_state == LifecycleState.TIMED_OUT,
+                    )
                     raise cancellation
                 if not ready.done():
                     startup_terminal_recorded = True
@@ -1008,7 +1013,13 @@ class AgentMCPClient:
         try:
             session = await ready
         except asyncio.CancelledError as exc:
-            startup_cancellation_state = _cancellation_state(exc)
+            if startup_cancellation_state != LifecycleState.TIMED_OUT:
+                startup_cancellation_state = _cancellation_state(exc)
+            setattr(
+                exc,
+                "mcp_timeout",
+                startup_cancellation_state == LifecycleState.TIMED_OUT,
+            )
             if not startup_terminal_recorded:
                 startup_terminal_recorded = True
                 self._record_boundary(
@@ -1151,6 +1162,11 @@ class AgentMCPClient:
                         else OperationOutcome.CANCELLED
                     ),
                     error=exc,
+                )
+                setattr(
+                    cancellation,
+                    "mcp_timeout",
+                    cancellation_state == LifecycleState.TIMED_OUT,
                 )
                 await _cleanup_connection()
                 raise cancellation
