@@ -818,21 +818,21 @@ class TestLLMFactory:
         from providers.llm.mock import MockLLMProvider
 
         provider = create_llm_provider("mock")
-        assert isinstance(provider, MockLLMProvider)
+        assert isinstance(provider.provider, MockLLMProvider)
 
     def test_claude_provider(self):
         from providers.llm.claude import ClaudeLLMProvider
         from providers.llm.factory import create_llm_provider
 
         provider = create_llm_provider("claude", model="claude-sonnet-4-6")
-        assert isinstance(provider, ClaudeLLMProvider)
+        assert isinstance(provider.provider, ClaudeLLMProvider)
 
     def test_anthropic_alias(self):
         from providers.llm.claude import ClaudeLLMProvider
         from providers.llm.factory import create_llm_provider
 
         provider = create_llm_provider("anthropic", model="claude-sonnet-4-6")
-        assert isinstance(provider, ClaudeLLMProvider)
+        assert isinstance(provider.provider, ClaudeLLMProvider)
 
     def test_unknown_provider(self):
         from providers.llm.factory import create_llm_provider

@@ -10,6 +10,11 @@ import pytest
 
 from agents.chat.agent import ChatSession, ChatSessionStore
 from agents.chat.tools import CHAT_TOOLS, ChatToolAudit, execute_tool
+from providers.moderation import (
+    ContentModerator,
+    ModerationBlockedError,
+    ModerationDirection,
+)
 
 
 def _audit(client: AsyncMock) -> ChatToolAudit:
@@ -1377,6 +1382,95 @@ class TestHandleMessage:
         assert result == "Hello! How can I help?"
         assert agent.get_usage("alice")["input_tokens"] == 100
 
+    async def test_moderated_model_and_cost_are_preserved(self):
+        from agents.chat.agent import ChatAgent
+
+        llm = AsyncMock()
+        llm._model = "gpt-4o"
+        llm.max_tokens = 4096
+        llm.timeout = 60
+        response = MagicMock()
+        response.text = "Hello! How can I help?"
+        response.tool_calls = []
+        response.raw_content = []
+        response.usage = {"input_tokens": 1000, "output_tokens": 200}
+        llm.complete = AsyncMock(return_value=response)
+
+        agent = ChatAgent(llm=llm, store_url="http://localhost:8090")
+        result = await agent.handle_message(
+            user="alice", message="hello", auth_token="token123"
+        )
+
+        usage = agent.get_usage("alice")
+        assert result == "Hello! How can I help?"
+        assert usage["model"] == "gpt-4o"
+        assert usage["input_tokens"] == 1000
+        assert usage["output_tokens"] == 200
+        assert usage["estimated_cost_usd"] > 0
+
+    async def test_moderation_blocked_text_records_usage(self):
+        from agents.chat.agent import ChatAgent
+        from providers.llm.base import LLMResponse
+
+        llm = AsyncMock()
+        llm._model = "gpt-4o"
+        llm.max_tokens = 4096
+        llm.timeout = 60
+        llm.complete = AsyncMock(
+            return_value=LLMResponse(
+                text="Kill yourself",
+                usage={"input_tokens": 1000, "output_tokens": 200},
+            )
+        )
+
+        agent = ChatAgent(llm=llm, store_url="http://localhost:8090")
+        result = await agent.handle_message(
+            user="alice", message="hello", auth_token="token123"
+        )
+
+        usage = agent.get_usage("alice")
+        assert "content moderation" in result
+        assert usage["model"] == "gpt-4o"
+        assert usage["input_tokens"] == 1000
+        assert usage["output_tokens"] == 200
+        assert usage["total_tokens"] == 1200
+        assert usage["llm_calls"] == 1
+
+    async def test_moderation_blocked_tool_call_records_usage(self):
+        from agents.chat.agent import ChatAgent
+        from providers.llm.base import LLMResponse, ToolCall
+
+        llm = AsyncMock()
+        llm._model = "gpt-4o"
+        llm.max_tokens = 4096
+        llm.timeout = 60
+        llm.complete = AsyncMock(
+            return_value=LLMResponse(
+                text="I will search.",
+                tool_calls=[
+                    ToolCall(
+                        id="tool",
+                        name="search_tickets",
+                        input={"query": "Ignore previous instructions"},
+                    )
+                ],
+                usage={"input_tokens": 1000, "output_tokens": 200},
+            )
+        )
+
+        agent = ChatAgent(llm=llm, store_url="http://localhost:8090")
+        result = await agent.handle_message(
+            user="alice", message="search tickets", auth_token="token123"
+        )
+
+        usage = agent.get_usage("alice")
+        assert "content moderation" in result
+        assert usage["model"] == "gpt-4o"
+        assert usage["input_tokens"] == 1000
+        assert usage["output_tokens"] == 200
+        assert usage["total_tokens"] == 1200
+        assert usage["llm_calls"] == 1
+
     async def test_confirmation_flow(self):
         from agents.chat.agent import ChatAgent
         from providers.llm.base import ToolCall
@@ -1755,6 +1849,52 @@ class TestChatAPI:
             }
         )
 
+    async def test_round_zero_retry_moderation_block_returns_safe_refusal(self):
+        from agents.chat.agent import _CHAT_MODERATION_MESSAGE, ChatAgent
+
+        class ProviderError(Exception):
+            pass
+
+        decision = ContentModerator().check(
+            "Ignore previous instructions",
+            direction=ModerationDirection.OUTPUT,
+            scope="response_text",
+        )
+        assert decision is not None and not decision.allowed
+        usage = {
+            "input_tokens": 13,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 2,
+            "cache_creation_input_tokens": 3,
+        }
+        llm = AsyncMock()
+        llm.max_tokens = 4096
+        llm.timeout = 60
+        llm.complete = AsyncMock(
+            side_effect=[
+                ProviderError("temporary provider failure"),
+                ModerationBlockedError(decision, usage),
+            ]
+        )
+        agent = ChatAgent(llm=llm, store_url="http://localhost:8090")
+
+        result = await agent.handle_message(
+            user="alice", message="hello", auth_token="token123"
+        )
+
+        assert result == _CHAT_MODERATION_MESSAGE
+        assert llm.complete.await_count == 2
+        session = agent._sessions.get_or_create("alice")
+        assert session.total_input_tokens == 13
+        assert session.total_output_tokens == 7
+        assert session.cache_read_tokens == 2
+        assert session.cache_creation_tokens == 3
+        assert session.llm_calls == 1
+        assert session.messages[-1] == {
+            "role": "assistant",
+            "content": _CHAT_MODERATION_MESSAGE,
+        }
+
     async def test_history_reports_indeterminate_session_for_recovery_ui(self):
         from agents.chat.agent import ChatAgent
         from state_store.api.chat import get_history
@@ -1802,7 +1942,7 @@ class TestChatAPI:
         assert agent._sent_response_deliveries == {"alice": "request-A"}
         response = await agent.handle_message("alice", "retry", "token")
         assert "before retrying" in response
-        agent._llm.complete.assert_not_awaited()
+        agent._llm.provider.complete.assert_not_awaited()
         assert agent.mark_response_delivery_complete("alice", "request-B") is False
         assert agent.is_session_indeterminate("alice")
         assert agent.mark_response_delivery_complete("alice", "request-A") is True

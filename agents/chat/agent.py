@@ -19,6 +19,8 @@ from typing import Any
 import httpx
 
 from providers.llm.base import LLMProvider
+from providers.llm.moderated import ModeratedLLMProvider
+from providers.moderation import ModerationBlockedError, ModerationDecision
 from providers.tracing import (
     bind_trace_context,
     current_trace_context,
@@ -126,6 +128,10 @@ _CHAT_READONLY_AUDIT_UNAVAILABLE_MESSAGE = (
 )
 _CHAT_READONLY_CANCELLED_MESSAGE = (
     "The read-only lookup was interrupted. You can safely ask again."
+)
+_CHAT_MODERATION_MESSAGE = (
+    "Your message or the generated response was blocked by content moderation. "
+    "Please rephrase the request without harmful or elicitation-style content."
 )
 
 
@@ -259,7 +265,12 @@ class ChatAgent:
         session_store: ChatSessionStore | None = None,
         max_tool_rounds: int = _DEFAULT_MAX_TOOL_ROUNDS,
         audit_token: str | None = None,
+        moderation_enabled: bool = True,
     ) -> None:
+        if not moderation_enabled and isinstance(llm, ModeratedLLMProvider):
+            llm = llm.provider
+        if moderation_enabled and not isinstance(llm, ModeratedLLMProvider):
+            llm = ModeratedLLMProvider(llm)
         self._llm = llm
         self._store_url = store_url
         self._sessions = session_store or ChatSessionStore()
@@ -278,6 +289,17 @@ class ChatAgent:
         self._delivery_indeterminate_ids: dict[str, str] = {}
         self._delivery_send_timeouts: dict[str, asyncio.TimerHandle] = {}
         self._delivery_timeouts: dict[str, asyncio.TimerHandle] = {}
+        if moderation_enabled and isinstance(self._llm, ModeratedLLMProvider):
+            self._llm.set_audit_callback(self._record_moderation)
+
+    def _record_moderation(self, decision: ModerationDecision) -> None:
+        logger.warning(
+            "content_filtered",
+            extra={
+                "event_type": "content_filtered",
+                **decision.audit_data(),
+            },
+        )
 
     async def handle_message(
         self,
@@ -608,6 +630,13 @@ class ChatAgent:
         """Handle one already-context-bound web chat request."""
         session = self._sessions.get_or_create(user)
 
+        if isinstance(self._llm, ModeratedLLMProvider):
+            try:
+                self._llm.moderate_user_message(message)
+            except ModerationBlockedError:
+                session.add_assistant_message(_CHAT_MODERATION_MESSAGE)
+                return _CHAT_MODERATION_MESSAGE
+
         # Check for pending action confirmation
         if session.pending_action and _is_confirmation(message):
             action = session.pending_action
@@ -858,6 +887,9 @@ class ChatAgent:
                         "found so far. Try asking a follow-up "
                         "for more details."
                     )
+                except ModerationBlockedError as exc:
+                    session.record_usage(exc.usage)
+                    text = _CHAT_MODERATION_MESSAGE
                 except Exception:
                     if self._cancellation_requested():
                         raise asyncio.CancelledError
@@ -878,6 +910,10 @@ class ChatAgent:
                 )
                 if self._cancellation_requested():
                     raise asyncio.CancelledError
+            except ModerationBlockedError as exc:
+                session.record_usage(exc.usage)
+                session.add_assistant_message(_CHAT_MODERATION_MESSAGE)
+                return _CHAT_MODERATION_MESSAGE
             except Exception as exc:
                 if self._cancellation_requested():
                     raise asyncio.CancelledError from exc
@@ -914,6 +950,10 @@ class ChatAgent:
                         "I wasn't able to use my tools for "
                         "this request. Could you try rephrasing?"
                     )
+                except ModerationBlockedError as exc:
+                    session.record_usage(exc.usage)
+                    session.add_assistant_message(_CHAT_MODERATION_MESSAGE)
+                    return _CHAT_MODERATION_MESSAGE
                 except Exception as retry_exc:
                     if self._cancellation_requested():
                         raise asyncio.CancelledError from retry_exc

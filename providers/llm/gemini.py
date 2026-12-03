@@ -85,6 +85,19 @@ class GeminiLLMProvider(LLMProvider):
     # doubles and instances created without running __init__.
     _is_vertex: bool = False
 
+    def safety_profile(self) -> dict[str, Any]:
+        return {
+            "provider": "gemini",
+            "provider_native_filtering": "configured",
+            "configurable": True,
+            "harm_categories": {
+                "harassment": "BLOCK_MEDIUM_AND_ABOVE",
+                "hate_speech": "BLOCK_MEDIUM_AND_ABOVE",
+                "sexually_explicit": "BLOCK_MEDIUM_AND_ABOVE",
+                "dangerous_content": "BLOCK_MEDIUM_AND_ABOVE",
+            },
+        }
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -137,6 +150,7 @@ class GeminiLLMProvider(LLMProvider):
         config_kwargs: dict[str, Any] = {
             "system_instruction": system_prompt,
             "max_output_tokens": self._resolve_max_tokens(max_tokens),
+            "safety_settings": self._safety_settings(),
         }
         if tools:
             config_kwargs["tools"] = [self._convert_tools(tools)]
@@ -190,6 +204,23 @@ class GeminiLLMProvider(LLMProvider):
                 raise LLMRateLimitError(f"gemini/{self._model}") from exc
             raise
         return self._parse_response(response, tool_call_names, model=self._model)
+
+    @staticmethod
+    def _safety_settings() -> list[Any]:
+        from google.genai import types
+
+        return [
+            types.SafetySetting(
+                category=category,
+                threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+            )
+            for category in (
+                types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+                types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+                types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+            )
+        ]
 
     @staticmethod
     def _convert_messages(

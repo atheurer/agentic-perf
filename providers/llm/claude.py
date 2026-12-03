@@ -19,6 +19,16 @@ from .base import (
 class ClaudeLLMProvider(LLMProvider):
     _backend: str = "direct"
 
+    def safety_profile(self) -> dict[str, Any]:
+        return {
+            "provider": "claude",
+            "provider_native_filtering": "inherent",
+            "configurable": False,
+            "details": (
+                "Anthropic platform-managed safety is inherent to the model service."
+            ),
+        }
+
     def __init__(
         self,
         api_key: str | None = None,

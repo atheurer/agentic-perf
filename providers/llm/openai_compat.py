@@ -89,6 +89,17 @@ class OpenAICompatLLMProvider(LLMProvider):
         )
         self._api = api
 
+    def safety_profile(self) -> dict[str, Any]:
+        return {
+            "provider": "openai-compatible",
+            "provider_native_filtering": "endpoint-dependent",
+            "configurable": False,
+            "details": (
+                "Provider-native filtering depends on the endpoint; the application "
+                "moderation layer is the enforced control."
+            ),
+        }
+
     async def complete(
         self,
         system_prompt: str,

@@ -32,6 +32,8 @@ from typing import Any
 from providers.events import EventBus
 from providers.execution import AuditedAsyncHTTPClient
 from providers.llm.base import LLMProvider
+from providers.llm.moderated import ModeratedLLMProvider
+from providers.moderation import ModerationBlockedError, ModerationDecision
 from providers.tracing import (
     ActionType,
     LifecycleState,
@@ -143,6 +145,51 @@ class IntrospectionAgent:
         if api_token:
             headers["Authorization"] = f"Bearer {api_token}"
         self._client = AuditedAsyncHTTPClient(timeout=30.0, headers=headers)
+        self._current_ticket_id: str | None = None
+        if isinstance(self._llm, ModeratedLLMProvider):
+            self._llm.set_audit_callback(self._record_moderation)
+
+    def _record_moderation(self, decision: ModerationDecision) -> None:
+        if self._events is None:
+            logger.warning(
+                "content_filtered",
+                extra={
+                    "event_type": "content_filtered",
+                    "ticket_id": self._current_ticket_id or "unknown",
+                    **decision.audit_data(),
+                },
+            )
+            return
+        try:
+            self._events.emit(
+                self._current_ticket_id or "unknown",
+                "introspection-agent",
+                "content_filtered",
+                decision.audit_data(),
+            )
+        except Exception:
+            try:
+                self._events.emit(
+                    self._current_ticket_id or "unknown",
+                    "introspection-agent",
+                    "moderation_audit_failed",
+                    {
+                        "direction": decision.direction.value,
+                        "scope": decision.scope,
+                        "failure_reason": "audit_failed",
+                    },
+                )
+            except Exception:
+                logger.error(
+                    "moderation_audit_failed",
+                    extra={
+                        "event_type": "moderation_audit_failed",
+                        "ticket_id": self._current_ticket_id or "unknown",
+                        "direction": decision.direction.value,
+                        "scope": decision.scope,
+                    },
+                )
+            raise
 
     def request_stop(self) -> None:
         """Request graceful shutdown of the observation loop."""
@@ -182,6 +229,7 @@ class IntrospectionAgent:
         detection, and calls the LLM for narrative interpretation
         at key moments.
         """
+        self._current_ticket_id = ticket_id
         self.trace_context = self.trace_context or new_trace_context(
             ticket_id=ticket_id, agent_id="introspection-agent"
         )
@@ -449,10 +497,16 @@ class IntrospectionAgent:
         ticket_id: str,
         response: Any,
     ) -> None:
+        self._record_usage_data(ticket_id, response.usage)
+
+    def _record_usage_data(
+        self,
+        ticket_id: str,
+        usage: Any,
+    ) -> None:
         """Record LLM token usage for cost accounting."""
-        if not response.usage or not self._events:
+        if not usage or not self._events:
             return
-        usage = response.usage
         # Normalize to dict — some providers may return an
         # object with attributes instead of a plain dict.
         if not isinstance(usage, dict):
@@ -561,6 +615,21 @@ class IntrospectionAgent:
                 outcome=OperationOutcome.CANCELLED,
             )
             raise
+        except ModerationBlockedError as exc:
+            self._record_usage_data(ticket_id, exc.usage)
+            self._trace.record(
+                llm_context,
+                ActionType.LLM,
+                LifecycleState.FAILED,
+                phase="narrative",
+                duration_ms=timer.elapsed_ms(),
+                outcome=OperationOutcome.FAILURE,
+            )
+            logger.warning(
+                "[introspection] Narrative blocked by moderation; using deterministic output",
+                extra=exc.decision.audit_data(),
+            )
+            return None
         except Exception:
             self._trace.record(
                 llm_context,
@@ -684,6 +753,37 @@ class IntrospectionAgent:
                 messages=[{"role": "user", "content": user_msg}],
                 tools=None,
             )
+        except ModerationBlockedError as exc:
+            self._record_usage_data(ticket_id, exc.usage)
+            self._trace.record(
+                trace_context,
+                ActionType.LLM,
+                LifecycleState.FAILED,
+                phase="final_summary",
+                duration_ms=trace_timer.elapsed_ms(),
+                outcome=OperationOutcome.FAILURE,
+            )
+            logger.warning(
+                "[introspection] Final summary blocked by moderation; using deterministic output",
+                extra=exc.decision.audit_data(),
+            )
+            return self._deterministic_final_summary(anomalies, stats)
+        except Exception:
+            self._trace.record(
+                trace_context,
+                ActionType.LLM,
+                LifecycleState.FAILED,
+                phase="final_summary",
+                duration_ms=trace_timer.elapsed_ms(),
+                outcome=OperationOutcome.FAILURE,
+            )
+            logger.warning(
+                "[introspection] LLM final summary failed,"
+                " falling back to deterministic",
+                exc_info=True,
+            )
+            return self._deterministic_final_summary(anomalies, stats)
+        try:
             self._trace.record(
                 trace_context,
                 ActionType.LLM,
@@ -693,10 +793,7 @@ class IntrospectionAgent:
                 outcome=OperationOutcome.SUCCESS,
             )
             self._record_usage(ticket_id, response)
-            # Parse the LLM's JSON response.
             parsed = self._parse_summary_response(response.text)
-            # Merge with deterministic stats — LLM provides
-            # the reasoning, code provides the numbers.
             parsed["stats"] = stats
             parsed["anomalies"] = anomalies
             return parsed
@@ -1190,14 +1287,30 @@ class IntrospectionAgent:
             f"do to resolve this. Be specific and actionable."
         )
 
-        response = await self._llm.complete(
-            system_prompt=(
-                "You are a concise technical advisor. "
-                "Suggest a specific action in 1-2 sentences."
-            ),
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=1000,
-        )
+        try:
+            response = await self._llm.complete(
+                system_prompt=(
+                    "You are a concise technical advisor. "
+                    "Suggest a specific action in 1-2 sentences."
+                ),
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=1000,
+            )
+        except ModerationBlockedError as exc:
+            self._record_usage_data(ticket_id, exc.usage)
+            self._trace.record(
+                trace_context,
+                ActionType.LLM,
+                LifecycleState.FAILED,
+                phase="guidance",
+                duration_ms=trace_timer.elapsed_ms(),
+                outcome=OperationOutcome.FAILURE,
+            )
+            logger.warning(
+                "[introspection] Guidance blocked by moderation; using deterministic output",
+                extra=exc.decision.audit_data(),
+            )
+            return None
         try:
             self._record_usage(ticket_id, response)
             self._trace.record(

@@ -44,6 +44,27 @@ If `config.json` is malformed or unreadable at dispatch time, the
 orchestrator logs a warning and continues with the last successfully
 loaded configuration.
 
+## Content moderation
+
+The `moderation` section controls the built-in, default-enabled deterministic
+HAP filter. It must be a JSON object and `moderation.enabled` must be a JSON
+boolean:
+
+```json
+{
+  "moderation": {
+    "enabled": true
+  }
+}
+```
+
+The application layer checks chat input, user-role LLM messages, model text,
+and tool-call string payloads. It fails closed on moderator or audit errors.
+Explicitly disabling it logs a startup warning and appears in redacted
+diagnostics, but does not modify provider-native safety. See
+[content moderation](content-moderation.md) for the audit schema, provider
+differences, and limitations.
+
 ### Inspecting the running configuration
 
 Use `python3 cli.py config show` to print a redacted, machine-readable JSON
