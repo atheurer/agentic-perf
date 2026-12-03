@@ -196,12 +196,31 @@ def _effective_controller_host(controller_host: str) -> str:
     if explicit:
         return explicit
     fields = _ticket.get("custom_fields", {}) if isinstance(_ticket, dict) else {}
-    for key in ("ssh_hardware_ips", "assigned_hardware_ips"):
-        addresses = fields.get(key)
-        if not isinstance(addresses, dict) or "controller" not in addresses:
-            continue
-        value = addresses.get("controller")
-        return value.strip() if isinstance(value, str) and value.strip() else ""
+    assigned = fields.get("assigned_hardware_ips")
+    ssh_addresses = fields.get("ssh_hardware_ips")
+    # The allocation decides whether a controller role exists at all. A stale
+    # SSH projection must not resurrect a role the current allocation removed.
+    if isinstance(assigned, dict) and "controller" in assigned:
+        assigned_value = assigned.get("controller")
+        assigned_text = (
+            assigned_value.strip()
+            if isinstance(assigned_value, str) and assigned_value.strip()
+            else ""
+        )
+        if not assigned_text:
+            return ""
+        if isinstance(ssh_addresses, dict):
+            ssh_value = ssh_addresses.get("controller")
+            if isinstance(ssh_value, str) and ssh_value.strip():
+                return ssh_value.strip()
+        return assigned_text
+    if isinstance(ssh_addresses, dict) and "controller" in ssh_addresses:
+        ssh_value = ssh_addresses.get("controller")
+        return (
+            ssh_value.strip()
+            if isinstance(ssh_value, str) and ssh_value.strip()
+            else ""
+        )
     return ticket_controller_host(_ticket) or ""
 
 
@@ -3036,6 +3055,15 @@ async def _irq_name_table(
         return resolved_pci, []
     result = await _ssh.run(host, command)
     vectors = parse_irq_name_lines(result.stdout)
+    if resolved_pci or interface:
+        vectors = [
+            v
+            for v in vectors
+            if (
+                (resolved_pci and resolved_pci in str(v.get("name", "")))
+                or (interface and str(v.get("name", "")).startswith(interface))
+            )
+        ]
     if name_pattern:
         try:
             compiled = re.compile(name_pattern)

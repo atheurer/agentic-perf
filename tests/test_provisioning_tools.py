@@ -1529,6 +1529,7 @@ def test_effective_controller_host_respects_empty_allocation(monkeypatch):
         "_ticket",
         {
             "custom_fields": {
+                "ssh_hardware_ips": {"controller": "stale-ssh-controller"},
                 "assigned_hardware_ips": {"controller": ""},
                 "crucible_controller_context": {"host": "stale-controller"},
             }
@@ -1536,3 +1537,20 @@ def test_effective_controller_host_respects_empty_allocation(monkeypatch):
     )
 
     assert _effective_controller_host("") == ""
+
+
+def test_effective_controller_host_uses_assigned_when_ssh_is_empty(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "ssh_hardware_ips": {"controller": ""},
+                "assigned_hardware_ips": {"controller": "assigned-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == "assigned-controller"
