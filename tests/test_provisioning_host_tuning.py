@@ -2035,3 +2035,42 @@ def test_parses_one_line_cqe_mode_rx_tx():
 
     assert result["values"]["cqe_mode_rx"] == "on"
     assert result["values"]["cqe_mode_tx"] == "off"
+
+
+@pytest.mark.asyncio
+async def test_irq_name_table_interface_token_is_exact(monkeypatch):
+    from agents.provisioning import server
+
+    ssh = MockSSHExecutor(
+        results={
+            "readlink -f": SSHResult(stdout=""),
+            "awk -v pat=": SSHResult(
+                stdout="101\tIR-PCI-MSIX\tnp0-TxRx-0\n102\tIR-PCI-MSIX\tnp00-TxRx-0\n"
+            ),
+        }
+    )
+    monkeypatch.setattr(server, "_ssh", ssh)
+
+    _pci, vectors = await server._irq_name_table("10.0.0.1", interface="np0")
+
+    assert [vector["name"] for vector in vectors] == ["np0-TxRx-0"]
+
+
+@pytest.mark.asyncio
+async def test_irq_name_table_pci_matches_chip_field(monkeypatch):
+    from agents.provisioning import server
+
+    ssh = MockSSHExecutor(
+        results={
+            "awk -v pat=": SSHResult(
+                stdout="101\tIR-PCI-MSIX-0000:af:00.0\tbnxt1-TxRx-0\n"
+            ),
+        }
+    )
+    monkeypatch.setattr(server, "_ssh", ssh)
+
+    _pci, vectors = await server._irq_name_table(
+        "10.0.0.1", pci="0000:af:00.0", interface=""
+    )
+
+    assert [vector["name"] for vector in vectors] == ["bnxt1-TxRx-0"]

@@ -200,6 +200,16 @@ def _effective_controller_host(controller_host: str) -> str:
     ssh_addresses = fields.get("ssh_hardware_ips")
     # The allocation decides whether a controller role exists at all. A stale
     # SSH projection must not resurrect a role the current allocation removed.
+    has_allocation = bool(
+        (isinstance(assigned, dict) and assigned)
+        or (isinstance(ssh_addresses, dict) and ssh_addresses)
+    )
+    has_controller_key = bool(
+        (isinstance(assigned, dict) and "controller" in assigned)
+        or (isinstance(ssh_addresses, dict) and "controller" in ssh_addresses)
+    )
+    if has_allocation and not has_controller_key:
+        return ""
     if isinstance(assigned, dict) and "controller" in assigned:
         assigned_value = assigned.get("controller")
         assigned_text = (
@@ -222,6 +232,11 @@ def _effective_controller_host(controller_host: str) -> str:
             else ""
         )
     return ticket_controller_host(_ticket) or ""
+
+
+def _awk_interface_token(interface: str) -> str:
+    escaped = _awk_regex_escape(interface)
+    return f"(^|[^0-9A-Za-z.]){escaped}([^0-9A-Za-z.]|$)"
 
 
 def _filter_controller_only(
@@ -3034,8 +3049,12 @@ async def _irq_name_table(
     # Scope to the device's own lines when a device was named. Applying the
     # name regex on the host would mix regex dialects and could pull in another
     # NIC's vectors; filter it in Python after the bounded device read instead.
-    device_filters = [value for value in (resolved_pci, interface) if value]
-    pattern = "|".join(_awk_regex_escape(value) for value in device_filters)
+    device_filters = []
+    if resolved_pci:
+        device_filters.append(_awk_regex_escape(resolved_pci))
+    if interface:
+        device_filters.append(_awk_interface_token(interface))
+    pattern = "|".join(device_filters)
     body = (
         'irq=$1; sub(/:$/,"",irq); '
         "i=2; while (i<=NF && $i ~ /^[0-9]+$/) i++; "
@@ -3056,14 +3075,19 @@ async def _irq_name_table(
     result = await _ssh.run(host, command)
     vectors = parse_irq_name_lines(result.stdout)
     if resolved_pci or interface:
-        vectors = [
-            v
-            for v in vectors
-            if (
-                (resolved_pci and resolved_pci in str(v.get("name", "")))
-                or (interface and str(v.get("name", "")).startswith(interface))
-            )
-        ]
+
+        def _matches_device(vector: dict[str, Any]) -> bool:
+            chip = str(vector.get("chip", ""))
+            name = str(vector.get("name", ""))
+            if resolved_pci and resolved_pci in chip:
+                return True
+            if resolved_pci and resolved_pci in name:
+                return True
+            if interface:
+                return name == interface or name.startswith(f"{interface}-")
+            return False
+
+        vectors = [v for v in vectors if _matches_device(v)]
     if name_pattern:
         try:
             compiled = re.compile(name_pattern)

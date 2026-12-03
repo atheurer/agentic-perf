@@ -1554,3 +1554,23 @@ def test_effective_controller_host_uses_assigned_when_ssh_is_empty(monkeypatch):
     )
 
     assert _effective_controller_host("") == "assigned-controller"
+
+
+def test_effective_controller_host_treats_targets_only_allocation_as_no_controller(
+    monkeypatch,
+):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "ssh_hardware_ips": {"client": "ssh-client"},
+                "assigned_hardware_ips": {"client": "private-client"},
+                "crucible_controller_context": {"host": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == ""
