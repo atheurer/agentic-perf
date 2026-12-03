@@ -169,8 +169,10 @@ Example (AMD R7725, ConnectX-7 NIC on NUMA node 1):
        "coalesce": <from_ticket>,
        "xps": [{"queue": 0, "cpus": [194]}],
        "require_address": True,
-       # Declared contract, not the tool's own output: every live IRQ must
-       # sit inside this CPU set or verification fails the host.
+       # Declared contract, not the tool's own output. When the ticket scopes
+       # IRQ verification to named vectors, include the matching pattern;
+       # discovery of every device IRQ is used only to report excluded vectors.
+       "irq_name_pattern": <optional named-vector regex>,
        "irq_cpus": <from_ticket>,  # e.g. "192-207" or [192, ..., 207]
        # Each assignment includes the irq/cpu pair plus smp/effective masks:
        # [{"irq": 42, "cpu": 194, "smp": "194", "effective": "194", ...}]
@@ -179,6 +181,8 @@ Example (AMD R7725, ConnectX-7 NIC on NUMA node 1):
 ```
 
 `irq_cpus` is the check that catches a pin wider than the ticket allows;
+when `irq_name_pattern` is set, nonmatching vectors are reported under
+`excluded_vectors` instead of being treated as contract failures.
 `irq_assignments` alone only re-confirms what `pin_irq` just did, so never
 pass it as the only IRQ expectation. `pin_irq` also echoes `requested_cpus`
 and `applied_cpus` and returns status=error if the writable `smp_affinity_list`

@@ -8,6 +8,7 @@ import pytest
 from agents.provisioning.prompts import PROVISIONING_BASE_PROMPT
 from agents.provisioning.server import (
     _crucible_identity_probe_command,
+    _effective_controller_host,
     _filter_controller_only,
     _parse_os_release,
     _summarize,
@@ -82,6 +83,18 @@ def test_network_configuration_tools_and_verification_route_are_prompted():
     assert "nm_show_connection for DHCP profile and live-address state" in prompt
     assert "If `all_ok` is false, do not report provisioning as complete" in prompt
     assert "Do not call submit_provisioning_result in the same response" in prompt
+
+
+def test_irq_scope_and_operator_acceptance_are_prompted():
+    prompt = " ".join(PROVISIONING_BASE_PROMPT.split())
+
+    assert "pass the same `irq_name_pattern` in `expected`" in prompt
+    assert "Omitting it intentionally checks every discovered device IRQ" in prompt
+    assert "If the user explicitly accepts provisioning" in prompt
+    assert (
+        "Do not end the turn by explaining that the benchmark agent owns execution"
+        in prompt
+    )
 
 
 CRUCIBLE_PRIVATE_CONFIG = {
@@ -1014,6 +1027,101 @@ def test_filter_controller_only_no_controller_host_passes_all():
     assert skipped == {}
 
 
+def test_effective_controller_host_prefers_explicit_then_ticket(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "ticket-controller"}
+            }
+        },
+    )
+
+    assert _effective_controller_host(" explicit-controller ") == "explicit-controller"
+    assert _effective_controller_host("") == "ticket-controller"
+
+    monkeypatch.setattr(server, "_ticket", {})
+    assert _effective_controller_host("") == ""
+
+
+@pytest.mark.asyncio
+async def test_ensure_harness_defaults_controller_from_ticket(monkeypatch):
+    """Omitting controller_host must not turn targets into install hosts."""
+    from agents.provisioning import server
+
+    provider = MockSkillProvider(private_config={"crucible": CRUCIBLE_PRIVATE_CONFIG})
+    handlers = make_provisioning_handlers(MockSSHExecutor(), provider)
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {
+                    "controller": "controller",
+                    "targets": ["client", "server"],
+                }
+            }
+        },
+    )
+    called: list[str] = []
+
+    async def ensure_one(host: str, *args: object, **kwargs: object) -> dict:
+        called.append(host)
+        return {"host": host, "status": "already_installed"}
+
+    monkeypatch.setattr(server, "_ensure_harness_one", ensure_one)
+
+    result = await handlers["ensure_harness_installed"](
+        hosts=["client", "server"], harness_name="crucible"
+    )
+
+    assert called == ["controller"]
+    assert result["results"]["controller"]["status"] == "already_installed"
+    assert result["results"]["client"]["status"] == "skipped"
+    assert result["results"]["server"]["status"] == "skipped"
+    assert "1 success, 2 skipped, 0 failed" in result["summary"]
+
+
+@pytest.mark.asyncio
+async def test_verify_harness_defaults_controller_from_ticket(monkeypatch):
+    """Harness verification follows the same ticket-owned controller scope."""
+    from agents.provisioning import server
+
+    provider = MockSkillProvider(private_config={"crucible": CRUCIBLE_PRIVATE_CONFIG})
+    handlers = make_provisioning_handlers(MockSSHExecutor(), provider)
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {
+                    "controller": "controller",
+                    "targets": ["client", "server"],
+                }
+            }
+        },
+    )
+    called: list[str] = []
+
+    async def verify_one(host: str, *args: object, **kwargs: object) -> dict:
+        called.append(host)
+        return {"host": host, "verified": True, "status": "verified"}
+
+    monkeypatch.setattr(server, "_verify_harness_install_one", verify_one)
+
+    result = await handlers["verify_harness_install"](
+        hosts=["client", "server"], harness_name="crucible"
+    )
+
+    assert called == ["controller"]
+    assert result["results"]["client"]["status"] == "skipped"
+    assert result["results"]["server"]["status"] == "skipped"
+    assert "1 success, 2 skipped, 0 failed" in result["summary"]
+
+
 def test_filter_controller_only_default_is_true():
     """When controller_only_install is absent, it defaults to True."""
     from agents.provisioning.server import _filter_controller_only
@@ -1376,3 +1484,112 @@ def test_summarize_skipped_not_double_counted():
         }
     )
     assert "1 success, 1 skipped, 0 failed" in summary["summary"]
+
+
+def test_effective_controller_host_prefers_allocation_over_stale_context(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "current-controller"},
+                "crucible_controller_context": {"host": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == "current-controller"
+
+
+def test_effective_controller_host_prefers_ssh_projection(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "ssh_hardware_ips": {"controller": "ssh-controller"},
+                "assigned_hardware_ips": {"controller": "private-controller"},
+                "crucible_controller_context": {"host": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == "ssh-controller"
+
+
+def test_effective_controller_host_respects_empty_allocation(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "ssh_hardware_ips": {"controller": "stale-ssh-controller"},
+                "assigned_hardware_ips": {"controller": ""},
+                "crucible_controller_context": {"host": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == ""
+
+
+def test_effective_controller_host_uses_assigned_when_ssh_is_empty(monkeypatch):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "ssh_hardware_ips": {"controller": ""},
+                "assigned_hardware_ips": {"controller": "assigned-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == "assigned-controller"
+
+
+def test_effective_controller_host_treats_targets_only_allocation_as_no_controller(
+    monkeypatch,
+):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "ssh_hardware_ips": {"client": "ssh-client"},
+                "assigned_hardware_ips": {"client": "private-client"},
+                "crucible_controller_context": {"host": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == ""
+
+
+def test_effective_controller_host_ignores_stale_ssh_for_targets_only_allocation(
+    monkeypatch,
+):
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"client": "private-client"},
+                "ssh_hardware_ips": {"controller": "stale-controller"},
+            }
+        },
+    )
+
+    assert _effective_controller_host("") == ""

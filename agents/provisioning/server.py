@@ -52,6 +52,7 @@ from agents.server_utils import (
     build_skill_provider_async,
     build_ssh_from_ticket,
     read_skill_documents,
+    ticket_controller_host,
 )
 from agents.skill_gateway import (
     SKILL_GATEWAY_TOOL_DESCRIPTION,
@@ -182,6 +183,54 @@ async def _gather_for_hosts(
         else:
             results[host] = result
     return results
+
+
+def _effective_controller_host(controller_host: str) -> str:
+    """Resolve a controller from the call, then from ticket allocation.
+
+    Controller-only harness operations must not fall back to checking every
+    endpoint when the model omits the optional controller argument. The ticket
+    already owns the authoritative controller/target role assignment.
+    """
+    explicit = str(controller_host or "").strip()
+    if explicit:
+        return explicit
+    fields = _ticket.get("custom_fields", {}) if isinstance(_ticket, dict) else {}
+    assigned = fields.get("assigned_hardware_ips")
+    ssh_addresses = fields.get("ssh_hardware_ips")
+    # A non-empty assigned map is authoritative for whether a controller role
+    # exists. A stale SSH projection must not resurrect a removed controller.
+    if isinstance(assigned, dict) and assigned:
+        if "controller" not in assigned:
+            return ""
+        assigned_value = assigned.get("controller")
+        assigned_text = (
+            assigned_value.strip()
+            if isinstance(assigned_value, str) and assigned_value.strip()
+            else ""
+        )
+        if not assigned_text:
+            return ""
+        if isinstance(ssh_addresses, dict):
+            ssh_value = ssh_addresses.get("controller")
+            if isinstance(ssh_value, str) and ssh_value.strip():
+                return ssh_value.strip()
+        return assigned_text
+    if isinstance(ssh_addresses, dict) and ssh_addresses:
+        if "controller" not in ssh_addresses:
+            return ""
+        ssh_value = ssh_addresses.get("controller")
+        return (
+            ssh_value.strip()
+            if isinstance(ssh_value, str) and ssh_value.strip()
+            else ""
+        )
+    return ticket_controller_host(_ticket) or ""
+
+
+def _awk_interface_token(interface: str) -> str:
+    escaped = _awk_regex_escape(interface)
+    return f"(^|[^0-9A-Za-z.]){escaped}([^0-9A-Za-z.]|$)"
 
 
 def _filter_controller_only(
@@ -1347,8 +1396,8 @@ async def ensure_prerequisites(
         extra_packages: Additional packages to install on all hosts
             beyond the endpoint-specific base host packages
         controller_host: The controller IP — harness prereqs are only
-            installed here. If empty, harness prereqs are skipped on
-            all hosts (only extra_packages are installed).
+            installed here. If omitted, the controller is resolved from
+            the ticket's assigned controller role.
     """
     await _ensure_init()
     custom_fields = _ticket.get("custom_fields", {})
@@ -1359,7 +1408,7 @@ async def ensure_prerequisites(
     extras = extra_packages or []
     # Normalize before exact comparison — whitespace-padded controller
     # addresses would otherwise target a bogus host.
-    controller = str(controller_host or "").strip()
+    controller = _effective_controller_host(controller_host)
     targets = [h for h in hosts if str(h).strip()]
     if controller and controller not in targets:
         # #1402: harness prerequisites live in controller scope
@@ -1394,7 +1443,7 @@ async def install_harness(
     constraints = private_config.get("constraints", {})
     install_path = provisioning.get("install_target_path", f"/opt/{harness_name}")
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -1423,7 +1472,7 @@ async def verify_harness_install(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -1449,7 +1498,7 @@ async def check_existing_install(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -1475,7 +1524,7 @@ async def update_install(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -1500,7 +1549,7 @@ async def uninstall_harness(
     private_config = await _skill_provider.get_all_private_config(harness_name)
     provisioning = private_config.get("provisioning", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,
@@ -3090,8 +3139,12 @@ async def _irq_name_table(
     # Scope to the device's own lines when a device was named. Applying the
     # name regex on the host would mix regex dialects and could pull in another
     # NIC's vectors; filter it in Python after the bounded device read instead.
-    device_filters = [value for value in (resolved_pci, interface) if value]
-    pattern = "|".join(_awk_regex_escape(value) for value in device_filters)
+    device_filters = []
+    if resolved_pci:
+        device_filters.append(_awk_regex_escape(resolved_pci))
+    if interface:
+        device_filters.append(_awk_interface_token(interface))
+    pattern = "|".join(device_filters)
     body = (
         'irq=$1; sub(/:$/,"",irq); '
         "i=2; while (i<=NF && $i ~ /^[0-9]+$/) i++; "
@@ -3111,6 +3164,20 @@ async def _irq_name_table(
         return resolved_pci, []
     result = await _ssh.run(host, command)
     vectors = parse_irq_name_lines(result.stdout)
+    if resolved_pci or interface:
+
+        def _matches_device(vector: dict[str, Any]) -> bool:
+            chip = str(vector.get("chip", ""))
+            name = str(vector.get("name", ""))
+            if resolved_pci:
+                return resolved_pci in chip or resolved_pci in name
+            if not interface:
+                return False
+            if name == interface:
+                return True
+            return bool(re.fullmatch(rf"{re.escape(interface)}-TxRx-\d+", name))
+
+        vectors = [v for v in vectors if _matches_device(v)]
     if name_pattern:
         try:
             compiled = re.compile(name_pattern)
@@ -4095,18 +4162,40 @@ async def _verify_host_tuning_one(
         )
     else:
         irq_numbers, _resolved_pci = await _discover_irqs(host, interface=interface)
-    _resolved_pci, irq_vectors = await _irq_name_table(
+    _resolved_pci, all_irq_vectors = await _irq_name_table(
         host,
         interface=interface,
         pci=_resolved_pci,
-        name_pattern=irq_name_pattern,
     )
+    excluded_vectors: list[dict[str, Any]] = []
+    irq_vectors = all_irq_vectors
+    if irq_name_pattern and not pattern_error:
+        try:
+            compiled_pattern = re.compile(irq_name_pattern)
+        except re.error:
+            compiled_pattern = None
+        if compiled_pattern is not None:
+            irq_vectors = [
+                vector
+                for vector in all_irq_vectors
+                if compiled_pattern.search(str(vector.get("name", "")))
+            ]
+            excluded_vectors = [
+                vector
+                for vector in all_irq_vectors
+                if not compiled_pattern.search(str(vector.get("name", "")))
+            ]
     irq_names = {int(vector["irq"]): vector["name"] for vector in irq_vectors}
 
     irq_ok = True
     irq_check: dict = {"irq_numbers": irq_numbers}
     if irq_name_pattern:
         irq_check["name_pattern"] = irq_name_pattern
+    if excluded_vectors:
+        irq_check["excluded_vectors"] = [
+            {"name": vector["name"], "irq": int(vector["irq"])}
+            for vector in excluded_vectors
+        ]
     if pattern_error:
         irq_check["contract_error"] = pattern_error
         irq_ok = False
@@ -4226,6 +4315,12 @@ async def verify_host_tuning(
     `expected["irq_assignments"]` is still supported for an exact per-IRQ
     check (e.g. [{"irq": 407, "cpu": 2}, ...]); each entry is checked against
     its assigned CPU. Pass both when you have the declared range.
+
+    Pass `expected["irq_name_pattern"]` whenever the contract applies only to
+    named vectors (for example completion vectors). Without that pattern,
+    verification intentionally covers every IRQ discovered for the device, so
+    async/eq or allocated-but-idle vectors outside the declared CPU range will
+    fail.
 
     Also supported: `expected["coalesce"]` (snake_case key -> value; fields the
     driver reports as n/a are listed as not_applicable, not failed),
@@ -4631,7 +4726,7 @@ async def ensure_harness_installed(
     provisioning = private_config.get("provisioning", {})
     constraints = private_config.get("constraints", {})
     filtered, skipped = _filter_controller_only(
-        hosts, controller_host, provisioning, harness_name
+        hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
     results = await _gather_for_hosts(
         filtered,

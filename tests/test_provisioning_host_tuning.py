@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from agents.ethtool import encode_cpu_mask
+from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce
 from agents.provisioning.server import _awk_regex_escape, _device_path
 from tests.conftest import MockSSHExecutor, SSHResult, make_provisioning_handlers
 
@@ -1674,6 +1674,15 @@ rx-frames: 128
 cqe-mode-rx: on
 """
 
+COALESCE_TEXT_SPACED_CQE = """\
+Coalesce parameters for eno16695np0:
+Adaptive RX: on  TX: off
+rx-usecs: 8
+rx-frames: 128
+CQE mode RX: on
+CQE mode TX: off
+"""
+
 TC_MQ_LEAVES = """\
 qdisc mq 0: root
 qdisc fq_codel 0: parent :1
@@ -1932,6 +1941,34 @@ class TestPinIrqByName:
 # ---------------------------------------------------------------------------
 # tune_nic coalescing (#1446)
 # ---------------------------------------------------------------------------
+
+
+class TestCoalesceVerification:
+    def test_parses_spaced_cqe_mode_labels(self):
+        result = parse_ethtool_coalesce(COALESCE_TEXT_SPACED_CQE)
+
+        assert result["values"]["cqe_mode_rx"] == "on"
+        assert result["values"]["cqe_mode_tx"] == "off"
+
+    @pytest.mark.asyncio
+    async def test_verify_accepts_spaced_cqe_mode_label(self):
+        ssh = MockSSHExecutor(
+            results={"ethtool -c": SSHResult(stdout=COALESCE_TEXT_SPACED_CQE)}
+        )
+        handlers = make_handlers(ssh)
+
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"coalesce": {"cqe_mode_rx": "on", "cqe_mode_tx": "off"}},
+        )
+
+        assert result["all_ok"] is True
+        assert result["checks"]["coalesce"]["ok"] is True
+        assert result["checks"]["coalesce"]["actual"] == {
+            "cqe_mode_rx": "on",
+            "cqe_mode_tx": "off",
+        }
 
 
 class TestTuneNicCoalesce:
@@ -2444,6 +2481,8 @@ class TestVerifyExtended:
                 "awk -v pat=": SSHResult(
                     stdout="1473\tIR-PCI-MSIX-0001:3f:00.0\t"
                     "mlx5_comp0@pci:0001:3f:00.0\n"
+                    "1474\tIR-PCI-MSIX-0001:3f:00.1\t"
+                    "mlx5_async0@pci:0001:3f:00.0\n"
                 ),
                 "smp_affinity_list": SSHResult(stdout="193"),
             }
@@ -2455,6 +2494,9 @@ class TestVerifyExtended:
             expected={"irq_name_pattern": "mlx5_comp0@", "irq_cpus": [193]},
         )
         assert result["checks"]["irq"]["irq_numbers"] == [1473]
+        assert result["checks"]["irq"]["excluded_vectors"] == [
+            {"name": "mlx5_async0@pci:0001:3f:00.0", "irq": 1474}
+        ]
         assert result["checks"]["irq"]["ok"] is True
         assert result["all_ok"] is True
 
@@ -2487,3 +2529,58 @@ class TestDeviceHelpers:
             _device_path("/abs", "")
         with pytest.raises(ValueError):
             _device_path("", "0000:21:00.0/../../x")
+
+
+COALESCE_TEXT_ONE_LINE_CQE = """\
+Coalesce parameters for eno16695np0:
+Adaptive RX: on  TX: off
+rx-usecs: 8
+rx-frames: 128
+CQE mode RX: on  TX: off
+"""
+
+
+def test_parses_one_line_cqe_mode_rx_tx():
+    result = parse_ethtool_coalesce(COALESCE_TEXT_ONE_LINE_CQE)
+
+    assert result["values"]["cqe_mode_rx"] == "on"
+    assert result["values"]["cqe_mode_tx"] == "off"
+
+
+@pytest.mark.asyncio
+async def test_irq_name_table_interface_token_is_exact(monkeypatch):
+    from agents.provisioning import server
+
+    ssh = MockSSHExecutor(
+        results={
+            "readlink -f": SSHResult(stdout=""),
+            "awk -v pat=": SSHResult(
+                stdout="101\tIR-PCI-MSIX\tnp0-TxRx-0\n102\tIR-PCI-MSIX\tnp00-TxRx-0\n103\tIR-PCI-MSIX\tnp0-backup-TxRx-0\n"
+            ),
+        }
+    )
+    monkeypatch.setattr(server, "_ssh", ssh)
+
+    _pci, vectors = await server._irq_name_table("10.0.0.1", interface="np0")
+
+    assert [vector["name"] for vector in vectors] == ["np0-TxRx-0"]
+
+
+@pytest.mark.asyncio
+async def test_irq_name_table_pci_matches_chip_field(monkeypatch):
+    from agents.provisioning import server
+
+    ssh = MockSSHExecutor(
+        results={
+            "awk -v pat=": SSHResult(
+                stdout="101\tIR-PCI-MSIX-0000:af:00.0\tbnxt1-TxRx-0\n"
+            ),
+        }
+    )
+    monkeypatch.setattr(server, "_ssh", ssh)
+
+    _pci, vectors = await server._irq_name_table(
+        "10.0.0.1", pci="0000:af:00.0", interface=""
+    )
+
+    assert [vector["name"] for vector in vectors] == ["bnxt1-TxRx-0"]
