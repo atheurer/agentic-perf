@@ -40,6 +40,7 @@ from agents.mcp_client import (
     _exception_leaf_text,
     _exception_leaves,
 )
+from agents.requirement_catalog import REQUIREMENT_CLASSES, capability_catalog
 from agents.server_utils import (
     FORBIDDEN_REBOOT_HOSTS,
     _emit_context_audit_event,
@@ -1791,12 +1792,25 @@ async def get_execution_config(harness_name: str) -> str:
         "endpoint_user": execution.get("endpoint_user", "root"),
         "default_osruntime": execution.get("default_osruntime", "podman"),
         "pre_run": execution.get("pre_run", []),
+        "userenv_discovery": execution.get("userenv_discovery", {}),
         "run_file_format": execution.get("run_file_format", "json"),
         "results_dir_pattern": execution.get("results_dir_pattern", ""),
     }
     if "default_userenv" in execution:
         result["default_userenv"] = execution["default_userenv"]
     return json.dumps(result)
+
+
+@mcp.tool()
+async def get_capability_catalog() -> str:
+    """Return the closed requirement vocabulary and tool capabilities."""
+    return json.dumps(
+        {
+            "requirement_classes": sorted(REQUIREMENT_CLASSES),
+            "tools": capability_catalog(),
+        },
+        indent=2,
+    )
 
 
 @mcp.tool()

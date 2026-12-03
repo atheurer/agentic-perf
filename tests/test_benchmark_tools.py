@@ -45,6 +45,10 @@ def mock_provider() -> MockSkillProvider:
                     "default_userenv": "fedora42",
                     "default_osruntime": "podman",
                     "pre_run": ["ssh_key_setup"],
+                    "userenv_discovery": {
+                        "required": True,
+                        "command": "crucible userenvs list",
+                    },
                     "run_file_format": "json",
                     "results_dir_pattern": "/var/lib/crucible/run/*",
                 },
@@ -125,7 +129,8 @@ async def test_get_execution_config_crucible(handlers):
     assert result["run_file_format"] == "json"
     assert result["results_dir_pattern"] == "/var/lib/crucible/run/*"
     assert "run_command" not in result
-    assert "pre_run" not in result
+    assert result["pre_run"] == ["ssh_key_setup"]
+    assert result["userenv_discovery"]["required"] is True
 
 
 @pytest.mark.asyncio
@@ -135,6 +140,7 @@ async def test_get_execution_config_zathras(handlers):
     assert result["harness"] == "zathras"
     assert result["run_command"] == "/opt/zathras/bin/burden"
     assert result["run_file_format"] == "yaml_scenario"
+    assert result["userenv_discovery"] == {}
 
 
 @pytest.mark.asyncio
@@ -1243,3 +1249,36 @@ async def test_get_tool_params_not_found():
     res = await h["get_tool_params"](tool="nonexistent_tool", harness="crucible")
     assert res["found"] is False
     assert "controller-sourced context" in res["message"]
+
+
+@pytest.mark.asyncio
+async def test_get_capability_catalog(handlers):
+    result = await handlers["get_capability_catalog"]()
+
+    assert "access.ssh-as-user" in result["requirement_classes"]
+    tools = {entry["tool"]: entry for entry in result["tools"]}
+    assert tools["setup_passwordless_ssh"]["satisfies"] == ["access.ssh-as-user"]
+    assert tools["verify_ssh_path"]["verifies"] == "access.ssh-as-user"
+    assert tools["install_harness"]["satisfies"] == ["harness.install"]
+
+
+def test_capability_catalog_uses_closed_vocabulary():
+    from agents.requirement_catalog import REQUIREMENT_CLASSES, TOOL_CAPABILITIES
+
+    for entry in TOOL_CAPABILITIES.values():
+        assert entry["use_when"]
+        assert set(entry["satisfies"]) <= REQUIREMENT_CLASSES
+
+
+def test_every_requirement_class_has_a_capability():
+    from agents.requirement_catalog import REQUIREMENT_CLASSES, TOOL_CAPABILITIES
+
+    covered = {
+        cls for entry in TOOL_CAPABILITIES.values() for cls in entry["satisfies"]
+    }
+    covered.update(
+        entry["verifies"]
+        for entry in TOOL_CAPABILITIES.values()
+        if entry["verifies"] in REQUIREMENT_CLASSES
+    )
+    assert REQUIREMENT_CLASSES <= covered

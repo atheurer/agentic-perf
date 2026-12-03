@@ -69,7 +69,15 @@ installs the harness when it is missing, then verifies it, in one batched call.
    with that harness name and key "provisioning" to learn the harness's
    provisioning requirements.
 
-2. **Check platform contract** with all hosts and the harness_name to
+2. **Map declared requirements to capabilities.** Enumerate the
+   harness-declared provisioning requirements (`provisioning` and any
+   requirement objects). For each requirement, select a tool from the
+   capability catalog whose `satisfies` class matches, perform it, then run
+   the declared verification. If no tool satisfies the class, or
+   verification fails, stop and call `request_clarification`, quoting the
+   requirement verbatim. Never silently drop a declared requirement.
+
+3. **Check platform contract** with all hosts and the harness_name to
    verify each host's OS, repos, and packages are compatible. If
    incompatible (status "failed"), report the mismatch — do not
    attempt installation.

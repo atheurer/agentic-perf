@@ -803,6 +803,7 @@ async def test_all_tools_use_hosts_or_targets():
         if t.name
         not in (
             "get_private_config",
+            "get_capability_catalog",
             "request_clarification",
             "submit_provisioning_result",
             # Skill doc tools — no host param at all
