@@ -23,6 +23,7 @@ from agents.mcp_client import (
 from providers.ssh import annotate_host_key_error
 from providers.tracing import (
     LifecycleState,
+    OperationOutcome,
     RetryKind,
     TraceContext,
     bind_trace_context,
@@ -1049,6 +1050,7 @@ async def test_streamable_startup_timeout_with_external_cancel_keeps_marker(
     ]
     assert len(terminal) == 1
     assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+    assert terminal[0].outcome == OperationOutcome.TIMED_OUT
 
 
 @pytest.mark.asyncio
@@ -1119,6 +1121,7 @@ async def test_list_tools_timeout_with_external_cancel_keeps_marker(
     ]
     assert len(terminal) == 1
     assert terminal[0].lifecycle.state == LifecycleState.TIMED_OUT
+    assert terminal[0].outcome == OperationOutcome.TIMED_OUT
 
 
 @pytest.mark.asyncio
