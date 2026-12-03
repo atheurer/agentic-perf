@@ -1792,6 +1792,7 @@ async def get_execution_config(harness_name: str) -> str:
         "endpoint_user": execution.get("endpoint_user", "root"),
         "default_osruntime": execution.get("default_osruntime", "podman"),
         "pre_run": execution.get("pre_run", []),
+        "userenv_discovery": execution.get("userenv_discovery", {}),
         "run_file_format": execution.get("run_file_format", "json"),
         "results_dir_pattern": execution.get("results_dir_pattern", ""),
     }

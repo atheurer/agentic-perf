@@ -140,6 +140,7 @@ async def test_get_execution_config_zathras(handlers):
     assert result["harness"] == "zathras"
     assert result["run_command"] == "/opt/zathras/bin/burden"
     assert result["run_file_format"] == "yaml_scenario"
+    assert result["userenv_discovery"] == {}
 
 
 @pytest.mark.asyncio
@@ -1267,3 +1268,17 @@ def test_capability_catalog_uses_closed_vocabulary():
     for entry in TOOL_CAPABILITIES.values():
         assert entry["use_when"]
         assert set(entry["satisfies"]) <= REQUIREMENT_CLASSES
+
+
+def test_every_requirement_class_has_a_capability():
+    from agents.requirement_catalog import REQUIREMENT_CLASSES, TOOL_CAPABILITIES
+
+    covered = {
+        cls for entry in TOOL_CAPABILITIES.values() for cls in entry["satisfies"]
+    }
+    covered.update(
+        entry["verifies"]
+        for entry in TOOL_CAPABILITIES.values()
+        if entry["verifies"] in REQUIREMENT_CLASSES
+    )
+    assert REQUIREMENT_CLASSES <= covered

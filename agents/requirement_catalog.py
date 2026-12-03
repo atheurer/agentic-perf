@@ -18,7 +18,7 @@ REQUIREMENT_CLASSES = frozenset(
         "package.presence",
         "host.tuning",
         "harness.install",
-        "observability.only",
+        "harness.userenv-discovery",
     }
 )
 
@@ -62,6 +62,31 @@ TOOL_CAPABILITIES: dict[str, dict[str, Any]] = {
         "use_when": "Verify that declared host tuning took effect.",
         "satisfies": [],
         "verifies": "host.tuning",
+    },
+    "list_controller_userenvs": {
+        "use_when": "Discover the userenvs the controller actually reports.",
+        "satisfies": ["harness.userenv-discovery"],
+        "verifies": "harness.userenv-discovery",
+    },
+    "disable_firewall": {
+        "use_when": "Apply a declared firewall-policy requirement.",
+        "satisfies": ["firewall.policy"],
+        "verifies": "firewall.policy",
+    },
+    "open_firewall_port": {
+        "use_when": "Open a declared benchmark traffic port.",
+        "satisfies": ["firewall.policy"],
+        "verifies": "firewall.policy",
+    },
+    "transfer_file": {
+        "use_when": "Place a declared file on a remote host.",
+        "satisfies": ["remote.file-placement"],
+        "verifies": "remote.file-placement",
+    },
+    "deploy_secret": {
+        "use_when": "Place declared secret material on a remote host.",
+        "satisfies": ["remote.file-placement"],
+        "verifies": "remote.file-placement",
     },
     "execute_benchmark": {
         "use_when": "Run the approved benchmark after declared preconditions pass.",
