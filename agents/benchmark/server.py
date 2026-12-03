@@ -6094,8 +6094,9 @@ async def get_controller_diagnostics(
     )
     if (
         "opensearch" in oom_text
-        or "indexing" in observed
-        or ("index" in observed and "fail" in observed)
+        or "indexing_failure" in observed
+        or "indexing failed" in observed
+        or "index failed" in observed
     ):
         classification = "indexing_failure"
     elif probe_classification == "service_unavailable":
@@ -6104,7 +6105,11 @@ async def get_controller_diagnostics(
         classification = "result_query_failure"
     elif probe_classification == "ambiguous_after_send":
         classification = "unknown"
-    elif "result" in observed or "mcp_transport" in observed:
+    elif (
+        "result_unavailable" in observed
+        or "result_query" in observed
+        or "mcp_transport" in observed
+    ):
         classification = "result_query_failure"
     elif observed:
         classification = "benchmark_failure"
