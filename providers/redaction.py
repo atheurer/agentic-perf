@@ -302,7 +302,7 @@ class Redactor:
                         spans.append((index, index + len(value), path))
                         start = index + 1
                 if spans:
-                    spans.sort(key=lambda span: (span[0], -span[1]))
+                    spans.sort(key=lambda span: (span[0], -span[1], span[2]))
                     merged: list[tuple[int, int, str]] = []
                     for start, end, path in spans:
                         if merged and start <= merged[-1][1]:
@@ -324,31 +324,6 @@ class Redactor:
         except Exception as exc:
             logger.error("redact_string_scopes failed: %s", type(exc).__name__)
             return "[REDACTED:redaction_error]"
-
-    def _redact_string_inner(self, ticket_id: str, text: str) -> str:
-        with self._lock:
-            registry = self._registries.get(ticket_id)
-            compiled = registry.compiled if registry else None
-            reverse_map: dict[str, str] = {}
-            if registry:
-                for path, value in sorted(registry.values.items()):
-                    reverse_map.setdefault(value, path)
-        if compiled:
-
-            def _value_replacer(m: re.Match[str]) -> str:
-                matched = m.group(0)
-                field = reverse_map.get(matched, "value")
-                return f"[REDACTED:{field}]"
-
-            text = compiled.sub(_value_replacer, text)
-
-        for name, pattern in self._patterns:
-            text = pattern.sub(
-                _make_pattern_replacer(name, pattern),
-                text,
-            )
-
-        return text
 
     @staticmethod
     def _cap_redact(data: object, reason: str) -> object:
