@@ -1295,3 +1295,34 @@ async def test_origin_alias_resolution_does_not_override_invalid_origin(
     assert not any(
         "mcp-agentic-perf-workflow.md" in command for command in ssh.commands
     )
+
+
+@pytest.mark.asyncio
+async def test_non_alias_missing_path_has_no_alias_or_mcp_lookup(
+    controller_tree, tmp_path, monkeypatch
+):
+    """An arbitrary missing controller path gets one host attempt only; the
+    bootstrap alias must not become a general missing-path bypass."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    ssh = _ssh(controller_tree, tmp_path)
+    adapter = ServingAliasMCP()
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=ssh,
+            controller_host="controller",
+            mcp_adapter=adapter,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-NON-ALIAS",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="read",
+            path="docs/missing.md",
+        )
+    )
+    assert result["found"] is False
+    assert result["reason"] == "controller_document_not_found"
+    assert sum("docs/missing.md" in command for command in ssh.commands) == 1
+    assert not any(
+        "mcp-agentic-perf-workflow.md" in command for command in ssh.commands
+    )
+    assert adapter.read_resource_calls == []
