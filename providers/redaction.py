@@ -54,6 +54,11 @@ _SENSITIVE_JSON_KEYS = frozenset(
 def _is_sensitive_json_key(value: str) -> bool:
     """Recognize credential key names with common prefixes and suffixes."""
     normalized = re.sub(r"[^a-z0-9]", "", value.casefold())
+    # Config serializers commonly emit descriptor keys such as
+    # ``api_token_value`` and ``secret_access_key_value``. Strip this final
+    # descriptor suffix before checking the credential-shaped name.
+    if normalized.endswith("value"):
+        normalized = normalized[: -len("value")]
     if normalized in {re.sub(r"[^a-z0-9]", "", key) for key in _SENSITIVE_JSON_KEYS}:
         return True
     return normalized.endswith(
@@ -376,7 +381,7 @@ class Redactor:
             sensitive_argument = any(
                 isinstance(data.get(descriptor_key), str)
                 and _is_sensitive_json_key(data[descriptor_key])
-                for descriptor_key in ("arg", "name", "parameter")
+                for descriptor_key in ("arg", "name", "parameter", "option")
             )
             return {
                 (self.redact_string(ticket_id, k) if isinstance(k, str) else k): (

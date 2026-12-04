@@ -11,6 +11,7 @@ import pytest
 import agents.benchmark.server as benchmark_server
 import agents.server_utils as server_utils
 from agents.benchmark.server import _benchmark_intent_identity, _BenchmarkOperation
+from agents.mcp_client import MCPToolCallError
 from tests.test_benchmark_tools import BenchmarkMCP
 
 
@@ -31,6 +32,13 @@ def _crucible_fixture(
     launch=None,
     run_error=None,
     prepare_error=None,
+    retry_start_error=None,
+    retry_prepare_error=None,
+    expire_first_start: bool = False,
+    fence_claim_lost_after_commit: bool = False,
+    fence_claim_lost_response_count: int = 0,
+    fence_claim_cancel_after_commit: bool = False,
+    fence_release_lost: str | None = None,
     statuses=None,
 ):
     """Wire the real execute handler to a deterministic contract-v3 controller."""
@@ -89,6 +97,9 @@ def _crucible_fixture(
         launch=launch,
         run_error=run_error,
         prepare_error=prepare_error,
+        retry_start_error=retry_start_error,
+        retry_prepare_error=retry_prepare_error,
+        expire_first_start=expire_first_start,
         statuses=statuses,
     )
     monkeypatch.setattr(benchmark_server, "_crucible_mcp", adapter)
@@ -109,6 +120,12 @@ def _crucible_fixture(
     )
 
     fences = {}
+    fence_claim_ids = []
+    claim_lost = [
+        max(int(fence_claim_lost_after_commit), fence_claim_lost_response_count)
+    ]
+    claim_cancel = [fence_claim_cancel_after_commit]
+    release_lost = [fence_release_lost]
 
     class Approval:
         status_code = 200
@@ -127,11 +144,22 @@ def _crucible_fixture(
             if str(url).endswith("/host-bindings/launch-fence"):
                 launch_id = payload.get("launch_id")
                 fingerprint = payload.get("host_bindings_fingerprint")
+                fence_claim_ids.append(launch_id)
                 if not launch_id or not isinstance(fingerprint, str):
                     self.status_code = 422
                 else:
+                    existing = self.fences.get(launch_id)
+                    if existing is not None and existing != payload:
+                        self.status_code = 409
+                        return self
                     self.fences[launch_id] = payload
                     self.status_code = 200
+                    if claim_cancel[0]:
+                        claim_cancel[0] = False
+                        raise asyncio.CancelledError()
+                    if claim_lost[0]:
+                        claim_lost[0] -= 1
+                        raise ConnectionError("claim committed, response lost")
             if "/transition" in str(url):
                 calls.append(("pause", payload))
             return self
@@ -139,15 +167,23 @@ def _crucible_fixture(
         async def delete(self, url, *args, **kwargs):
             if "/host-bindings/launch-fence/" in str(url):
                 launch_id = str(url).rsplit("/", 1)[-1]
-                if self.fences.pop(launch_id, None) is None:
-                    self.status_code = 404
-                else:
-                    self.status_code = 200
+                mode = release_lost[0]
+                if mode == "before_commit":
+                    release_lost[0] = None
+                    raise ConnectionError("release not committed, response lost")
+                self.fences.pop(launch_id, None)
+                self.status_code = 200
+                if mode == "after_commit":
+                    release_lost[0] = None
+                    raise ConnectionError("release committed, response lost")
             return self
 
         def raise_for_status(self):
             if self.status_code >= 400:
                 raise RuntimeError(f"unexpected test response: {self.status_code}")
+
+    Approval.fences = fences
+    Approval.fence_claim_ids = fence_claim_ids
 
     monkeypatch.setattr("providers.execution.AuditedAsyncHTTPClient", Approval)
     return record, calls
@@ -159,6 +195,156 @@ async def _execute():
             "controller", validation_id="val-788", approval_request_id="approval-1"
         )
     )
+
+
+@pytest.mark.asyncio
+async def test_fence_claim_lost_response_retries_same_id_and_launches_once(
+    tmp_path, monkeypatch
+):
+    record, calls = _crucible_fixture(
+        tmp_path, monkeypatch, fence_claim_lost_after_commit=True
+    )
+
+    result = await _execute()
+
+    assert result["status"] == "completed"
+    client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
+    assert len(client.AuditedAsyncHTTPClient.fence_claim_ids) == 2
+    assert len(set(client.AuditedAsyncHTTPClient.fence_claim_ids)) == 1
+    assert client.AuditedAsyncHTTPClient.fences == {}
+    assert len([call for call in calls if call[0] == "launch"]) == 1
+
+    intent_key, intent_hash, _ = _benchmark_intent_identity(
+        "T-788", "val-788", record, "controller", "crucible", "crucible run"
+    )
+    operation = _BenchmarkOperation(intent_key, intent_hash, "restart-check")
+    finished, status = await operation.acquire()
+    assert status == "terminal"
+    assert finished["external_ids"]["crucible_mcp_job_id"] == "mcp-job-1"
+    assert "host_bindings_launch_fence_id" in finished["external_ids"]
+    await operation.close()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_fence_claim_returns_recovery_id_without_start(
+    tmp_path, monkeypatch
+):
+    record, calls = _crucible_fixture(
+        tmp_path, monkeypatch, fence_claim_lost_response_count=2
+    )
+
+    result = await _execute()
+
+    expected_id = benchmark_server._host_bindings_launch_fence_id("T-788", "val-788")
+    assert result["status"] == "indeterminate"
+    assert result["reason_code"] == "host_bindings_launch_fence_claim_uncertain"
+    assert result["launch_fence_id"] == expected_id
+    assert "launch_not_started" in result["message"]
+    assert not [call for call in calls if call[0] == "launch"]
+    client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
+    assert expected_id in client.AuditedAsyncHTTPClient.fences
+
+    intent_key, intent_hash, _ = _benchmark_intent_identity(
+        "T-788", "val-788", record, "controller", "crucible", "crucible run"
+    )
+    operation = _BenchmarkOperation(intent_key, intent_hash, "recovery-check")
+    terminal, status = await operation.acquire()
+    assert status == "terminal"
+    assert terminal["external_ids"]["host_bindings_launch_fence_id"] == expected_id
+    await operation.close()
+
+
+@pytest.mark.asyncio
+async def test_fence_claim_cancellation_records_id_and_resumes_after_restart(
+    tmp_path, monkeypatch
+):
+    record, _calls = _crucible_fixture(
+        tmp_path, monkeypatch, fence_claim_cancel_after_commit=True
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await _execute()
+
+    client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
+    launch_id = benchmark_server._host_bindings_launch_fence_id("T-788", "val-788")
+    assert launch_id in client.AuditedAsyncHTTPClient.fences
+    assert not [
+        call for call in benchmark_server._crucible_mcp.calls if call[0] == "start_run"
+    ]
+    intent_key, intent_hash, _ = _benchmark_intent_identity(
+        "T-788", "val-788", record, "controller", "crucible", "crucible run"
+    )
+    operation = _BenchmarkOperation(intent_key, intent_hash, "restart-check")
+    cancelled, status = await operation.acquire()
+    assert status == "terminal"
+    assert (
+        cancelled["result_descriptor"]["known_external_ids"][
+            "host_bindings_launch_fence_id"
+        ]
+        == launch_id
+    )
+    await operation.close()
+
+    # A resumed process computes the same ID and adopts the existing claim.
+    assert (
+        await benchmark_server._claim_host_bindings_launch_fence(
+            "T-788", "val-788", benchmark_server._ticket, launch_id
+        )
+        is None
+    )
+    assert len(client.AuditedAsyncHTTPClient.fences) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_response", ["before_commit", "after_commit"])
+async def test_fence_release_lost_response_preserves_job_and_monitoring(
+    tmp_path, monkeypatch, lost_response
+):
+    _, calls = _crucible_fixture(
+        tmp_path, monkeypatch, fence_release_lost=lost_response
+    )
+
+    result = await _execute()
+
+    assert result["status"] == "completed"
+    assert result["crucible_mcp_job_id"] == "mcp-job-1"
+    assert [name for name, _arguments in benchmark_server._crucible_mcp.calls].count(
+        "get_run_status"
+    ) >= 1
+    client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
+    assert client.AuditedAsyncHTTPClient.fences == {}
+    assert len([call for call in calls if call[0] == "launch"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", ["retry_prepare", "retry_prepare_cancel", "retry_start"]
+)
+async def test_expired_plan_retry_releases_fence_when_no_run_started(
+    tmp_path, monkeypatch, failure
+):
+    options = {"expire_first_start": True}
+    if failure == "retry_prepare":
+        options["retry_prepare_error"] = ConnectionError("retry prepare failed")
+    elif failure == "retry_prepare_cancel":
+        options["retry_prepare_error"] = asyncio.CancelledError()
+    else:
+        options["retry_start_error"] = MCPToolCallError(
+            "request rejected before send", "not_sent"
+        )
+    _crucible_fixture(tmp_path, monkeypatch, **options)
+
+    if failure == "retry_prepare_cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await _execute()
+        assert benchmark_server._crucible_mcp.start_count == 1
+    else:
+        result = await _execute()
+        assert result["status"] == "failed"
+        assert benchmark_server._crucible_mcp.start_count == 1
+
+    client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
+    assert client.AuditedAsyncHTTPClient.fences == {}
 
 
 async def _wait_for_event_or_producer(

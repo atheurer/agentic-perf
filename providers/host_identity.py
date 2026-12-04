@@ -336,6 +336,38 @@ def host_bindings_fingerprint(bindings: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def controller_assignment_fingerprint(ticket: object) -> str:
+    """Hash every ticket field that can select the Crucible controller.
+
+    These fields do not establish host trust by themselves. The validation
+    still binds the controller to an app-owned registry entry (or a legacy
+    validation record). This digest detects changes to the selected
+    allocation identity between validation and launch.
+    """
+    fields = ticket.get("custom_fields", {}) if isinstance(ticket, dict) else {}
+    if not isinstance(fields, dict):
+        fields = {}
+    context = fields.get("crucible_controller_context")
+    context = context if isinstance(context, dict) else {}
+    ssh_ips = fields.get("ssh_hardware_ips")
+    ssh_ips = ssh_ips if isinstance(ssh_ips, dict) else {}
+    assigned_ips = fields.get("assigned_hardware_ips")
+    assigned_ips = assigned_ips if isinstance(assigned_ips, dict) else {}
+
+    def host_value(value: object) -> str | None:
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    snapshot = {
+        "crucible_controller_context": {
+            key: host_value(context.get(key)) for key in ("host", "controller")
+        },
+        "ssh_hardware_ips_controller": host_value(ssh_ips.get("controller")),
+        "assigned_hardware_ips_controller": host_value(assigned_ips.get("controller")),
+    }
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def _binding_roles(binding: dict[str, Any]) -> list[str]:
     roles = binding.get("roles")
     if not isinstance(roles, list):

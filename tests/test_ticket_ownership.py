@@ -847,18 +847,48 @@ class TestHostBindingsRegistry:
             source="ticket_allocation",
             actor="service",
         )
+        claim_audit = []
+        claim_trace = []
+        monkeypatch.setattr(
+            store,
+            "_audit_log",
+            lambda action, record_id, details: claim_audit.append(
+                (action, record_id, details)
+            ),
+        )
+        monkeypatch.setattr(
+            store,
+            "_trace_mutation",
+            lambda *args, **kwargs: claim_trace.append((args, kwargs)),
+        )
         store.claim_host_bindings_launch_fence(
             ticket_id,
             launch_id="launch-before-crash",
             validation_id="val-a",
             expected_fingerprint=host_bindings_fingerprint(bindings),
         )
+        assert claim_audit[-1][0] == "host_bindings_launch_fenced"
+        assert claim_audit[-1][2]["controller_assignment_fingerprint"]
+        assert claim_trace[-1][0][1] == "host_bindings_launch_fenced"
+        assert claim_trace[-1][1]["attributes"]["launch_id"] == ("launch-before-crash")
 
         restarted = TicketStore(persist_dir=store._persist_dir)
         assert (
             restarted.get_ticket(ticket_id).custom_fields["host_bindings_launch_fence"][
                 "launch_id"
             ]
+            == "launch-before-crash"
+        )
+        # A client that lost the original POST response can safely retry the
+        # same claim after the state-store process restarts.
+        reclaimed = restarted.claim_host_bindings_launch_fence(
+            ticket_id,
+            launch_id="launch-before-crash",
+            validation_id="val-a",
+            expected_fingerprint=host_bindings_fingerprint(bindings),
+        )
+        assert (
+            reclaimed.custom_fields["host_bindings_launch_fence"]["launch_id"]
             == "launch-before-crash"
         )
         with pytest.raises(HostBindingsChangedError, match="fenced"):
@@ -884,6 +914,11 @@ class TestHostBindingsRegistry:
             resolution="launch_not_started",
             resolution_reference="RECON-1490-1",
         )
+        # DELETE is idempotent if the first response was lost after commit.
+        restarted.release_host_bindings_launch_fence(
+            ticket_id,
+            launch_id="launch-before-crash",
+        )
         assert audit_records[-1][0] == "host_bindings_launch_fence_released"
         assert audit_records[-1][2] == {
             "launch_id": "launch-before-crash",
@@ -891,8 +926,71 @@ class TestHostBindingsRegistry:
             "resolution_reference": "RECON-1490-1",
         }
 
+    def test_launch_fence_binds_controller_assignment_and_blocks_generic_updates(
+        self, admin_client, app
+    ):
+        from providers.host_identity import (
+            controller_assignment_fingerprint,
+            host_bindings_fingerprint,
+        )
+        from state_store.store import HostBindingsChangedError
+
+        ticket_id = _create_ticket(admin_client)
+        store = app.state.store
+        bindings = {"H1": {"host": "controller.example.test", "roles": ["controller"]}}
+        store.update_host_bindings(
+            ticket_id,
+            bindings,
+            store.get_ticket(ticket_id).custom_fields.get("host_bindings", {}),
+            source="ticket_allocation",
+            actor="service",
+        )
+        store.update_fields(
+            ticket_id,
+            {
+                "assigned_hardware_ips": {"controller": "controller.example.test"},
+                "ssh_hardware_ips": {"controller": "198.51.100.10"},
+            },
+        )
+        validated_snapshot = store.get_ticket(ticket_id).model_dump(mode="json")
+        assignment_digest = controller_assignment_fingerprint(validated_snapshot)
+
+        # An allocation edit between validation and fence claim must make the
+        # old snapshot fail, even though host_bindings itself did not change.
+        store.update_fields(
+            ticket_id,
+            {"assigned_hardware_ips": {"controller": "changed.example.test"}},
+        )
+        with pytest.raises(HostBindingsChangedError, match="controller assignment"):
+            store.claim_host_bindings_launch_fence(
+                ticket_id,
+                launch_id="launch-assignment",
+                validation_id="val-assignment",
+                expected_fingerprint=host_bindings_fingerprint(bindings),
+                expected_controller_assignment_fingerprint=assignment_digest,
+            )
+
+        current = store.get_ticket(ticket_id)
+        store.claim_host_bindings_launch_fence(
+            ticket_id,
+            launch_id="launch-assignment",
+            validation_id="val-assignment",
+            expected_fingerprint=host_bindings_fingerprint(bindings),
+            expected_controller_assignment_fingerprint=(
+                controller_assignment_fingerprint(current.model_dump(mode="json"))
+            ),
+        )
+        with pytest.raises(ValueError, match="controller assignment fields are fenced"):
+            store.update_fields(
+                ticket_id,
+                {"ssh_hardware_ips": {"controller": "198.51.100.99"}},
+            )
+
     def test_launch_fence_api_serializes_late_correction(self, admin_client):
-        from providers.host_identity import host_bindings_fingerprint
+        from providers.host_identity import (
+            controller_assignment_fingerprint,
+            host_bindings_fingerprint,
+        )
 
         ticket_id = _create_ticket(admin_client)
         bindings = {"H1": {"host": "controller.example.test", "roles": ["controller"]}}
@@ -905,6 +1003,7 @@ class TestHostBindingsRegistry:
             },
         )
         assert registered.status_code == 200
+        ticket_snapshot = admin_client.get(f"/api/v1/tickets/{ticket_id}").json()
 
         claimed = admin_client.post(
             f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence",
@@ -912,9 +1011,22 @@ class TestHostBindingsRegistry:
                 "launch_id": "launch-after-final-check",
                 "validation_id": "val-a",
                 "host_bindings_fingerprint": host_bindings_fingerprint(bindings),
+                "controller_assignment_fingerprint": controller_assignment_fingerprint(
+                    ticket_snapshot
+                ),
             },
         )
         assert claimed.status_code == 200
+        changed_assignment = admin_client.patch(
+            f"/api/v1/tickets/{ticket_id}/fields",
+            json={
+                "fields": {
+                    "assigned_hardware_ips": {"controller": "changed.example.test"}
+                }
+            },
+        )
+        assert changed_assignment.status_code == 422
+        assert "controller assignment fields are fenced" in changed_assignment.text
         generic_forgery = admin_client.patch(
             f"/api/v1/tickets/{ticket_id}/fields",
             json={
@@ -948,6 +1060,10 @@ class TestHostBindingsRegistry:
             },
         )
         assert released.status_code == 200
+        duplicate_release = admin_client.delete(
+            f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/launch-after-final-check"
+        )
+        assert duplicate_release.status_code == 200
 
     def test_failed_fence_persistence_does_not_publish_live_claim(
         self, admin_client, app, monkeypatch

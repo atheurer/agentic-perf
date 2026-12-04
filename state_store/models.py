@@ -405,6 +405,9 @@ class HostBindingsLaunchFenceRequest(BaseModel):
     launch_id: StrictStr = Field(min_length=1, max_length=128)
     validation_id: StrictStr = Field(min_length=1, max_length=255)
     host_bindings_fingerprint: StrictStr = Field(pattern=r"^[a-f0-9]{64}$")
+    controller_assignment_fingerprint: StrictStr | None = Field(
+        default=None, pattern=r"^[a-f0-9]{64}$"
+    )
 
 
 class HostBindingsLaunchFenceReconciliationRequest(BaseModel):

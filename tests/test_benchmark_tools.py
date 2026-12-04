@@ -207,6 +207,8 @@ class BenchmarkMCP:
         launch=None,
         run_error=None,
         prepare_error=None,
+        retry_start_error=None,
+        retry_prepare_error=None,
         validation_response: dict[str, object] | None = None,
         logs: list[dict] | None = None,
     ) -> None:
@@ -227,6 +229,8 @@ class BenchmarkMCP:
         self.launch = launch
         self.run_error = run_error
         self.prepare_error = prepare_error
+        self.retry_start_error = retry_start_error
+        self.retry_prepare_error = retry_prepare_error
         self.validation_response = validation_response
         self.log_responses = logs or [{"text": "progress line", "next_offset": None}]
         self.calls: list[tuple[str, dict]] = []
@@ -247,6 +251,8 @@ class BenchmarkMCP:
         if name == "prepare_run":
             if self.prepare_error is not None:
                 raise self.prepare_error
+            if self.prepare_count > 0 and self.retry_prepare_error is not None:
+                raise self.retry_prepare_error
             if self.prepare_too_large:
                 raise MCPToolCallError(
                     json.dumps({"code": "too_large"}), "request_too_large"
@@ -261,6 +267,8 @@ class BenchmarkMCP:
         if name == "start_run":
             if self.launch is not None:
                 await self.launch()
+            if self.start_count > 0 and self.retry_start_error is not None:
+                raise self.retry_start_error
             if self.run_error is not None:
                 raise self.run_error
             self.start_count += 1
@@ -812,6 +820,45 @@ async def test_runfile_validation_fails_if_registry_changes_during_controller_va
 
 
 @pytest.mark.asyncio
+async def test_runfile_validation_fails_if_controller_assignment_changes_during_validation(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+            },
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(server, "_validation_records", {})
+    original_call = benchmark_mcp.call_tool
+
+    async def change_assignment_during_validation(name, arguments):
+        result = await original_call(name, arguments)
+        if name == "validate_run":
+            ticket["custom_fields"]["assigned_hardware_ips"]["controller"] = (
+                "changed-controller.example"
+            )
+        return result
+
+    monkeypatch.setattr(benchmark_mcp, "call_tool", change_assignment_during_validation)
+    result = await _benchmark_handlers_with_mcp()["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf", "mv-params": {}}], "tags": {}},
+        harness="crucible",
+    )
+
+    assert result["status"] == "failed"
+    assert result["reason_code"] == "controller_assignment_changed_during_validation"
+    assert not server._validation_records
+
+
+@pytest.mark.asyncio
 async def test_execution_rejects_registry_change_after_validation(
     benchmark_mcp, monkeypatch
 ):
@@ -925,6 +972,54 @@ async def test_execution_rechecks_registry_after_prepare_before_start(
     )
     assert result["status"] == "rejected"
     assert result["reason_code"] == "host_bindings_changed"
+    assert [name for name, _ in benchmark_mcp.calls] == [
+        "validate_run",
+        "prepare_run",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execution_rejects_controller_assignment_change_during_prepare(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+            },
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf", "mv-params": {}}], "tags": {}},
+        harness="crucible",
+    )
+    assert validation["status"] == "valid"
+    original_call = benchmark_mcp.call_tool
+
+    async def change_assignment_after_prepare(name, arguments):
+        result = await original_call(name, arguments)
+        if name == "prepare_run":
+            ticket["custom_fields"]["assigned_hardware_ips"]["controller"] = (
+                "changed-controller.example"
+            )
+        return result
+
+    monkeypatch.setattr(benchmark_mcp, "call_tool", change_assignment_after_prepare)
+    result = await handlers["execute_benchmark"](
+        controller_ref="H1",
+        validation_id=validation["validation_id"],
+        harness="crucible",
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "controller_assignment_changed"
     assert [name for name, _ in benchmark_mcp.calls] == [
         "validate_run",
         "prepare_run",
@@ -1573,9 +1668,10 @@ async def test_ticket_cancellation_stops_polling_without_stopping_crucible(
     assert [name for name, _ in benchmark_mcp.calls].count("get_run_logs") == 1
     record = next(iter(ReusableOperationGuard.records.values()))
     descriptor = record["result_descriptor"]
-    assert descriptor["reason_code"] == "ticket_cancelled_during_polling"
+    assert descriptor["reason_code"] == "ticket_cancelled_with_launch_outcome_unknown"
     assert descriptor["polling_stopped"] is True
     assert descriptor["crucible_stopped"] is False
+    assert descriptor["known_external_ids"]["crucible_mcp_job_id"] == "mcp-job-1"
 
 
 @pytest.mark.asyncio

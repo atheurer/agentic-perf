@@ -474,6 +474,14 @@ def test_runfile_redaction_covers_nested_credential_names_and_arg_values():
         "api_token": "api-token-value",
         "auth_settings": {"credentials": {"client_secret": "client-secret-value"}},
         "args": [{"arg": "password", "vals": ["arg-password-value"]}],
+        "api_token_value": "api-token-value-suffixed",
+        "password_value": "password-value-suffixed",
+        "secret_access_key_value": "access-key-value-suffixed",
+        "options": [
+            {"option": "password", "value": "option-password-secret"},
+            {"option": "timeout", "value": 30},
+        ],
+        "ordinary_value": "preserve-this-ordinary-value",
         "ordinary": {"interface": "ens5", "iterations": 3},
     }
 
@@ -488,7 +496,13 @@ def test_runfile_redaction_covers_nested_credential_names_and_arg_values():
         "api-token-value",
         "client-secret-value",
         "arg-password-value",
+        "api-token-value-suffixed",
+        "password-value-suffixed",
+        "access-key-value-suffixed",
+        "option-password-secret",
     ):
         assert secret not in redacted
     assert '"interface":"ens5"' in redacted
     assert '"iterations":3' in redacted
+    assert '"value":30' in redacted
+    assert '"ordinary_value":"preserve-this-ordinary-value"' in redacted

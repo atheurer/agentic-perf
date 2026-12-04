@@ -18,7 +18,10 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
-from providers.host_identity import host_bindings_fingerprint
+from providers.host_identity import (
+    controller_assignment_fingerprint,
+    host_bindings_fingerprint,
+)
 from providers.iteration_budget import (
     ITERATION_BUDGET_FIELD,
     STATUS_AGENT_MAP,
@@ -1612,6 +1615,14 @@ class TicketStore:
             self._validate_mutation_fence(
                 ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
+            if ticket.custom_fields.get("host_bindings_launch_fence") and {
+                "crucible_controller_context",
+                "ssh_hardware_ips",
+                "assigned_hardware_ips",
+            }.intersection(fields):
+                raise ValueError(
+                    "controller assignment fields are fenced during benchmark launch"
+                )
             if (
                 expected_execution_plan is not None
                 and ticket.custom_fields.get("execution_plan")
@@ -1827,6 +1838,7 @@ class TicketStore:
         launch_id: str,
         validation_id: str,
         expected_fingerprint: str,
+        expected_controller_assignment_fingerprint: str | None = None,
         session_id: uuid.UUID | None = None,
         epoch: int | None = None,
         claim_id: str | None = None,
@@ -1845,11 +1857,23 @@ class TicketStore:
                 raise HostBindingsChangedError(
                     "ticket host bindings changed after benchmark validation"
                 )
+            current_assignment_fingerprint = controller_assignment_fingerprint(
+                ticket.model_dump(mode="json")
+            )
+            if (
+                expected_controller_assignment_fingerprint is not None
+                and current_assignment_fingerprint
+                != expected_controller_assignment_fingerprint
+            ):
+                raise HostBindingsChangedError(
+                    "ticket controller assignment changed after benchmark validation"
+                )
             current = ticket.custom_fields.get("host_bindings_launch_fence")
             fence = {
                 "launch_id": launch_id,
                 "validation_id": validation_id,
                 "host_bindings_fingerprint": expected_fingerprint,
+                "controller_assignment_fingerprint": current_assignment_fingerprint,
                 "claimed_at": datetime.now(timezone.utc).isoformat(),
             }
             if current:
@@ -1858,6 +1882,8 @@ class TicketStore:
                     and current.get("launch_id") == launch_id
                     and current.get("validation_id") == validation_id
                     and current.get("host_bindings_fingerprint") == expected_fingerprint
+                    and current.get("controller_assignment_fingerprint")
+                    == current_assignment_fingerprint
                 ):
                     return ticket.model_copy(deep=True)
                 raise HostBindingsChangedError(
@@ -1875,9 +1901,23 @@ class TicketStore:
                     "launch_id": launch_id,
                     "validation_id": validation_id,
                     "host_bindings_fingerprint": expected_fingerprint,
+                    "controller_assignment_fingerprint": (
+                        current_assignment_fingerprint
+                    ),
                 },
             )
-            self._trace_mutation(ticket_id, "host_bindings_launch_fenced")
+            self._trace_mutation(
+                ticket_id,
+                "host_bindings_launch_fenced",
+                attributes={
+                    "launch_id": launch_id,
+                    "validation_id": validation_id,
+                    "host_bindings_fingerprint": expected_fingerprint,
+                    "controller_assignment_fingerprint": (
+                        current_assignment_fingerprint
+                    ),
+                },
+            )
             return working.model_copy(deep=True)
 
     def release_host_bindings_launch_fence(
@@ -1899,6 +1939,10 @@ class TicketStore:
                 ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
             current = ticket.custom_fields.get("host_bindings_launch_fence")
+            if current is None:
+                # DELETE is idempotent so callers can safely retry after a
+                # successful release whose response was lost.
+                return ticket.model_copy(deep=True)
             if not isinstance(current, dict) or current.get("launch_id") != launch_id:
                 raise HostBindingsChangedError(
                     "host bindings launch fence is missing or owned by another launch"

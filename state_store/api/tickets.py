@@ -541,6 +541,9 @@ def claim_host_bindings_launch_fence(
             launch_id=body.launch_id,
             validation_id=body.validation_id,
             expected_fingerprint=body.host_bindings_fingerprint,
+            expected_controller_assignment_fingerprint=(
+                body.controller_assignment_fingerprint
+            ),
             session_id=session_id,
             epoch=epoch,
             claim_id=claim_id,

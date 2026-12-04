@@ -14,6 +14,7 @@ from orchestrator.handoff import _check_named_host_identities
 from providers.crucible_runs import find_local_crucible_run
 from providers.host_identity import (
     collect_host_candidates,
+    controller_assignment_fingerprint,
     host_bindings_fingerprint,
     redact_host_identity_payload,
     redact_host_identity_text,
@@ -57,6 +58,25 @@ def _safe_metadata() -> dict:
             }
         ]
     }
+
+
+def test_controller_assignment_fingerprint_covers_each_selection_field():
+    baseline = {
+        "custom_fields": {
+            "crucible_controller_context": {"host": "controller.example"},
+            "ssh_hardware_ips": {"controller": "198.51.100.10"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+        }
+    }
+    original = controller_assignment_fingerprint(baseline)
+    for field, value in (
+        ("crucible_controller_context", {"host": "other.example"}),
+        ("ssh_hardware_ips", {"controller": "198.51.100.11"}),
+        ("assigned_hardware_ips", {"controller": "other.example"}),
+    ):
+        changed = json.loads(json.dumps(baseline))
+        changed["custom_fields"][field] = value
+        assert controller_assignment_fingerprint(changed) != original
 
 
 def test_extract_crucible_endpoint_identities_requires_explicit_roles_and_hosts():
