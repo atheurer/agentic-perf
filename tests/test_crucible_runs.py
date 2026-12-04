@@ -11,10 +11,12 @@ import pytest
 from providers.crucible_runs import (
     _REMOTE_RUN_ROOT_RESOLVER,
     MAX_CRUCIBLE_RUNFILE_BYTES,
+    crucible_result_summary_read_command,
     crucible_run_lookup_command,
     crucible_runfile_read_command,
     find_local_crucible_run,
     find_local_crucible_run_over_ssh,
+    get_local_crucible_run_summary,
     page_runfile_text,
     read_crucible_runfile,
     redact_runfile_text,
@@ -209,6 +211,57 @@ def test_listed_run_path_is_confined_to_crucible_run_root():
         "/mnt/crucible/archive/run-1", run_root="/mnt/crucible/archive"
     ) == ("/mnt/crucible/archive/run-1", None)
     assert validate_crucible_run_path(RUN_PATH, run_root="/opt/crucible/run")[0] is None
+
+
+@pytest.mark.asyncio
+async def test_historical_summary_uses_bounded_ssh_provider_and_redacts_credentials():
+    run_id = "prior-run"
+
+    class SSH:
+        def __init__(self):
+            self.calls = []
+
+        async def run(self, host, command, *, timeout, mutating):
+            self.calls.append((host, command, timeout, mutating))
+            if "result-summary.json" in command:
+                payload = {"summary": {"throughput": 42, "password": "summary-secret"}}
+            elif '"run_root":str(configured_run_root())' in command:
+                payload = {"run_root": RUN_ROOT}
+            else:
+                payload = {
+                    "complete": True,
+                    "runs": [{"run_id": run_id, "path": RUN_PATH, "status": "failed"}],
+                    "run_root": RUN_ROOT,
+                    "scanned": 1,
+                }
+            return SimpleNamespace(exit_code=0, stdout=json.dumps(payload), stderr="")
+
+    ssh = SSH()
+    summary, run, error = await get_local_crucible_run_summary(
+        None,
+        run_id,
+        ssh=ssh,
+        controller="controller.example.test",
+        ticket_id="PERF-RUN-SUMMARY",
+    )
+
+    assert error is None
+    assert run["run_id"] == run_id
+    assert run["status"] == "failed"
+    assert summary == {
+        "throughput": 42,
+        "password": "[REDACTED:sensitive_key]",
+    }
+    assert len(ssh.calls) == 3
+    assert all(call[0] == "controller.example.test" for call in ssh.calls)
+    assert all(call[3] is False for call in ssh.calls)
+    assert "result-summary.json" in ssh.calls[-1][1]
+
+    command = crucible_result_summary_read_command(RUN_PATH, run_root=RUN_ROOT)
+    assert "result-summary.json" in command
+    assert "1048576" in command
+    with pytest.raises(ValueError, match="outside the verified Crucible run root"):
+        crucible_result_summary_read_command("/tmp/untrusted-run", run_root=RUN_ROOT)
 
 
 def test_run_root_resolves_from_installed_cli_when_mcp_container_is_absent(

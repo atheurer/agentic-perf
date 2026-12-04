@@ -90,15 +90,22 @@ class _RunAdapter:
 
 
 class _SSH:
-    def __init__(self, *, use_mcp_listing: bool = True):
+    def __init__(self, *, use_mcp_listing: bool = True, summary: dict | None = None):
         self.calls = []
         self.use_mcp_listing = use_mcp_listing
+        self.summary = summary
         self.raw = RUNFILE.encode("utf-8")
         self.digest = hashlib.sha256(self.raw).hexdigest()
 
     async def run(self, host, command, *, timeout, mutating):
         self.calls.append((host, command, timeout, mutating))
-        if "rickshaw-run.json" in command:
+        if "result-summary.json" in command:
+            response = (
+                {"summary": self.summary}
+                if self.summary is not None
+                else {"error": "summary_missing"}
+            )
+        elif "rickshaw-run.json" in command:
             response = {
                 "complete": True,
                 "runs": [{"run_id": RUN_ID, "path": RUN_PATH, "status": "failed"}],
@@ -206,11 +213,32 @@ async def test_summary_only_falls_back_to_historical_result_summary(
     assert result["identifier_type"] == "historical_run"
     assert result["run_status"] == "failed"
     assert result["summary_status"] == "unavailable"
+    assert "no run/result-summary.json" in result["summary_error"]
     assert [name for name, _args in adapter.calls] == [
         "get_run_summary",
         "list_local_runs",
         "get_local_run_summary",
     ]
+
+
+@pytest.mark.asyncio
+async def test_summary_only_uses_ssh_result_summary_when_mcp_is_unavailable(
+    initialized_benchmark, monkeypatch
+):
+    ticket, _adapter, _ssh = initialized_benchmark
+    ticket["description"] = f"Run historical benchmark {RUN_ID}."
+    ssh = _SSH(summary={"summary": {"throughput": 84}})
+    monkeypatch.setattr(server, "_crucible_mcp", None)
+    monkeypatch.setattr(server, "_ssh", ssh)
+
+    result = json.loads(await server.get_run_summary(controller_ref="H1"))
+
+    assert result["status"] == "ok"
+    assert result["identifier_type"] == "historical_run"
+    assert result["run_status"] == "failed"
+    assert result["summary_status"] == "available"
+    assert result["summary"] == {"throughput": 84}
+    assert any("result-summary.json" in call[1] for call in ssh.calls)
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,7 @@ from typing import Any
 MAX_CRUCIBLE_RUNFILE_BYTES = 8 * 1024 * 1024
 CRUCIBLE_RUNFILE_READ_PAGE_BYTES = 40_000
 MAX_CRUCIBLE_RUN_METADATA_BYTES = 1024 * 1024
+MAX_CRUCIBLE_RESULT_SUMMARY_BYTES = 1024 * 1024
 MAX_SSH_RUN_DIRECTORIES = 10_000
 MAX_LOCAL_RUN_PAGES = 10
 LOCAL_RUN_PAGE_SIZE = 1000
@@ -129,6 +130,7 @@ async def find_local_crucible_run(
         return None, "A non-empty Crucible run ID is required."
     run_id = run_id.strip()
     listing_error: str | None = None
+    listing_exception: Exception | None = None
     matches: list[dict[str, Any]] = []
     offset = 0
     listing_complete = False
@@ -162,6 +164,7 @@ async def find_local_crucible_run(
         except Exception as exc:
             if ssh is None or not isinstance(controller, str) or not controller.strip():
                 raise
+            listing_exception = exc
             listing_error = (
                 f"Crucible local-run listing is unavailable ({type(exc).__name__})."
             )
@@ -179,8 +182,12 @@ async def find_local_crucible_run(
         run, fallback_error = await find_local_crucible_run_over_ssh(
             ssh, controller, run_id
         )
-        if run is not None or fallback_error:
+        if run is not None:
             return run, fallback_error
+        if listing_exception is not None:
+            raise listing_exception
+        if fallback_error:
+            return None, fallback_error
     if matches and not listing_complete:
         return (
             None,
@@ -198,6 +205,7 @@ async def get_local_crucible_run_summary(
     *,
     ssh: Any | None = None,
     controller: str | None = None,
+    ticket_id: str = "",
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | BaseException | None]:
     """Resolve an exact historical run and request its local result summary.
 
@@ -217,13 +225,34 @@ async def get_local_crucible_run_summary(
         return None, None, path_error or "Crucible returned an invalid run path."
     run["path"] = path
 
-    if adapter is None:
-        return None, run, "Crucible MCP is unavailable for historical summaries."
-    try:
-        raw = await adapter.call_tool("get_local_run_summary", {"run_path": path})
-        return decode_crucible_result(raw), run, None
-    except Exception as exc:
-        return None, run, exc
+    mcp_error: BaseException | None = None
+    if adapter is not None:
+        try:
+            raw = await adapter.call_tool("get_local_run_summary", {"run_path": path})
+            return decode_crucible_result(raw), run, None
+        except Exception as exc:
+            mcp_error = exc
+
+    if ssh is not None and isinstance(controller, str) and controller.strip():
+        summary, summary_error = await read_crucible_result_summary_over_ssh(
+            ssh,
+            controller,
+            path,
+            ticket_id=ticket_id,
+        )
+        if summary is not None:
+            return summary, run, None
+        if summary_error:
+            if (
+                mcp_error is not None
+                and "no run/result-summary.json" not in summary_error
+            ):
+                return None, run, mcp_error
+            return None, run, summary_error
+
+    if mcp_error is not None:
+        return None, run, mcp_error
+    return None, run, "Crucible MCP and SSH result-summary access are unavailable."
 
 
 def crucible_run_lookup_command(run_id: str) -> str:
@@ -428,6 +457,73 @@ print(json.dumps({"runfile":text,"file_size":size,"sha256":digest.hexdigest(),"o
     )
 
 
+def crucible_result_summary_read_command(
+    run_path: str,
+    *,
+    run_root: str,
+    max_bytes: int = MAX_CRUCIBLE_RESULT_SUMMARY_BYTES,
+) -> str:
+    """Build a bounded reader for one run's local result-summary JSON."""
+    canonical_path, error = validate_crucible_run_path(run_path, run_root=run_root)
+    if error or canonical_path is None:
+        raise ValueError(error or "invalid Crucible run path")
+    if (
+        type(max_bytes) is not int
+        or not 1 <= max_bytes <= MAX_CRUCIBLE_RESULT_SUMMARY_BYTES
+    ):
+        raise ValueError(
+            "result-summary limit must be between 1 and "
+            f"{MAX_CRUCIBLE_RESULT_SUMMARY_BYTES} bytes"
+        )
+    script = (
+        _REMOTE_RUN_ROOT_RESOLVER
+        + r"""
+import json,os,pathlib,sys
+root=configured_run_root()
+expected_root=pathlib.Path(sys.argv[1]).resolve(strict=True)
+if root!=expected_root:
+  print(json.dumps({"error":"configured_run_root_changed"})); raise SystemExit(0)
+run=pathlib.Path(sys.argv[2]).resolve(strict=True)
+if run==root or not run.is_relative_to(root):
+  print(json.dumps({"error":"run_outside_configured_root"})); raise SystemExit(0)
+summary=run/"run/result-summary.json"
+try:
+  resolved=summary.resolve(strict=True)
+except FileNotFoundError:
+  print(json.dumps({"error":"summary_missing"})); raise SystemExit(0)
+if not resolved.is_relative_to(run) or not resolved.is_file():
+  print(json.dumps({"error":"summary_path_invalid"})); raise SystemExit(0)
+limit=int(sys.argv[3])
+try:
+  with resolved.open("rb") as source:
+    before=os.fstat(source.fileno())
+    if before.st_size>limit:
+      print(json.dumps({"error":"summary_exceeds_limit","size_bytes":before.st_size,"limit_bytes":limit})); raise SystemExit(0)
+    raw=source.read(limit+1)
+    after=os.fstat(source.fileno())
+except OSError:
+  print(json.dumps({"error":"summary_unreadable"})); raise SystemExit(0)
+if len(raw)>limit or (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns):
+  print(json.dumps({"error":"summary_changed_or_oversized"})); raise SystemExit(0)
+try:
+  payload=json.loads(raw.decode("utf-8"))
+  if not isinstance(payload,dict): raise ValueError("summary root is not an object")
+except Exception:
+  print(json.dumps({"error":"summary_invalid_json"})); raise SystemExit(0)
+print(json.dumps({"summary":payload,"size_bytes":len(raw)},separators=(",",":")))
+"""
+    )
+    return (
+        "python3 -c "
+        + shlex.quote(script)
+        + " "
+        + shlex.quote(run_root)
+        + " "
+        + shlex.quote(canonical_path)
+        + f" {max_bytes}"
+    )
+
+
 async def get_configured_crucible_run_root(
     ssh: Any, controller: str, *, timeout: int = 15
 ) -> tuple[str | None, str | None]:
@@ -576,6 +672,77 @@ async def read_crucible_runfile(
                 "sha256": digest,
             }, None
         offset = next_offset
+
+
+async def read_crucible_result_summary_over_ssh(
+    ssh: Any,
+    controller: str,
+    run_path: str,
+    *,
+    ticket_id: str = "",
+    timeout: int = 20,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Read one bounded, configured-root result summary through ticket SSH."""
+    run_root, root_error = await get_configured_crucible_run_root(
+        ssh, controller, timeout=min(timeout, 15)
+    )
+    if root_error or run_root is None:
+        return None, root_error
+    canonical_path, path_error = validate_crucible_run_path(run_path, run_root=run_root)
+    if path_error or canonical_path is None:
+        return None, path_error or "The listed run is outside the configured run root."
+    try:
+        command = crucible_result_summary_read_command(
+            canonical_path,
+            run_root=run_root,
+        )
+    except ValueError as exc:
+        return None, str(exc)
+
+    kwargs: dict[str, Any] = {"timeout": timeout, "mutating": False}
+    try:
+        parameters = inspect.signature(ssh.run).parameters.values()
+        if not any(
+            parameter.name == "mutating"
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        ):
+            kwargs.pop("mutating")
+    except (TypeError, ValueError):
+        kwargs.pop("mutating")
+    result = await ssh.run(controller, command, **kwargs)
+    if getattr(result, "exit_code", 1) != 0:
+        return None, "The controller could not read the historical result summary."
+    try:
+        payload = decode_crucible_result(getattr(result, "stdout", ""))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None, "The controller returned an invalid result-summary response."
+    remote_error = payload.get("error")
+    if remote_error == "summary_missing":
+        return None, "The historical run has no run/result-summary.json file."
+    if remote_error in {"summary_exceeds_limit", "summary_changed_or_oversized"}:
+        return None, (
+            "The historical result summary exceeds the 1 MiB processing limit "
+            "or changed while it was being read."
+        )
+    if remote_error:
+        return (
+            None,
+            "The controller could not safely read the historical result summary.",
+        )
+    summary = payload.get("summary")
+    if not isinstance(summary, dict):
+        return None, "The controller returned an invalid historical result summary."
+    safe_text, redaction_error = redact_runfile_text(
+        ticket_id, json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    )
+    if redaction_error or safe_text is None:
+        return None, redaction_error or "Historical summary redaction failed."
+    try:
+        safe_summary = decode_crucible_result(safe_text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None, "The historical result summary could not be safely decoded."
+    return safe_summary, None
 
 
 def page_runfile_text(

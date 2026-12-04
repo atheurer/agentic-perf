@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -140,6 +141,53 @@ async def test_summary_uses_direct_mcp_job_and_bounded_historical_lookup(review_
         "get_local_run_summary",
         {"run_path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1"},
     ) in (review_mcp.calls)
+
+
+@pytest.mark.asyncio
+async def test_summary_only_uses_ssh_when_mcp_is_unavailable(review_mcp, monkeypatch):
+    monkeypatch.setattr(review, "_crucible_mcp", None)
+
+    class SSH:
+        async def run(self, _host, command, *, timeout, mutating):
+            if "result-summary.json" in command:
+                payload = {"summary": {"summary": {"throughput": 84}}}
+            elif '"run_root":str(configured_run_root())' in command:
+                payload = {"run_root": "/var/lib/crucible/run"}
+            else:
+                payload = {
+                    "complete": True,
+                    "runs": [
+                        {
+                            "run_id": "historical-1",
+                            "path": (
+                                "/var/lib/crucible/run/iperf--2026-12-03--historical-1"
+                            ),
+                            "status": "failed",
+                        }
+                    ],
+                    "run_root": "/var/lib/crucible/run",
+                    "scanned": 1,
+                }
+            return SimpleNamespace(exit_code=0, stdout=json.dumps(payload), stderr="")
+
+    ssh = SSH()
+
+    async def ensure_ssh():
+        monkeypatch.setattr(review, "_ssh", ssh)
+
+    async def missing_mcp_adapter(*_args, **_kwargs):
+        return None, None
+
+    monkeypatch.setattr(review, "_ssh", None)
+    monkeypatch.setattr(review, "_ensure_init", ensure_ssh)
+    monkeypatch.setattr(review, "_review_adapter", missing_mcp_adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "ok"
+    assert result["summary_status"] == "available"
+    assert result["identifier_type"] == "historical_run"
+    assert result["summary"] == {"throughput": 84}
 
 
 @pytest.mark.asyncio
@@ -804,7 +852,7 @@ async def test_review_tools_reject_controller_and_contract_mismatches(
     unsupported = json.loads(
         await review.get_run_summary("controller.example", "job-1")
     )
-    assert unsupported["reason"] == "unsupported_controller"
+    assert unsupported["reason"] == "historical_lookup_unavailable"
 
 
 def _install_legacy_review_ticket(monkeypatch, *, run_id="historical-1"):

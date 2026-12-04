@@ -938,14 +938,15 @@ async def get_run_summary(
         return _controller_error(
             "unsupported_harness", "Run summaries are only available for Crucible."
         )
-    adapter, error = await _review_adapter(
-        controller, allow_missing="runfile" in details, run_ids=run_id
-    )
-    if adapter is None or error is not None:
-        if error is not None or "runfile" not in details:
-            return error or _controller_error(
-                "unsupported_controller", "Crucible MCP is unavailable."
-            )
+    try:
+        adapter, error = await _review_adapter(
+            controller, allow_missing=True, run_ids=run_id
+        )
+    except Exception:
+        logger.warning("Crucible MCP adapter is unavailable for run summary")
+        adapter, error = None, None
+    if error is not None:
+        return error
     wants_summary = "summary" in details
     wants_runfile = "runfile" in details
     ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
@@ -975,13 +976,19 @@ async def get_run_summary(
             else:
                 result["summary_status"] = "unavailable"
 
-    if wants_summary and result.get("summary_status") == "unavailable" and adapter:
+    if wants_summary and result.get("summary_status") == "unavailable":
+        if _ssh is None:
+            try:
+                await _ensure_init()
+            except Exception:
+                logger.warning("SSH initialization failed for historical run summary")
         try:
             summary, run_record, summary_error = await get_local_crucible_run_summary(
                 adapter,
                 run_id,
-                ssh=_ssh if wants_runfile else None,
+                ssh=_ssh,
                 controller=runfile_controller,
+                ticket_id=ticket_id,
             )
         except Exception as exc:
             if not wants_runfile:
@@ -1015,6 +1022,10 @@ async def get_run_summary(
                         "The Crucible MCP summary request failed.",
                         fallback_reason="summary_query_failed",
                     )
+                if summary_error and "not found" not in summary_error.casefold():
+                    return _controller_error(
+                        "historical_lookup_unavailable", summary_error
+                    )
                 return _controller_error(
                     "run_not_found", summary_error or "Run not found."
                 )
@@ -1039,6 +1050,7 @@ async def get_run_summary(
             else:
                 result.update(summary)
                 result["summary_status"] = "available"
+                result["status"] = "ok"
 
     if wants_runfile and run_record is None:
         try:

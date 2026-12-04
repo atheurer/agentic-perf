@@ -2610,12 +2610,15 @@ def _ticket_authorizes_crucible_run(ticket: dict[str, Any], run_id: str) -> bool
 async def _listed_crucible_run(
     adapter: Any | None, run_id: str
 ) -> tuple[dict[str, Any] | None, str | None]:
-    run, error = await find_local_crucible_run(
-        adapter,
-        run_id,
-        ssh=_ssh,
-        controller=ticket_controller_host(_ticket or {}),
-    )
+    try:
+        run, error = await find_local_crucible_run(
+            adapter,
+            run_id,
+            ssh=_ssh,
+            controller=ticket_controller_host(_ticket or {}),
+        )
+    except Exception:
+        return None, "The historical Crucible run lookup failed."
     if error or run is None:
         return None, error
     run_root = run.pop("_run_root", None)
@@ -2696,71 +2699,66 @@ async def get_run_summary(
         )
     wants_summary = "summary" in details
     wants_runfile = "runfile" in details
-    if _crucible_mcp is None and wants_summary and not wants_runfile:
-        return json.dumps(
-            {"status": "unavailable", "reason_code": "crucible_mcp_unavailable"}
-        )
-
     result: dict[str, Any] = {"status": "ok", "run_id": resolved_run_id}
     historical_run: dict[str, Any] | None = None
-    if wants_summary and _crucible_mcp is None:
-        result.update(
-            {
-                "status": "partial",
-                "summary_status": "unavailable",
-                "summary_error": "Crucible MCP is unavailable for run summaries.",
-            }
-        )
-    elif wants_summary:
-        try:
-            raw_summary = await _crucible_mcp.call_tool(
-                "get_run_summary", {"mcp_job_id": resolved_run_id}
-            )
-            summary = (
-                json.loads(raw_summary) if isinstance(raw_summary, str) else raw_summary
-            )
-            if isinstance(summary, dict):
-                result.update(summary)
-                result["summary_status"] = "available"
-                result["identifier_type"] = "mcp_job"
-            else:
-                raise ValueError("Crucible returned an invalid run summary")
-        except Exception as exc:
-            if not _crucible_run_summary_error(exc) and not wants_runfile:
-                return json.dumps(
-                    {
-                        "status": "error",
-                        "reason_code": "summary_unavailable",
-                        "message": "Crucible could not retrieve the run summary.",
-                    }
-                )
+    if wants_summary:
+        if _crucible_mcp is None:
             result["summary_status"] = "unavailable"
-            if not _crucible_run_summary_error(exc):
-                result["summary_error"] = (
-                    "Crucible could not retrieve the requested summary."
+            result["summary_error"] = "Crucible MCP is unavailable for run summaries."
+        else:
+            try:
+                raw_summary = await _crucible_mcp.call_tool(
+                    "get_run_summary", {"mcp_job_id": resolved_run_id}
                 )
-
+                summary = (
+                    json.loads(raw_summary)
+                    if isinstance(raw_summary, str)
+                    else raw_summary
+                )
+                if isinstance(summary, dict):
+                    result.update(summary)
+                    result["summary_status"] = "available"
+                    result["identifier_type"] = "mcp_job"
+                else:
+                    raise ValueError("Crucible returned an invalid run summary")
+            except Exception as exc:
+                result["summary_status"] = "unavailable"
+                if not _crucible_run_summary_error(exc):
+                    result["summary_error"] = (
+                        "Crucible could not retrieve the requested summary."
+                    )
         if result.get("summary_status") == "unavailable":
-            (
-                summary,
-                historical_run,
-                summary_error,
-            ) = await get_local_crucible_run_summary(
-                _crucible_mcp,
-                resolved_run_id,
-                ssh=_ssh,
-                controller=controller,
-            )
+            lookup_failed = False
+            try:
+                (
+                    summary,
+                    historical_run,
+                    summary_error,
+                ) = await get_local_crucible_run_summary(
+                    _crucible_mcp,
+                    resolved_run_id,
+                    ssh=_ssh,
+                    controller=controller,
+                    ticket_id=ticket_id,
+                )
+            except Exception:
+                summary, historical_run = None, None
+                summary_error = "The historical Crucible run lookup failed."
+                lookup_failed = True
             if historical_run is None:
                 result.update(
                     {
                         "status": "partial" if wants_runfile else "error",
-                        "summary_error": str(summary_error)
+                        "summary_error": summary_error
                         or "The historical Crucible run was not found.",
                     }
                 )
                 if not wants_runfile:
-                    result["reason_code"] = "run_not_found"
+                    result["reason_code"] = (
+                        "historical_lookup_unavailable"
+                        if lookup_failed
+                        else "run_not_found"
+                    )
             else:
                 result.update(
                     {
@@ -2781,6 +2779,7 @@ async def get_run_summary(
                 else:
                     result.update(summary)
                     result["summary_status"] = "available"
+                    result["status"] = "ok"
 
     run: dict[str, Any] | None = None
     if wants_runfile:
