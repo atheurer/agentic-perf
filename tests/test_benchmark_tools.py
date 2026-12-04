@@ -503,6 +503,131 @@ async def test_ticket_object_without_ticket_id_fails_closed_before_validation_or
 
 
 @pytest.mark.asyncio
+async def test_validate_rejects_cached_ticket_id_drift_before_refresh_or_mcp_call(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    cached_ticket = {
+        "id": "PERF-CACHED-A",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller-a.example"},
+            "host_bindings": {
+                "H1": {"host": "controller-a.example", "roles": ["controller"]}
+            },
+        },
+    }
+    refreshed_ticket = {
+        "id": "PERF-AUTH-B",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller-b.example"},
+            "host_bindings": {
+                "H1": {"host": "controller-b.example", "roles": ["controller"]}
+            },
+        },
+    }
+    monkeypatch.setenv("TICKET_ID", refreshed_ticket["id"])
+    monkeypatch.setattr(server, "_ticket", cached_ticket)
+    refresh = AsyncMock(return_value=(refreshed_ticket, None))
+    monkeypatch.setattr(server, "_refresh_ticket_for_validation", refresh)
+    benchmark_mcp.controller = "controller-a.example"
+    benchmark_mcp.ticket_id = cached_ticket["id"]
+
+    result = await _benchmark_handlers_with_mcp()["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        harness="crucible",
+    )
+
+    assert result["status"] == "failed"
+    assert result["reason_code"] == "ticket_context_unavailable"
+    assert "does not match TICKET_ID" in result["errors"][0]
+    refresh.assert_not_awaited()
+    assert benchmark_mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_validate_rebinds_crucible_adapter_to_refreshed_controller(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+    from agents.crucible_mcp import CrucibleMCPAdapter
+
+    ticket_id = "PERF-CONTROLLER-REBOUND"
+    old_ticket = {
+        "id": ticket_id,
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller-a.example"},
+            "host_bindings": {
+                "H1": {"host": "controller-a.example", "roles": ["controller"]}
+            },
+        },
+    }
+    current_ticket = {
+        "id": ticket_id,
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller-b.example"},
+            "host_bindings": {
+                "H1": {"host": "controller-b.example", "roles": ["controller"]}
+            },
+        },
+    }
+
+    class BoundAdapter(CrucibleMCPAdapter):
+        def __init__(self, controller: str, ticket_id: str):
+            super().__init__(controller=controller, ticket_id=ticket_id)
+            self.calls = []
+            self.closed = False
+
+        async def health_check(self):
+            return None
+
+        async def call_tool(self, name, arguments):
+            self.calls.append((name, arguments))
+            return json.dumps({"valid": False, "errors": ["test validation result"]})
+
+        async def close(self):
+            self.closed = True
+
+    previous_adapter = BoundAdapter("controller-a.example", ticket_id)
+    refreshed_adapter = BoundAdapter("controller-b.example", ticket_id)
+    rebind_calls = []
+
+    def create_rebound_adapter(*, controller, ticket_id, agent_id):
+        rebind_calls.append((controller, ticket_id, agent_id))
+        return refreshed_adapter
+
+    monkeypatch.setenv("TICKET_ID", ticket_id)
+    monkeypatch.setattr(server, "_ticket", old_ticket)
+    monkeypatch.setattr(server, "_crucible_mcp", previous_adapter)
+    monkeypatch.setattr(
+        "agents.server_utils.assert_ticket_active",
+        AsyncMock(return_value=current_ticket),
+    )
+    monkeypatch.setattr(
+        CrucibleMCPAdapter,
+        "from_config",
+        classmethod(lambda cls, **kwargs: create_rebound_adapter(**kwargs)),
+    )
+
+    result = await _benchmark_handlers_with_mcp()["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        harness="crucible",
+    )
+
+    assert result["status"] != "valid"
+    assert rebind_calls == [("controller-b.example", ticket_id, "benchmark-agent")]
+    assert previous_adapter.closed
+    assert previous_adapter.calls == []
+    assert [name for name, _ in refreshed_adapter.calls] == ["validate_run"]
+
+
+@pytest.mark.asyncio
 async def test_validate_benchmark_maps_structured_mcp_errors(monkeypatch):
     import agents.benchmark.server as server
 

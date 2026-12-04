@@ -429,7 +429,9 @@ async def _refresh_controller_for_tool(
     if error or not assigned:
         return None, error or "The assigned controller could not be resolved."
     if ticket_id and (
-        _crucible_mcp is None or getattr(_crucible_mcp, "controller", None) != assigned
+        _crucible_mcp is None
+        or getattr(_crucible_mcp, "controller", None) != assigned
+        or getattr(_crucible_mcp, "ticket_id", ticket_id) != ticket_id
     ):
         try:
             _crucible_mcp = CrucibleMCPAdapter.from_config(
@@ -443,6 +445,34 @@ async def _refresh_controller_for_tool(
                 f"Could not bind Crucible tools to the refreshed controller ({type(exc).__name__}).",
             )
     return assigned, None
+
+
+async def _rebind_crucible_adapter(controller: str, ticket_id: str) -> str | None:
+    """Rebind a real Crucible adapter when refreshed ticket identity changes."""
+    global _crucible_mcp
+    adapter = _crucible_mcp
+    if not isinstance(adapter, CrucibleMCPAdapter):
+        # Test doubles do not own a real connection or expose its binding.
+        return None
+    if adapter.controller == controller and adapter.ticket_id == ticket_id:
+        return None
+    try:
+        replacement = CrucibleMCPAdapter.from_config(
+            controller=controller,
+            ticket_id=ticket_id,
+            agent_id="benchmark-agent",
+        )
+    except Exception as exc:
+        return (
+            "Could not bind Crucible MCP to the refreshed ticket/controller "
+            f"({type(exc).__name__})."
+        )
+    _crucible_mcp = replacement
+    try:
+        await adapter.close()
+    except Exception:
+        logger.warning("Failed to close stale Crucible MCP adapter", exc_info=True)
+    return None
 
 
 def _legacy_validated_controller(
@@ -7161,6 +7191,7 @@ async def validate_benchmark(
     starts supporting services.
     """
     global _ticket
+    ticket_at_entry = _ticket
     await _require_tool_owner(_CRUCIBLE_TOOL_OWNER)
 
     # Preserve the legacy controller-first positional call while allowing new
@@ -7206,6 +7237,19 @@ async def validate_benchmark(
             }
         )
 
+    cached_context_error = _ticket_context_identity_error(ticket_at_entry or {})
+    if not cached_context_error:
+        cached_context_error = _ticket_context_identity_error(_ticket or {})
+    if cached_context_error:
+        return json.dumps(
+            {
+                "status": "failed",
+                "valid": False,
+                "reason_code": "ticket_context_unavailable",
+                "errors": [cached_context_error],
+            }
+        )
+
     current_ticket, ticket_rejection = await _refresh_ticket_for_validation(
         _ticket or {}, expected_status="executing_benchmark"
     )
@@ -7241,6 +7285,19 @@ async def validate_benchmark(
             }
         )
     controller = assigned_controller
+    ticket_id = str(current_ticket.get("id") or os.environ.get("TICKET_ID", ""))
+    if ticket_id:
+        adapter_error = await _rebind_crucible_adapter(controller, ticket_id)
+        if adapter_error:
+            return json.dumps(
+                {
+                    "status": "failed",
+                    "valid": False,
+                    "reason_code": "controller_mcp_binding_failed",
+                    "harness": harness_name,
+                    "errors": [adapter_error],
+                }
+            )
     run_file = _apply_runfile_safety_directives(run_file)
     from providers.skills.crucible import resolve_crucible_runfile_host_refs
 
