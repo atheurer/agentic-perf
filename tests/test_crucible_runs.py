@@ -17,6 +17,7 @@ from providers.crucible_runs import (
     find_local_crucible_run_over_ssh,
     page_runfile_text,
     read_crucible_runfile,
+    redact_runfile_text,
     validate_crucible_run_path,
 )
 from providers.skills.crucible import extract_crucible_endpoint_identities
@@ -465,3 +466,29 @@ def test_runfile_pages_preserve_utf8_and_reject_bad_offsets():
     invalid, _next, error = page_runfile_text(text, offset=100, max_bytes=100)
     assert invalid is None
     assert "UTF-8 boundary" in error
+
+
+def test_runfile_redaction_covers_nested_credential_names_and_arg_values():
+    document = {
+        "ssh_password": "ssh-password-value",
+        "api_token": "api-token-value",
+        "auth_settings": {"credentials": {"client_secret": "client-secret-value"}},
+        "args": [{"arg": "password", "vals": ["arg-password-value"]}],
+        "ordinary": {"interface": "ens5", "iterations": 3},
+    }
+
+    redacted, error = redact_runfile_text(
+        "PERF-RUNFILE-REDACTION", json.dumps(document)
+    )
+
+    assert error is None
+    assert redacted is not None
+    for secret in (
+        "ssh-password-value",
+        "api-token-value",
+        "client-secret-value",
+        "arg-password-value",
+    ):
+        assert secret not in redacted
+    assert '"interface":"ens5"' in redacted
+    assert '"iterations":3' in redacted

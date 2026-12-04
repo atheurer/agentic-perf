@@ -15,6 +15,7 @@ from providers.crucible_runs import find_local_crucible_run
 from providers.host_identity import (
     collect_host_candidates,
     host_bindings_fingerprint,
+    redact_host_identity_payload,
     redact_host_identity_text,
     register_allocated_host_bindings,
     register_discovered_host_bindings,
@@ -198,23 +199,51 @@ def test_trusted_host_sources_exclude_model_writable_allocation_fields():
     }
 
 
-def test_host_redaction_replaces_exact_tokens_without_corrupting_longer_values():
-    result = redact_host_identity_text(
+def test_host_redaction_changes_identity_fields_and_preserves_network_data():
+    result = redact_host_identity_payload(
         {
             "host": "10.0.0.1",
-            "output": "Connected to 10.0.0.1; next hop 10.0.0.10:8000",
-            "suffix": "node-a.example.test node-a.example.test-2",
+            "interfaces": [
+                {
+                    "name": "ens5",
+                    "ip_address": "10.0.0.1",
+                    "cidr": "10.0.0.1/24",
+                }
+            ],
+            "stdout": "Connected to 10.0.0.1/24; next hop 10.0.0.10:8000",
+            "runfile_text": '{"host":"10.0.0.1"}',
         },
         {
             "10.0.0.1": "host_ref:H1",
-            "node-a.example.test": "host_ref:H2",
         },
     )
     assert result == {
         "host": "host_ref:H1",
-        "output": "Connected to host_ref:H1; next hop 10.0.0.10:8000",
-        "suffix": "host_ref:H2 node-a.example.test-2",
+        "interfaces": [
+            {
+                "name": "ens5",
+                "ip_address": "10.0.0.1",
+                "cidr": "10.0.0.1/24",
+            }
+        ],
+        "stdout": "Connected to 10.0.0.1/24; next hop 10.0.0.10:8000",
+        "runfile_text": '{"host":"10.0.0.1"}',
     }
+
+
+def test_host_identity_text_replacement_requires_an_exact_address():
+    assert (
+        redact_host_identity_text("2001:db8::1", {"2001:db8::1": "host_ref:H1"})
+        == "host_ref:H1"
+    )
+    assert (
+        redact_host_identity_text("2001:db8::1:2", {"2001:db8::1": "host_ref:H1"})
+        == "2001:db8::1:2"
+    )
+    assert (
+        redact_host_identity_text("10.0.0.1/24", {"10.0.0.1": "host_ref:H1"})
+        == "10.0.0.1/24"
+    )
 
 
 def test_discovered_identities_reuse_existing_handle_and_merge_provenance():
@@ -238,7 +267,14 @@ def test_discovered_identities_reuse_existing_handle_and_merge_provenance():
     assert error is None
     assert set(bindings) == {"H1", "H2", "H3"}
     assert bindings["H2"]["roles"] == ["client", "server"]
-    assert bindings["H2"]["discovery_provenance"] == [_provenance()]
+    assert (
+        bindings["H2"]["discovery_provenance"][0]["source_id"]
+        == (_provenance()["source_id"])
+    )
+    assert bindings["H2"]["discovery_provenance"][0]["endpoint_manifest"] == [
+        {"host": "client.example.test", "roles": ["server"]},
+        {"host": "new.example.test", "roles": ["client"]},
+    ]
     assert bindings["H3"]["roles"] == ["client"]
 
     repeated, error = register_discovered_host_bindings(
@@ -258,6 +294,88 @@ def test_discovered_roles_cannot_merge_endpoint_with_controller_handle():
     )
     assert bindings is None
     assert "conflict" in error
+
+
+def test_discovery_reuses_existing_allocation_ssh_identity():
+    existing = {
+        "H1": {
+            "host": "10.0.0.11",
+            "ssh_host": "198.51.100.11",
+            "roles": ["client"],
+        }
+    }
+    bindings, error = register_discovered_host_bindings(
+        existing,
+        [{"host": "198.51.100.11", "roles": ["client"]}],
+        provenance=_provenance(),
+    )
+    assert error is None
+    assert set(bindings) == {"H1"}
+    assert bindings["H1"]["roles"] == ["client"]
+
+
+def test_allocation_reuses_existing_discovered_identity_alias():
+    existing = {
+        "H1": {
+            "host": "198.51.100.11",
+            "roles": ["client"],
+        }
+    }
+    bindings, error = register_allocated_host_bindings(
+        existing,
+        [
+            {
+                "host": "10.0.0.11",
+                "ssh_host": "198.51.100.11",
+                "roles": ["client"],
+            }
+        ],
+        provenance={
+            "source": "resource_allocation",
+            "source_id": "resource:aws:i-abc",
+            "digest": "a" * 64,
+        },
+    )
+    assert error is None
+    assert set(bindings) == {"H1"}
+    assert bindings["H1"]["roles"] == ["client"]
+    assert bindings["H1"]["host"] == "10.0.0.11"
+    assert bindings["H1"]["ssh_host"] == "198.51.100.11"
+    assert "198.51.100.11" in bindings["H1"]["identity_aliases"]
+
+
+@pytest.mark.parametrize("mutation", ["host", "roles", "missing_endpoint"])
+def test_discovery_idempotence_rejects_corrected_or_incomplete_source(
+    mutation,
+):
+    endpoints, error = extract_crucible_endpoint_identities(_safe_metadata())
+    assert error is None
+    bindings, error = register_discovered_host_bindings(
+        {}, endpoints, provenance=_provenance()
+    )
+    assert error is None
+    client_ref = next(
+        ref
+        for ref, binding in bindings.items()
+        if binding["host"] == "client.example.test"
+    )
+    server_ref = next(
+        ref
+        for ref, binding in bindings.items()
+        if binding["host"] == "server.example.test"
+    )
+    if mutation == "host":
+        bindings[client_ref]["host"] = "corrected-client.example.test"
+    elif mutation == "roles":
+        bindings[client_ref]["roles"] = ["server"]
+    else:
+        del bindings[server_ref]
+
+    retried, error = register_discovered_host_bindings(
+        bindings, endpoints, provenance=_provenance()
+    )
+    assert retried is None
+    assert "no longer" in error or "missing" in error
 
 
 def test_provider_allocations_register_role_and_ssh_identities_stably():
@@ -359,6 +477,7 @@ def test_separate_reservation_batches_register_their_matching_ticket_roles():
         },
     )
     assert error is None
+    ticket_fields["host_bindings"] = first
 
     client_endpoints, error = resource_server._allocated_endpoint_identities(
         ticket_fields,
@@ -380,6 +499,61 @@ def test_separate_reservation_batches_register_their_matching_ticket_roles():
     assert error is None
     assert combined["H1"]["roles"] == ["controller"]
     assert combined["H2"]["roles"] == ["client"]
+
+
+def test_provider_role_counts_cannot_overfill_or_omit_required_roles():
+    import agents.resource.server as resource_server
+
+    endpoints, error = resource_server._allocated_endpoint_identities(
+        {
+            "required_hosts": [
+                {"roles": ["controller"]},
+                {"roles": ["client"]},
+            ]
+        },
+        ["controller-a.example.test", "controller-b.example.test"],
+        "aws",
+        {"instance_specs": [{"role": "controller", "count": 2}]},
+        {},
+    )
+    assert endpoints == []
+    assert "remaining ticket requirements" in error
+
+    endpoints, error = resource_server._allocated_endpoint_identities(
+        {
+            "required_hosts": [
+                {"roles": ["controller"]},
+                {"roles": ["client"]},
+            ]
+        },
+        ["controller-a.example.test", "controller-b.example.test"],
+        "aws",
+        {
+            "instance_specs": [
+                {"role": "controller", "count": 1},
+                {"role": "server", "count": 1},
+            ]
+        },
+        {},
+    )
+    assert endpoints == []
+    assert "do not match the remaining ticket requirements" in error
+
+
+def test_provider_keeps_one_co_located_multi_role_requirement_on_one_host():
+    import agents.resource.server as resource_server
+
+    endpoints, error = resource_server._allocated_endpoint_identities(
+        {"required_hosts": [{"roles": ["client", "server"]}]},
+        ["combined.example.test"],
+        "aws",
+        {"instance_specs": [{"role": "client", "count": 1}]},
+        {},
+    )
+    assert error is None
+    assert endpoints == [
+        {"host": "combined.example.test", "roles": ["client", "server"]}
+    ]
 
 
 def test_unordered_provider_cannot_assign_distinct_roles_by_list_position():
@@ -745,13 +919,86 @@ def test_shared_host_catalog_discloses_refs_but_not_identities():
 def test_run_registry_authorization_uses_ticket_context_or_human_authored_text():
     run_id = "iperf--2026-12-03_05:11:06_UTC--prior"
     ticket = {"custom_fields": {"run_id": run_id}}
-    assert _ticket_authorizes_crucible_run(ticket, run_id)
+    assert not _ticket_authorizes_crucible_run(ticket, run_id)
     assert _ticket_authorizes_crucible_run(
         {"description": f"Reuse the earlier run {run_id}."}, run_id
     )
     assert not _ticket_authorizes_crucible_run(
+        {
+            "custom_fields": {
+                "benchmark_result": {"crucible_mcp_job_id": run_id},
+                "execution_plan": {"run_ids": [run_id]},
+            }
+        },
+        run_id,
+    )
+    assert not _ticket_authorizes_crucible_run(
         {"comments": [{"author": "benchmark-agent", "body": run_id}]}, run_id
     )
+
+
+@pytest.mark.asyncio
+async def test_benchmark_controller_refresh_rebinds_cached_crucible_adapter(
+    monkeypatch,
+):
+    import agents.benchmark.server as benchmark_server
+    import agents.server_utils
+
+    cached = {
+        "id": "PERF-REFRESH-CONTROLLER",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "old-controller.example"},
+            "host_bindings": {
+                "H1": {"host": "old-controller.example", "roles": ["controller"]}
+            },
+        },
+    }
+    fresh = {
+        "id": cached["id"],
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "new-controller.example"},
+            "host_bindings": {
+                "H1": {"host": "new-controller.example", "roles": ["controller"]}
+            },
+        },
+    }
+    monkeypatch.setenv("TICKET_ID", cached["id"])
+    monkeypatch.setattr(benchmark_server, "_ticket", cached)
+
+    class Adapter:
+        def __init__(self, controller):
+            self.controller = controller
+
+    monkeypatch.setattr(
+        benchmark_server, "_crucible_mcp", Adapter("old-controller.example")
+    )
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=fresh),
+    )
+    created = []
+    monkeypatch.setattr(
+        benchmark_server.CrucibleMCPAdapter,
+        "from_config",
+        lambda **kwargs: created.append(kwargs) or Adapter(kwargs["controller"]),
+    )
+
+    controller, error = await benchmark_server._refresh_controller_for_tool("H1")
+
+    assert error is None
+    assert controller == "new-controller.example"
+    assert benchmark_server._ticket == fresh
+    assert benchmark_server._crucible_mcp.controller == "new-controller.example"
+    assert created == [
+        {
+            "controller": "new-controller.example",
+            "ticket_id": cached["id"],
+            "agent_id": "benchmark-agent",
+        }
+    ]
 
 
 class _LocalRunsMCP:
@@ -914,8 +1161,11 @@ async def test_infra_tools_resolve_handles_redact_results_and_keep_explicit_host
 
     result = json.loads(await server.check_hosts(["host_ref:H2"]))
     assert fake_ssh.calls[0][0] == "node.example.test"
-    assert "node.example.test" not in json.dumps(result)
-    assert "host_ref:H2" in json.dumps(result)
+    assert result["reachable"] == ["host_ref:H2"]
+    assert "host_ref:H2" in result["results"]
+    assert result["results"]["host_ref:H2"]["system_info"].startswith(
+        "node.example.test\n"
+    )
 
     fake_ssh.calls.clear()
     result = json.loads(await server.check_hosts(["node.example.test"]))
@@ -970,6 +1220,7 @@ async def test_provisioning_tools_resolve_handle_and_preserve_explicit_host(
     assert explicit["results"]["client-ssh.example.test"]["host"] == (
         "client-ssh.example.test"
     )
+    assert via_ref["results"]["host_ref:H2"]["status"] == "success"
 
 
 @pytest.mark.asyncio

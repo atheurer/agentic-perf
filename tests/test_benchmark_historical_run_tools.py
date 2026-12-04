@@ -58,8 +58,14 @@ def _ticket() -> dict:
 
 
 class _RunAdapter:
-    def __init__(self, *, listing_available: bool = True):
+    def __init__(
+        self,
+        *,
+        listing_available: bool = True,
+        local_summary: dict | None = None,
+    ):
         self.listing_available = listing_available
+        self.local_summary = local_summary
         self.calls: list[tuple[str, dict]] = []
 
     async def call_tool(self, name: str, arguments: dict) -> str:
@@ -67,6 +73,8 @@ class _RunAdapter:
         if name == "get_run_summary":
             raise RuntimeError("unknown mcp job")
         if name == "get_local_run_summary":
+            if self.local_summary is not None:
+                return json.dumps(self.local_summary)
             raise RuntimeError("result-summary unavailable for failed run")
         if name == "list_local_runs":
             if not self.listing_available:
@@ -174,18 +182,52 @@ async def test_run_summary_reads_failed_historical_runfile_after_mcp_listing_fai
         )
     )
 
-    assert result["status"] == "partial"
-    assert result["summary_status"] == "unavailable"
+    assert result["status"] == "ok"
+    assert "summary_status" not in result
     assert result["run_status"] == "failed"
     assert result["runfile_status"] == "available"
     assert '"host":"10.0.0.21"' in result["runfile"]["content"]
     assert "hunter2-secret" not in result["runfile"]["content"]
     assert '"password":"[REDACTED:sensitive_key]"' in result["runfile"]["content"]
+    assert [name for name, _args in adapter.calls] == ["list_local_runs"]
+    assert all(call[0] == "controller.example.test" for call in ssh.calls)
+
+
+@pytest.mark.asyncio
+async def test_summary_only_falls_back_to_historical_result_summary(
+    initialized_benchmark,
+):
+    ticket, adapter, _ssh = initialized_benchmark
+    ticket["description"] = f"Run historical benchmark {RUN_ID}."
+
+    result = json.loads(await server.get_run_summary(controller_ref="H1"))
+
+    assert result["status"] == "partial"
+    assert result["identifier_type"] == "historical_run"
+    assert result["run_status"] == "failed"
+    assert result["summary_status"] == "unavailable"
     assert [name for name, _args in adapter.calls] == [
         "get_run_summary",
         "list_local_runs",
+        "get_local_run_summary",
     ]
-    assert all(call[0] == "controller.example.test" for call in ssh.calls)
+
+
+@pytest.mark.asyncio
+async def test_summary_only_returns_successful_historical_result(
+    initialized_benchmark, monkeypatch
+):
+    _ticket, _adapter, _ssh = initialized_benchmark
+    adapter = _RunAdapter(local_summary={"summary": {"throughput": 42}})
+    monkeypatch.setattr(server, "_crucible_mcp", adapter)
+
+    result = json.loads(await server.get_run_summary(controller_ref="H1"))
+
+    assert result["status"] == "ok"
+    assert result["identifier_type"] == "historical_run"
+    assert result["run_status"] == "failed"
+    assert result["summary_status"] == "available"
+    assert result["summary"] == {"throughput": 42}
 
 
 @pytest.mark.asyncio
@@ -194,6 +236,7 @@ async def test_registry_update_registers_host_refs_only_after_successful_cas(
     initialized_benchmark, monkeypatch, fail_persist
 ):
     ticket, _adapter, ssh = initialized_benchmark
+    ticket["description"] = f"Reuse the historical run {RUN_ID}."
     updated_ticket = json.loads(json.dumps(ticket))
     captured_audit = []
     client = _PersistClient(updated_ticket, fail=fail_persist)

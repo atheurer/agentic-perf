@@ -14,6 +14,8 @@ from ..models import (
     CreateTicketRequest,
     ExtendIterationsRequest,
     HarnessInstallsRequest,
+    HostBindingsLaunchFenceReconciliationRequest,
+    HostBindingsLaunchFenceRequest,
     HostBindingsRequest,
     KernelControlRequest,
     TicketStatus,
@@ -521,6 +523,103 @@ def update_host_bindings(ticket_id: str, body: HostBindingsRequest, request: Req
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/{ticket_id}/host-bindings/launch-fence")
+def claim_host_bindings_launch_fence(
+    ticket_id: str, body: HostBindingsLaunchFenceRequest, request: Request
+):
+    """Atomically bind a trusted launch to the current registry snapshot."""
+    store = _get_store(request)
+    principal = _get_principal(request)
+    if principal.kind != "service":
+        raise HTTPException(status_code=403, detail="service authentication required")
+    try:
+        session_id, epoch, claim_id, leader_only = mutation_fence(request)
+        return store.claim_host_bindings_launch_fence(
+            ticket_id,
+            launch_id=body.launch_id,
+            validation_id=body.validation_id,
+            expected_fingerprint=body.host_bindings_fingerprint,
+            session_id=session_id,
+            epoch=epoch,
+            claim_id=claim_id,
+            leader_only=leader_only,
+        ).model_dump(mode="json")
+    except TicketNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HostBindingsChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ClaimFenceError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": exc.reason, "message": str(exc)},
+        ) from exc
+
+
+@router.delete("/{ticket_id}/host-bindings/launch-fence/{launch_id}")
+def release_host_bindings_launch_fence(
+    ticket_id: str, launch_id: str, request: Request
+):
+    """Release the exact trusted launch fence after the launch call resolves."""
+    store = _get_store(request)
+    principal = _get_principal(request)
+    if principal.kind != "service":
+        raise HTTPException(status_code=403, detail="service authentication required")
+    try:
+        session_id, epoch, claim_id, leader_only = mutation_fence(request)
+        return store.release_host_bindings_launch_fence(
+            ticket_id,
+            launch_id=launch_id,
+            session_id=session_id,
+            epoch=epoch,
+            claim_id=claim_id,
+            leader_only=leader_only,
+        ).model_dump(mode="json")
+    except TicketNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HostBindingsChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ClaimFenceError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": exc.reason, "message": str(exc)},
+        ) from exc
+
+
+@router.post("/{ticket_id}/host-bindings/launch-fence/{launch_id}/reconcile-release")
+def reconcile_release_host_bindings_launch_fence(
+    ticket_id: str,
+    launch_id: str,
+    body: HostBindingsLaunchFenceReconciliationRequest,
+    request: Request,
+):
+    """Release a crash-stale fence after an operator resolves the launch."""
+    store = _get_store(request)
+    principal = _get_principal(request)
+    if principal.kind != "service":
+        raise HTTPException(status_code=403, detail="service authentication required")
+    try:
+        session_id, epoch, claim_id, leader_only = mutation_fence(request)
+        return store.release_host_bindings_launch_fence(
+            ticket_id,
+            launch_id=launch_id,
+            resolution=body.resolution,
+            resolution_reference=body.resolution_reference,
+            session_id=session_id,
+            epoch=epoch,
+            claim_id=claim_id,
+            leader_only=leader_only,
+        ).model_dump(mode="json")
+    except TicketNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HostBindingsChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ClaimFenceError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": exc.reason, "message": str(exc)},
+        ) from exc
 
 
 @router.post("/{ticket_id}/claim", dependencies=[Depends(_require_claim_control)])

@@ -397,6 +397,25 @@ class HostBindingsRequest(BaseModel):
     ]
 
 
+class HostBindingsLaunchFenceRequest(BaseModel):
+    """Claim the registry snapshot for one imminent benchmark launch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    launch_id: StrictStr = Field(min_length=1, max_length=128)
+    validation_id: StrictStr = Field(min_length=1, max_length=255)
+    host_bindings_fingerprint: StrictStr = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class HostBindingsLaunchFenceReconciliationRequest(BaseModel):
+    """Release a stale launch fence after external outcome reconciliation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    resolution: Literal["launch_confirmed", "launch_not_started"]
+    resolution_reference: StrictStr = Field(min_length=1, max_length=128)
+
+
 class ExtendIterationsRequest(BaseModel):
     """A retryable addition, explicit unlimited control, or legacy migration."""
 
@@ -458,6 +477,7 @@ _VALIDATION_RESERVED_FIELDS = frozenset(
         "benchmark_validation_records",
         "benchmark_validation_manifest",
         "validated_run_file",
+        "host_bindings_launch_fence",
     }
 )
 

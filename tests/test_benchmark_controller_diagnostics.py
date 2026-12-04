@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -125,22 +126,31 @@ async def test_diagnostics_classify_controller_service_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_diagnostics_reject_controller_mismatch(monkeypatch):
+    import agents.server_utils as server_utils
+
+    ticket = {
+        "id": "PERF-TEST",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {
+                    "host": "controller.example",
+                    "ssh_host": "controller.example",
+                    "roles": ["controller"],
+                }
+            },
+        },
+    }
     monkeypatch.setattr(
         benchmark,
         "_ticket",
-        {
-            "id": "PERF-TEST",
-            "custom_fields": {
-                "assigned_hardware_ips": {"controller": "controller.example"},
-                "host_bindings": {
-                    "H1": {
-                        "host": "controller.example",
-                        "ssh_host": "controller.example",
-                        "roles": ["controller"],
-                    }
-                },
-            },
-        },
+        ticket,
+    )
+    monkeypatch.setattr(
+        server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
     )
     result = json.loads(await benchmark.get_controller_diagnostics("other.example"))
 

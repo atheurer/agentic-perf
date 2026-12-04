@@ -192,6 +192,40 @@ async def find_local_crucible_run(
     )
 
 
+async def get_local_crucible_run_summary(
+    adapter: Any | None,
+    run_id: str,
+    *,
+    ssh: Any | None = None,
+    controller: str | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | BaseException | None]:
+    """Resolve an exact historical run and request its local result summary.
+
+    The returned run record remains available when the run exists but its
+    result summary does not, which lets callers report failed runs accurately
+    and still satisfy an independent runfile request.
+    """
+    run, error = await find_local_crucible_run(
+        adapter, run_id, ssh=ssh, controller=controller
+    )
+    if error or run is None:
+        return None, None, error or "The historical Crucible run was not found."
+
+    run_root = run.pop("_run_root", None)
+    path, path_error = validate_crucible_run_path(run.get("path"), run_root=run_root)
+    if path_error or path is None:
+        return None, None, path_error or "Crucible returned an invalid run path."
+    run["path"] = path
+
+    if adapter is None:
+        return None, run, "Crucible MCP is unavailable for historical summaries."
+    try:
+        raw = await adapter.call_tool("get_local_run_summary", {"run_path": path})
+        return decode_crucible_result(raw), run, None
+    except Exception as exc:
+        return None, run, exc
+
+
 def crucible_run_lookup_command(run_id: str) -> str:
     """Build a bounded reader for Crucible's documented run metadata files."""
     if not isinstance(run_id, str) or not run_id.strip() or len(run_id) > 512:

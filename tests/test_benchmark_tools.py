@@ -646,6 +646,9 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
         async def acquire(self):
             return self.record, "acquired"
 
+        async def peek_terminal(self):
+            return None
+
         async def start_renewal(self, _record):
             return None
 
@@ -660,6 +663,12 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
             return None
 
     monkeypatch.setattr(server, "_BenchmarkOperation", TestOperation)
+    claim_launch_fence = AsyncMock(return_value=None)
+    release_launch_fence = AsyncMock(return_value=None)
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim_launch_fence)
+    monkeypatch.setattr(
+        server, "_release_host_bindings_launch_fence", release_launch_fence
+    )
     monkeypatch.setattr(
         server,
         "_autoconsume_runfile_approval",
@@ -728,6 +737,8 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
         harness="crucible",
     )
     assert result["status"] == "completed", result
+    claim_launch_fence.assert_awaited_once()
+    release_launch_fence.assert_awaited_once()
     prepare_document = next(
         arguments["document"]
         for name, arguments in benchmark_mcp.calls
@@ -918,6 +929,146 @@ async def test_execution_rechecks_registry_after_prepare_before_start(
         "validate_run",
         "prepare_run",
     ]
+
+
+@pytest.mark.asyncio
+async def test_execution_fences_correction_after_final_check_before_start(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.store import HostBindingsChangedError
+
+    ticket = {
+        "id": "PERF-LAUNCH-FENCE-RACE",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+                "H2": {"host": "client.example", "roles": ["client"]},
+            },
+        },
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(server, "_validation_records", {})
+
+    class TestOperation:
+        def __init__(self, *_args):
+            self.record = {"external_ids": {}}
+
+        async def acquire(self):
+            return self.record, "acquired"
+
+        async def peek_terminal(self):
+            return None
+
+        async def start_renewal(self, _record):
+            return None
+
+        async def transition(self, _state, _record, **kwargs):
+            self.record.update(kwargs)
+            return self.record
+
+        async def terminalize(self, _record, _outcome, _descriptor):
+            return True
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(server, "_BenchmarkOperation", TestOperation)
+    monkeypatch.setattr(
+        server,
+        "_autoconsume_runfile_approval",
+        AsyncMock(
+            return_value={
+                "status": "ok",
+                "approval_request_id": "apr-" + "a" * 32,
+                "already_consumed": True,
+            }
+        ),
+    )
+
+    class FenceStore:
+        def __init__(self):
+            self.active_launch = None
+            self.correction_rejected = False
+
+        def claim(self, launch_id, snapshot):
+            assert host_bindings_fingerprint(
+                ticket["custom_fields"]["host_bindings"]
+            ) == host_bindings_fingerprint(snapshot["custom_fields"]["host_bindings"])
+            self.active_launch = launch_id
+            try:
+                raise HostBindingsChangedError("registry is fenced")
+            except HostBindingsChangedError:
+                self.correction_rejected = True
+
+        def release(self, launch_id):
+            assert self.active_launch == launch_id
+            self.active_launch = None
+
+    fence_store = FenceStore()
+    monkeypatch.setattr(
+        server,
+        "_claim_host_bindings_launch_fence",
+        lambda _ticket_id, _validation_id, snapshot, launch_id: _async_claim(
+            fence_store, snapshot, launch_id
+        ),
+    )
+    monkeypatch.setattr(
+        server,
+        "_release_host_bindings_launch_fence",
+        lambda _ticket_id, launch_id: _async_release(fence_store, launch_id),
+    )
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        controller_ref="H1",
+        run_file={
+            "benchmarks": [{"name": "uperf", "mv-params": {}}],
+            "tags": {},
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "remotes": [
+                        {
+                            "engines": [{"role": "client"}],
+                            "config": {"host_ref": "H2"},
+                        }
+                    ],
+                }
+            ],
+        },
+        harness="crucible",
+    )
+    assert validation["status"] == "valid"
+    start = benchmark_mcp.call_tool
+
+    async def assert_fenced_at_start(name, arguments):
+        if name == "start_run":
+            assert fence_store.active_launch is not None
+            assert fence_store.correction_rejected
+        return await start(name, arguments)
+
+    monkeypatch.setattr(benchmark_mcp, "call_tool", assert_fenced_at_start)
+    result = await handlers["execute_benchmark"](
+        controller_ref="H1",
+        validation_id=validation["validation_id"],
+        harness="crucible",
+    )
+    assert result["status"] == "completed"
+    assert fence_store.active_launch is None
+    assert [name for name, _ in benchmark_mcp.calls].count("start_run") == 1
+
+
+async def _async_claim(store, snapshot, launch_id):
+    store.claim(launch_id, snapshot)
+    return None
+
+
+async def _async_release(store, launch_id):
+    store.release(launch_id)
 
 
 @pytest.mark.asyncio

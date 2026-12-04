@@ -101,6 +101,7 @@ class _FakeApprovalsAPI:
         self.fail_list_after_consume = fail_list_after_consume
         self.approval_seq = 0
         self.approvals: list[dict] = []
+        self.host_binding_fences: dict[str, dict] = {}
 
     async def get(self, url: str, **kwargs) -> _Response:
         self.calls.append((str(url), {}))
@@ -122,6 +123,15 @@ class _FakeApprovalsAPI:
 
     async def post(self, url: str, json: dict | None = None, **kwargs) -> _Response:
         self.calls.append((str(url), dict(json or {})))
+        if str(url).endswith("/host-bindings/launch-fence"):
+            launch_id = str((json or {}).get("launch_id", ""))
+            fingerprint = str((json or {}).get("host_bindings_fingerprint", ""))
+            if not launch_id or len(fingerprint) != 64:
+                return _Response(422, {"detail": "invalid launch fence"})
+            if launch_id in self.host_binding_fences:
+                return _Response(409, {"detail": "launch fence already exists"})
+            self.host_binding_fences[launch_id] = dict(json or {})
+            return _Response(200, {"launch_id": launch_id})
         if str(url).endswith("/approvals"):
             if self.fail_create:
                 return _Response(409, {"detail": "approval rejected: claim_expired"})
@@ -228,6 +238,15 @@ class _FakeApprovalsAPI:
             return _Response(200, {})
         return _Response(404, {"detail": "unexpected url"})
 
+    async def delete(self, url: str, **kwargs) -> _Response:
+        self.calls.append((str(url), {}))
+        if "/host-bindings/launch-fence/" in str(url):
+            launch_id = str(url).rsplit("/", 1)[-1]
+            if self.host_binding_fences.pop(launch_id, None) is None:
+                return _Response(404, {"detail": "launch fence not found"})
+            return _Response(200, {"launch_id": launch_id})
+        return _Response(404, {"detail": "unexpected url"})
+
 
 class _FakeClient:
     """AuditedAsyncHTTPClient stand-in routing to the shared fake API."""
@@ -320,6 +339,9 @@ async def test_autoapproval_runs_the_benchmark_without_a_pause(tmp_path, monkeyp
     urls = [url for url, _ in api.calls]
     assert any(u.endswith("/approvals") for u in urls)
     assert any("/resolve" in u for u in urls)
+    assert any(u.endswith("/host-bindings/launch-fence") for u in urls)
+    assert any("/host-bindings/launch-fence/" in u for u in urls)
+    assert api.host_binding_fences == {}
     create_bodies = [
         body for url, body in api.calls if url.endswith("/approvals") and body
     ]

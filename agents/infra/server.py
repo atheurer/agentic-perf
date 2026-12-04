@@ -427,9 +427,9 @@ def _requires_ssh_context(tool: Any) -> Any:
         if payload is None:
             return result
 
-        from providers.host_identity import redact_host_identity_text
+        from providers.host_identity import redact_host_identity_payload
 
-        return json.dumps(redact_host_identity_text(payload, resolved_to_ref))
+        return json.dumps(redact_host_identity_payload(payload, resolved_to_ref))
 
     return wrapped
 

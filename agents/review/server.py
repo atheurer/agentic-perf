@@ -46,6 +46,7 @@ from agents.skill_gateway import (
 )
 from providers.crucible_runs import (
     find_local_crucible_run,
+    get_local_crucible_run_summary,
     page_runfile_text,
     read_crucible_runfile,
     redact_runfile_text,
@@ -945,13 +946,16 @@ async def get_run_summary(
             return error or _controller_error(
                 "unsupported_controller", "Crucible MCP is unavailable."
             )
+    wants_summary = "summary" in details
+    wants_runfile = "runfile" in details
     ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
     runfile_controller = ticket_controller_host(_ticket) or controller
     result: dict[str, Any] = {"run_id": run_id}
     run_record: dict[str, Any] | None = None
-    if adapter is None:
+    mcp_summary_error: BaseException | None = None
+    if wants_summary and adapter is None:
         result["summary_status"] = "unavailable"
-    else:
+    elif wants_summary:
         try:
             raw = await adapter.call_tool("get_run_summary", {"mcp_job_id": run_id})
             summary = _decode_mcp_result(raw)
@@ -959,8 +963,9 @@ async def get_run_summary(
             result["identifier_type"] = "mcp_job"
             result["summary_status"] = "available"
         except Exception as exc:
+            mcp_summary_error = exc
             if not _unknown_mcp_identifier(exc):
-                if "runfile" not in details:
+                if not wants_runfile:
                     return _mcp_controller_error(
                         exc,
                         "The Crucible MCP summary request failed.",
@@ -970,21 +975,80 @@ async def get_run_summary(
             else:
                 result["summary_status"] = "unavailable"
 
-    if "runfile" in details or result.get("summary_status") == "unavailable":
+    if wants_summary and result.get("summary_status") == "unavailable" and adapter:
         try:
-            run_record, lookup_error = await find_local_crucible_run(
+            summary, run_record, summary_error = await get_local_crucible_run_summary(
                 adapter,
                 run_id,
-                ssh=_ssh if "runfile" in details else None,
+                ssh=_ssh if wants_runfile else None,
                 controller=runfile_controller,
             )
         except Exception as exc:
-            if "runfile" not in details:
+            if not wants_runfile:
                 return _mcp_controller_error(
                     exc,
                     "The Crucible local-run lookup failed.",
                     fallback_reason="local_run_lookup_failed",
                 )
+            result.update(
+                {
+                    "status": "partial",
+                    "summary_status": "unavailable",
+                    "summary_error": "The Crucible local-run lookup failed.",
+                }
+            )
+            summary = None
+            summary_error = "The Crucible local-run lookup failed."
+        if run_record is None:
+            if wants_runfile:
+                result.update(
+                    {
+                        "status": "partial",
+                        "summary_status": "unavailable",
+                        "summary_error": summary_error,
+                    }
+                )
+            else:
+                if mcp_summary_error is not None:
+                    return _mcp_controller_error(
+                        mcp_summary_error,
+                        "The Crucible MCP summary request failed.",
+                        fallback_reason="summary_query_failed",
+                    )
+                return _controller_error(
+                    "run_not_found", summary_error or "Run not found."
+                )
+        else:
+            result["identifier_type"] = "historical_run"
+            result["run_status"] = run_record.get("status")
+            if summary is None:
+                if isinstance(summary_error, BaseException) and not wants_runfile:
+                    return _mcp_controller_error(
+                        summary_error,
+                        "The historical Crucible result summary is unavailable.",
+                        fallback_reason="result_unavailable",
+                    )
+                result.update(
+                    {
+                        "status": "partial",
+                        "summary_status": "unavailable",
+                        "summary_error": str(summary_error)
+                        or "The historical result summary is unavailable.",
+                    }
+                )
+            else:
+                result.update(summary)
+                result["summary_status"] = "available"
+
+    if wants_runfile and run_record is None:
+        try:
+            run_record, lookup_error = await find_local_crucible_run(
+                adapter,
+                run_id,
+                ssh=_ssh,
+                controller=runfile_controller,
+            )
+        except Exception:
             result.update(
                 {
                     "status": "partial",
@@ -994,24 +1058,23 @@ async def get_run_summary(
             )
             return json.dumps(result)
         if run_record is None:
-            if "runfile" in details:
-                result.update(
-                    {
-                        "status": "partial",
-                        "runfile_status": "unavailable",
-                        "runfile_error": lookup_error,
-                    }
-                )
-                return json.dumps(result)
-            return _controller_error("run_not_found", lookup_error or "Run not found.")
-        result["identifier_type"] = "historical_run"
-        result["run_status"] = run_record.get("status")
+            result.update(
+                {
+                    "status": "partial",
+                    "runfile_status": "unavailable",
+                    "runfile_error": lookup_error,
+                }
+            )
+            return json.dumps(result)
+
+    run_path: str | None = None
+    if run_record is not None:
         run_root = run_record.pop("_run_root", None)
         run_path, path_error = validate_crucible_run_path(
             run_record.get("path"), run_root=run_root
         )
         if path_error or run_path is None:
-            if "runfile" in details:
+            if wants_runfile:
                 result.update(
                     {
                         "status": "partial",
@@ -1021,74 +1084,59 @@ async def get_run_summary(
                 )
                 return json.dumps(result)
             return _controller_error("run_not_found", path_error or "Invalid run path.")
-        if result.get("summary_status") == "unavailable" and adapter is not None:
-            try:
-                raw = await adapter.call_tool(
-                    "get_local_run_summary", {"run_path": run_path}
-                )
-                summary = _decode_mcp_result(raw)
-                result.update(summary)
-                result["summary_status"] = "available"
-            except Exception as exc:
-                if "runfile" not in details:
-                    return _mcp_controller_error(
-                        exc, "The Crucible MCP historical summary request failed."
-                    )
-                result["summary_status"] = "unavailable"
-                result.setdefault("status", "partial")
-        if "runfile" in details:
-            runfile, read_error = await read_crucible_runfile(
-                _ssh, runfile_controller, run_path
+        run_record["path"] = run_path
+
+    if wants_runfile and run_record is not None and run_path is not None:
+        runfile, read_error = await read_crucible_runfile(
+            _ssh, runfile_controller, run_path
+        )
+        if read_error or runfile is None:
+            result.update(
+                {
+                    "status": "partial",
+                    "runfile_status": "unavailable",
+                    "runfile_error": read_error,
+                }
             )
-            if read_error or runfile is None:
+        else:
+            safe_text, redact_error = redact_runfile_text(ticket_id, runfile["text"])
+            if safe_text is None:
                 result.update(
                     {
                         "status": "partial",
                         "runfile_status": "unavailable",
-                        "runfile_error": read_error,
+                        "runfile_error": redact_error,
                     }
                 )
             else:
-                safe_text, redact_error = redact_runfile_text(
-                    ticket_id, runfile["text"]
+                chunk, next_offset, page_error = page_runfile_text(
+                    safe_text,
+                    offset=runfile_offset,
+                    max_bytes=runfile_max_bytes,
                 )
-                if safe_text is None:
+                if page_error or chunk is None:
                     result.update(
                         {
                             "status": "partial",
                             "runfile_status": "unavailable",
-                            "runfile_error": redact_error,
+                            "runfile_error": page_error,
                         }
                     )
                 else:
-                    chunk, next_offset, page_error = page_runfile_text(
-                        safe_text,
-                        offset=runfile_offset,
-                        max_bytes=runfile_max_bytes,
+                    result.update(
+                        {
+                            "runfile_status": "available",
+                            "run_path": run_path,
+                            "runfile": {
+                                "content": chunk,
+                                "offset": runfile_offset,
+                                "next_offset": next_offset,
+                                "size_bytes": len(safe_text.encode("utf-8")),
+                                "sha256": runfile["sha256"],
+                                "truncated": next_offset is not None,
+                            },
+                        }
                     )
-                    if page_error or chunk is None:
-                        result.update(
-                            {
-                                "status": "partial",
-                                "runfile_status": "unavailable",
-                                "runfile_error": page_error,
-                            }
-                        )
-                    else:
-                        result.update(
-                            {
-                                "runfile_status": "available",
-                                "run_path": run_path,
-                                "runfile": {
-                                    "content": chunk,
-                                    "offset": runfile_offset,
-                                    "next_offset": next_offset,
-                                    "size_bytes": len(safe_text.encode("utf-8")),
-                                    "sha256": runfile["sha256"],
-                                    "truncated": next_offset is not None,
-                                },
-                            }
-                        )
     return json.dumps(result)
 
 

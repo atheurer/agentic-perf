@@ -190,11 +190,7 @@ def _resolve_resource_host_reference(tool: Any) -> Any:
             try:
                 payload = json.loads(result)
             except (TypeError, ValueError):
-                from providers.host_identity import redact_host_identity_text
-
-                return redact_host_identity_text(
-                    result, {canonical.casefold(): f"host_ref:{ref}"}
-                )
+                return result
 
             return json.dumps(_redact_resource_host_ref_output(payload, canonical, ref))
         return result
@@ -203,9 +199,11 @@ def _resolve_resource_host_reference(tool: Any) -> Any:
 
 
 def _redact_resource_host_ref_output(value: Any, canonical: str, ref: str) -> Any:
-    from providers.host_identity import redact_host_identity_text
+    from providers.host_identity import redact_host_identity_payload
 
-    return redact_host_identity_text(value, {canonical.casefold(): f"host_ref:{ref}"})
+    return redact_host_identity_payload(
+        value, {canonical.casefold(): f"host_ref:{ref}"}
+    )
 
 
 async def _get_skill_provider():
@@ -408,7 +406,11 @@ def _allocated_endpoint_identities(
     ):
         return [], "provider returned no complete host identity list"
     allocated_hosts = [host.strip() for host in hosts]
-    if len(set(allocated_hosts)) != len(allocated_hosts):
+
+    def host_key(value: str) -> str:
+        return value.strip().rstrip(".").casefold()
+
+    if len({host_key(host) for host in allocated_hosts}) != len(allocated_hosts):
         return [], "provider returned duplicate host identities"
 
     provider_roles: list[str] = []
@@ -453,6 +455,75 @@ def _allocated_endpoint_identities(
             )
         )
 
+    ip_mapping = provider_metadata.get("ip_mapping")
+    ip_mapping = ip_mapping if isinstance(ip_mapping, dict) else {}
+    current_identity_keys = {host_key(host) for host in allocated_hosts}
+    for public, private in ip_mapping.items():
+        if not isinstance(public, str) or not isinstance(private, str):
+            continue
+        if (
+            host_key(public) in current_identity_keys
+            or host_key(private) in current_identity_keys
+        ):
+            current_identity_keys.update({host_key(public), host_key(private)})
+
+    remaining_slots = list(role_sets)
+
+    def consume_existing_allocation(roles: list[str]) -> bool:
+        normalized = sorted(
+            set(role.strip().casefold() for role in roles if role.strip())
+        )
+        exact = [
+            index for index, slot in enumerate(remaining_slots) if slot == normalized
+        ]
+        if not exact:
+            exact = [
+                index
+                for index, slot in enumerate(remaining_slots)
+                if normalized and set(normalized).issubset(set(slot))
+            ]
+        if not exact:
+            return False
+        if len({tuple(remaining_slots[index]) for index in exact}) > 1:
+            return False
+        remaining_slots.pop(exact[0])
+        return True
+
+    if required_hosts:
+        existing_bindings = ticket_fields.get("host_bindings", {})
+        if not isinstance(existing_bindings, dict):
+            return [], "ticket host registry is malformed during role accounting"
+        for binding in existing_bindings.values():
+            if not isinstance(binding, dict):
+                continue
+            allocations = binding.get("allocation_provenance", [])
+            if not isinstance(allocations, list) or not allocations:
+                continue
+            identities = {
+                host_key(value)
+                for value in (binding.get("host"), binding.get("ssh_host"))
+                if isinstance(value, str) and value.strip()
+            }
+            if identities.intersection(current_identity_keys):
+                # A replay of this same provider batch must remain idempotent.
+                continue
+            recorded_roles = None
+            for allocation in allocations:
+                if isinstance(allocation, dict) and isinstance(
+                    allocation.get("roles"), list
+                ):
+                    recorded_roles = allocation["roles"]
+                    break
+            if not isinstance(recorded_roles, list):
+                recorded_roles = binding.get("roles", [])
+            if not consume_existing_allocation(
+                [role for role in recorded_roles if isinstance(role, str)]
+            ):
+                return [], (
+                    "existing provider allocations cannot be matched one-to-one "
+                    "to the remaining required host roles"
+                )
+
     quads_roles_in_provider_order: list[list[str]] = []
     if provider == "quads" and required_hosts:
         selected_hostnames = selection.get("hostnames")
@@ -478,28 +549,56 @@ def _allocated_endpoint_identities(
                     "provider role mapping does not match its returned host batch",
                 )
             for host, provider_role in zip(allocated_hosts, provider_roles):
-                if role_sets and not any(
-                    not roles or provider_role in roles for roles in role_sets
-                ):
+                if not remaining_slots:
                     return [], (
-                        "provider selection roles do not match the ticket's "
-                        f"required roles for provider role {provider_role!r}"
+                        "provider role mapping exceeds the remaining required "
+                        f"host count at role {provider_role!r}"
                     )
-                assignments.append((host, [provider_role]))
+                matches = [
+                    index
+                    for index, roles in enumerate(remaining_slots)
+                    if not roles or provider_role in roles
+                ]
+                if not matches:
+                    return [], (
+                        "provider selection roles do not match the remaining "
+                        f"ticket requirements for role {provider_role!r}"
+                    )
+                distinct_matches = {tuple(remaining_slots[index]) for index in matches}
+                if len(distinct_matches) > 1:
+                    return [], (
+                        "provider role maps to multiple distinct remaining ticket "
+                        f"requirements for role {provider_role!r}"
+                    )
+                slot_index = matches[0]
+                matched_roles = remaining_slots.pop(slot_index)
+                assignments.append((host, matched_roles or [provider_role]))
         elif quads_roles_in_provider_order:
             if not all(quads_roles_in_provider_order):
                 return [], "QUADS host order has no authoritative role mapping"
-            assignments = list(zip(allocated_hosts, quads_roles_in_provider_order))
-        elif len(allocated_hosts) == 1 and len(role_sets) == 1 and role_sets[0]:
-            assignments = [(allocated_hosts[0], role_sets[0])]
+            for host, roles in zip(allocated_hosts, quads_roles_in_provider_order):
+                matches = [
+                    index for index, slot in enumerate(remaining_slots) if slot == roles
+                ]
+                if not matches:
+                    return [], "QUADS host batch exceeds the remaining ticket roles"
+                remaining_slots.pop(matches[0])
+                assignments.append((host, roles))
         elif (
-            role_sets
-            and role_sets[0]
-            and all(roles == role_sets[0] for roles in role_sets)
+            len(allocated_hosts) == 1
+            and len(remaining_slots) == 1
+            and remaining_slots[0]
+        ):
+            assignments = [(allocated_hosts[0], remaining_slots.pop(0))]
+        elif (
+            remaining_slots
+            and remaining_slots[0]
+            and all(roles == remaining_slots[0] for roles in remaining_slots)
+            and len(allocated_hosts) <= len(remaining_slots)
         ):
             # Positional host order is harmless only when every host has the
             # exact same authoritative role set.
-            assignments = [(host, role_sets[0]) for host in allocated_hosts]
+            assignments = [(host, remaining_slots.pop(0)) for host in allocated_hosts]
         else:
             return [], (
                 "provider host order cannot be tied to distinct ticket roles; "
@@ -518,8 +617,6 @@ def _allocated_endpoint_identities(
             for index, host in enumerate(allocated_hosts)
         ]
 
-    ip_mapping = provider_metadata.get("ip_mapping")
-    ip_mapping = ip_mapping if isinstance(ip_mapping, dict) else {}
     reverse_mapping = {
         str(private): str(public)
         for public, private in ip_mapping.items()

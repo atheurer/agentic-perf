@@ -55,6 +55,25 @@ against `assigned_hardware_ips`; the `host` field is a rendering copy for
 downstream agents and humans. Entries without either `host_ref` or `host` are
 provider-allocated and unconstrained.
 
+The shared agent context exposes ticket-scoped handles without exposing their
+host values. Benchmark, review, infrastructure, provisioning, and resource
+tools resolve `host_ref:H<n>` at their trusted tool boundary against the current
+ticket registry. Historical Crucible details are available through the shared
+`get_run_summary` tool's optional `requested_details=["runfile"]` selector;
+`update_registry_from_run_id` separately registers endpoint identities and
+roles extracted by application code. A runfile's configured identities describe
+historical intent and do not establish present-day reachability.
+
+Before a validated Crucible start, state store atomically fences the exact
+registry fingerprint. Authorized corrections wait until the start request
+resolves. If the benchmark process exits while the outcome is ambiguous, the
+fence remains and corrections stay blocked. A trusted service reconciles the
+external operation, then calls
+`POST /api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}/reconcile-release`
+with `resolution` set to `launch_confirmed` or `launch_not_started` and a
+reconciliation record reference. The state store records that resolution in
+its audit trail before allowing corrections again.
+
 ## Submitting Directives
 
 ### Via API

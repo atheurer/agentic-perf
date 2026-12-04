@@ -50,6 +50,29 @@ _SENSITIVE_JSON_KEYS = frozenset(
     }
 )
 
+
+def _is_sensitive_json_key(value: str) -> bool:
+    """Recognize credential key names with common prefixes and suffixes."""
+    normalized = re.sub(r"[^a-z0-9]", "", value.casefold())
+    if normalized in {re.sub(r"[^a-z0-9]", "", key) for key in _SENSITIVE_JSON_KEYS}:
+        return True
+    return normalized.endswith(
+        (
+            "password",
+            "passwd",
+            "secret",
+            "token",
+            "apikey",
+            "privatekey",
+            "accesskey",
+            "secretkey",
+            "credential",
+            "credentials",
+            "authorization",
+        )
+    )
+
+
 DEFAULT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "bearer_token",
@@ -350,10 +373,23 @@ class Redactor:
             return self._cap_redact(data, "depth_limit_exceeded")
 
         if isinstance(data, dict):
+            sensitive_argument = any(
+                isinstance(data.get(descriptor_key), str)
+                and _is_sensitive_json_key(data[descriptor_key])
+                for descriptor_key in ("arg", "name", "parameter")
+            )
             return {
                 (self.redact_string(ticket_id, k) if isinstance(k, str) else k): (
                     "[REDACTED:sensitive_key]"
-                    if isinstance(k, str) and k.lower() in _SENSITIVE_JSON_KEYS
+                    if isinstance(k, str)
+                    and (
+                        _is_sensitive_json_key(k)
+                        or (
+                            sensitive_argument
+                            and re.sub(r"[^a-z0-9]", "", k.casefold())
+                            in {"val", "vals", "value", "values"}
+                        )
+                    )
                     else self._redact_recursive(ticket_id, v, depth + 1, counter)
                 )
                 for k, v in data.items()

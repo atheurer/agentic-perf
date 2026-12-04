@@ -108,11 +108,13 @@ def _crucible_fixture(
         lambda *_args: (record["run_file"], None),
     )
 
+    fences = {}
+
     class Approval:
         status_code = 200
 
         def __init__(self, *args, **kwargs):
-            pass
+            self.fences = fences
 
         async def __aenter__(self):
             return self
@@ -121,9 +123,31 @@ def _crucible_fixture(
             pass
 
         async def post(self, url, *args, **kwargs):
+            payload = kwargs.get("json", {})
+            if str(url).endswith("/host-bindings/launch-fence"):
+                launch_id = payload.get("launch_id")
+                fingerprint = payload.get("host_bindings_fingerprint")
+                if not launch_id or not isinstance(fingerprint, str):
+                    self.status_code = 422
+                else:
+                    self.fences[launch_id] = payload
+                    self.status_code = 200
             if "/transition" in str(url):
-                calls.append(("pause", kwargs.get("json", {})))
+                calls.append(("pause", payload))
             return self
+
+        async def delete(self, url, *args, **kwargs):
+            if "/host-bindings/launch-fence/" in str(url):
+                launch_id = str(url).rsplit("/", 1)[-1]
+                if self.fences.pop(launch_id, None) is None:
+                    self.status_code = 404
+                else:
+                    self.status_code = 200
+            return self
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"unexpected test response: {self.status_code}")
 
     monkeypatch.setattr("providers.execution.AuditedAsyncHTTPClient", Approval)
     return record, calls

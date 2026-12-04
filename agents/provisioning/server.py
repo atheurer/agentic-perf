@@ -279,9 +279,9 @@ async def _resolve_host_reference_arguments(
 
 
 def _redact_resolved_host_refs(value: Any, resolved_to_ref: dict[str, str]) -> Any:
-    from providers.host_identity import redact_host_identity_text
+    from providers.host_identity import redact_host_identity_payload
 
-    return redact_host_identity_text(value, resolved_to_ref)
+    return redact_host_identity_payload(value, resolved_to_ref)
 
 
 def _resolve_host_references(tool: Any) -> Any:
