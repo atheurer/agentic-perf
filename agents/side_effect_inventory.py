@@ -98,6 +98,11 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/crucible_runs.py", "get_configured_crucible_run_root", "ssh"),
     ("providers/crucible_runs.py", "read_crucible_runfile", "ssh"),
     (
+        "providers/crucible_runs.py",
+        "read_crucible_result_summary_over_ssh",
+        "ssh",
+    ),
+    (
         "agents/benchmark/server.py",
         "_autoconsume_runfile_approval",
         "mutating_http_state",
@@ -1557,6 +1562,16 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/crucible_runs.py:read_crucible_runfile",
+        "2027-12-31",
+    ),
+    (
+        "providers/crucible_runs.py",
+        "read_crucible_result_summary_over_ssh",
+        "ssh",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:read_crucible_result_summary_over_ssh",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "get_run_logs", "mcp"): (

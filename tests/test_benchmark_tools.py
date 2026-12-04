@@ -745,8 +745,11 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
         harness="crucible",
     )
     assert result["status"] == "completed", result
-    claim_launch_fence.assert_awaited_once()
-    release_launch_fence.assert_awaited_once()
+    # This direct-handler integration deliberately runs without TICKET_ID, so
+    # ticket-state launch fencing is not attempted. Authenticated fence
+    # behavior is covered by the ticket-scoped idempotency tests.
+    claim_launch_fence.assert_not_awaited()
+    release_launch_fence.assert_not_awaited()
     prepare_document = next(
         arguments["document"]
         for name, arguments in benchmark_mcp.calls
@@ -1147,6 +1150,26 @@ async def test_execution_fences_correction_after_final_check_before_start(
         return await start(name, arguments)
 
     monkeypatch.setattr(benchmark_mcp, "call_tool", assert_fenced_at_start)
+    # Validation above ran in direct-handler mode. Promote its record into the
+    # ticket manifest to model an already-persisted validation before the
+    # authenticated execution call below.
+    validation_record = server._validation_records[validation["validation_id"]]
+    validation_record["crucible_idempotency_key"] = (
+        f"{ticket['id']}:crucible:{validation['validation_id']}"
+    )
+    ticket["custom_fields"]["benchmark_validations"] = {
+        "version": 1,
+        "active_validation_id": validation["validation_id"],
+        "records": {validation["validation_id"]: validation_record},
+    }
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    import agents.server_utils
+
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
     result = await handlers["execute_benchmark"](
         controller_ref="H1",
         validation_id=validation["validation_id"],

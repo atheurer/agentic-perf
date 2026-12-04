@@ -7,7 +7,7 @@ downstream and create stuck tickets.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -90,6 +90,10 @@ async def _complete_triage_result(
         skill_provider=provider,
     )
     agent._client = AsyncMock()
+    # httpx.Response.raise_for_status is synchronous; model the PATCH response
+    # accurately so this test catches application behavior without an
+    # unawaited AsyncMock warning.
+    agent._client.patch = AsyncMock(return_value=Mock(raise_for_status=Mock()))
     agent._get_ticket = AsyncMock(return_value=ticket)
     agent._add_comment = AsyncMock()
     updated_fields: dict = {}

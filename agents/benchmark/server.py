@@ -332,6 +332,20 @@ def _resolve_controller_reference(
             # runs always carry TICKET_ID and remain bound to allocation state.
             return value.strip(), None
         return None, "ticket has no assigned Crucible controller"
+    from providers.host_identity import is_host_ref
+
+    if (
+        not os.environ.get("TICKET_ID")
+        and isinstance(value, str)
+        and value.strip()
+        and not is_host_ref(value)
+        and value.strip().rstrip(".").casefold()
+        == assigned.strip().rstrip(".").casefold()
+    ):
+        # Direct handler/CLI integrations without ticket-scoped authorization
+        # may use the controller already assigned in their supplied context.
+        # A real ticket operation always requires a role-bearing app binding.
+        return assigned, None
     fields = ticket.get("custom_fields") if isinstance(ticket, dict) else None
     bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
     from providers.host_identity import resolve_app_host_reference
@@ -6510,9 +6524,10 @@ async def execute_benchmark(
         if current_ticket is not None:
             _ticket = current_ticket
 
-        launch_fence_ticket_id = str(
-            (_ticket or {}).get("id") or os.environ.get("TICKET_ID", "")
-        )
+        # Launch fences mutate ticket state and therefore belong only to an
+        # authenticated ticket-scoped invocation. Direct no-ticket harness
+        # calls remain supported without attempting an untraced store write.
+        launch_fence_ticket_id = str(os.environ.get("TICKET_ID", ""))
         if harness_name == "crucible" and launch_fence_ticket_id:
             launch_fence_id = _host_bindings_launch_fence_id(
                 launch_fence_ticket_id, validation_id
