@@ -416,6 +416,7 @@ async def test_pre_registry_ticket_before_first_validation_gets_recovery_path(
             "resource_reservation_id": "reservation-legacy-1",
         },
     }
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
     monkeypatch.setattr(server, "_ticket", ticket)
     monkeypatch.setattr(
         server,
@@ -433,6 +434,72 @@ async def test_pre_registry_ticket_before_first_validation_gets_recovery_path(
     assert "allocated before host references were recorded" in result["errors"][0]
     assert "verified reservation evidence" in result["errors"][0]
     assert benchmark_mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_ticket_object_without_ticket_id_fails_closed_before_validation_or_launch(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    monkeypatch.delenv("TICKET_ID", raising=False)
+    ticket = {
+        "id": "PERF-MISSING-TICKET-ENV",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+            },
+        },
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    claim_fence = AsyncMock(return_value=None)
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim_fence)
+
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        controller="controller.example",
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        harness="crucible",
+    )
+    assert validation["status"] == "failed"
+    assert validation["reason_code"] == "ticket_context_unavailable"
+    assert (
+        "Reconnect through the ticket-scoped benchmark agent" in validation["errors"][0]
+    )
+    assert benchmark_mcp.calls == []
+
+    monkeypatch.setenv("TICKET_ID", "PERF-OTHER-TICKET")
+    resolved, mismatch = server._resolve_controller_reference(
+        "controller.example", ticket
+    )
+    assert resolved is None
+    assert "does not match TICKET_ID" in mismatch
+    monkeypatch.delenv("TICKET_ID")
+
+    # An active ticket returned by state verification is also scoped, even if
+    # the initial cached object was empty.
+    monkeypatch.setattr(server, "_ticket", {"custom_fields": ticket["custom_fields"]})
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
+    monkeypatch.setattr(
+        server, "_crucible_identity_preflight", AsyncMock(return_value=None)
+    )
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        validation_id="val-missing-ticket-context",
+        harness="crucible",
+    )
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ticket_context_unavailable"
+    assert benchmark_mcp.calls == []
+    claim_fence.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -619,7 +686,6 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
     import agents.server_utils
 
     ticket = {
-        "id": "PERF-HOST-REF-E2E",
         "status": "executing_benchmark",
         "summary": "benchmark with trusted endpoints",
         "description": "Use the registered client and server endpoints.",
@@ -732,7 +798,7 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
 
     validation_record = server._validation_records[validation["validation_id"]]
     validation_record["crucible_idempotency_key"] = (
-        f"{ticket['id']}:crucible:{validation['validation_id']}"
+        f"external:crucible:{validation['validation_id']}"
     )
     ticket["custom_fields"]["benchmark_validations"] = {
         "version": 1,
@@ -745,9 +811,9 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
         harness="crucible",
     )
     assert result["status"] == "completed", result
-    # This direct-handler integration deliberately runs without TICKET_ID, so
-    # ticket-state launch fencing is not attempted. Authenticated fence
-    # behavior is covered by the ticket-scoped idempotency tests.
+    # This direct-handler integration is truly ticketless, so ticket-store
+    # launch fencing is not attempted. Authenticated fence behavior is covered
+    # by the ticket-scoped idempotency tests.
     claim_launch_fence.assert_not_awaited()
     release_launch_fence.assert_not_awaited()
     prepare_document = next(
@@ -869,7 +935,6 @@ async def test_execution_rejects_registry_change_after_validation(
     import agents.server_utils
 
     ticket = {
-        "id": "PERF-HOST-REF-CHANGE",
         "status": "executing_benchmark",
         "custom_fields": {
             "directives": {"harness": "crucible"},
@@ -935,7 +1000,8 @@ async def test_execution_rechecks_registry_after_prepare_before_start(
             },
         }
     }
-    monkeypatch.setattr(server, "_ticket", ticket)
+    direct_ticket = {"custom_fields": ticket["custom_fields"]}
+    monkeypatch.setattr(server, "_ticket", direct_ticket)
     handlers = _benchmark_handlers_with_mcp()
     validation = await handlers["validate_benchmark"](
         run_file={
@@ -1049,7 +1115,7 @@ async def test_execution_fences_correction_after_final_check_before_start(
             },
         },
     }
-    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(server, "_ticket", {"custom_fields": ticket["custom_fields"]})
     monkeypatch.setattr(server, "_validation_records", {})
 
     class TestOperation:
@@ -1162,6 +1228,7 @@ async def test_execution_fences_correction_after_final_check_before_start(
         "active_validation_id": validation["validation_id"],
         "records": {validation["validation_id"]: validation_record},
     }
+    monkeypatch.setattr(server, "_ticket", ticket)
     monkeypatch.setenv("TICKET_ID", ticket["id"])
     import agents.server_utils
 

@@ -25,7 +25,6 @@ def _crucible_ticket_context(monkeypatch):
         server,
         "_ticket",
         {
-            "id": "PERF-TEST",
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "test-host"},

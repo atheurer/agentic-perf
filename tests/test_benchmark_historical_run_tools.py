@@ -166,6 +166,7 @@ def initialized_benchmark(monkeypatch):
     ticket = _ticket()
     adapter = _RunAdapter(listing_available=False)
     ssh = _SSH()
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
     monkeypatch.setattr(server, "_ticket", ticket)
     monkeypatch.setattr(server, "_crucible_mcp", adapter)
     monkeypatch.setattr(server, "_ssh", ssh)

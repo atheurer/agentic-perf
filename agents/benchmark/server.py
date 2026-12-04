@@ -313,10 +313,34 @@ def _runfile_fingerprint(run_file: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _ticket_context_identity_error(ticket: object) -> str | None:
+    """Reject ticket-bearing contexts that lost their authenticated ID."""
+    ticket_id = str(ticket.get("id") or "").strip() if isinstance(ticket, dict) else ""
+    env_ticket_id = os.environ.get("TICKET_ID", "").strip()
+    if ticket_id and not env_ticket_id:
+        return (
+            "Ticket context is unavailable: this call has a ticket object but no "
+            "TICKET_ID. Reconnect through the ticket-scoped benchmark agent."
+        )
+    if ticket_id and env_ticket_id and ticket_id != env_ticket_id:
+        return (
+            "Ticket context is unavailable: the ticket object does not match "
+            "TICKET_ID. Refresh the ticket-scoped benchmark agent context."
+        )
+    return None
+
+
+def _is_ticket_context_identity_error(error: str | None) -> bool:
+    return bool(error and error.startswith("Ticket context is unavailable:"))
+
+
 def _resolve_controller_reference(
     value: object, ticket: dict[str, Any]
 ) -> tuple[str | None, str | None]:
     """Resolve an app-owned controller handle or exact assigned controller."""
+    context_error = _ticket_context_identity_error(ticket)
+    if context_error:
+        return None, context_error
     assigned = ticket_controller_host(ticket)
     if not isinstance(assigned, str) or not assigned.strip():
         from providers.host_identity import is_host_ref
@@ -336,15 +360,16 @@ def _resolve_controller_reference(
 
     if (
         not os.environ.get("TICKET_ID")
+        and not (ticket.get("id") if isinstance(ticket, dict) else None)
         and isinstance(value, str)
         and value.strip()
         and not is_host_ref(value)
         and value.strip().rstrip(".").casefold()
         == assigned.strip().rstrip(".").casefold()
     ):
-        # Direct handler/CLI integrations without ticket-scoped authorization
-        # may use the controller already assigned in their supplied context.
-        # A real ticket operation always requires a role-bearing app binding.
+        # Truly ticketless direct handler/CLI integrations may use the exact
+        # controller in their supplied context. Ticket objects and authenticated
+        # invocations still require a role-bearing app binding.
         return assigned, None
     fields = ticket.get("custom_fields") if isinstance(ticket, dict) else None
     bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
@@ -381,6 +406,9 @@ async def _refresh_controller_for_tool(
 ) -> tuple[str | None, str | None]:
     """Refresh assigned controller identity and its Crucible adapter per call."""
     global _ticket, _crucible_mcp
+    context_error = _ticket_context_identity_error(_ticket or {})
+    if context_error:
+        return None, context_error
     ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
     if ticket_id:
         from agents.server_utils import assert_ticket_active
@@ -4315,7 +4343,7 @@ async def execute_benchmark(
         canonical_controller, controller_error = _resolve_controller_reference(
             controller_value, _ticket or {}
         )
-        if controller_error:
+        if controller_error and not _is_ticket_context_identity_error(controller_error):
             legacy_controller = _legacy_validated_controller(
                 controller_value, _ticket or {}, validation_id
             )
@@ -4325,7 +4353,11 @@ async def execute_benchmark(
             return json.dumps(
                 {
                     "status": "rejected",
-                    "reason_code": "controller_mismatch",
+                    "reason_code": (
+                        "ticket_context_unavailable"
+                        if _is_ticket_context_identity_error(controller_error)
+                        else "controller_mismatch"
+                    ),
                     "message": controller_error or "Controller reference is invalid.",
                 }
             )
@@ -4336,6 +4368,15 @@ async def execute_benchmark(
     active_check = await assert_ticket_active(
         expected_status="executing_benchmark",
     )
+    context_error = _ticket_context_identity_error(active_check)
+    if context_error:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "ticket_context_unavailable",
+                "message": context_error,
+            }
+        )
     if active_check.get("status") == "rejected":
         # A terminal replay is safe even after the ticket has advanced or
         # paused. Resolve it before enforcing the current execution status so
@@ -4356,7 +4397,7 @@ async def execute_benchmark(
         current_controller, controller_error = _resolve_controller_reference(
             controller_value, current_ticket
         )
-        if controller_error:
+        if controller_error and not _is_ticket_context_identity_error(controller_error):
             legacy_controller = _legacy_validated_controller(
                 controller_value, current_ticket, validation_id
             )
@@ -4366,7 +4407,11 @@ async def execute_benchmark(
             return json.dumps(
                 {
                     "status": "rejected",
-                    "reason_code": "controller_mismatch",
+                    "reason_code": (
+                        "ticket_context_unavailable"
+                        if _is_ticket_context_identity_error(controller_error)
+                        else "controller_mismatch"
+                    ),
                     "message": controller_error
                     or "Controller binding changed; revalidate with the current controller reference.",
                 }
@@ -6524,10 +6569,13 @@ async def execute_benchmark(
         if current_ticket is not None:
             _ticket = current_ticket
 
-        # Launch fences mutate ticket state and therefore belong only to an
-        # authenticated ticket-scoped invocation. Direct no-ticket harness
-        # calls remain supported without attempting an untraced store write.
-        launch_fence_ticket_id = str(os.environ.get("TICKET_ID", ""))
+        # A ticket object also establishes ticket scope. Missing TICKET_ID is
+        # rejected before this point, so it cannot silently skip the fence.
+        launch_fence_ticket_id = str(
+            (_ticket or {}).get("id")
+            or active_check.get("id")
+            or os.environ.get("TICKET_ID", "")
+        )
         if harness_name == "crucible" and launch_fence_ticket_id:
             launch_fence_id = _host_bindings_launch_fence_id(
                 launch_fence_ticket_id, validation_id
@@ -7178,10 +7226,16 @@ async def validate_benchmark(
         controller_value, current_ticket
     )
     if controller_error or not assigned_controller:
+        context_error = _is_ticket_context_identity_error(controller_error)
         return json.dumps(
             {
                 "status": "failed",
                 "valid": False,
+                **(
+                    {"reason_code": "ticket_context_unavailable"}
+                    if context_error
+                    else {}
+                ),
                 "harness": harness_name,
                 "errors": [controller_error or "Controller reference is invalid."],
             }
