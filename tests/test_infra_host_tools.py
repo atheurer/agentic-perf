@@ -523,11 +523,23 @@ class TestVerifySshPath:
     @pytest.mark.asyncio
     async def test_benchmark_non_crucible_keeps_ssh_check(self, patch_ssh, monkeypatch):
         async def fetch_ticket(*args, **kwargs):
-            return {"custom_fields": {"directives": {"harness": "zathras"}}}
+            return {
+                "custom_fields": {
+                    "directives": {"harness": "zathras"},
+                    "host_bindings": {
+                        "H1": {"host": "10.0.0.1", "roles": ["client"]},
+                        "H2": {"host": "10.0.0.2", "roles": ["server"]},
+                    },
+                }
+            }
+
+        async def assert_active(*args, **kwargs):
+            return await fetch_ticket()
 
         monkeypatch.setenv("AGENT_NAME", "benchmark-agent")
         monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
         monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+        monkeypatch.setattr(srv, "_assert_ticket_active", assert_active)
 
         result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
         data = json.loads(result)
@@ -563,12 +575,23 @@ class TestVerifySshPath:
     async def test_benchmark_non_crucible_reuses_prefetched_ticket(
         self, patch_ssh, monkeypatch
     ):
-        snapshot = {"custom_fields": {"directives": {"harness": "zathras"}}}
+        snapshot = {
+            "custom_fields": {
+                "directives": {"harness": "zathras"},
+                "host_bindings": {
+                    "H1": {"host": "10.0.0.1", "roles": ["client"]},
+                    "H2": {"host": "10.0.0.2", "roles": ["server"]},
+                },
+            }
+        }
         fetches = []
         built = []
 
         async def fetch_ticket(*args, **kwargs):
             fetches.append(1)
+            return snapshot
+
+        async def assert_active(*args, **kwargs):
             return snapshot
 
         async def build_ssh(ticket_id, state_store_url, *, ticket=None):
@@ -580,6 +603,7 @@ class TestVerifySshPath:
         monkeypatch.setattr(srv, "_ssh", None)
         monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
         monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+        monkeypatch.setattr(srv, "_assert_ticket_active", assert_active)
         monkeypatch.setattr(srv, "build_ssh_from_ticket", build_ssh)
 
         result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
@@ -611,11 +635,23 @@ class TestVerifySshPath:
     @pytest.mark.asyncio
     async def test_provisioning_crucible_keeps_ssh_check(self, patch_ssh, monkeypatch):
         async def fetch_ticket(*args, **kwargs):
-            return {"custom_fields": {"directives": {"harness": "crucible"}}}
+            return {
+                "custom_fields": {
+                    "directives": {"harness": "crucible"},
+                    "host_bindings": {
+                        "H1": {"host": "10.0.0.1", "roles": ["client"]},
+                        "H2": {"host": "10.0.0.2", "roles": ["server"]},
+                    },
+                }
+            }
+
+        async def assert_active(*args, **kwargs):
+            return await fetch_ticket()
 
         monkeypatch.setenv("AGENT_NAME", "provisioning-agent")
         monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
         monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+        monkeypatch.setattr(srv, "_assert_ticket_active", assert_active)
 
         result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
         data = json.loads(result)
