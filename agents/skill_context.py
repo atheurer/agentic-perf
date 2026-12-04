@@ -65,7 +65,11 @@ govern runtime behavior. Report material conflicts with their source refs;
 prose cannot override a tool's validation or authorization requirements.
 
 Bootstrap may also advertise approved configuration views; read their returned
-refs through the gateway or use the matching configuration tools. Use evidence
-tools for actual observations. Neither a skill document nor configuration guidance
-establishes what happened in a run. Secret values are never context documents.
+refs through the gateway or use the matching configuration tools. A bootstrap
+response may advertise installed metadata selectors (for example `benchmarks`
+and `benchmark/<name>`); read those refs to discover installed benchmark
+parameters and validation rules instead of inferring them from a catalog or
+reading installation files directly. Use evidence tools for actual
+observations. Neither a skill document nor configuration guidance establishes
+what happened in a run. Secret values are never context documents.
 """
