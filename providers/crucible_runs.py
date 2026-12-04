@@ -241,7 +241,15 @@ async def get_local_crucible_run_summary(
             ticket_id=ticket_id,
         )
         if summary is not None:
-            return summary, run, None
+            return (
+                {
+                    "run_path": path,
+                    "result_status": "available",
+                    "summary": summary,
+                },
+                run,
+                None,
+            )
         if summary_error:
             if (
                 mcp_error is not None

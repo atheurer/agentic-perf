@@ -227,17 +227,25 @@ async def test_summary_only_uses_ssh_result_summary_when_mcp_is_unavailable(
 ):
     ticket, _adapter, _ssh = initialized_benchmark
     ticket["description"] = f"Run historical benchmark {RUN_ID}."
-    ssh = _SSH(summary={"summary": {"throughput": 84}})
+    raw_summary = {
+        "status": "status-from-file",
+        "run_status": "run-status-from-file",
+        "run_id": "run-id-from-file",
+        "runs": [{"throughput": 84}],
+    }
+    ssh = _SSH(summary=raw_summary)
     monkeypatch.setattr(server, "_crucible_mcp", None)
     monkeypatch.setattr(server, "_ssh", ssh)
 
     result = json.loads(await server.get_run_summary(controller_ref="H1"))
 
     assert result["status"] == "ok"
+    assert result["run_id"] == RUN_ID
     assert result["identifier_type"] == "historical_run"
     assert result["run_status"] == "failed"
     assert result["summary_status"] == "available"
-    assert result["summary"] == {"throughput": 84}
+    assert result["summary"] == raw_summary
+    assert "summary_error" not in result
     assert any("result-summary.json" in call[1] for call in ssh.calls)
 
 

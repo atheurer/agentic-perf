@@ -2780,6 +2780,7 @@ async def get_run_summary(
                     result.update(summary)
                     result["summary_status"] = "available"
                     result["status"] = "ok"
+                    result.pop("summary_error", None)
 
     run: dict[str, Any] | None = None
     if wants_runfile:

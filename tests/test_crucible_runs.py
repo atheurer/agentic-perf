@@ -224,7 +224,13 @@ async def test_historical_summary_uses_bounded_ssh_provider_and_redacts_credenti
         async def run(self, host, command, *, timeout, mutating):
             self.calls.append((host, command, timeout, mutating))
             if "result-summary.json" in command:
-                payload = {"summary": {"throughput": 42, "password": "summary-secret"}}
+                payload = {
+                    "summary": {
+                        "throughput": 42,
+                        "password": "summary-secret",
+                        "status": "in-file-status",
+                    }
+                }
             elif '"run_root":str(configured_run_root())' in command:
                 payload = {"run_root": RUN_ROOT}
             else:
@@ -249,8 +255,13 @@ async def test_historical_summary_uses_bounded_ssh_provider_and_redacts_credenti
     assert run["run_id"] == run_id
     assert run["status"] == "failed"
     assert summary == {
-        "throughput": 42,
-        "password": "[REDACTED:sensitive_key]",
+        "run_path": RUN_PATH,
+        "result_status": "available",
+        "summary": {
+            "throughput": 42,
+            "password": "[REDACTED:sensitive_key]",
+            "status": "in-file-status",
+        },
     }
     assert len(ssh.calls) == 3
     assert all(call[0] == "controller.example.test" for call in ssh.calls)

@@ -150,7 +150,14 @@ async def test_summary_only_uses_ssh_when_mcp_is_unavailable(review_mcp, monkeyp
     class SSH:
         async def run(self, _host, command, *, timeout, mutating):
             if "result-summary.json" in command:
-                payload = {"summary": {"summary": {"throughput": 84}}}
+                payload = {
+                    "summary": {
+                        "status": "status-from-file",
+                        "run_status": "run-status-from-file",
+                        "run_id": "run-id-from-file",
+                        "runs": [{"throughput": 84}],
+                    }
+                }
             elif '"run_root":str(configured_run_root())' in command:
                 payload = {"run_root": "/var/lib/crucible/run"}
             else:
@@ -187,7 +194,15 @@ async def test_summary_only_uses_ssh_when_mcp_is_unavailable(review_mcp, monkeyp
     assert result["status"] == "ok"
     assert result["summary_status"] == "available"
     assert result["identifier_type"] == "historical_run"
-    assert result["summary"] == {"throughput": 84}
+    assert result["run_id"] == "historical-1"
+    assert result["run_status"] == "failed"
+    assert "summary_error" not in result
+    assert result["summary"] == {
+        "status": "status-from-file",
+        "run_status": "run-status-from-file",
+        "run_id": "run-id-from-file",
+        "runs": [{"throughput": 84}],
+    }
 
 
 @pytest.mark.asyncio

@@ -1051,6 +1051,7 @@ async def get_run_summary(
                 result.update(summary)
                 result["summary_status"] = "available"
                 result["status"] = "ok"
+                result.pop("summary_error", None)
 
     if wants_runfile and run_record is None:
         try:
