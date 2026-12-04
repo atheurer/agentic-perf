@@ -327,6 +327,15 @@ def _resolve_controller_reference(
         identity_field="ssh_host",
     )
     if error or resolved is None:
+        if not bindings and (ticket.get("id") or os.environ.get("TICKET_ID")):
+            return None, (
+                "This ticket was allocated before host references were recorded. "
+                "Its legacy assigned_hardware_ips fields do not establish a "
+                "trusted controller identity. An authorized ticket owner must "
+                "restore the app-owned host registry from verified reservation "
+                "evidence, or correct it through the authorized host-binding "
+                "flow, before benchmark validation can proceed."
+            )
         return None, error or "controller reference could not be resolved"
     if resolved.rstrip(".").casefold() != assigned.rstrip(".").casefold():
         return (

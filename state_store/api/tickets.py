@@ -469,10 +469,10 @@ def update_host_bindings(ticket_id: str, body: HostBindingsRequest, request: Req
 
     require_write_access(principal, ticket, _is_multi_user(request))
     if body.source == "authorized_user_correction":
-        if not principal.is_admin:
+        if principal.kind != "user":
             raise HTTPException(
                 status_code=403,
-                detail="host identity corrections require an authorized administrator",
+                detail="host identity corrections require an authorized human user",
             )
         bindings = {
             ref: {

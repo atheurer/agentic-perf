@@ -677,7 +677,9 @@ class TestHostBindingsRegistry:
             not in admin_client.get(f"/api/v1/tickets/{second}").json()["custom_fields"]
         )
 
-    def test_user_correction_requires_admin_and_is_audited(self, admin_client, app):
+    def test_user_correction_requires_ticket_write_access_and_is_audited(
+        self, admin_client, app
+    ):
         owner_token = _create_user(admin_client, "registry-owner")
         owner = _user_client(app, owner_token)
         ticket_id = _create_ticket(owner)
@@ -689,7 +691,9 @@ class TestHostBindingsRegistry:
             }
         }
 
-        denied = owner.patch(
+        outsider_token = _create_user(admin_client, "registry-outsider")
+        outsider = _user_client(app, outsider_token)
+        denied = outsider.patch(
             f"/api/v1/tickets/{ticket_id}/host-bindings",
             json={
                 "bindings": correction,
@@ -698,10 +702,17 @@ class TestHostBindingsRegistry:
             },
         )
         assert denied.status_code == 403
+        service_denied = admin_client.patch(
+            f"/api/v1/tickets/{ticket_id}/host-bindings",
+            json={
+                "bindings": correction,
+                "expected_bindings": {},
+                "source": "authorized_user_correction",
+            },
+        )
+        assert service_denied.status_code == 403
 
-        admin_token = _create_user(admin_client, "registry-admin", is_admin=True)
-        authorized_admin = _user_client(app, admin_token)
-        accepted = authorized_admin.patch(
+        accepted = owner.patch(
             f"/api/v1/tickets/{ticket_id}/host-bindings",
             json={
                 "bindings": correction,
@@ -710,12 +721,12 @@ class TestHostBindingsRegistry:
             },
         )
         assert accepted.status_code == 200
-        stored = authorized_admin.get(f"/api/v1/tickets/{ticket_id}").json()[
-            "custom_fields"
-        ]["host_bindings"]["H1"]
+        stored = owner.get(f"/api/v1/tickets/{ticket_id}").json()["custom_fields"][
+            "host_bindings"
+        ]["H1"]
         assert stored["host"] == "corrected.example.test"
         assert stored["provenance"]["source"] == "authorized_user_correction"
-        assert stored["provenance"]["actor"] == "registry-admin"
+        assert stored["provenance"]["actor"] == "registry-owner"
 
     def test_failed_registry_persistence_does_not_publish_live_mapping(
         self, admin_client, app, monkeypatch

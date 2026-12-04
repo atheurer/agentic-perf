@@ -392,6 +392,42 @@ async def test_validate_benchmark_uses_mcp_without_execution(benchmark_mcp):
 
 
 @pytest.mark.asyncio
+async def test_pre_registry_ticket_before_first_validation_gets_recovery_path(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "id": "PERF-PRE-REGISTRY-VALIDATION",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "ssh_hardware_ips": {"controller": "198.51.100.10"},
+            "resource_provider": "quads",
+            "resource_reservation_id": "reservation-legacy-1",
+        },
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(
+        server,
+        "_refresh_ticket_for_validation",
+        AsyncMock(return_value=(ticket, None)),
+    )
+
+    result = await _benchmark_handlers_with_mcp()["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf", "mv-params": {}}], "tags": {}},
+        harness="crucible",
+    )
+
+    assert result["status"] == "failed"
+    assert "allocated before host references were recorded" in result["errors"][0]
+    assert "verified reservation evidence" in result["errors"][0]
+    assert benchmark_mcp.calls == []
+
+
+@pytest.mark.asyncio
 async def test_validate_benchmark_maps_structured_mcp_errors(monkeypatch):
     import agents.benchmark.server as server
 
