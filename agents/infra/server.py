@@ -243,6 +243,7 @@ def _requires_ssh_context(tool: Any) -> Any:
             "hosts",
             "server_ssh_host",
             "client_ssh_host",
+            "controller",
         }
         has_host_target = any(
             name in bound.arguments
@@ -281,6 +282,7 @@ def _requires_ssh_context(tool: Any) -> Any:
             "host": None,
             "target_host": None,
             "hosts": None,
+            "controller": "controller",
             "server_ssh_host": "server",
             "client_ssh_host": "client",
         }
@@ -319,7 +321,7 @@ def _requires_ssh_context(tool: Any) -> Any:
                     bindings,
                     role=role,
                     allow_exact_hosts=ticket_host_identity_addresses(ticket),
-                    identity_field="ssh_host",
+                    identity_field="host" if argument == "controller" else "ssh_host",
                 )
                 if error or canonical is None:
                     return json.dumps(
@@ -349,14 +351,30 @@ def _requires_ssh_context(tool: Any) -> Any:
             )
 
         if tool.__name__ == "verify_ssh_path":
-            assigned = fields.get("assigned_hardware_ips", {})
-            ssh_addresses = fields.get("ssh_hardware_ips", {})
-            controllers = set()
-            for address_set in (assigned, ssh_addresses):
-                if isinstance(address_set, dict):
-                    address = address_set.get("controller")
-                    if isinstance(address, str) and address:
-                        controllers.add(address.casefold())
+            from agents.tool_ownership import selected_harness_from_ticket
+
+            directives = fields.get("directives", {})
+            endpoint_type = (
+                directives.get("endpoint_type")
+                if isinstance(directives, dict)
+                else None
+            )
+            crucible_remotehosts = selected_harness_from_ticket(
+                ticket
+            ) == "crucible" and endpoint_type in {None, "remotehosts"}
+            controllers = (
+                {
+                    str(host).casefold()
+                    for binding in bindings.values()
+                    if isinstance(binding, dict)
+                    and "controller"
+                    in {str(role).casefold() for role in binding.get("roles", [])}
+                    for host in (binding.get("host"), binding.get("ssh_host"))
+                    if isinstance(host, str) and host
+                }
+                if isinstance(bindings, dict)
+                else set()
+            )
             source = str(bound.arguments.get("host", "")).casefold()
             target = str(bound.arguments.get("target_host", "")).casefold()
             endpoint_hosts = (
@@ -382,7 +400,11 @@ def _requires_ssh_context(tool: Any) -> Any:
                 if isinstance(bindings, dict)
                 else set()
             )
-            if source in controllers and target in endpoint_hosts:
+            if (
+                crucible_remotehosts
+                and source in controllers
+                and target in endpoint_hosts
+            ):
                 return json.dumps(
                     {
                         "status": "rejected",
@@ -405,28 +427,9 @@ def _requires_ssh_context(tool: Any) -> Any:
         if payload is None:
             return result
 
-        def redact_host_values(value: Any) -> Any:
-            if isinstance(value, str):
-                for canonical, host_ref in sorted(
-                    resolved_to_ref.items(), key=lambda item: len(item[0]), reverse=True
-                ):
-                    value = re.sub(
-                        re.escape(canonical),
-                        host_ref,
-                        value,
-                        flags=re.IGNORECASE,
-                    )
-                return value
-            if isinstance(value, list):
-                return [redact_host_values(item) for item in value]
-            if isinstance(value, dict):
-                return {
-                    redact_host_values(key): redact_host_values(item)
-                    for key, item in value.items()
-                }
-            return value
+        from providers.host_identity import redact_host_identity_text
 
-        return json.dumps(redact_host_values(payload))
+        return json.dumps(redact_host_identity_text(payload, resolved_to_ref))
 
     return wrapped
 

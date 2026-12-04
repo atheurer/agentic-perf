@@ -355,6 +355,9 @@ def benchmark_mcp(tmp_path, monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -401,6 +404,9 @@ async def test_validate_benchmark_maps_structured_mcp_errors(monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -433,6 +439,9 @@ async def test_validate_benchmark_rejects_contradictory_valid_false_with_valid_s
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -462,6 +471,9 @@ async def test_validate_benchmark_uses_status_fallback_when_valid_absent(monkeyp
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -1135,6 +1147,9 @@ async def test_expired_plan_handle_retry_preserves_idempotency_key(monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -1269,6 +1284,9 @@ async def test_validate_benchmark_maps_inline_document_too_large(monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -1302,6 +1320,9 @@ async def test_execute_maps_inline_document_too_large(monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -1463,6 +1484,9 @@ async def test_crucible_terminal_and_readiness_states(
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )

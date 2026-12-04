@@ -73,7 +73,9 @@ class _FakeAdapter:
 @pytest.fixture(autouse=True)
 def _base(monkeypatch):
     monkeypatch.setattr(benchmark, "_initialized", True)
-    monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
+    # These tests exercise the supported direct, ticketless diagnostics API.
+    # Authenticated ticket calls require an app-owned controller binding.
+    monkeypatch.setattr(benchmark, "_ticket", {})
     monkeypatch.setattr(benchmark, "_controller_host", lambda: "controller.example")
     monkeypatch.setattr(benchmark, "_ssh", _FakeSSH())
 
@@ -122,7 +124,24 @@ async def test_diagnostics_classify_controller_service_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_diagnostics_reject_controller_mismatch():
+async def test_diagnostics_reject_controller_mismatch(monkeypatch):
+    monkeypatch.setattr(
+        benchmark,
+        "_ticket",
+        {
+            "id": "PERF-TEST",
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {
+                        "host": "controller.example",
+                        "ssh_host": "controller.example",
+                        "roles": ["controller"],
+                    }
+                },
+            },
+        },
+    )
     result = json.loads(await benchmark.get_controller_diagnostics("other.example"))
 
     assert result["status"] == "error"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -889,6 +890,25 @@ class TestCrucibleServiceTools:
             return (None, fake, "token", "https", "proxy.example", 9443, True)
 
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(
+            srv,
+            "_assert_ticket_active",
+            AsyncMock(
+                return_value={
+                    "id": "PERF-TEST",
+                    "custom_fields": {
+                        "assigned_hardware_ips": {"controller": "controller.example"},
+                        "host_bindings": {
+                            "H1": {
+                                "host": "controller.example",
+                                "ssh_host": "controller.example",
+                                "roles": ["controller"],
+                            }
+                        },
+                    },
+                }
+            ),
+        )
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
         monkeypatch.setattr(srv, "_crucible_service_context", context)
 
@@ -908,6 +928,25 @@ class TestCrucibleServiceTools:
             return (None, fake, "token", "https", "proxy.example", 9443, True)
 
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(
+            srv,
+            "_assert_ticket_active",
+            AsyncMock(
+                return_value={
+                    "id": "PERF-TEST",
+                    "custom_fields": {
+                        "assigned_hardware_ips": {"controller": "controller.example"},
+                        "host_bindings": {
+                            "H1": {
+                                "host": "controller.example",
+                                "ssh_host": "controller.example",
+                                "roles": ["controller"],
+                            }
+                        },
+                    },
+                }
+            ),
+        )
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
         monkeypatch.setattr(srv, "_crucible_service_context", context)
 

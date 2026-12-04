@@ -85,12 +85,11 @@ def _endpoint_engine_roles(endpoint: dict[str, Any]) -> set[str]:
 def extract_crucible_endpoint_identities(
     metadata: object,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Extract exact remotehost identities only from a safe metadata view.
+    """Extract exact remotehost identities from a structured run document.
 
-    The metadata contract must explicitly expose a run-file-shaped
-    ``endpoints`` list. This function does not scan arbitrary strings for
-    hostnames and does not accept raw run-file content as a substitute for
-    the bounded Crucible metadata interface.
+    The caller must provide a verified, authorized run document or a safe
+    structured metadata view with an explicit run-file-shaped ``endpoints``
+    list. This function does not scan arbitrary strings for hostnames.
     """
     if not isinstance(metadata, dict):
         return [], "safe run metadata is not a JSON object"

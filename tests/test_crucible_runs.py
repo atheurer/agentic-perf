@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import shlex
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from providers.crucible_runs import (
+    _REMOTE_RUN_ROOT_RESOLVER,
+    MAX_CRUCIBLE_RUNFILE_BYTES,
+    crucible_run_lookup_command,
+    crucible_runfile_read_command,
+    find_local_crucible_run,
+    find_local_crucible_run_over_ssh,
+    page_runfile_text,
+    read_crucible_runfile,
+    validate_crucible_run_path,
+)
+from providers.skills.crucible import extract_crucible_endpoint_identities
+
+RUN_PATH = (
+    "/var/lib/crucible/run/iperf--2026-12-03_05:11:06_UTC--"
+    "0dd5b9cc-e20a-4b7d-952b-d52eda790f29"
+)
+RUN_ROOT = "/var/lib/crucible/run"
+
+
+@pytest.mark.asyncio
+async def test_local_run_lookup_requires_exact_unique_match_and_complete_pages():
+    class Adapter:
+        def __init__(self):
+            self.calls = []
+
+        async def call_tool(self, name, args):
+            self.calls.append((name, args))
+            if args["offset"] == 0:
+                return json.dumps(
+                    {
+                        "runs": [{"run_id": "other", "path": "/wrong"}],
+                        "complete": False,
+                        "next_offset": 1000,
+                    }
+                )
+            return json.dumps(
+                {
+                    "runs": [{"run_id": "run-1", "path": RUN_PATH}],
+                    "complete": True,
+                    "next_offset": None,
+                }
+            )
+
+    adapter = Adapter()
+    run, error = await find_local_crucible_run(adapter, "run-1")
+
+    assert error is None
+    assert run == {"run_id": "run-1", "path": RUN_PATH}
+    assert adapter.calls == [
+        ("list_local_runs", {"limit": 1000, "offset": 0}),
+        ("list_local_runs", {"limit": 1000, "offset": 1000}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_local_run_lookup_fails_on_ambiguous_or_incomplete_listing():
+    class Adapter:
+        async def call_tool(self, _name, _args):
+            return json.dumps(
+                {
+                    "runs": [
+                        {"run_id": "run-1", "path": RUN_PATH},
+                        {"run_id": "run-1", "path": RUN_PATH + "-copy"},
+                    ],
+                    "complete": True,
+                }
+            )
+
+    run, error = await find_local_crucible_run(Adapter(), "run-1")
+    assert run is None
+    assert "multiple" in error
+
+    class IncompleteAdapter:
+        async def call_tool(self, _name, _args):
+            return json.dumps({"runs": [], "complete": False, "next_offset": 0})
+
+    run, error = await find_local_crucible_run(IncompleteAdapter(), "run-1")
+    assert run is None
+    assert "incomplete" in error
+
+
+@pytest.mark.asyncio
+async def test_ssh_run_lookup_is_fallback_and_returns_only_authoritative_identity():
+    run_id = "iperf--prior-run-id"
+
+    class UnavailableAdapter:
+        async def call_tool(self, _name, _args):
+            raise OSError("MCP unavailable")
+
+    class SSH:
+        def __init__(self):
+            self.calls = []
+
+        async def run(self, host, command, *, timeout, mutating):
+            self.calls.append((host, command, timeout, mutating))
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=json.dumps(
+                    {
+                        "complete": True,
+                        "runs": [
+                            {"run_id": run_id, "path": RUN_PATH, "status": "failed"}
+                        ],
+                        "scanned": 2,
+                        "run_root": RUN_ROOT,
+                    }
+                ),
+                stderr="",
+            )
+
+    ssh = SSH()
+    run, error = await find_local_crucible_run(
+        UnavailableAdapter(),
+        run_id,
+        ssh=ssh,
+        controller="controller.example.test",
+    )
+    assert error is None
+    assert run == {"run_id": run_id, "path": RUN_PATH, "status": "failed"}
+    assert ssh.calls[0][0] == "controller.example.test"
+    assert ssh.calls[0][2:] == (30, False)
+    command = ssh.calls[0][1]
+    for metadata_path in (
+        "run/rickshaw-run.json",
+        "run/rickshaw-run.json.xz",
+        "config/rickshaw-run.json",
+        "config/rickshaw-run.json.xz",
+    ):
+        assert metadata_path in command
+    assert 'metadata.get("run-id") or metadata.get("id")' in command
+    assert "10000" in command
+    assert "1048576" in command
+
+
+@pytest.mark.asyncio
+async def test_ssh_run_lookup_fails_closed_on_ambiguity_and_unsafe_paths():
+    run_id = "prior-run"
+
+    class SSH:
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def run(self, *_args, **_kwargs):
+            return SimpleNamespace(
+                exit_code=0, stdout=json.dumps(self.payload), stderr=""
+            )
+
+    ambiguous, error = await find_local_crucible_run_over_ssh(
+        SSH(
+            {
+                "complete": True,
+                "runs": [
+                    {"run_id": run_id, "path": RUN_PATH},
+                    {"run_id": run_id, "path": RUN_PATH + "-copy"},
+                ],
+                "run_root": RUN_ROOT,
+            }
+        ),
+        "controller.example.test",
+        run_id,
+    )
+    assert ambiguous is None
+    assert "Multiple" in error
+
+    unsafe, error = await find_local_crucible_run_over_ssh(
+        SSH(
+            {
+                "complete": True,
+                "runs": [{"run_id": run_id, "path": "/tmp/run"}],
+                "run_root": RUN_ROOT,
+            }
+        ),
+        "controller.example.test",
+        run_id,
+    )
+    assert unsafe is None
+    assert "verified Crucible run root" in error
+
+
+def test_listed_run_path_is_confined_to_crucible_run_root():
+    assert validate_crucible_run_path(RUN_PATH, run_root=RUN_ROOT) == (RUN_PATH, None)
+    for path in (
+        "/tmp/run/config",
+        "/var/lib/crucible/run/../secrets",
+        "/var/lib/crucible/run",
+        "relative/run",
+    ):
+        resolved, error = validate_crucible_run_path(path, run_root=RUN_ROOT)
+        assert resolved is None
+        assert error
+    command = crucible_runfile_read_command(RUN_PATH, run_root=RUN_ROOT)
+    assert "config/run-file.json" in command
+    assert "40000" in command
+    lookup = crucible_run_lookup_command("selected-run-id")
+    assert "selected-run-id" in lookup
+    assert validate_crucible_run_path(
+        "/mnt/crucible/archive/run-1", run_root="/mnt/crucible/archive"
+    ) == ("/mnt/crucible/archive/run-1", None)
+    assert validate_crucible_run_path(RUN_PATH, run_root="/opt/crucible/run")[0] is None
+
+
+def test_run_root_resolves_from_installed_cli_when_mcp_container_is_absent(
+    tmp_path, monkeypatch
+):
+    crucible_home = tmp_path / "installed-crucible"
+    run_root = tmp_path / "persistent-runs" / "run"
+    (crucible_home / "bin").mkdir(parents=True)
+    run_root.mkdir(parents=True)
+    # The installed CLI's path is absolute; use a temp installation and run
+    # root while exercising the same literal-variable expansion contract.
+    (crucible_home / "bin/base").write_text(
+        f'var_crucible="{tmp_path}/persistent-runs"\n'
+        'var_run_crucible="${var_crucible}/run"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CRUCIBLE_HOME", raising=False)
+
+    import subprocess
+
+    def no_container(*_args, **_kwargs):
+        raise FileNotFoundError("podman/container is unavailable")
+
+    monkeypatch.setattr(subprocess, "run", no_container)
+    namespace = {}
+    resolver = _REMOTE_RUN_ROOT_RESOLVER.replace(
+        "/etc/sysconfig/crucible", str(tmp_path / "no-sysconfig")
+    ).replace("/opt/crucible", str(crucible_home))
+    exec(resolver, namespace)
+
+    assert namespace["configured_run_root"]() == run_root
+
+
+@pytest.mark.asyncio
+async def test_ssh_runfile_reader_returns_bounded_payload_and_role_extracts_exact_hosts():
+    runfile = json.dumps(
+        {
+            "benchmarks": [{"name": "uperf", "mv-params": {}}],
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "remotes": [
+                        {
+                            "engines": [{"role": "client"}],
+                            "config": {
+                                "host": "10.0.0.21",
+                                "settings": {"password": "masked-by-tool-redactor"},
+                            },
+                        },
+                        {
+                            "engines": [{"role": "server"}],
+                            "config": {
+                                "host": "client.example.test",
+                                "settings": {"interface": "ens5"},
+                            },
+                        },
+                    ],
+                }
+            ],
+        },
+        separators=(",", ":"),
+    )
+    digest = hashlib.sha256(runfile.encode()).hexdigest()
+
+    class SSH:
+        def __init__(self):
+            self.calls = []
+
+        async def run(self, host, command, *, timeout, mutating):
+            self.calls.append((host, command, timeout, mutating))
+            if "podman" in command and "config/run-file.json" not in command:
+                return SimpleNamespace(
+                    exit_code=0,
+                    stdout=json.dumps({"run_root": RUN_ROOT}),
+                    stderr="",
+                )
+            offset, page_size = map(int, command.rsplit(" ", 2)[-2:])
+            raw = runfile.encode("utf-8")
+            page = raw[offset : offset + page_size]
+            while page:
+                try:
+                    page_text = page.decode("utf-8")
+                    break
+                except UnicodeDecodeError as exc:
+                    page = page[: exc.start]
+            else:
+                page_text = ""
+            next_offset = offset + len(page)
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=json.dumps(
+                    {
+                        "runfile": page_text,
+                        "file_size": len(raw),
+                        "sha256": digest,
+                        "offset": offset,
+                        "next_offset": next_offset if next_offset < len(raw) else None,
+                    }
+                ),
+                stderr="",
+            )
+
+    ssh = SSH()
+    result, error = await read_crucible_runfile(
+        ssh, "controller.example.test", RUN_PATH
+    )
+
+    assert error is None
+    assert result == {
+        "text": runfile,
+        "size_bytes": len(runfile.encode()),
+        "sha256": digest,
+    }
+    assert ssh.calls[0][0] == "controller.example.test"
+    assert ssh.calls[0][2:] == (15, False)
+    parsed = extract_crucible_endpoint_identities(json.loads(result["text"]))
+    assert parsed == (
+        [
+            {"host": "10.0.0.21", "roles": ["client"]},
+            {"host": "client.example.test", "roles": ["server"]},
+        ],
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_ssh_runfile_reader_pages_configs_larger_than_64k_and_checks_digest():
+    runfile = json.dumps(
+        {
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "remotes": [
+                        {
+                            "engines": [{"role": "client"}],
+                            "config": {"host": "client.example.test"},
+                        }
+                    ],
+                }
+            ],
+            "padding": "é" * 40_000,
+        },
+        ensure_ascii=False,
+    )
+    raw = runfile.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+
+    class SSH:
+        def __init__(self):
+            self.calls = 0
+
+        async def run(self, _host, command, *, timeout, mutating):
+            self.calls += 1
+            if "podman" in command and "config/run-file.json" not in command:
+                return SimpleNamespace(
+                    exit_code=0,
+                    stdout=json.dumps({"run_root": RUN_ROOT}),
+                    stderr="",
+                )
+            offset, page_size = map(int, command.rsplit(" ", 2)[-2:])
+            page = raw[offset : offset + page_size]
+            while page:
+                try:
+                    page_text = page.decode("utf-8")
+                    break
+                except UnicodeDecodeError as exc:
+                    page = page[: exc.start]
+            else:
+                page_text = ""
+            next_offset = offset + len(page)
+            return SimpleNamespace(
+                exit_code=0,
+                stdout=json.dumps(
+                    {
+                        "runfile": page_text,
+                        "file_size": len(raw),
+                        "sha256": digest,
+                        "offset": offset,
+                        "next_offset": next_offset if next_offset < len(raw) else None,
+                    }
+                ),
+                stderr="",
+            )
+
+    ssh = SSH()
+    result, error = await read_crucible_runfile(
+        ssh, "controller.example.test", RUN_PATH
+    )
+    assert error is None
+    assert result["text"] == runfile
+    assert result["size_bytes"] > 64 * 1024
+    assert result["sha256"] == digest
+    assert ssh.calls > 2
+
+
+def test_remote_runfile_reader_rejects_oversized_file_before_hashing(
+    tmp_path, monkeypatch, capsys
+):
+    crucible_home = tmp_path / "installed-crucible"
+    run_root = tmp_path / "run-root"
+    run_path = run_root / "historical-run"
+    config_path = run_path / "config/run-file.json"
+    (crucible_home / "bin").mkdir(parents=True)
+    config_path.parent.mkdir(parents=True)
+    config_path.write_bytes(b"x" * (MAX_CRUCIBLE_RUNFILE_BYTES + 1))
+    (crucible_home / "bin/base").write_text(
+        f'var_crucible="{run_root}"\nvar_run_crucible="${{var_crucible}}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CRUCIBLE_HOME", str(crucible_home))
+
+    import subprocess
+
+    def no_container(*_args, **_kwargs):
+        raise FileNotFoundError("podman/container is unavailable")
+
+    monkeypatch.setattr(subprocess, "run", no_container)
+    monkeypatch.setattr(
+        hashlib,
+        "sha256",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("oversized runfile was hashed")
+        ),
+    )
+    command = crucible_runfile_read_command(str(run_path), run_root=str(run_root))
+    tokens = shlex.split(command)
+    monkeypatch.setattr(sys, "argv", ["-c", *tokens[3:]])
+
+    with pytest.raises(SystemExit) as exit_info:
+        exec(tokens[2], {})
+
+    assert exit_info.value.code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "error": "runfile_exceeds_limit",
+        "file_size": MAX_CRUCIBLE_RUNFILE_BYTES + 1,
+        "limit_bytes": MAX_CRUCIBLE_RUNFILE_BYTES,
+    }
+
+
+def test_runfile_pages_preserve_utf8_and_reject_bad_offsets():
+    text = "a" * 99 + "é" + "b" * 100
+    first, next_offset, error = page_runfile_text(text, offset=0, max_bytes=100)
+    assert error is None
+    assert first == "a" * 99
+    assert next_offset == 99
+
+    second, final_offset, error = page_runfile_text(
+        text, offset=next_offset, max_bytes=100
+    )
+    assert error is None
+    assert second.startswith("é")
+    assert final_offset is not None
+
+    invalid, _next, error = page_runfile_text(text, offset=100, max_bytes=100)
+    assert invalid is None
+    assert "UTF-8 boundary" in error

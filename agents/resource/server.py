@@ -190,11 +190,10 @@ def _resolve_resource_host_reference(tool: Any) -> Any:
             try:
                 payload = json.loads(result)
             except (TypeError, ValueError):
-                return re.sub(
-                    re.escape(canonical),
-                    f"host_ref:{ref}",
-                    result,
-                    flags=re.IGNORECASE,
+                from providers.host_identity import redact_host_identity_text
+
+                return redact_host_identity_text(
+                    result, {canonical.casefold(): f"host_ref:{ref}"}
                 )
 
             return json.dumps(_redact_resource_host_ref_output(payload, canonical, ref))
@@ -204,22 +203,9 @@ def _resolve_resource_host_reference(tool: Any) -> Any:
 
 
 def _redact_resource_host_ref_output(value: Any, canonical: str, ref: str) -> Any:
-    if isinstance(value, str):
-        return re.sub(
-            re.escape(canonical), f"host_ref:{ref}", value, flags=re.IGNORECASE
-        )
-    if isinstance(value, list):
-        return [
-            _redact_resource_host_ref_output(item, canonical, ref) for item in value
-        ]
-    if isinstance(value, dict):
-        return {
-            _redact_resource_host_ref_output(key, canonical, ref): (
-                _redact_resource_host_ref_output(item, canonical, ref)
-            )
-            for key, item in value.items()
-        }
-    return value
+    from providers.host_identity import redact_host_identity_text
+
+    return redact_host_identity_text(value, {canonical.casefold(): f"host_ref:{ref}"})
 
 
 async def _get_skill_provider():
@@ -451,11 +437,6 @@ def _allocated_endpoint_identities(
         else []
     )
     managed = [item for item in required_hosts if not item.get("host")]
-    if required_hosts and len(managed) != len(allocated_hosts):
-        return [], (
-            f"provider returned {len(allocated_hosts)} host(s), but the ticket "
-            f"requires {len(managed)} managed host(s)"
-        )
 
     role_sets: list[list[str]] = []
     for required_host in managed:
@@ -481,6 +462,7 @@ def _allocated_endpoint_identities(
         if (
             isinstance(selected_hostnames, list)
             and len(selected_hostnames) == len(allocated_hosts)
+            and len(role_sets) == len(allocated_hosts)
             and all(isinstance(host, str) for host in selected_hostnames)
             and [host.strip().rstrip(".").casefold() for host in selected_hostnames]
             == [host.rstrip(".").casefold() for host in allocated_hosts]
@@ -490,23 +472,20 @@ def _allocated_endpoint_identities(
     assignments: list[tuple[str, list[str]]] = []
     if required_hosts:
         if provider_roles:
-            unassigned = set(range(len(allocated_hosts)))
-            for roles in role_sets:
-                matching = [
-                    index
-                    for index in sorted(unassigned)
-                    if not roles or provider_roles[index] in roles
-                ]
-                if not matching:
+            if len(provider_roles) != len(allocated_hosts):
+                return (
+                    [],
+                    "provider role mapping does not match its returned host batch",
+                )
+            for host, provider_role in zip(allocated_hosts, provider_roles):
+                if role_sets and not any(
+                    not roles or provider_role in roles for roles in role_sets
+                ):
                     return [], (
                         "provider selection roles do not match the ticket's "
-                        f"required roles {roles}"
+                        f"required roles for provider role {provider_role!r}"
                     )
-                index = matching[0]
-                unassigned.remove(index)
-                assignments.append(
-                    (allocated_hosts[index], roles or [provider_roles[index]])
-                )
+                assignments.append((host, [provider_role]))
         elif quads_roles_in_provider_order:
             if not all(quads_roles_in_provider_order):
                 return [], "QUADS host order has no authoritative role mapping"

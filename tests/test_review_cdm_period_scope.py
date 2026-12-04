@@ -62,19 +62,47 @@ def install_adapter(monkeypatch):
     """Install a fake initialized adapter bound to ``controller.example``."""
 
     def install(adapter: _FakeAdapter | None, controller: str = "controller.example"):
+        ticket = {
+            "id": "PERF-PERIOD",
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": controller},
+                "host_bindings": {
+                    "H1": {
+                        "host": controller,
+                        "ssh_host": controller,
+                        "roles": ["controller"],
+                    }
+                },
+            },
+        }
         monkeypatch.setattr(review_server, "_initialized", False)
         monkeypatch.setattr(review_server, "_cdm_initialized", True)
         monkeypatch.setattr(review_server, "_skill_provider", None)
+        monkeypatch.setattr(review_server, "_ticket", ticket)
+        monkeypatch.setattr(review_server, "_crucible_mcp", adapter)
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return ticket
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def get(self, _url):
+                return Response()
+
         monkeypatch.setattr(
             review_server,
-            "_ticket",
-            {
-                "custom_fields": {
-                    "assigned_hardware_ips": {"controller": "controller.example"}
-                }
-            },
+            "AuditedAsyncHTTPClient",
+            lambda **_kwargs: Client(),
         )
-        monkeypatch.setattr(review_server, "_crucible_mcp", adapter)
         return adapter
 
     return install
@@ -494,8 +522,13 @@ async def test_get_run_metric_by_period_controller_mismatch(install_adapter):
 
 
 @pytest.mark.asyncio
-async def test_get_run_metric_by_period_unsupported_controller(install_adapter):
+async def test_get_run_metric_by_period_unsupported_controller(
+    install_adapter, monkeypatch
+):
     install_adapter(None)
+    monkeypatch.setattr(
+        review_server.CrucibleMCPAdapter, "from_config", lambda **_kwargs: None
+    )
     parsed = json.loads(
         await review_server.get_run_metric_by_period(
             controller="controller.example",

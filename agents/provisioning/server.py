@@ -279,22 +279,9 @@ async def _resolve_host_reference_arguments(
 
 
 def _redact_resolved_host_refs(value: Any, resolved_to_ref: dict[str, str]) -> Any:
-    if isinstance(value, str):
-        for host, ref in sorted(
-            resolved_to_ref.items(), key=lambda item: -len(item[0])
-        ):
-            value = re.sub(re.escape(host), ref, value, flags=re.IGNORECASE)
-        return value
-    if isinstance(value, list):
-        return [_redact_resolved_host_refs(item, resolved_to_ref) for item in value]
-    if isinstance(value, dict):
-        return {
-            _redact_resolved_host_refs(
-                key, resolved_to_ref
-            ): _redact_resolved_host_refs(item, resolved_to_ref)
-            for key, item in value.items()
-        }
-    return value
+    from providers.host_identity import redact_host_identity_text
+
+    return redact_host_identity_text(value, resolved_to_ref)
 
 
 def _resolve_host_references(tool: Any) -> Any:

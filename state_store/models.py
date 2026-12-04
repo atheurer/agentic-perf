@@ -391,6 +391,7 @@ class HostBindingsRequest(BaseModel):
     source: Literal[
         "ticket_allocation",
         "crucible_metadata",
+        "crucible_run_config",
         "resource_allocation",
         "authorized_user_correction",
     ]

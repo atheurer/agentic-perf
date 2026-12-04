@@ -83,21 +83,26 @@ to construct the run file.
 
 - For newly allocated endpoints and other runs with endpoint identities
   already assigned to the ticket, use that existing identity path; do not
-  discover an unrelated historical run. Call
-  `discover_crucible_endpoint_handles` only when reusing a prior Crucible run
-  explicitly named by the user and the ticket has no authoritative identity
-  for a required endpoint role. Pass the controller's listed `controller_ref`
-  (for example `H1`) and exactly the `run_id` the user named. The tool verifies
-  the ID is human-authorized, resolves its path through Crucible's complete
-  `list_local_runs` result, then reads only the authenticated, bounded
-  `get_local_run_metadata` response. It registers exact endpoint identities
-  and recorded roles in the ticket-owned host binding registry and returns
-  handles such as `H2` and `H3` without hostnames.
-- If the tool reports that endpoint identities or roles are unavailable,
-  fail closed for that historical run and report that safe Crucible endpoint
-  metadata is unavailable. Do not block a fresh run whose endpoint identities
-  are already assigned. Never use shorthand labels, infer a host from task
-  prose, or read a raw run file to fill the gap.
+  discover an unrelated historical run. Only when reusing a prior Crucible
+  run and a required endpoint identity is missing, call
+  `update_registry_from_run_id(controller_ref="H1")`; pass `run_id`
+  only when it is not already present in ticket context. The application
+  verifies the exact run ID through Crucible's complete `list_local_runs`
+  result, reads the bounded run file through the assigned controller's SSH
+  connection, extracts exact identities and roles, and stores app-owned
+  references. The returned handles (for example `H2` and `H3`) identify
+  configured historical intent; they do not prove that an endpoint is still
+  reachable.
+- To inspect the historical configuration without changing the registry, call
+  `get_run_summary(controller_ref="H1", requested_details=["runfile"],
+  runfile_max_bytes=4000)` and continue with the returned `next_offset` as
+  `runfile_offset`. This is read-only and preserves the stored configuration
+  apart from credential redaction. Registry population is a separate call to
+  `update_registry_from_run_id`; do not copy host values into ticket state.
+- If the listed run file lacks exact remote endpoint identities or explicit
+  roles, registration reports a partial result and leaves the registry
+  unchanged. Do not block a fresh run whose endpoint identities are already
+  assigned. Never use shorthand labels or infer a host from task prose.
 - For remotehost run-file entries, use `config.host_ref: "H2"` and the exact
   recorded client/server role. The application resolves the handle to the
   canonical identity immediately before Crucible validation. Do not provide

@@ -717,6 +717,39 @@ class TestHostBindingsRegistry:
         assert stored["provenance"]["source"] == "authorized_user_correction"
         assert stored["provenance"]["actor"] == "registry-admin"
 
+    def test_failed_registry_persistence_does_not_publish_live_mapping(
+        self, admin_client, app, monkeypatch
+    ):
+        from state_store.store import TicketStore
+
+        ticket_id = _create_ticket(admin_client)
+        store = app.state.store
+        before = store.get_ticket(ticket_id)
+        before_bindings = before.custom_fields.get("host_bindings", {})
+
+        def fail_persist(_ticket, *, require_durable=False):
+            assert require_durable is True
+            raise OSError("simulated durable write failure")
+
+        monkeypatch.setattr(store, "_persist_ticket", fail_persist)
+        with pytest.raises(OSError, match="simulated durable write failure"):
+            store.update_host_bindings(
+                ticket_id,
+                {"H1": {"host": "client.example.test", "roles": ["client"]}},
+                before_bindings,
+                source="ticket_allocation",
+                actor="service",
+            )
+
+        assert store.get_ticket(ticket_id).custom_fields.get("host_bindings", {}) == (
+            before_bindings
+        )
+        restarted = TicketStore(persist_dir=store._persist_dir)
+        assert (
+            restarted.get_ticket(ticket_id).custom_fields.get("host_bindings", {})
+            == before_bindings
+        )
+
 
 class TestOwnersPersistence:
     def test_owners_survive_serialization(self, admin_client, app):

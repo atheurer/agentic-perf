@@ -44,6 +44,13 @@ from agents.skill_gateway import (
     skill_config_view,
     skill_context_gateway,
 )
+from providers.crucible_runs import (
+    find_local_crucible_run,
+    page_runfile_text,
+    read_crucible_runfile,
+    redact_runfile_text,
+    validate_crucible_run_path,
+)
 from providers.execution import AuditedAsyncHTTPClient
 
 logger = logging.getLogger(__name__)
@@ -478,19 +485,67 @@ def _mcp_controller_error(
     )
 
 
-def _review_adapter(controller: str) -> tuple[Any | None, str | None]:
-    assigned_controller = ticket_controller_host(_ticket)
-    fields = _ticket.get("custom_fields") if isinstance(_ticket, dict) else None
-    bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
-    from providers.host_identity import resolve_app_host_reference
+async def _review_adapter(
+    controller: str,
+    *,
+    allow_missing: bool = False,
+    run_ids: str | list[str] | tuple[str, ...] | None = None,
+) -> tuple[Any | None, str | None]:
+    """Resolve the controller from a freshly fetched ticket snapshot."""
+    global _ticket, _crucible_mcp
+    ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
+    if ticket_id:
+        try:
+            async with AuditedAsyncHTTPClient(
+                timeout=15.0, headers=ticket_state_headers()
+            ) as client:
+                response = await client.get(
+                    f"{os.environ.get('STATE_STORE_URL', 'http://localhost:8090')}"
+                    f"/api/v1/tickets/{ticket_id}"
+                )
+                response.raise_for_status()
+                fresh_ticket = response.json()
+            if not isinstance(fresh_ticket, dict):
+                raise ValueError("ticket response is not an object")
+            if fresh_ticket.get("status") == "rejected":
+                return None, _controller_error(
+                    "ticket_inactive", "The owning ticket is no longer active."
+                )
+            _ticket = fresh_ticket
+        except Exception:
+            logger.exception(
+                "Could not refresh ticket before resolving review controller"
+            )
+            return None, _controller_error(
+                "ticket_state_unavailable",
+                "Current ticket state is unavailable; controller resolution failed closed.",
+            )
 
-    resolved_controller, error = resolve_app_host_reference(
-        controller,
-        bindings,
-        role="controller",
-        allow_exact_hosts={assigned_controller} if assigned_controller else set(),
-        identity_field="ssh_host",
-    )
+    assigned_controller = ticket_controller_host(_ticket)
+    if not ticket_id and not (_ticket or {}).get("id"):
+        # Preserve direct in-process callers that have no ticket identity.
+        # Authenticated agent sessions always carry a ticket ID and must use
+        # the app-owned controller binding below.
+        assigned_controller = (
+            controller.strip() if isinstance(controller, str) else None
+        )
+        resolved_controller, error = assigned_controller, None
+    else:
+        fields = _ticket.get("custom_fields") if isinstance(_ticket, dict) else None
+        bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
+        from providers.host_identity import resolve_app_host_reference
+
+        resolved_controller, error = resolve_app_host_reference(
+            controller,
+            bindings,
+            role="controller",
+            allow_exact_hosts={assigned_controller} if assigned_controller else set(),
+            identity_field="ssh_host",
+        )
+        if error and not (isinstance(bindings, dict) and bindings):
+            legacy_controller = _legacy_review_controller(controller, _ticket, run_ids)
+            if legacy_controller is not None:
+                resolved_controller, error = legacy_controller, None
     if (
         not assigned_controller
         or error
@@ -503,12 +558,105 @@ def _review_adapter(controller: str) -> tuple[Any | None, str | None]:
             error
             or "The controller must match the ticket's assigned Crucible controller.",
         )
+    if (
+        _crucible_mcp is None
+        or getattr(_crucible_mcp, "controller", assigned_controller)
+        != assigned_controller
+    ):
+        ticket_id = str(_ticket.get("id") or os.environ.get("TICKET_ID", ""))
+        if assigned_controller and ticket_id:
+            _crucible_mcp = CrucibleMCPAdapter.from_config(
+                controller=assigned_controller,
+                ticket_id=ticket_id,
+                agent_id="review-agent",
+            )
     if _crucible_mcp is None:
+        if allow_missing:
+            return None, None
         return None, _controller_error(
             "unsupported_controller",
             "The assigned Crucible controller does not support MCP contract v3.",
         )
     return _crucible_mcp, None
+
+
+def _legacy_review_controller(
+    controller: str,
+    ticket: dict[str, Any],
+    requested_run_ids: str | list[str] | tuple[str, ...] | None,
+) -> str | None:
+    """Resolve a pre-registry controller only for app-recorded in-flight runs.
+
+    Older tickets can lack ``host_bindings`` while retaining an app-owned
+    Crucible validation and run identity. This compatibility path is read-only
+    and limited to that exact controller/run pair; it cannot authorize a new
+    validation or an arbitrary model-supplied historical run ID.
+    """
+    if not isinstance(controller, str) or not controller.strip():
+        return None
+    fields = ticket.get("custom_fields") if isinstance(ticket, dict) else None
+    if not isinstance(fields, dict):
+        return None
+    bindings = fields.get("host_bindings")
+    if isinstance(bindings, dict) and bindings:
+        return None
+    assigned = ticket_controller_host(ticket)
+    if not isinstance(assigned, str) or controller.strip() != assigned.strip():
+        return None
+
+    values = (
+        [requested_run_ids]
+        if isinstance(requested_run_ids, str)
+        else list(requested_run_ids or ())
+    )
+    run_ids = {
+        value.strip() for value in values if isinstance(value, str) and value.strip()
+    }
+    if not run_ids:
+        return None
+
+    authorized_ids: set[str] = set()
+    for key in ("run_id", "crucible_run_id", "crucible_mcp_job_id"):
+        value = fields.get(key)
+        if isinstance(value, str) and value.strip():
+            authorized_ids.add(value.strip())
+    result = fields.get("benchmark_result")
+    if isinstance(result, dict):
+        for key in ("run_id", "crucible_run_id", "crucible_mcp_job_id"):
+            value = result.get(key)
+            if isinstance(value, str) and value.strip():
+                authorized_ids.add(value.strip())
+    plan = fields.get("execution_plan")
+    if isinstance(plan, dict) and isinstance(plan.get("run_ids"), list):
+        authorized_ids.update(
+            value.strip()
+            for value in plan["run_ids"]
+            if isinstance(value, str) and value.strip()
+        )
+    if not run_ids.issubset(authorized_ids):
+        return None
+
+    manifest = fields.get("benchmark_validations")
+    records = manifest.get("records") if isinstance(manifest, dict) else None
+    if not isinstance(records, dict):
+        legacy = fields.get("benchmark_validation")
+        records = (
+            {legacy.get("validation_id", "legacy"): legacy}
+            if isinstance(legacy, dict)
+            else {}
+        )
+    for record in records.values():
+        if (
+            isinstance(record, dict)
+            and record.get("harness") == "crucible"
+            and "host_bindings_fingerprint" not in record
+            and record.get("record_type", "validation")
+            in {"validation", "legacy_validation"}
+            and isinstance(record.get("controller"), str)
+            and record["controller"].strip() == assigned.strip()
+        ):
+            return assigned.strip()
+    return None
 
 
 def _unknown_mcp_identifier(exc: Exception) -> bool:
@@ -529,27 +677,17 @@ def _unknown_mcp_identifier(exc: Exception) -> bool:
 async def _find_local_run_path(
     adapter: Any,
     run_id: str,
+    *,
+    ssh: Any | None = None,
+    controller: str | None = None,
 ) -> tuple[str | None, str | None]:
-    offset = 0
-    for _ in range(10):
-        raw = await adapter.call_tool(
-            "list_local_runs", {"limit": 1000, "offset": offset}
-        )
-        payload = _decode_mcp_result(raw)
-        for run in payload.get("runs", []):
-            if not isinstance(run, dict) or run.get("run_id") != run_id:
-                continue
-            run_path = run.get("path")
-            if isinstance(run_path, str) and run_path:
-                return run_path, None
-        next_offset = payload.get("next_offset")
-        complete = payload.get("complete") is True
-        if complete or not isinstance(next_offset, int) or next_offset <= offset:
-            break
-        offset = next_offset
-    return None, (
-        "The historical run was not found within bounded local-run pagination."
+    run, error = await find_local_crucible_run(
+        adapter, run_id, ssh=ssh, controller=controller
     )
+    if error or run is None:
+        return None, error
+    run_root = run.pop("_run_root", None)
+    return validate_crucible_run_path(run.get("path"), run_root=run_root)
 
 
 async def _run_artifact_context(
@@ -559,7 +697,7 @@ async def _run_artifact_context(
     full_listing: bool,
     listing_offset: int = 0,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
-    adapter, error = _review_adapter(controller)
+    adapter, error = await _review_adapter(controller, run_ids=run_id)
     if adapter is None or error is not None:
         return None, None, error
     try:
@@ -580,7 +718,9 @@ async def _run_artifact_context(
                 _mcp_controller_error(exc, "The Crucible MCP artifact request failed."),
             )
     try:
-        run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+        run_path, lookup_error = await _find_local_run_path(
+            adapter, run_id, ssh=_ssh, controller=controller
+        )
     except Exception as exc:
         return (
             None,
@@ -696,7 +836,7 @@ async def read_run_results(
             }
         )
     limit = min(max(max_bytes, 100), 50_000)
-    adapter, adapter_error = _review_adapter(controller)
+    adapter, adapter_error = await _review_adapter(controller, run_ids=run_id)
     if adapter is None or adapter_error is not None:
         return adapter_error or _controller_error(
             "unsupported_controller", "Crucible MCP is unavailable."
@@ -769,48 +909,187 @@ async def get_run_summary(
     controller: str,
     run_id: str,
     harness: str = "crucible",
+    requested_details: list[str] | None = None,
+    runfile_offset: int = 0,
+    runfile_max_bytes: int = 4000,
 ) -> str:
-    """Get a completed Crucible summary by MCP job ID or verified historical run ID."""
-    await _ensure_cdm_init()
+    """Get a Crucible summary and optionally a paged historical run file.
+
+    The default summary-only response preserves the existing interface. Add
+    ``"runfile"`` to ``requested_details`` to read the exact stored config
+    through the assigned controller's bounded SSH reader. Run-file content is
+    read-only and secret-redacted.
+    """
+    details = requested_details or []
+    if any(item not in {"summary", "runfile"} for item in details):
+        return _controller_error("invalid_details", "Unsupported requested detail.")
+    if not details:
+        details = ["summary"]
+    if type(runfile_offset) is not int or runfile_offset < 0:
+        return _controller_error(
+            "invalid_offset", "runfile_offset must be nonnegative."
+        )
+    if "runfile" in details:
+        await _ensure_init()
+    else:
+        await _ensure_cdm_init()
     if harness != "crucible":
         return _controller_error(
             "unsupported_harness", "Run summaries are only available for Crucible."
         )
-    adapter, error = _review_adapter(controller)
+    adapter, error = await _review_adapter(
+        controller, allow_missing="runfile" in details, run_ids=run_id
+    )
     if adapter is None or error is not None:
-        return error
-    try:
-        raw = await adapter.call_tool("get_run_summary", {"mcp_job_id": run_id})
-        result = _decode_mcp_result(raw)
-        return json.dumps({**result, "run_id": run_id, "identifier_type": "mcp_job"})
-    except Exception as exc:
-        if not _unknown_mcp_identifier(exc):
-            return _mcp_controller_error(
-                exc,
-                "The Crucible MCP summary request failed.",
-                fallback_reason="summary_query_failed",
+        if error is not None or "runfile" not in details:
+            return error or _controller_error(
+                "unsupported_controller", "Crucible MCP is unavailable."
             )
+    ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
+    runfile_controller = ticket_controller_host(_ticket) or controller
+    result: dict[str, Any] = {"run_id": run_id}
+    run_record: dict[str, Any] | None = None
+    if adapter is None:
+        result["summary_status"] = "unavailable"
+    else:
+        try:
+            raw = await adapter.call_tool("get_run_summary", {"mcp_job_id": run_id})
+            summary = _decode_mcp_result(raw)
+            result.update(summary)
+            result["identifier_type"] = "mcp_job"
+            result["summary_status"] = "available"
+        except Exception as exc:
+            if not _unknown_mcp_identifier(exc):
+                if "runfile" not in details:
+                    return _mcp_controller_error(
+                        exc,
+                        "The Crucible MCP summary request failed.",
+                        fallback_reason="summary_query_failed",
+                    )
+                result["summary_status"] = "unavailable"
+            else:
+                result["summary_status"] = "unavailable"
 
-    try:
-        run_path, lookup_error = await _find_local_run_path(adapter, run_id)
-    except Exception as exc:
-        return _mcp_controller_error(
-            exc,
-            "The Crucible local-run lookup failed.",
-            fallback_reason="local_run_lookup_failed",
+    if "runfile" in details or result.get("summary_status") == "unavailable":
+        try:
+            run_record, lookup_error = await find_local_crucible_run(
+                adapter,
+                run_id,
+                ssh=_ssh if "runfile" in details else None,
+                controller=runfile_controller,
+            )
+        except Exception as exc:
+            if "runfile" not in details:
+                return _mcp_controller_error(
+                    exc,
+                    "The Crucible local-run lookup failed.",
+                    fallback_reason="local_run_lookup_failed",
+                )
+            result.update(
+                {
+                    "status": "partial",
+                    "runfile_status": "unavailable",
+                    "runfile_error": "The Crucible local-run lookup failed.",
+                }
+            )
+            return json.dumps(result)
+        if run_record is None:
+            if "runfile" in details:
+                result.update(
+                    {
+                        "status": "partial",
+                        "runfile_status": "unavailable",
+                        "runfile_error": lookup_error,
+                    }
+                )
+                return json.dumps(result)
+            return _controller_error("run_not_found", lookup_error or "Run not found.")
+        result["identifier_type"] = "historical_run"
+        result["run_status"] = run_record.get("status")
+        run_root = run_record.pop("_run_root", None)
+        run_path, path_error = validate_crucible_run_path(
+            run_record.get("path"), run_root=run_root
         )
-    if run_path is None:
-        return _controller_error(
-            "run_not_found", lookup_error or "The run was not found."
-        )
-    try:
-        raw = await adapter.call_tool("get_local_run_summary", {"run_path": run_path})
-        result = _decode_mcp_result(raw)
-    except Exception as exc:
-        return _mcp_controller_error(
-            exc, "The Crucible MCP historical summary request failed."
-        )
-    return json.dumps({**result, "run_id": run_id, "identifier_type": "historical_run"})
+        if path_error or run_path is None:
+            if "runfile" in details:
+                result.update(
+                    {
+                        "status": "partial",
+                        "runfile_status": "unavailable",
+                        "runfile_error": path_error,
+                    }
+                )
+                return json.dumps(result)
+            return _controller_error("run_not_found", path_error or "Invalid run path.")
+        if result.get("summary_status") == "unavailable" and adapter is not None:
+            try:
+                raw = await adapter.call_tool(
+                    "get_local_run_summary", {"run_path": run_path}
+                )
+                summary = _decode_mcp_result(raw)
+                result.update(summary)
+                result["summary_status"] = "available"
+            except Exception as exc:
+                if "runfile" not in details:
+                    return _mcp_controller_error(
+                        exc, "The Crucible MCP historical summary request failed."
+                    )
+                result["summary_status"] = "unavailable"
+                result.setdefault("status", "partial")
+        if "runfile" in details:
+            runfile, read_error = await read_crucible_runfile(
+                _ssh, runfile_controller, run_path
+            )
+            if read_error or runfile is None:
+                result.update(
+                    {
+                        "status": "partial",
+                        "runfile_status": "unavailable",
+                        "runfile_error": read_error,
+                    }
+                )
+            else:
+                safe_text, redact_error = redact_runfile_text(
+                    ticket_id, runfile["text"]
+                )
+                if safe_text is None:
+                    result.update(
+                        {
+                            "status": "partial",
+                            "runfile_status": "unavailable",
+                            "runfile_error": redact_error,
+                        }
+                    )
+                else:
+                    chunk, next_offset, page_error = page_runfile_text(
+                        safe_text,
+                        offset=runfile_offset,
+                        max_bytes=runfile_max_bytes,
+                    )
+                    if page_error or chunk is None:
+                        result.update(
+                            {
+                                "status": "partial",
+                                "runfile_status": "unavailable",
+                                "runfile_error": page_error,
+                            }
+                        )
+                    else:
+                        result.update(
+                            {
+                                "runfile_status": "available",
+                                "run_path": run_path,
+                                "runfile": {
+                                    "content": chunk,
+                                    "offset": runfile_offset,
+                                    "next_offset": next_offset,
+                                    "size_bytes": len(safe_text.encode("utf-8")),
+                                    "sha256": runfile["sha256"],
+                                    "truncated": next_offset is not None,
+                                },
+                            }
+                        )
+    return json.dumps(result)
 
 
 @mcp.tool()
@@ -820,7 +1099,7 @@ async def list_cdm_periods(
 ) -> str:
     """Discover indexed primary periods for a historical Crucible CDM run."""
     await _ensure_cdm_init()
-    adapter, error = _review_adapter(controller)
+    adapter, error = await _review_adapter(controller, run_ids=run_id)
     if adapter is None or error is not None:
         return error
     try:
@@ -850,7 +1129,7 @@ async def get_cdm_metric(
 ) -> str:
     """Query one structured CDM metric after period discovery."""
     await _ensure_cdm_init()
-    adapter, error = _review_adapter(controller)
+    adapter, error = await _review_adapter(controller, run_ids=run_id)
     if adapter is None or error is not None:
         return error
     if not period and (begin is None or end is None):
@@ -943,7 +1222,7 @@ async def compare_results(
 ) -> str:
     """Compare a period-scoped CDM metric across two or more historical runs."""
     await _ensure_cdm_init()
-    adapter, error = _review_adapter(controller)
+    adapter, error = await _review_adapter(controller, run_ids=run_ids)
     if adapter is None or error is not None:
         return error
     if len(run_ids) < 2:
@@ -1274,7 +1553,7 @@ async def get_run_metric_by_period(
         )
 
     await _ensure_cdm_init()
-    adapter, error = _review_adapter(controller)
+    adapter, error = await _review_adapter(controller, run_ids=run_id)
     if adapter is None or error is not None:
         return error
 

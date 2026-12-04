@@ -9,14 +9,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agents.base import AgentBase
-from agents.benchmark.server import (
-    _find_authorized_crucible_run_path,
-    _ticket_authorized_run_id,
-)
+from agents.benchmark.server import _ticket_authorizes_crucible_run
 from orchestrator.handoff import _check_named_host_identities
+from providers.crucible_runs import find_local_crucible_run
 from providers.host_identity import (
     collect_host_candidates,
     host_bindings_fingerprint,
+    redact_host_identity_text,
     register_allocated_host_bindings,
     register_discovered_host_bindings,
     resolve_app_host_reference,
@@ -161,9 +160,104 @@ def test_app_owned_resolution_rejects_unknown_handles_roles_and_shorthand():
     assert resolve_app_host_reference(
         "client.example.test", bindings, role="client"
     ) == ("client.example.test", None)
+    literal, error = resolve_app_host_reference(
+        "client.example.test", bindings, role="server"
+    )
+    assert literal is None
+    assert "not bound to role" in error
+    unbound, error = resolve_app_host_reference(
+        "unbound.example.test",
+        {},
+        role="controller",
+        allow_exact_hosts={"unbound.example.test"},
+    )
+    assert unbound is None
+    assert "no authoritative role binding" in error
     assert resolve_app_host_reference(
         "controller.example.test", {}, allow_exact_hosts={"controller.example.test"}
     ) == ("controller.example.test", None)
+
+
+def test_trusted_host_sources_exclude_model_writable_allocation_fields():
+    ticket = {
+        "summary": "Target host.example.test",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "invented.example.test"},
+            "ssh_hardware_ips": {"controller": "also-invented.example.test"},
+            "host_bindings": {
+                "H1": {
+                    "host": "bound.example.test",
+                    "roles": ["controller"],
+                }
+            },
+        },
+    }
+    assert ticket_host_identity_addresses(ticket) == {
+        "host.example.test",
+        "bound.example.test",
+    }
+
+
+def test_host_redaction_replaces_exact_tokens_without_corrupting_longer_values():
+    result = redact_host_identity_text(
+        {
+            "host": "10.0.0.1",
+            "output": "Connected to 10.0.0.1; next hop 10.0.0.10:8000",
+            "suffix": "node-a.example.test node-a.example.test-2",
+        },
+        {
+            "10.0.0.1": "host_ref:H1",
+            "node-a.example.test": "host_ref:H2",
+        },
+    )
+    assert result == {
+        "host": "host_ref:H1",
+        "output": "Connected to host_ref:H1; next hop 10.0.0.10:8000",
+        "suffix": "host_ref:H2 node-a.example.test-2",
+    }
+
+
+def test_discovered_identities_reuse_existing_handle_and_merge_provenance():
+    existing = {
+        "H1": {
+            "host": "controller.example",
+            "roles": ["controller"],
+            "provenance": {"source": "resource_allocation"},
+        },
+        "H2": {"host": "client.example.test", "roles": ["client"]},
+    }
+    endpoints = [
+        {"host": "client.example.test", "roles": ["server"]},
+        {"host": "new.example.test", "roles": ["client"]},
+    ]
+    bindings, error = register_discovered_host_bindings(
+        existing,
+        endpoints,
+        provenance=_provenance(),
+    )
+    assert error is None
+    assert set(bindings) == {"H1", "H2", "H3"}
+    assert bindings["H2"]["roles"] == ["client", "server"]
+    assert bindings["H2"]["discovery_provenance"] == [_provenance()]
+    assert bindings["H3"]["roles"] == ["client"]
+
+    repeated, error = register_discovered_host_bindings(
+        bindings,
+        endpoints,
+        provenance=_provenance(),
+    )
+    assert error is None
+    assert repeated == bindings
+
+
+def test_discovered_roles_cannot_merge_endpoint_with_controller_handle():
+    bindings, error = register_discovered_host_bindings(
+        {"H1": {"host": "shared.example.test", "roles": ["controller"]}},
+        [{"host": "shared.example.test", "roles": ["client"]}],
+        provenance=_provenance(),
+    )
+    assert bindings is None
+    assert "conflict" in error
 
 
 def test_provider_allocations_register_role_and_ssh_identities_stably():
@@ -236,6 +330,56 @@ def test_provider_allocations_register_role_and_ssh_identities_stably():
         )[0]
         is None
     )
+
+
+def test_separate_reservation_batches_register_their_matching_ticket_roles():
+    import agents.resource.server as resource_server
+
+    ticket_fields = {
+        "required_hosts": [
+            {"roles": ["controller"]},
+            {"roles": ["client"]},
+        ]
+    }
+    controller_endpoints, error = resource_server._allocated_endpoint_identities(
+        ticket_fields,
+        ["controller.example.test"],
+        "aws",
+        {"instance_specs": [{"role": "controller", "count": 1}]},
+        {},
+    )
+    assert error is None
+    first, error = register_allocated_host_bindings(
+        {},
+        controller_endpoints,
+        provenance={
+            "source": "resource_allocation",
+            "source_id": "resource:aws:i-controller",
+            "digest": "a" * 64,
+        },
+    )
+    assert error is None
+
+    client_endpoints, error = resource_server._allocated_endpoint_identities(
+        ticket_fields,
+        ["client.example.test"],
+        "aws",
+        {"instance_specs": [{"role": "client", "count": 1}]},
+        {},
+    )
+    assert error is None
+    combined, error = register_allocated_host_bindings(
+        first,
+        client_endpoints,
+        provenance={
+            "source": "resource_allocation",
+            "source_id": "resource:aws:i-client",
+            "digest": "b" * 64,
+        },
+    )
+    assert error is None
+    assert combined["H1"]["roles"] == ["controller"]
+    assert combined["H2"]["roles"] == ["client"]
 
 
 def test_unordered_provider_cannot_assign_distinct_roles_by_list_position():
@@ -324,38 +468,138 @@ def test_quads_role_order_requires_the_validated_host_list_to_match_result():
     assert "explicit provider role mapping is required" in error
 
 
-def test_review_controller_tool_resolves_ticket_handle_to_ssh_identity(monkeypatch):
+@pytest.mark.asyncio
+async def test_review_controller_tool_resolves_ticket_handle_to_assigned_identity(
+    monkeypatch,
+):
     import agents.review.server as review_server
 
     adapter = object()
+    ticket = {
+        "id": "PERF-1490-REVIEW",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "10.0.0.5"},
+            "ssh_hardware_ips": {"controller": "198.51.100.5"},
+            "host_bindings": {
+                "H1": {
+                    "host": "10.0.0.5",
+                    "ssh_host": "198.51.100.5",
+                    "roles": ["controller"],
+                },
+                "H2": {
+                    "host": "10.0.0.20",
+                    "ssh_host": "198.51.100.20",
+                    "roles": ["server"],
+                },
+            },
+        },
+    }
     monkeypatch.setattr(
         review_server,
         "_ticket",
-        {
-            "custom_fields": {
-                "assigned_hardware_ips": {"controller": "10.0.0.5"},
-                "ssh_hardware_ips": {"controller": "198.51.100.5"},
-                "host_bindings": {
-                    "H1": {
-                        "host": "10.0.0.5",
-                        "ssh_host": "198.51.100.5",
-                        "roles": ["controller"],
-                    },
-                    "H2": {
-                        "host": "10.0.0.20",
-                        "ssh_host": "198.51.100.20",
-                        "roles": ["server"],
-                    },
-                },
-            }
-        },
+        ticket,
     )
     monkeypatch.setattr(review_server, "_crucible_mcp", adapter)
 
-    assert review_server._review_adapter("H1") == (adapter, None)
-    rejected, error = review_server._review_adapter("H2")
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return ticket
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return Response()
+
+    monkeypatch.setattr(
+        review_server, "AuditedAsyncHTTPClient", lambda **_kwargs: Client()
+    )
+
+    assert await review_server._review_adapter("H1") == (adapter, None)
+    rejected, error = await review_server._review_adapter("H2")
     assert rejected is None
     assert "controller" in error
+
+
+@pytest.mark.asyncio
+async def test_review_controller_resolution_refreshes_corrected_mapping(monkeypatch):
+    import agents.review.server as review_server
+
+    old_ticket = {
+        "id": "PERF-1490",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "old-controller.example"},
+            "host_bindings": {
+                "H1": {
+                    "host": "old-controller.example",
+                    "roles": ["controller"],
+                }
+            },
+        },
+    }
+    fresh_ticket = {
+        "id": "PERF-1490",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "new-controller.example"},
+            "host_bindings": {
+                "H1": {
+                    "host": "new-controller.example",
+                    "roles": ["controller"],
+                    "provenance": {"source": "authorized_user_correction"},
+                }
+            },
+        },
+    }
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return fresh_ticket
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return Response()
+
+    class Adapter:
+        def __init__(self, controller):
+            self.controller = controller
+
+    monkeypatch.setenv("TICKET_ID", "PERF-1490")
+    monkeypatch.setattr(review_server, "_ticket", old_ticket)
+    monkeypatch.setattr(
+        review_server,
+        "_crucible_mcp",
+        Adapter("old-controller.example"),
+    )
+    monkeypatch.setattr(
+        review_server, "AuditedAsyncHTTPClient", lambda **_kwargs: Client()
+    )
+    monkeypatch.setattr(
+        review_server.CrucibleMCPAdapter,
+        "from_config",
+        lambda **kwargs: Adapter(kwargs["controller"]),
+    )
+
+    adapter, error = await review_server._review_adapter("H1")
+
+    assert error is None
+    assert adapter.controller == "new-controller.example"
+    assert review_server._ticket == fresh_ticket
 
 
 def test_crucible_runfile_refs_resolve_by_role_without_mutating_input():
@@ -498,14 +742,15 @@ def test_shared_host_catalog_discloses_refs_but_not_identities():
     assert "client.example.test" not in messages[0]["content"]
 
 
-def test_run_authorization_comes_from_human_authored_uuid_not_agent_path():
-    run_id = "0dd5b9cc-e20a-4b7d-952b-d52eda790f29"
-    ticket = {"description": f"Reuse prior run {run_id}."}
-    assert _ticket_authorized_run_id(ticket, run_id) == run_id
-    assert _ticket_authorized_run_id(ticket, f"/tmp/{run_id}") is None
-    assert (
-        _ticket_authorized_run_id({"description": "Reuse the earlier run."}, run_id)
-        is None
+def test_run_registry_authorization_uses_ticket_context_or_human_authored_text():
+    run_id = "iperf--2026-12-03_05:11:06_UTC--prior"
+    ticket = {"custom_fields": {"run_id": run_id}}
+    assert _ticket_authorizes_crucible_run(ticket, run_id)
+    assert _ticket_authorizes_crucible_run(
+        {"description": f"Reuse the earlier run {run_id}."}, run_id
+    )
+    assert not _ticket_authorizes_crucible_run(
+        {"comments": [{"author": "benchmark-agent", "body": run_id}]}, run_id
     )
 
 
@@ -541,9 +786,9 @@ async def test_run_path_uses_exact_authoritative_id_across_realistic_pagination(
             },
         ]
     )
-    resolved, error = await _find_authorized_crucible_run_path(adapter, run_id)
+    run, error = await find_local_crucible_run(adapter, run_id)
     assert error is None
-    assert resolved == run_path
+    assert run == {"run_id": run_id, "path": run_path}
     assert adapter.offsets == [0, 1000]
 
 
@@ -559,8 +804,8 @@ async def test_local_run_listing_fails_closed_when_incomplete_or_ambiguous():
             }
         ]
     )
-    path, error = await _find_authorized_crucible_run_path(incomplete, run_id)
-    assert path is None
+    run, error = await find_local_crucible_run(incomplete, run_id)
+    assert run is None
     assert "incomplete" in error
 
     ambiguous = _LocalRunsMCP(
@@ -575,8 +820,8 @@ async def test_local_run_listing_fails_closed_when_incomplete_or_ambiguous():
             }
         ]
     )
-    path, error = await _find_authorized_crucible_run_path(ambiguous, run_id)
-    assert path is None
+    run, error = await find_local_crucible_run(ambiguous, run_id)
+    assert run is None
     assert "multiple local runs" in error
 
 
@@ -597,79 +842,12 @@ async def test_missing_run_id_is_not_guessed_from_directory_name():
             }
         ]
     )
-    path, error = await _find_authorized_crucible_run_path(adapter, run_id)
-    assert path is None
+    run, error = await find_local_crucible_run(adapter, run_id)
+    assert run is None
     assert "not found" in error
 
 
 @pytest.mark.asyncio
-async def test_discovery_accepts_controller_ref_and_never_accepts_agent_run_path(
-    monkeypatch,
-):
-    from agents.benchmark import server
-
-    run_id = "0dd5b9cc-e20a-4b7d-952b-d52eda790f29"
-    run_path = (
-        "/var/lib/crucible/run/"
-        "iperf--2026-12-03_05:11:06_UTC--0dd5b9cc-e20a-4b7d-952b-d52eda790f29"
-    )
-    ticket = {
-        "id": "PERF-1490",
-        "status": "executing_benchmark",
-        "summary": "Reuse prior Crucible run",
-        "description": f"Authorized Crucible run UUID: {run_id}",
-        "custom_fields": {
-            "assigned_hardware_ips": {"controller": "controller.example.test"},
-            "host_bindings": {
-                "H1": {
-                    "host": "controller.example.test",
-                    "roles": ["controller"],
-                }
-            },
-        },
-    }
-
-    class CrucibleAdapter:
-        def __init__(self):
-            self.calls = []
-
-        async def call_tool(self, name, arguments):
-            self.calls.append((name, arguments))
-            if name == "list_local_runs":
-                return json.dumps(
-                    {
-                        "runs": [{"run_id": run_id, "path": run_path}],
-                        "complete": True,
-                        "next_offset": None,
-                    }
-                )
-            if name == "get_local_run_metadata":
-                return json.dumps({"run_id": run_id, "status": "completed"})
-            raise AssertionError(f"unexpected Crucible tool {name}")
-
-    adapter = CrucibleAdapter()
-    monkeypatch.setattr(server, "_ticket", ticket)
-    monkeypatch.setattr(server, "_crucible_mcp", adapter)
-    monkeypatch.setattr(server, "_require_tool_owner", AsyncMock())
-    monkeypatch.setattr(
-        "agents.server_utils.assert_ticket_active",
-        AsyncMock(return_value=ticket),
-    )
-
-    result = json.loads(
-        await server.discover_crucible_endpoint_handles(
-            controller_ref="H1",
-            run_id=run_id,
-        )
-    )
-    assert result["status"] == "unavailable"
-    assert result["reason_code"] == "endpoint_identities_unavailable"
-    assert adapter.calls == [
-        ("list_local_runs", {"limit": 1000, "offset": 0}),
-        ("get_local_run_metadata", {"run_path": run_path}),
-    ]
-
-
 @pytest.mark.asyncio
 async def test_model_facing_ticket_update_tool_cannot_write_host_registry():
     from agents.chat.tools import _update_ticket_fields
@@ -751,12 +929,103 @@ async def test_infra_tools_resolve_handles_redact_results_and_keep_explicit_host
 
 
 @pytest.mark.asyncio
+async def test_provisioning_tools_resolve_handle_and_preserve_explicit_host(
+    monkeypatch,
+):
+    from agents.provisioning import server
+
+    ticket = {
+        "id": "PERF-1490",
+        "custom_fields": {
+            "host_bindings": {
+                "H2": {
+                    "host": "client.example.test",
+                    "ssh_host": "client-ssh.example.test",
+                    "roles": ["client"],
+                }
+            }
+        },
+    }
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(server, "assert_ticket_active", AsyncMock(return_value=ticket))
+    monkeypatch.setattr(server, "_ensure_init", AsyncMock())
+    gathered: list[list[str]] = []
+
+    async def gather(hosts, _operation, *_args):
+        gathered.append(list(hosts))
+        return {host: {"host": host, "status": "success"} for host in hosts}
+
+    monkeypatch.setattr(server, "_gather_for_hosts", gather)
+
+    via_ref = json.loads(await server.check_host_prerequisites(["host_ref:H2"]))
+    explicit = json.loads(
+        await server.check_host_prerequisites(["client-ssh.example.test"])
+    )
+
+    assert gathered == [
+        ["client-ssh.example.test"],
+        ["client-ssh.example.test"],
+    ]
+    assert via_ref["results"]["host_ref:H2"]["host"] == "host_ref:H2"
+    assert explicit["results"]["client-ssh.example.test"]["host"] == (
+        "client-ssh.example.test"
+    )
+
+
+@pytest.mark.asyncio
+async def test_resource_validate_host_resolves_handle_before_ssh(monkeypatch):
+    from agents.resource import server
+
+    ticket = {
+        "id": "PERF-1490",
+        "custom_fields": {
+            "host_bindings": {
+                "H2": {
+                    "host": "client.example.test",
+                    "ssh_host": "client-ssh.example.test",
+                    "roles": ["client"],
+                }
+            }
+        },
+    }
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(server, "assert_ticket_active", AsyncMock(return_value=ticket))
+    monkeypatch.setattr(server, "_ensure_init", AsyncMock())
+
+    class FakeSSH:
+        def __init__(self):
+            self.hosts: list[str] = []
+
+        async def run(self, host, command, *, timeout):
+            self.hosts.append(host)
+            if "SSH_OK" in command:
+                return SimpleNamespace(exit_code=0, stdout="SSH_OK", stderr="")
+            if command.startswith("hostname -f"):
+                return SimpleNamespace(
+                    exit_code=0,
+                    stdout="client-ssh.example.test\nRHEL 9\n8\n32\n",
+                    stderr="",
+                )
+            return SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    fake_ssh = FakeSSH()
+    monkeypatch.setattr(server, "_ssh", fake_ssh)
+    result = json.loads(await server.validate_host("host_ref:H2"))
+
+    assert fake_ssh.hosts
+    assert set(fake_ssh.hosts) == {"client-ssh.example.test"}
+    assert result["host"] == "host_ref:H2"
+    assert result["fqdn"] == "host_ref:H2"
+
+
+@pytest.mark.asyncio
 async def test_controller_to_endpoint_ssh_is_rejected(monkeypatch):
     from agents.infra import server
 
     ticket = {
         "id": "PERF-1490",
         "custom_fields": {
+            "directives": {"harness": "crucible", "endpoint_type": "remotehosts"},
             "assigned_hardware_ips": {"controller": "controller.example.test"},
             "host_bindings": {
                 "H1": {
@@ -781,3 +1050,36 @@ async def test_controller_to_endpoint_ssh_is_rejected(monkeypatch):
     )
     assert result["reason_code"] == "controller_endpoint_ssh_owned_by_crucible"
     assert fake_ssh.calls == []
+
+
+@pytest.mark.asyncio
+async def test_controller_endpoint_ssh_policy_does_not_apply_to_kube_burner(
+    monkeypatch,
+):
+    from agents.infra import server
+
+    ticket = {
+        "id": "PERF-1490",
+        "custom_fields": {
+            "directives": {"harness": "kube-burner", "endpoint_type": "kube"},
+            "host_bindings": {
+                "H1": {
+                    "host": "controller.example.test",
+                    "roles": ["controller"],
+                },
+                "H2": {
+                    "host": "server.example.test",
+                    "roles": ["server"],
+                },
+            },
+        },
+    }
+    fake_ssh = _FakeSSH()
+    monkeypatch.setattr(server, "_ssh", fake_ssh)
+    monkeypatch.setattr(server, "_ticket_id", ticket["id"])
+    monkeypatch.setattr(server, "_assert_ticket_active", AsyncMock(return_value=ticket))
+
+    result = await server.verify_ssh_path("host_ref:H1", "host_ref:H2")
+
+    assert fake_ssh.calls
+    assert "controller_endpoint_ssh_owned_by_crucible" not in str(result)

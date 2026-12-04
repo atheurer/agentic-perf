@@ -97,6 +97,11 @@ def resolve_app_host_reference(
     if not isinstance(bindings, dict):
         if is_host_ref(value):
             return None, f"unknown host_ref {value!r}; host bindings are unavailable"
+        if role:
+            return (
+                None,
+                f"exact host identity {value!r} has no authoritative role binding",
+            )
         canonical = _canonical_host(value)
         if _host_key(canonical) not in trusted_hosts:
             return None, f"unbound host identity {value!r}; use a registered host_ref"
@@ -144,7 +149,7 @@ def resolve_app_host_reference(
     matches = [
         record
         for record in all_matches
-        if role is None or not _binding_roles(record) or _binding_has_role(record, role)
+        if role is None or _binding_has_role(record, role)
     ]
     if len(matches) == 1:
         return _canonical_host(
@@ -162,6 +167,8 @@ def resolve_app_host_reference(
         return None, f"ambiguous exact host identity {value!r} for role {role!r}"
     if all_matches and role:
         return None, f"exact host identity {value!r} is not bound to role {role!r}"
+    if role:
+        return None, f"exact host identity {value!r} has no authoritative role binding"
     if normalized in trusted_hosts:
         return trusted_hosts[normalized], None
     if records:
@@ -188,13 +195,6 @@ def ticket_host_identity_addresses(ticket: object) -> set[str]:
     fields = ticket.get("custom_fields")
     result: set[str] = set()
     if isinstance(fields, dict):
-        for field_name in ("assigned_hardware_ips", "ssh_hardware_ips"):
-            section = fields.get(field_name)
-            if not isinstance(section, dict):
-                continue
-            for value in [section.get("controller"), *(section.get("targets") or [])]:
-                if isinstance(value, str) and value.strip():
-                    result.add(_canonical_host(value))
         bindings = fields.get("host_bindings")
         if isinstance(bindings, dict):
             for binding in bindings.values():
@@ -217,6 +217,33 @@ def ticket_host_identity_addresses(ticket: object) -> set[str]:
                 _canonical_host(host) for host in extract_host_identities(text)
             )
     return result
+
+
+def redact_host_identity_text(value: object, resolved_to_ref: dict[str, str]) -> object:
+    """Redact only complete host tokens, preserving longer addresses and data."""
+    if isinstance(value, str):
+        for host, ref in sorted(
+            resolved_to_ref.items(), key=lambda item: -len(item[0])
+        ):
+            value = re.sub(
+                rf"(?<![A-Za-z0-9_.-]){re.escape(host)}(?![A-Za-z0-9_.-])",
+                ref,
+                value,
+                flags=re.IGNORECASE,
+            )
+        return value
+    if isinstance(value, list):
+        return [redact_host_identity_text(item, resolved_to_ref) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_host_identity_text(item, resolved_to_ref) for item in value)
+    if isinstance(value, dict):
+        return {
+            redact_host_identity_text(key, resolved_to_ref): redact_host_identity_text(
+                item, resolved_to_ref
+            )
+            for key, item in value.items()
+        }
+    return value
 
 
 def host_bindings_fingerprint(bindings: object) -> str:
@@ -271,7 +298,8 @@ def register_discovered_host_bindings(
     result: dict[str, dict[str, Any]] = {}
     seen_refs: set[str] = set()
     max_ref = 0
-    same_source: list[tuple[str, dict[str, Any]]] = []
+    same_source: list[dict[str, Any]] = []
+    by_host: dict[str, list[str]] = {}
     conflicting_source: list[dict[str, Any]] = []
     for raw_ref, raw_binding in existing.items():
         if not is_host_ref(raw_ref) or not isinstance(raw_binding, dict):
@@ -286,16 +314,29 @@ def register_discovered_host_bindings(
             return None, f"ticket host_bindings contains invalid reference {ref!r}"
         binding = dict(raw_binding)
         result[ref] = binding
+        host = binding.get("host")
+        if isinstance(host, str) and host.strip():
+            by_host.setdefault(_host_key(host), []).append(ref)
+        recorded_values = []
         recorded_provenance = binding.get("provenance")
         if isinstance(recorded_provenance, dict):
+            recorded_values.append(recorded_provenance)
+        discovery_provenance = binding.get("discovery_provenance", [])
+        if isinstance(discovery_provenance, list):
+            recorded_values.extend(
+                item for item in discovery_provenance if isinstance(item, dict)
+            )
+        for recorded_provenance in recorded_values:
             same_controller_run = recorded_provenance.get(
                 "controller"
             ) == provenance.get("controller") and recorded_provenance.get(
                 "run_id"
             ) == provenance.get("run_id")
             if recorded_provenance.get("source_id") == source_id:
-                same_source.append((ref, binding))
-            elif same_controller_run:
+                same_source.append(recorded_provenance)
+            elif same_controller_run and recorded_provenance.get(
+                "run_path"
+            ) != provenance.get("run_path"):
                 conflicting_source.append(recorded_provenance)
 
     if conflicting_source:
@@ -305,19 +346,13 @@ def register_discovered_host_bindings(
         )
 
     if same_source:
-        old_digests = {
-            str(binding.get("provenance", {}).get("digest") or "")
-            for _ref, binding in same_source
-        }
+        old_digests = {str(recorded.get("digest") or "") for recorded in same_source}
         if old_digests != {digest}:
             return None, (
                 f"conflicting or stale discovery for {source_id!r}: "
                 f"recorded digest(s) {sorted(old_digests)!r}, received {digest!r}"
             )
-        old_paths = {
-            str(binding.get("provenance", {}).get("run_path") or "")
-            for _ref, binding in same_source
-        }
+        old_paths = {str(recorded.get("run_path") or "") for recorded in same_source}
         if old_paths != {str(provenance.get("run_path") or "")}:
             return None, (
                 f"conflicting discovery provenance for {source_id!r}: "
@@ -327,7 +362,10 @@ def register_discovered_host_bindings(
 
     if not endpoints:
         return None, "authoritative discovery returned no endpoint identities"
-    additions: list[tuple[str, dict[str, Any]]] = []
+    if any(len(refs) > 1 for refs in by_host.values()):
+        return None, "ticket host_bindings contains duplicate host identities"
+
+    normalized_endpoints: dict[str, dict[str, Any]] = {}
     for endpoint in endpoints:
         host = endpoint.get("host") if isinstance(endpoint, dict) else None
         roles = endpoint.get("roles") if isinstance(endpoint, dict) else None
@@ -342,18 +380,41 @@ def register_discovered_host_bindings(
         canonical = _canonical_host(host)
         if not (is_ip_literal(canonical) or _HOST_TOKEN.fullmatch(canonical)):
             return None, f"discovered endpoint identity {host!r} is not a host literal"
+        role_set = {item.strip().casefold() for item in roles}
+        key = _host_key(canonical)
+        current = normalized_endpoints.get(key)
+        if current is None:
+            normalized_endpoints[key] = {"host": canonical, "roles": role_set}
+        else:
+            current["roles"].update(role_set)
+
+    for key, endpoint in normalized_endpoints.items():
+        refs = by_host.get(key, [])
+        if refs:
+            ref = refs[0]
+            binding = result[ref]
+            old_roles = set(_binding_roles(binding))
+            new_roles = set(endpoint["roles"])
+            if ("controller" in old_roles) != ("controller" in new_roles):
+                return None, (
+                    f"discovered roles conflict with existing controller binding {ref}"
+                )
+            binding["roles"] = sorted(old_roles | new_roles)
+            history = binding.get("discovery_provenance", [])
+            if not isinstance(history, list):
+                return None, f"host reference {ref} has malformed discovery provenance"
+            binding["discovery_provenance"] = [*history, dict(provenance)]
+            continue
+
         max_ref += 1
         ref = f"H{max_ref}"
-        binding = {
+        result[ref] = {
             "ref": ref,
-            "host": canonical,
-            "source": "crucible_run_metadata",
-            "roles": sorted({item.strip().casefold() for item in roles}),
+            "host": endpoint["host"],
+            "source": "crucible_run_config",
+            "roles": sorted(endpoint["roles"]),
             "provenance": dict(provenance),
         }
-        additions.append((ref, binding))
-    for ref, binding in additions:
-        result[ref] = binding
     return result, None
 
 

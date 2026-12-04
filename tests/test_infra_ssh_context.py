@@ -35,6 +35,14 @@ async def test_ssh_tool_lazily_initializes_from_ticket_identity(monkeypatch):
         "custom_fields": {
             "ssh_key_path": "~/.ssh/id_ed25519",
             "assigned_hardware_ips": {"targets": ["sut.example"]},
+            "host_bindings": {
+                "H2": {
+                    "host": "sut.example",
+                    "ssh_host": "sut.example",
+                    "roles": ["target"],
+                    "source": "controller_allocation",
+                }
+            },
         }
     }
     build_ssh = AsyncMock(return_value=(ssh, ticket))

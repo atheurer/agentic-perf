@@ -35,6 +35,7 @@ def _crucible_fixture(
 ):
     """Wire the real execute handler to a deterministic contract-v3 controller."""
     import paths
+    from providers.host_identity import host_bindings_fingerprint
 
     monkeypatch.setattr(paths, "TRACE_DB_PATH", tmp_path / "trace.db")
     monkeypatch.delenv("AGENTIC_PERF_API_TOKEN", raising=False)
@@ -57,11 +58,21 @@ def _crucible_fixture(
         "crucible_idempotency_key": "T-788:crucible:val-788",
         "state": "executable",
     }
+    host_bindings = {
+        "H1": {
+            "host": "controller",
+            "ssh_host": "controller",
+            "roles": ["controller"],
+            "source": "controller_allocation",
+        }
+    }
+    record["host_bindings_fingerprint"] = host_bindings_fingerprint(host_bindings)
     ticket = {
         "id": "T-788",
         "status": "executing_benchmark",
         "custom_fields": {
             "assigned_hardware_ips": {"controller": "controller"},
+            "host_bindings": host_bindings,
             "benchmark_validations": {"records": {"val-788": record}},
         },
     }
@@ -352,6 +363,16 @@ async def test_execute_new_validation_attempt_launches_second_time(
     tmp_path, monkeypatch
 ):
     record, calls = _crucible_fixture(tmp_path, monkeypatch)
+    from providers.host_identity import host_bindings_fingerprint
+
+    host_bindings = {
+        "H1": {
+            "host": "controller",
+            "ssh_host": "controller",
+            "roles": ["controller"],
+            "source": "controller_allocation",
+        }
+    }
     first = await _execute()
     record["validation_id"] = "val-789"
     record["attempt_id"] = "attempt-2"
@@ -360,6 +381,7 @@ async def test_execute_new_validation_attempt_launches_second_time(
     record["runfile_fingerprint"] = benchmark_server._runfile_fingerprint(
         record["run_file"]
     )
+    record["host_bindings_fingerprint"] = host_bindings_fingerprint(host_bindings)
     monkeypatch.setattr(
         benchmark_server,
         "_get_validated_runfile",
@@ -371,6 +393,7 @@ async def test_execute_new_validation_attempt_launches_second_time(
         "status": "executing_benchmark",
         "custom_fields": {
             "assigned_hardware_ips": {"controller": "controller"},
+            "host_bindings": host_bindings,
             "benchmark_validations": {"records": {"val-789": record}},
         },
     }
@@ -387,6 +410,62 @@ async def test_execute_new_validation_attempt_launches_second_time(
     assert first["status"] == "completed"
     assert result["status"] == "completed"
     assert len([c for c in calls if c[0] == "launch"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_preupgrade_ticket_uses_exact_controller_from_inflight_validation(
+    tmp_path, monkeypatch
+):
+    """An existing app-owned validation keeps its exact assigned controller usable."""
+    record, calls = _crucible_fixture(tmp_path, monkeypatch)
+    record.pop("host_bindings_fingerprint", None)
+    legacy_ticket = {
+        "id": "T-788",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "controller"},
+            "benchmark_validations": {"records": {"val-788": record}},
+        },
+    }
+    monkeypatch.setattr(benchmark_server, "_ticket", legacy_ticket)
+
+    async def active_check(**kwargs):
+        return legacy_ticket
+
+    monkeypatch.setattr(server_utils, "assert_ticket_active", active_check)
+
+    result = await _execute()
+
+    assert result["status"] == "completed"
+    assert len([call for call in calls if call[0] == "launch"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_preupgrade_ticket_rejects_controller_changed_since_validation(
+    tmp_path, monkeypatch
+):
+    record, calls = _crucible_fixture(tmp_path, monkeypatch)
+    record.pop("host_bindings_fingerprint", None)
+    legacy_ticket = {
+        "id": "T-788",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "attacker.example.test"},
+            "benchmark_validations": {"records": {"val-788": record}},
+        },
+    }
+    monkeypatch.setattr(benchmark_server, "_ticket", legacy_ticket)
+
+    async def active_check(**kwargs):
+        return legacy_ticket
+
+    monkeypatch.setattr(server_utils, "assert_ticket_active", active_check)
+
+    result = await _execute()
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "controller_mismatch"
+    assert not any(call[0] == "launch" for call in calls)
 
 
 @pytest.mark.asyncio

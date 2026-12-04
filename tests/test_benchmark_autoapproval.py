@@ -271,6 +271,14 @@ def _wire(
         "status": "executing_benchmark",
         "custom_fields": {
             "assigned_hardware_ips": {"controller": "controller"},
+            "host_bindings": {
+                "H1": {
+                    "host": "controller",
+                    "ssh_host": "controller",
+                    "roles": ["controller"],
+                    "source": "controller_allocation",
+                }
+            },
             "benchmark_validations": {"records": {"val-788": record}},
             "directives": directives,
         },

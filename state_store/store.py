@@ -1794,10 +1794,11 @@ class TicketStore:
                     or not binding["host"].strip()
                 ):
                     raise ValueError("host_bindings contains an invalid entry")
-            ticket.custom_fields["host_bindings"] = deepcopy(bindings)
-            ticket.updated_at = datetime.now(timezone.utc)
-            self._persist_ticket(ticket, require_durable=True)
-            self._tickets[ticket.id] = ticket
+            working = ticket.model_copy(deep=True)
+            working.custom_fields["host_bindings"] = deepcopy(bindings)
+            working.updated_at = datetime.now(timezone.utc)
+            self._persist_ticket(working, require_durable=True)
+            self._tickets[working.id] = working
             self._audit_log(
                 "host_bindings_updated",
                 ticket_id,
@@ -1813,7 +1814,7 @@ class TicketStore:
                 "host_bindings_updated",
                 attributes={"source": source, "references": sorted(bindings)},
             )
-            return ticket.model_copy(deep=True)
+            return working.model_copy(deep=True)
 
     @staticmethod
     def _contains_imported_fixture_reserved_field(value: object) -> bool:

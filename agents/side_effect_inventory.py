@@ -75,12 +75,15 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"),
     ("agents/benchmark/server.py", "_prepare_operation_result", "filesystem"),
     ("agents/benchmark/server.py", "_persist_validated_runfile", "mutating_http_state"),
-    ("agents/benchmark/server.py", "discover_crucible_endpoint_handles", "mcp"),
+    ("agents/benchmark/server.py", "get_run_summary", "mcp"),
     (
         "agents/benchmark/server.py",
-        "discover_crucible_endpoint_handles",
+        "update_registry_from_run_id",
         "mutating_http_state",
     ),
+    ("providers/crucible_runs.py", "find_local_crucible_run_over_ssh", "ssh"),
+    ("providers/crucible_runs.py", "get_configured_crucible_run_root", "ssh"),
+    ("providers/crucible_runs.py", "read_crucible_runfile", "ssh"),
     (
         "agents/benchmark/server.py",
         "_autoconsume_runfile_approval",
@@ -1456,20 +1459,38 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/server.py:reindex_benchmark_run",
         "2027-12-31",
     ),
-    ("agents/benchmark/server.py", "discover_crucible_endpoint_handles", "mcp"): (
+    ("agents/benchmark/server.py", "get_run_summary", "mcp"): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/server.py:discover_crucible_endpoint_handles",
+        "agents/benchmark/server.py:get_run_summary",
         "2027-12-31",
     ),
     (
         "agents/benchmark/server.py",
-        "discover_crucible_endpoint_handles",
+        "update_registry_from_run_id",
         "mutating_http_state",
     ): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/server.py:discover_crucible_endpoint_handles",
+        "agents/benchmark/server.py:update_registry_from_run_id",
+        "2027-12-31",
+    ),
+    ("providers/crucible_runs.py", "find_local_crucible_run_over_ssh", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:find_local_crucible_run_over_ssh",
+        "2027-12-31",
+    ),
+    ("providers/crucible_runs.py", "get_configured_crucible_run_root", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:get_configured_crucible_run_root",
+        "2027-12-31",
+    ),
+    ("providers/crucible_runs.py", "read_crucible_runfile", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:read_crucible_runfile",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "get_run_logs", "mcp"): (
