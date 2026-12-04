@@ -1135,6 +1135,39 @@ async def test_bootstrap_audit_outcomes_preserve_denial(
 
 
 @pytest.mark.asyncio
+async def test_bootstrap_directory_document_audits_rejected(
+    controller_tree, tmp_path, monkeypatch
+):
+    """A directory where the bootstrap document is expected is an invalid
+    request, even when metadata selectors keep the response partial."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    (controller_tree / "docs" / "agentic-perf-workflow").mkdir()
+    events: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        server_utils,
+        "emit_private_tool_audit_event",
+        lambda *args, **kwargs: events.append(kwargs),
+    )
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=InstalledMetadataMCP(),
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-AUDIT-DIRECTORY",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+    assert result["found"] is True
+    assert result["reason"] == "controller_path_is_directory"
+    assert result["metadata_selectors"]
+    assert len(events) == 1
+    assert events[0]["data"]["outcome"] == "rejected"
+
+
+@pytest.mark.asyncio
 async def test_ordinary_read_keeps_legacy_metadata_shape(
     controller_tree, tmp_path, monkeypatch
 ):

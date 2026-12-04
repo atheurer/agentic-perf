@@ -1087,6 +1087,7 @@ _CONTEXT_DENIAL_REASONS = frozenset(
         "controller_path_outside_root",
         "controller_path_excluded",
         "controller_path_inaccessible",
+        "controller_path_is_directory",
         "controller_path_not_file",
         "invalid_controller_path",
         "invalid_origin",
@@ -1320,8 +1321,8 @@ async def _inspect_controller_path_ssh_with_alias(
     """
     result = await _inspect_controller_path_ssh(ssh, host, install_root, relative)
     candidates = _BOOTSTRAP_DOCUMENT_ALIASES.get(relative, ())
-    # Path inspection reports both a missing path and a non-file/non-directory
-    # path as 24; a read reports a missing path as 21.
+    # Path inspection reports a missing path as 21 and an existing path that
+    # is neither a regular file nor a directory as 24.
     if result.exit_code not in {21, 24} or not candidates:
         return result, relative
     for candidate in candidates:
