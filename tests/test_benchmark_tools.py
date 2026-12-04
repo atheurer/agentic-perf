@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import dataclass
 from unittest.mock import AsyncMock
 
@@ -21,6 +22,7 @@ def _crucible_ticket_context(tmp_path, monkeypatch):
     import agents.benchmark.server as server
     import paths
 
+    original_api_token = os.environ.get("AGENTIC_PERF_API_TOKEN")
     monkeypatch.setattr(paths, "TRACE_DB_PATH", tmp_path / "trace.db")
     monkeypatch.delenv("AGENTIC_PERF_API_TOKEN", raising=False)
     monkeypatch.delenv("TICKET_ID", raising=False)
@@ -30,6 +32,17 @@ def _crucible_ticket_context(tmp_path, monkeypatch):
         "_ticket",
         {"custom_fields": {"directives": {"harness": "crucible"}}},
     )
+    try:
+        yield
+    finally:
+        # Ticket-scoped helpers may load the sandbox token and export it to
+        # os.environ. monkeypatch.delenv cannot undo a value written after it
+        # deleted an initially absent variable, so restore the process value
+        # explicitly to keep subsequent unit tests independent.
+        if original_api_token is None:
+            os.environ.pop("AGENTIC_PERF_API_TOKEN", None)
+        else:
+            os.environ["AGENTIC_PERF_API_TOKEN"] = original_api_token
 
 
 @pytest.fixture
