@@ -2075,6 +2075,30 @@ class TicketStore:
                         attributes=conflict,
                     )
                     return None, conflict
+            expected_controller_assignment = record.get(
+                "controller_assignment_fingerprint"
+            )
+            if expected_controller_assignment is not None:
+                current_controller_assignment = controller_assignment_fingerprint(
+                    ticket.model_dump(mode="json")
+                )
+                if current_controller_assignment != expected_controller_assignment:
+                    conflict = {
+                        **self._validation_conflict(ticket, manifest),
+                        "reason": "controller_assignment_changed",
+                    }
+                    self._audit_log(
+                        "create_validation_rejected",
+                        ticket_id,
+                        conflict,
+                    )
+                    self._trace_mutation(
+                        ticket_id,
+                        "create_validation",
+                        rejected=True,
+                        attributes=conflict,
+                    )
+                    return None, conflict
             # Append-only validation evidence is safe to merge: concurrent
             # controller successes must not be thrown away merely because the
             # active-pointer version advanced.  Only a duplicate ID conflicts.

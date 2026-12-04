@@ -546,6 +546,10 @@ class ValidationRecordV1(BaseModel):
         default=None,
         pattern=r"^[a-f0-9]{64}$",
     )
+    controller_assignment_fingerprint: str | None = Field(
+        default=None,
+        pattern=r"^[a-f0-9]{64}$",
+    )
     harness: Literal["crucible"]
     controller: str = Field(min_length=1, max_length=255)
     params_fingerprint: str = Field(min_length=1, max_length=64)
