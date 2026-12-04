@@ -7,6 +7,7 @@ This module centralizes that setup to avoid duplication.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -1076,6 +1077,22 @@ _BOOTSTRAP_DOCUMENT_ALIASES: dict[str, tuple[str, ...]] = {
     BOOTSTRAP_LOGICAL_REF: ("docs/mcp-agentic-perf-workflow.md",),
 }
 
+_CONTROLLER_METADATA_PROBE_TIMEOUT_SECONDS = 10.0
+
+# Bootstrap may still serve installed metadata after a document path is
+# denied. The audit record must not downgrade those security verdicts to a
+# generic "partial" outcome.
+_CONTEXT_DENIAL_REASONS = frozenset(
+    {
+        "controller_path_outside_root",
+        "controller_path_excluded",
+        "controller_path_inaccessible",
+        "controller_path_not_file",
+        "invalid_controller_path",
+        "invalid_origin",
+    }
+)
+
 _CONTROLLER_METADATA_SELECTORS: tuple[dict[str, str], ...] = (
     {
         "ref": "endpoints",
@@ -1119,7 +1136,9 @@ async def _controller_metadata_available(mcp_adapter: Any | None) -> bool:
     if health_check is None:
         return True
     try:
-        await health_check()
+        await asyncio.wait_for(
+            health_check(), timeout=_CONTROLLER_METADATA_PROBE_TIMEOUT_SECONDS
+        )
     except Exception:
         return False
     return True
@@ -1278,8 +1297,40 @@ async def _read_controller_document_ssh_with_alias(
         candidate_result = await _read_controller_document_ssh(
             ssh, host, install_root, candidate
         )
-        if candidate_result.exit_code in {0, 22, 23, 24, 25, 26, 27}:
-            return candidate_result, candidate
+        # Continue only while the candidate is cleanly missing. Every other
+        # verdict (including root-unavailable and transport failures) must be
+        # returned so the caller can classify it instead of masking it as the
+        # logical path's "missing" result.
+        if candidate_result.exit_code == 21:
+            continue
+        return candidate_result, candidate
+    return result, relative
+
+
+async def _inspect_controller_path_ssh_with_alias(
+    ssh: Any,
+    host: str,
+    install_root: str,
+    relative: str,
+) -> tuple[SimpleNamespace, str]:
+    """Classify an origin path, resolving the known bootstrap alias.
+
+    A bootstrap entrypoint ref may be used as a relative-pointer origin. The
+    logical ref must therefore classify the same physical document as reads.
+    """
+    result = await _inspect_controller_path_ssh(ssh, host, install_root, relative)
+    candidates = _BOOTSTRAP_DOCUMENT_ALIASES.get(relative, ())
+    # Path inspection reports both a missing path and a non-file/non-directory
+    # path as 24; a read reports a missing path as 21.
+    if result.exit_code not in {21, 24} or not candidates:
+        return result, relative
+    for candidate in candidates:
+        candidate_result = await _inspect_controller_path_ssh(
+            ssh, host, install_root, candidate
+        )
+        if candidate_result.exit_code in {21, 24}:
+            continue
+        return candidate_result, candidate
     return result, relative
 
 
@@ -1435,7 +1486,12 @@ async def controller_context_gateway(
     def finish(payload: dict[str, Any]) -> str:
         reason = payload.get("reason")
         found = payload.get("found") is True
-        outcome = "partial" if found and reason else "rejected" if reason else "success"
+        if reason in _CONTEXT_DENIAL_REASONS or (reason and not found):
+            outcome = "rejected"
+        elif reason:
+            outcome = "partial"
+        else:
+            outcome = "success"
         emit_private_tool_audit_event(
             ticket_id,
             agent_name=agent_name,
@@ -1609,9 +1665,13 @@ async def controller_context_gateway(
         # #1422: the host read is the source of truth for the origin's
         # path type; MCP is a fallback, not a requirement.
         origin_result = None
+        resolved_origin = origin
         if host_reads_available:
             try:
-                origin_result = await _inspect_controller_path_ssh(
+                (
+                    origin_result,
+                    resolved_origin,
+                ) = await _inspect_controller_path_ssh_with_alias(
                     ssh, controller_host, install_root, origin
                 )
             except Exception:
@@ -1659,6 +1719,7 @@ async def controller_context_gateway(
                 }.get(origin_result.exit_code, "unknown"),
                 next_action="Use a current ref returned by this gateway.",
             )
+        origin = resolved_origin
         origin_is_directory = origin_result.stdout.strip() == "directory"
         if operation == "read" and path:
             base = origin if origin_is_directory else posixpath.dirname(origin)
@@ -1947,38 +2008,41 @@ async def controller_context_gateway(
             "document": document,
             "documents": [document],
         }
-        # Bootstrap discovery must prove the metadata service is reachable
-        # before advertising selectors. A plain document read keeps the
-        # existing behavior and does not add an MCP round trip.
-        metadata_available = (
-            await _controller_metadata_available(mcp_adapter)
-            if operation == "bootstrap"
-            else mcp_adapter is not None
-        )
-        selectors = _controller_metadata_selectors(metadata_available)
-        document_result["metadata_status"] = (
-            "available"
-            if metadata_available
-            else ("not_configured" if mcp_adapter is None else "unavailable")
-        )
-        document_result["documents"] = [
-            document,
-            *(_controller_metadata_documents() if selectors else []),
-        ]
-        document_result["metadata_selectors"] = selectors
-        if selectors:
-            document_result["status"] = "available"
+        if operation == "bootstrap":
+            # Bootstrap discovery must prove the metadata service is reachable
+            # before advertising availability. A plain document read keeps its
+            # legacy discovery shape and does not add an MCP round trip.
+            metadata_available = await _controller_metadata_available(mcp_adapter)
+            selectors = _controller_metadata_selectors(metadata_available)
+            document_result["metadata_status"] = (
+                "available"
+                if metadata_available
+                else ("not_configured" if mcp_adapter is None else "unavailable")
+            )
+            document_result["documents"] = [
+                document,
+                *(_controller_metadata_documents() if selectors else []),
+            ]
+            document_result["metadata_selectors"] = selectors
+            if selectors:
+                document_result["status"] = "available"
+            else:
+                document_result["status"] = "partial"
+                document_result["reason"] = "controller_metadata_unavailable"
+                document_result["message"] = (
+                    "The controller document was read, but the Crucible metadata "
+                    "service is not available for installed benchmark discovery."
+                )
+                document_result["next_action"] = (
+                    "Configure the controller Crucible MCP metadata service, or "
+                    "supply the installed benchmark metadata explicitly."
+                )
         else:
-            document_result["status"] = "partial"
-            document_result["reason"] = "controller_metadata_unavailable"
-            document_result["message"] = (
-                "The controller document was read, but the Crucible metadata "
-                "service is not available for installed benchmark discovery."
-            )
-            document_result["next_action"] = (
-                "Configure the controller Crucible MCP metadata service, or "
-                "supply the installed benchmark metadata explicitly."
-            )
+            document_result["documents"] = [
+                document,
+                *_controller_metadata_documents(),
+            ]
+            document_result["metadata_selectors"] = _controller_metadata_selectors(True)
         page = manager.read_document(
             relative,
             include_alternates=include_alternates,

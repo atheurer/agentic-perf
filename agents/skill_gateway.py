@@ -3156,6 +3156,7 @@ async def skill_context_gateway(
                             "reason": software.get("reason"),
                             "message": software.get("message"),
                             "next_action": software.get("next_action"),
+                            "metadata_status": software.get("metadata_status"),
                             "metadata_selectors": software.get(
                                 "metadata_selectors", []
                             ),

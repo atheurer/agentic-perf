@@ -663,6 +663,9 @@ async def test_bootstrap_structured_denial_stays_denied(
     """A confinement verdict is final; metadata is still advertised but the
     denied logical alias is never replaced by an MCP resource lookup."""
     monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    (controller_tree / "docs" / "mcp-agentic-perf-workflow.md").write_text(
+        "must not be served"
+    )
     (controller_tree / "docs" / "agentic-perf-workflow").symlink_to(
         "../secrets/token.txt"
     )
@@ -686,6 +689,7 @@ async def test_bootstrap_structured_denial_stays_denied(
     assert result["path_type"] == "excluded"
     assert result["metadata_selectors"]
     assert "document" not in result
+    assert "must not be served" not in json.dumps(result)
     assert adapter.read_resource_calls == []
 
 
@@ -924,7 +928,7 @@ async def test_skill_gateway_alias_document_is_available_through_software_ref(
             ssh=InstalledCrucibleSSH(production_controller_tree, tmp_path),
             controller_host="controller",
             mcp_adapter=adapter,
-            ticket_id="PERF-1491-SKILL-ALIAS",
+            ticket_id="PERF-1491-SKILL-ALIAS-READ",
             agent_name="benchmark-agent",
             phase="benchmark",
             subject="harness/crucible",
@@ -933,4 +937,298 @@ async def test_skill_gateway_alias_document_is_available_through_software_ref(
         )
     )
     assert document["found"] is True
+    assert document["resolved_ref"] == "docs/mcp-agentic-perf-workflow.md"
     assert "installed workflow" in document["document"]["content"]
+
+
+class AliasScriptedSSH:
+    """The logical ref is missing; the physical alias returns a chosen verdict."""
+
+    def __init__(self, candidate_exit: int, candidate_stdout: str = "") -> None:
+        self.candidate_exit = candidate_exit
+        self.candidate_stdout = candidate_stdout
+        self.commands: list[str] = []
+
+    async def run(self, host, command, timeout=30, **kwargs):
+        self.commands.append(command)
+        if "mcp-agentic-perf-workflow.md" in command:
+            return SimpleNamespace(
+                stdout=self.candidate_stdout,
+                stderr="candidate",
+                exit_code=self.candidate_exit,
+            )
+        return SimpleNamespace(stdout="", stderr="", exit_code=21)
+
+
+class ServingAliasMCP:
+    """Serves the logical alias only through MCP; tracks resource reads."""
+
+    def __init__(self) -> None:
+        self.read_resource_calls: list[str] = []
+
+    async def list_resources(self):
+        return [{"uri": "crucible://docs/agentic-perf-workflow"}]
+
+    async def read_resource(self, uri: str) -> str:
+        self.read_resource_calls.append(uri)
+        return json.dumps(
+            {"contents": [{"uri": uri, "text": "# MCP alias fallback\n"}]}
+        )
+
+    async def call_tool(self, name: str, arguments: dict[str, object]) -> str:
+        raise AssertionError(f"unexpected MCP tool {name}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidate_exit", [20, 255])
+async def test_alias_candidate_non_missing_failure_is_propagated(
+    candidate_exit, production_controller_tree, tmp_path
+):
+    """Root/transport failures from the alias candidate must not be masked as
+    the logical ref's clean missing verdict."""
+    ssh = AliasScriptedSSH(candidate_exit)
+    result, resolved = await server_utils._read_controller_document_ssh_with_alias(
+        ssh,
+        "controller",
+        str(production_controller_tree),
+        "docs/agentic-perf-workflow",
+    )
+    assert result.exit_code == candidate_exit
+    assert resolved == "docs/mcp-agentic-perf-workflow.md"
+
+
+@pytest.mark.asyncio
+async def test_alias_candidate_transport_failure_still_allows_mcp_fallback(
+    production_controller_tree, tmp_path, monkeypatch
+):
+    """A transport failure while checking the physical candidate is not a
+    structured missing verdict, so the documented MCP alias remains a fallback."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    adapter = ServingAliasMCP()
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=AliasScriptedSSH(255),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            install_root=str(production_controller_tree),
+            ticket_id="PERF-1491-ALIAS-TRANSPORT",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+    assert result["found"] is True
+    assert "MCP alias fallback" in result["document"]["content"]
+    assert adapter.read_resource_calls == ["crucible://docs/agentic-perf-workflow"]
+
+
+@pytest.mark.asyncio
+async def test_alias_candidate_exit_20_is_reported_not_masked(
+    production_controller_tree, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=AliasScriptedSSH(20),
+            controller_host="controller",
+            mcp_adapter=InstalledMetadataMCP(),
+            install_root=str(production_controller_tree),
+            ticket_id="PERF-1491-ALIAS-ROOT",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+    assert result["found"] is True
+    assert result["status"] == "partial"
+    assert result["reason"] == "controller_root_unavailable"
+    assert result["resolved_ref"] == "docs/mcp-agentic-perf-workflow.md"
+    assert result["metadata_selectors"]
+
+
+class SlowMetadataMCP(InstalledMetadataMCP):
+    async def health_check(self) -> None:
+        import asyncio
+
+        await asyncio.sleep(0.5)
+
+
+@pytest.mark.asyncio
+async def test_metadata_probe_is_bounded(controller_tree, tmp_path, monkeypatch):
+    """A hung metadata health check must not stall bootstrap."""
+    import time
+
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    monkeypatch.setattr(
+        server_utils, "_CONTROLLER_METADATA_PROBE_TIMEOUT_SECONDS", 0.01
+    )
+    started = time.monotonic()
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=SlowMetadataMCP(),
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-PROBE-TIMEOUT",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+    assert time.monotonic() - started < 0.4
+    assert result["metadata_status"] == "unavailable"
+    assert result["metadata_selectors"] == []
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_audit_outcomes_preserve_denial(
+    controller_tree, tmp_path, monkeypatch
+):
+    """Partial metadata discovery is audited as partial, but a path denial
+    remains a rejected terminal outcome."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    events: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        server_utils,
+        "emit_private_tool_audit_event",
+        lambda *args, **kwargs: events.append(kwargs),
+    )
+
+    partial = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=InstalledMetadataMCP(),
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-AUDIT-PARTIAL",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+    assert partial["found"] is True
+    assert len(events) == 1
+    assert events[0]["data"]["outcome"] == "partial"
+
+    (controller_tree / "docs" / "mcp-agentic-perf-workflow.md").write_text(
+        "must not be served"
+    )
+    (controller_tree / "docs" / "agentic-perf-workflow").symlink_to(
+        "../secrets/token.txt"
+    )
+    denied = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=InstalledMetadataMCP(),
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-AUDIT-DENIED",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+    assert denied["found"] is True
+    assert len(events) == 2
+    assert events[1]["data"]["outcome"] == "rejected"
+    assert events[1]["data"]["reason"] == "controller_path_excluded"
+
+
+@pytest.mark.asyncio
+async def test_ordinary_read_keeps_legacy_metadata_shape(
+    controller_tree, tmp_path, monkeypatch
+):
+    """Plain reads keep the legacy selector advertisement without claiming a
+    probed metadata status."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=None,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-READ-SHAPE",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="read",
+            path="AGENTS.md",
+        )
+    )
+    assert result["found"] is True
+    assert "status" not in result
+    assert "metadata_status" not in result
+    assert {item["ref"] for item in result["metadata_selectors"]} == {
+        "endpoints",
+        "tools",
+        "tools/<name>",
+        "benchmarks",
+        "benchmark/<name>",
+    }
+    assert {item["ref"] for item in result["documents"]} >= {
+        "endpoints",
+        "tools",
+        "benchmarks",
+    }
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_origin_alias_resolves_relative_pointer(
+    production_controller_tree, tmp_path, monkeypatch
+):
+    """The logical bootstrap entrypoint may be used as a from_ref origin."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(production_controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=None,
+            install_root=str(production_controller_tree),
+            ticket_id="PERF-1491-ORIGIN-ALIAS",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="read",
+            from_ref="docs/agentic-perf-workflow",
+            path="mcp-agentic-perf-workflow.md",
+        )
+    )
+    assert result["found"] is True
+    assert "installed workflow" in result["document"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_skill_gateway_propagates_metadata_status_unavailable(
+    controller_tree, tmp_path, monkeypatch
+):
+    import paths
+    from agents.skill_gateway import skill_context_gateway
+    from providers.skills.gateway import OrganizationSkillResolver
+
+    monkeypatch.setattr(paths, "TICKET_DIR", tmp_path / "tickets")
+    monkeypatch.setenv("CRUCIBLE_HOME", str(controller_tree))
+
+    class Provider:
+        organization_resolver = OrganizationSkillResolver.from_instance_config({})
+
+        async def get_all_private_config(self, harness):
+            return {}
+
+    bootstrap = json.loads(
+        await skill_context_gateway(
+            Provider(),
+            ssh=InstalledCrucibleSSH(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=UnavailableMetadataMCP(),
+            ticket_id="PERF-1491-SKILL-METADATA-DOWN",
+            agent_name="benchmark-agent",
+            phase="benchmark",
+            subject="harness/crucible",
+            operation="bootstrap",
+        )
+    )
+    controller_source = next(
+        item for item in bootstrap["sources"] if item["source"] == "controller"
+    )
+    assert controller_source["status"] == "unavailable"
+    assert controller_source["reason"] == "controller_document_not_found"
+    assert controller_source["metadata_status"] == "unavailable"
+    assert controller_source["metadata_selectors"] == []
