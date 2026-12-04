@@ -184,6 +184,8 @@ def _legacy_validated_controller_for_diagnostics(
     if ticket.get("status") != "executing_benchmark" or not isinstance(fields, dict):
         return None
     bindings = fields.get("host_bindings")
+    if "host_bindings" in fields and not isinstance(bindings, dict):
+        return None
     if isinstance(bindings, dict) and bindings:
         return None
     assigned = _ticket_controller_host(ticket)
@@ -191,21 +193,54 @@ def _legacy_validated_controller_for_diagnostics(
         return None
 
     manifest = fields.get("benchmark_validations")
-    records = manifest.get("records") if isinstance(manifest, dict) else None
-    active_id = (
-        manifest.get("active_validation_id") if isinstance(manifest, dict) else None
-    )
-    record = records.get(active_id) if isinstance(records, dict) else None
-    if not isinstance(record, dict):
+    canonical_manifest = "benchmark_validations" in fields
+    if canonical_manifest:
+        if not isinstance(manifest, dict):
+            return None
+        records = manifest.get("records")
+        active_id = manifest.get("active_validation_id")
+        if (
+            manifest.get("schema_version") != 1
+            or type(manifest.get("version")) is not int
+            or manifest["version"] < 0
+            or not isinstance(records, dict)
+            or not isinstance(active_id, str)
+            or not active_id.strip()
+        ):
+            return None
+        record = records.get(active_id)
+        if not isinstance(record, dict):
+            return None
+        if (
+            record.get("record_type") not in {"validation", "legacy_validation"}
+            or record.get("validation_id") != active_id
+            or not isinstance(record.get("runfile_fingerprint"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", record["runfile_fingerprint"])
+        ):
+            return None
+        if any(
+            isinstance(item, dict)
+            and item.get("record_type") == "supersession"
+            and item.get("supersedes_validation_id") == active_id
+            for item in records.values()
+        ):
+            return None
+    else:
         legacy = fields.get("benchmark_validation")
         record = legacy if isinstance(legacy, dict) else None
     if not isinstance(record, dict):
+        return None
+    if not canonical_manifest and not (
+        isinstance(record.get("runfile_fingerprint"), str)
+        or isinstance(record.get("run_file"), dict)
+    ):
         return None
     if (
         record.get("harness") != "crucible"
         or "host_bindings_fingerprint" in record
         or record.get("record_type", "validation")
         not in {"validation", "legacy_validation"}
+        or record.get("state") in {"superseded", "revoked", "invalidated"}
         or record.get("controller") != assigned
     ):
         return None

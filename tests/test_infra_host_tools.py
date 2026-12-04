@@ -465,7 +465,7 @@ async def active_public_controller(_ticket_id: str) -> str:
     return _public_controller()
 
 
-async def active_legacy_validated_controller_ticket(_ticket_id: str) -> dict:
+def legacy_validated_controller_ticket() -> dict:
     validation_id = "val-" + "a" * 32
     controller = _public_controller()
     return {
@@ -474,6 +474,7 @@ async def active_legacy_validated_controller_ticket(_ticket_id: str) -> dict:
         "custom_fields": {
             "assigned_hardware_ips": {"controller": controller},
             "benchmark_validations": {
+                "schema_version": 1,
                 "version": 1,
                 "active_validation_id": validation_id,
                 "records": {
@@ -488,6 +489,10 @@ async def active_legacy_validated_controller_ticket(_ticket_id: str) -> dict:
             },
         },
     }
+
+
+async def active_legacy_validated_controller_ticket(_ticket_id: str) -> dict:
+    return legacy_validated_controller_ticket()
 
 
 class TestInfraControllerReferences:
@@ -602,6 +607,73 @@ class TestInfraControllerReferences:
         assert error is None
         assert resolved == "10.0.0.1"
         assert ref == "H1"
+
+    def test_legacy_snapshot_is_ignored_when_canonical_manifest_is_inactive(self):
+        ticket = legacy_validated_controller_ticket()
+        fields = ticket["custom_fields"]
+        manifest = fields["benchmark_validations"]
+        active_id = next(iter(manifest["records"]))
+        stale_record = dict(manifest["records"][active_id])
+        fields["benchmark_validation"] = stale_record
+        manifest["active_validation_id"] = None
+        manifest["records"]["sup-stale"] = {
+            "record_type": "supersession",
+            "state": "superseded",
+            "supersedes_validation_id": active_id,
+            "replacement_validation_id": None,
+        }
+
+        resolved = srv._legacy_validated_controller_for_diagnostics(
+            ticket, _public_controller(), tool_name="crucible_service_logs"
+        )
+
+        assert resolved is None
+
+    @pytest.mark.parametrize("invalid_record", ["missing_fingerprint", "revoked"])
+    def test_legacy_diagnostics_reject_malformed_or_revoked_active_records(
+        self, invalid_record
+    ):
+        ticket = legacy_validated_controller_ticket()
+        manifest = ticket["custom_fields"]["benchmark_validations"]
+        active_id = manifest["active_validation_id"]
+        record = manifest["records"][active_id]
+        if invalid_record == "missing_fingerprint":
+            record.pop("runfile_fingerprint")
+        else:
+            record["state"] = "revoked"
+
+        resolved = srv._legacy_validated_controller_for_diagnostics(
+            ticket, _public_controller(), tool_name="crucible_service_logs"
+        )
+
+        assert resolved is None
+
+    def test_legacy_snapshot_requires_a_well_formed_empty_registry(self):
+        ticket = legacy_validated_controller_ticket()
+        fields = ticket["custom_fields"]
+        manifest = fields.pop("benchmark_validations")
+        active_id = manifest["active_validation_id"]
+        fields["benchmark_validation"] = manifest["records"][active_id]
+        fields["host_bindings"] = "malformed"
+
+        resolved = srv._legacy_validated_controller_for_diagnostics(
+            ticket, _public_controller(), tool_name="crucible_service_probe"
+        )
+
+        assert resolved is None
+
+    def test_legacy_snapshot_remains_supported_without_canonical_manifest(self):
+        ticket = legacy_validated_controller_ticket()
+        fields = ticket["custom_fields"]
+        manifest = fields.pop("benchmark_validations")
+        active_id = manifest["active_validation_id"]
+        fields["benchmark_validation"] = manifest["records"][active_id]
+
+        resolved = srv._legacy_validated_controller_for_diagnostics(
+            ticket, _public_controller(), tool_name="crucible_service_probe"
+        )
+
+        assert resolved == _public_controller()
 
 
 # ---------------------------------------------------------------------------
