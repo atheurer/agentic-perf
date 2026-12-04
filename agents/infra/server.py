@@ -166,6 +166,57 @@ def _resolve_infra_host_argument(
     return canonical, error, ref
 
 
+def _legacy_validated_controller_for_diagnostics(
+    ticket: dict[str, Any], value: str, *, tool_name: str
+) -> str | None:
+    """Allow only an active app-validated controller on pre-registry tickets."""
+    if tool_name not in {"crucible_service_probe", "crucible_service_logs"}:
+        return None
+    from providers.host_identity import (
+        controller_assignment_fingerprint,
+        is_host_ref,
+        parse_host_ref_argument,
+    )
+
+    if is_host_ref(value) or parse_host_ref_argument(value) is not None:
+        return None
+    fields = ticket.get("custom_fields")
+    if ticket.get("status") != "executing_benchmark" or not isinstance(fields, dict):
+        return None
+    bindings = fields.get("host_bindings")
+    if isinstance(bindings, dict) and bindings:
+        return None
+    assigned = _ticket_controller_host(ticket)
+    if not isinstance(assigned, str) or value.strip() != assigned.strip():
+        return None
+
+    manifest = fields.get("benchmark_validations")
+    records = manifest.get("records") if isinstance(manifest, dict) else None
+    active_id = (
+        manifest.get("active_validation_id") if isinstance(manifest, dict) else None
+    )
+    record = records.get(active_id) if isinstance(records, dict) else None
+    if not isinstance(record, dict):
+        legacy = fields.get("benchmark_validation")
+        record = legacy if isinstance(legacy, dict) else None
+    if not isinstance(record, dict):
+        return None
+    if (
+        record.get("harness") != "crucible"
+        or "host_bindings_fingerprint" in record
+        or record.get("record_type", "validation")
+        not in {"validation", "legacy_validation"}
+        or record.get("controller") != assigned
+    ):
+        return None
+    expected_assignment = record.get("controller_assignment_fingerprint")
+    if isinstance(expected_assignment, str) and (
+        controller_assignment_fingerprint(ticket) != expected_assignment
+    ):
+        return None
+    return assigned.strip()
+
+
 async def _resolve_crucible_controller_argument(
     controller: str,
 ) -> tuple[str, str | None]:
@@ -392,6 +443,18 @@ def _requires_ssh_context(tool: Any) -> Any:
                     crucible_controller=tool.__name__
                     in {"crucible_service_probe", "crucible_service_logs"},
                 )
+                if (
+                    error
+                    and argument == "controller"
+                    and tool.__name__
+                    in {"crucible_service_probe", "crucible_service_logs"}
+                ):
+                    canonical = _legacy_validated_controller_for_diagnostics(
+                        ticket, candidate, tool_name=tool.__name__
+                    )
+                    if canonical is not None:
+                        error = None
+                        ref = None
                 if error or canonical is None:
                     return json.dumps(
                         {

@@ -477,11 +477,20 @@ def test_runfile_redaction_covers_nested_credential_names_and_arg_values():
         "api_token_value": "api-token-value-suffixed",
         "password_value": "password-value-suffixed",
         "secret_access_key_value": "access-key-value-suffixed",
+        "token_values": ["token-values-suffixed"],
+        "password_string": "password-string-suffixed",
+        "api_token_val": "api-token-val-suffixed",
+        "parameters": [
+            {"arg": "password", "default": "parameter-default-secret"},
+            {"arg": "timeout", "default": "30"},
+        ],
         "options": [
             {"option": "password", "value": "option-password-secret"},
             {"option": "timeout", "value": 30},
         ],
         "ordinary_value": "preserve-this-ordinary-value",
+        "password_policy": "preserve-password-policy",
+        "tokenizer": "preserve-tokenizer-config",
         "ordinary": {"interface": "ens5", "iterations": 3},
     }
 
@@ -499,10 +508,17 @@ def test_runfile_redaction_covers_nested_credential_names_and_arg_values():
         "api-token-value-suffixed",
         "password-value-suffixed",
         "access-key-value-suffixed",
+        "token-values-suffixed",
+        "password-string-suffixed",
+        "api-token-val-suffixed",
+        "parameter-default-secret",
         "option-password-secret",
     ):
         assert secret not in redacted
     assert '"interface":"ens5"' in redacted
     assert '"iterations":3' in redacted
     assert '"value":30' in redacted
+    assert '"default":"30"' in redacted
     assert '"ordinary_value":"preserve-this-ordinary-value"' in redacted
+    assert '"password_policy":"preserve-password-policy"' in redacted
+    assert '"tokenizer":"preserve-tokenizer-config"' in redacted

@@ -465,6 +465,31 @@ async def active_public_controller(_ticket_id: str) -> str:
     return _public_controller()
 
 
+async def active_legacy_validated_controller_ticket(_ticket_id: str) -> dict:
+    validation_id = "val-" + "a" * 32
+    controller = _public_controller()
+    return {
+        "id": "PERF-LEGACY-CONTROLLER",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": controller},
+            "benchmark_validations": {
+                "version": 1,
+                "active_validation_id": validation_id,
+                "records": {
+                    validation_id: {
+                        "record_type": "validation",
+                        "validation_id": validation_id,
+                        "harness": "crucible",
+                        "controller": controller,
+                        "runfile_fingerprint": "a" * 64,
+                    }
+                },
+            },
+        },
+    }
+
+
 class TestInfraControllerReferences:
     @pytest.mark.parametrize("controller_ref", ["H1", "host_ref:H1"])
     @pytest.mark.asyncio
@@ -519,6 +544,52 @@ class TestInfraControllerReferences:
 
         assert json.loads(result) == {"lines": []}
         assert seen == ["context:198.51.100.1", "198.51.100.1"]
+
+    @pytest.mark.parametrize("tool_name", ["probe", "logs"])
+    @pytest.mark.asyncio
+    async def test_legacy_diagnostics_use_only_validated_controller(
+        self, monkeypatch, patch_ssh, tool_name
+    ):
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-LEGACY-CONTROLLER")
+        monkeypatch.setattr(
+            srv, "_assert_ticket_active", active_legacy_validated_controller_ticket
+        )
+        monkeypatch.setattr(srv, "_trusted_ticket_controller", active_public_controller)
+        seen: list[str] = []
+
+        class Probe:
+            async def probe(self, controller: str, **_kwargs: object) -> dict:
+                seen.append(controller)
+                return {"status": "ok"}
+
+            async def logs(self, controller: str, **_kwargs: object) -> dict:
+                seen.append(controller)
+                return {"lines": []}
+
+        async def service_context(controller: str):
+            seen.append(f"context:{controller}")
+            return object(), Probe(), "token", "https", "health.example", 443, True
+
+        monkeypatch.setattr(srv, "_crucible_service_context", service_context)
+
+        if tool_name == "probe":
+            result = await srv.crucible_service_probe(_public_controller())
+            expected = {"status": "ok"}
+        else:
+            result = await srv.crucible_service_logs(_public_controller())
+            expected = {"lines": []}
+
+        assert json.loads(result) == expected
+        assert seen == ["context:198.51.100.1", "198.51.100.1"]
+        assert patch_ssh.calls == []
+
+        seen.clear()
+        if tool_name == "probe":
+            mismatch = await srv.crucible_service_probe("198.51.100.22")
+        else:
+            mismatch = await srv.crucible_service_logs("198.51.100.22")
+        assert json.loads(mismatch)["status"] == "rejected"
+        assert seen == []
 
     @pytest.mark.asyncio
     async def test_non_crucible_controller_keeps_host_identity(self):

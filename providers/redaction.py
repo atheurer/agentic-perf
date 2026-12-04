@@ -54,12 +54,31 @@ _SENSITIVE_JSON_KEYS = frozenset(
 def _is_sensitive_json_key(value: str) -> bool:
     """Recognize credential key names with common prefixes and suffixes."""
     normalized = re.sub(r"[^a-z0-9]", "", value.casefold())
-    # Config serializers commonly emit descriptor keys such as
-    # ``api_token_value`` and ``secret_access_key_value``. Strip this final
-    # descriptor suffix before checking the credential-shaped name.
-    if normalized.endswith("value"):
-        normalized = normalized[: -len("value")]
-    if normalized in {re.sub(r"[^a-z0-9]", "", key) for key in _SENSITIVE_JSON_KEYS}:
+    sensitive_names = {re.sub(r"[^a-z0-9]", "", key) for key in _SENSITIVE_JSON_KEYS}
+
+    # Config serializers append these descriptors to credential-shaped names
+    # (for example ``token_values`` or ``password_string``). Strip only one
+    # recognized suffix, then verify the remaining name identifies a secret.
+    for suffix in ("values", "value", "vals", "val", "strings", "string"):
+        if normalized.endswith(suffix):
+            candidate = normalized[: -len(suffix)]
+            if candidate in sensitive_names or candidate.endswith(
+                (
+                    "password",
+                    "passwd",
+                    "secret",
+                    "token",
+                    "apikey",
+                    "privatekey",
+                    "accesskey",
+                    "secretkey",
+                    "credential",
+                    "credentials",
+                    "authorization",
+                )
+            ):
+                return True
+    if normalized in sensitive_names:
         return True
     return normalized.endswith(
         (
@@ -392,7 +411,17 @@ class Redactor:
                         or (
                             sensitive_argument
                             and re.sub(r"[^a-z0-9]", "", k.casefold())
-                            in {"val", "vals", "value", "values"}
+                            in {
+                                "val",
+                                "vals",
+                                "value",
+                                "values",
+                                "default",
+                                "defaultval",
+                                "defaultvals",
+                                "defaultvalue",
+                                "defaultvalues",
+                            }
                         )
                     )
                     else self._redact_recursive(ticket_id, v, depth + 1, counter)
