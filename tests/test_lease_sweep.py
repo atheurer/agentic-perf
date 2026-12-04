@@ -164,7 +164,7 @@ class TestSweepIntegration:
 
     @pytest.mark.asyncio
     async def test_sweep_releases_404_lease(self):
-        """Sweep releases lease when ticket doesn't exist."""
+        """Sweep skips lease when ticket doesn't exist (other deployment)."""
         from providers.resource.jumpstarter_lifecycle import (
             sweep_orphaned_leases as _sweep_orphaned_leases,
         )
@@ -199,11 +199,7 @@ class TestSweepIntegration:
             await _sweep_orphaned_leases("http://localhost:8090")
 
         delete_cmds = [c for c in sub_calls if "delete" in c]
-        assert len(delete_cmds) == 1
-        delete_call = next(
-            call for call in runner.run.call_args_list if "delete" in call.args[0]
-        )
-        assert delete_call.kwargs["system_context"] is True
+        assert len(delete_cmds) == 0
 
     @pytest.mark.asyncio
     async def test_sweep_ignores_non_ticket_leases(self):

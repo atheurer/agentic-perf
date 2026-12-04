@@ -1067,6 +1067,23 @@ INVENTORIED_SIDE_EFFECTS = (
     ),
     ("state_store/trace_store.py", "__init__", "filesystem"),
     ("state_store/trace_store.py", "latest_event_time", "filesystem"),
+    ("providers/resource/jumpstarter.py", "_call_site", "cloud_resource"),
+    (
+        "providers/resource/jumpstarter.py",
+        "existing_lease_is_reusable",
+        "cloud_resource",
+    ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "is_lease_released",
+        "cloud_resource",
+    ),
+    ("providers/resource/jumpstarter_provision.py", "is_tunnel_dead", "cloud_resource"),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "lease_release_on_exit",
+        "cloud_resource",
+    ),
 )
 
 # Exact review disposition for every checked-in boundary.
@@ -5699,6 +5716,52 @@ INVENTORY_DISPOSITIONS = {
         "system_only",
         "state-store-maintainers",
         "state_store/trace_store.py:latest_event_time",
+        "2027-12-31",
+    ),
+    ("providers/resource/jumpstarter.py", "_call_site", "cloud_resource"): (
+        "exception",
+        "observability-maintainers",
+        "providers/resource/jumpstarter.py:_call_site",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter.py",
+        "existing_lease_is_reusable",
+        "cloud_resource",
+    ): (
+        "exception",
+        "observability-maintainers",
+        "providers/resource/jumpstarter.py:existing_lease_is_reusable",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "is_lease_released",
+        "cloud_resource",
+    ): (
+        "exception",
+        "observability-maintainers",
+        "providers/resource/jumpstarter_provision.py:is_lease_released",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "is_tunnel_dead",
+        "cloud_resource",
+    ): (
+        "exception",
+        "observability-maintainers",
+        "providers/resource/jumpstarter_provision.py:is_tunnel_dead",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "lease_release_on_exit",
+        "cloud_resource",
+    ): (
+        "exception",
+        "observability-maintainers",
+        "providers/resource/jumpstarter_provision.py:lease_release_on_exit",
         "2027-12-31",
     ),
 }
