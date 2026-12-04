@@ -1065,6 +1065,99 @@ def _controller_metadata_target(relative: str) -> tuple[str, dict[str, Any]] | N
     return None
 
 
+BOOTSTRAP_LOGICAL_REF = "docs/agentic-perf-workflow"
+
+# Crucible maps this logical MCP documentation alias to a physical file
+# whose installed name carries the ``mcp-`` prefix. The host reader must try
+# the documented physical name -- still through the confined reader -- instead
+# of treating the logical alias itself as a missing host path. Only this known
+# alias is resolved; arbitrary missing paths never get a second lookup.
+_BOOTSTRAP_DOCUMENT_ALIASES: dict[str, tuple[str, ...]] = {
+    BOOTSTRAP_LOGICAL_REF: ("docs/mcp-agentic-perf-workflow.md",),
+}
+
+_CONTROLLER_METADATA_SELECTORS: tuple[dict[str, str], ...] = (
+    {
+        "ref": "endpoints",
+        "description": "Endpoint schemas and capabilities",
+        "mcp_tool": "list_endpoints",
+    },
+    {
+        "ref": "tools",
+        "description": "All Crucible tool metadata",
+        "mcp_tool": "list_tools",
+    },
+    {
+        "ref": "tools/<name>",
+        "description": "One Crucible tool's metadata",
+        "mcp_tool": "list_tools",
+    },
+    {
+        "ref": "benchmarks",
+        "description": "Installed benchmark inventory",
+        "mcp_tool": "list_benchmarks",
+    },
+    {
+        "ref": "benchmark/<name>",
+        "description": "Benchmark metadata and validation rules",
+        "mcp_tool": "describe_benchmark",
+    },
+)
+
+
+async def _controller_metadata_available(mcp_adapter: Any | None) -> bool:
+    """Probe the metadata service before advertising installed selectors.
+
+    Adapter presence is not service availability: benchmark and review build
+    an adapter whenever a controller host exists. A real adapter exposes a
+    round-trip health check; test doubles without one are treated as the
+    configured service they represent.
+    """
+    if mcp_adapter is None:
+        return False
+    health_check = getattr(mcp_adapter, "health_check", None)
+    if health_check is None:
+        return True
+    try:
+        await health_check()
+    except Exception:
+        return False
+    return True
+
+
+def _controller_metadata_selectors(available: bool) -> list[dict[str, str]]:
+    """Advertisement for installed metadata, independent of documentation.
+
+    The selectors describe the controller's structured metadata service, not
+    the presence of an optional bootstrap document. When the service is not
+    available the bootstrap result reports that explicitly instead of
+    silently omitting the channel.
+    """
+    if not available:
+        return []
+    return [dict(selector) for selector in _CONTROLLER_METADATA_SELECTORS]
+
+
+def _controller_metadata_documents() -> list[dict[str, Any]]:
+    """Discovery placeholders for the structured metadata selectors."""
+    return [
+        {
+            "namespace": "controller",
+            "path": selector,
+            "ref": selector,
+            "uri": f"crucible://{selector}",
+            "source_path": selector,
+            "source": "controller",
+            "authority": "effective",
+            "entrypoint": False,
+            "type": "metadata",
+            "role": "software-metadata",
+            "size_bytes": None,
+        }
+        for selector in ("endpoints", "tools", "benchmarks")
+    ]
+
+
 def _controller_metadata_snapshot_path(relative: str) -> str | None:
     """Map a logical metadata selector to a distinct snapshot filename."""
     if relative == "endpoints":
@@ -1160,6 +1253,34 @@ async def _read_controller_document_ssh(
         stderr=result.stderr or "",
         exit_code=result.exit_code,
     )
+
+
+async def _read_controller_document_ssh_with_alias(
+    ssh: Any,
+    host: str,
+    install_root: str,
+    relative: str,
+) -> tuple[SimpleNamespace, str]:
+    """Read a controller document, resolving the known bootstrap alias.
+
+    The logical bootstrap ref is a documentation alias, not a guarantee that
+    the installed tree uses that file name. A missing logical ref therefore
+    tries the alias's physical candidates through the same confined reader.
+    Denials, exclusion hits, and transport failures are never replaced by a
+    different path; only a clean "missing" from the logical ref starts alias
+    resolution.
+    """
+    result = await _read_controller_document_ssh(ssh, host, install_root, relative)
+    candidates = _BOOTSTRAP_DOCUMENT_ALIASES.get(relative, ())
+    if result.exit_code != 21 or not candidates:
+        return result, relative
+    for candidate in candidates:
+        candidate_result = await _read_controller_document_ssh(
+            ssh, host, install_root, candidate
+        )
+        if candidate_result.exit_code in {0, 22, 23, 24, 25, 26, 27}:
+            return candidate_result, candidate
+    return result, relative
 
 
 async def _inspect_controller_path_ssh(
@@ -1313,6 +1434,8 @@ async def controller_context_gateway(
 
     def finish(payload: dict[str, Any]) -> str:
         reason = payload.get("reason")
+        found = payload.get("found") is True
+        outcome = "partial" if found and reason else "rejected" if reason else "success"
         emit_private_tool_audit_event(
             ticket_id,
             agent_name=agent_name,
@@ -1321,7 +1444,7 @@ async def controller_context_gateway(
             data={
                 "phase": phase,
                 "operation": operation,
-                "outcome": "rejected" if reason else "success",
+                "outcome": outcome,
                 "reason": reason,
                 "requested_ref": payload.get("requested_ref"),
                 "resolved_ref": payload.get("resolved_ref"),
@@ -1368,8 +1491,62 @@ async def controller_context_gateway(
             payload["next_action"] = next_action
         return finish(payload)
 
+    async def bootstrap_result(
+        reason: str,
+        message: str,
+        *,
+        path_type: str = "",
+        resolved_ref: str = "",
+        next_action: str = "",
+    ) -> str:
+        """Report document discovery separately from the metadata channel.
+
+        Bootstrap discovery must not lose the installed metadata selectors
+        because an optional documentation file is absent or denied. The
+        result is partial when a metadata service is configured, and an
+        explicit unavailable result otherwise.
+        """
+        metadata_available = await _controller_metadata_available(mcp_adapter)
+        selectors = _controller_metadata_selectors(metadata_available)
+        metadata_status = (
+            "available"
+            if metadata_available
+            else ("not_configured" if mcp_adapter is None else "unavailable")
+        )
+        payload: dict[str, Any] = {
+            "found": bool(selectors),
+            "operation": operation,
+            "status": "partial" if selectors else "unavailable",
+            "reason": reason,
+            "message": message,
+            "metadata_status": metadata_status,
+            "requested_ref": BOOTSTRAP_LOGICAL_REF,
+            "path": BOOTSTRAP_LOGICAL_REF,
+            "metadata_selectors": selectors,
+            "documents": _controller_metadata_documents() if selectors else [],
+        }
+        if path_type:
+            payload["path_type"] = path_type
+        if resolved_ref:
+            payload["resolved_ref"] = resolved_ref
+        if selectors:
+            metadata_action = (
+                "Installed benchmark metadata is available through the advertised "
+                "selectors; read 'benchmarks' to enumerate installed benchmarks, "
+                "then 'benchmark/<name>' for parameters and validation rules."
+            )
+        else:
+            metadata_action = (
+                "Configure the controller Crucible MCP metadata service, or "
+                "supply the installed benchmark metadata explicitly."
+            )
+        payload["next_action"] = (
+            f"{metadata_action} {next_action}" if next_action else metadata_action
+        )
+        return finish(payload)
+
     if operation == "bootstrap":
-        path = "docs/agentic-perf-workflow"
+        path = BOOTSTRAP_LOGICAL_REF
     if operation == "read" and not from_ref:
         cached = manager.read_document(
             path,
@@ -1597,9 +1774,13 @@ async def controller_context_gateway(
         # not among the 15 exposed crucible://docs/* resources, and the
         # agent got a misleading controller_transport_error).
         result = None
+        resolved_relative = relative
         if host_reads_available:
             try:
-                result = await _read_controller_document_ssh(
+                (
+                    result,
+                    resolved_relative,
+                ) = await _read_controller_document_ssh_with_alias(
                     ssh, controller_host, install_root, relative
                 )
                 # A transport-level SSH failure (e.g. exit 255) is not a
@@ -1624,6 +1805,15 @@ async def controller_context_gateway(
             if mcp_result is not None and (result is None or mcp_result.exit_code == 0):
                 result = mcp_result
         if result is None:
+            if operation == "bootstrap":
+                return await bootstrap_result(
+                    "controller_transport_error",
+                    "The controller could not be reached while reading the document.",
+                    next_action=(
+                        "Retry after controller connectivity is restored; the "
+                        "advertised metadata selectors remain the discovery path."
+                    ),
+                )
             return failure(
                 "controller_transport_error",
                 "The controller could not be reached while reading the document.",
@@ -1680,22 +1870,33 @@ async def controller_context_gateway(
                     "Retry after controller connectivity is restored.",
                 ),
             )
+            path_type = {
+                21: "missing",
+                22: "outside_root",
+                23: "directory",
+                24: "unsupported",
+                25: "inaccessible",
+                26: "file",
+                27: "excluded",
+            }.get(result.exit_code, "unknown")
+            if operation == "bootstrap":
+                return await bootstrap_result(
+                    reason,
+                    message,
+                    path_type=path_type,
+                    resolved_ref=resolved_relative
+                    if resolved_relative != relative
+                    else "",
+                    next_action=next_action,
+                )
             return failure(
                 reason,
                 message,
                 requested_ref=relative,
-                path_type={
-                    21: "missing",
-                    22: "outside_root",
-                    23: "directory",
-                    24: "unsupported",
-                    25: "inaccessible",
-                    26: "file",
-                    27: "excluded",
-                }.get(result.exit_code, "unknown"),
+                resolved_ref=resolved_relative if resolved_relative != relative else "",
+                path_type=path_type,
                 next_action=next_action,
             )
-        resolved_relative = relative
         raw_stderr = getattr(result, "stderr", "")
         if isinstance(raw_stderr, str):
             for line in raw_stderr.splitlines():
@@ -1725,7 +1926,7 @@ async def controller_context_gateway(
             "source": "controller",
             "authority": "effective",
             "provenance": provenance,
-            "entrypoint": relative == "docs/agentic-perf-workflow",
+            "entrypoint": relative == BOOTSTRAP_LOGICAL_REF,
             "type": "file",
             "content": content,
             "size_bytes": len(content.encode("utf-8")),
@@ -1746,50 +1947,38 @@ async def controller_context_gateway(
             "document": document,
             "documents": [document],
         }
-        metadata_documents = [
-            {
-                "namespace": "controller",
-                "path": selector,
-                "ref": selector,
-                "uri": f"crucible://{selector}",
-                "source_path": selector,
-                "source": "controller",
-                "authority": "effective",
-                "entrypoint": False,
-                "type": "metadata",
-                "role": "software-metadata",
-                "size_bytes": None,
-            }
-            for selector in ("endpoints", "tools", "benchmarks")
+        # Bootstrap discovery must prove the metadata service is reachable
+        # before advertising selectors. A plain document read keeps the
+        # existing behavior and does not add an MCP round trip.
+        metadata_available = (
+            await _controller_metadata_available(mcp_adapter)
+            if operation == "bootstrap"
+            else mcp_adapter is not None
+        )
+        selectors = _controller_metadata_selectors(metadata_available)
+        document_result["metadata_status"] = (
+            "available"
+            if metadata_available
+            else ("not_configured" if mcp_adapter is None else "unavailable")
+        )
+        document_result["documents"] = [
+            document,
+            *(_controller_metadata_documents() if selectors else []),
         ]
-        document_result["documents"] = [document, *metadata_documents]
-        document_result["metadata_selectors"] = [
-            {
-                "ref": "endpoints",
-                "description": "Endpoint schemas and capabilities",
-                "mcp_tool": "list_endpoints",
-            },
-            {
-                "ref": "tools",
-                "description": "All Crucible tool metadata",
-                "mcp_tool": "list_tools",
-            },
-            {
-                "ref": "tools/<name>",
-                "description": "One Crucible tool's metadata",
-                "mcp_tool": "list_tools",
-            },
-            {
-                "ref": "benchmarks",
-                "description": "Installed benchmark inventory",
-                "mcp_tool": "list_benchmarks",
-            },
-            {
-                "ref": "benchmark/<name>",
-                "description": "Benchmark metadata and validation rules",
-                "mcp_tool": "describe_benchmark",
-            },
-        ]
+        document_result["metadata_selectors"] = selectors
+        if selectors:
+            document_result["status"] = "available"
+        else:
+            document_result["status"] = "partial"
+            document_result["reason"] = "controller_metadata_unavailable"
+            document_result["message"] = (
+                "The controller document was read, but the Crucible metadata "
+                "service is not available for installed benchmark discovery."
+            )
+            document_result["next_action"] = (
+                "Configure the controller Crucible MCP metadata service, or "
+                "supply the installed benchmark metadata explicitly."
+            )
         page = manager.read_document(
             relative,
             include_alternates=include_alternates,

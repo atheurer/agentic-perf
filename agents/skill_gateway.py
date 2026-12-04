@@ -3139,14 +3139,23 @@ async def skill_context_gateway(
                             max_bytes=max_bytes,
                         )
                     )
+                    software_status = software.get("status")
+                    if software_status not in {
+                        "available",
+                        "partial",
+                        "unavailable",
+                    }:
+                        software_status = (
+                            "available" if software.get("found") else "unavailable"
+                        )
                     sources.append(
                         {
                             "source": "controller",
                             "scope": "software",
-                            "status": "available"
-                            if software.get("found")
-                            else "unavailable",
+                            "status": software_status,
                             "reason": software.get("reason"),
+                            "message": software.get("message"),
+                            "next_action": software.get("next_action"),
                             "metadata_selectors": software.get(
                                 "metadata_selectors", []
                             ),

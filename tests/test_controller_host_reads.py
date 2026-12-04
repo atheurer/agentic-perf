@@ -484,3 +484,453 @@ async def test_skill_gateway_serves_crucible_documents_from_host(
     assert result["found"] is True
     content = json.dumps(result)
     assert "controller guide" in content
+
+
+class InstalledMetadataMCP:
+    """Controller MCP stand-in with the structured installed benchmark tools."""
+
+    def __init__(self) -> None:
+        self.read_resource_calls: list[str] = []
+        self.tool_calls: list[tuple[str, dict[str, object]]] = []
+        self.health_checks = 0
+
+    async def health_check(self) -> None:
+        self.health_checks += 1
+
+    async def list_resources(self):
+        return [{"uri": "crucible://docs/agentic-perf-workflow"}]
+
+    async def read_resource(self, uri: str) -> str:
+        self.read_resource_calls.append(uri)
+        raise RuntimeError("the logical alias is not a readable MCP resource")
+
+    async def call_tool(self, name: str, arguments: dict[str, object]) -> str:
+        self.tool_calls.append((name, arguments))
+        if name == "list_benchmarks":
+            assert arguments == {}
+            return json.dumps(
+                {"benchmarks": [{"name": "iperf"}], "revision": "benchmarks-v1"}
+            )
+        if name == "describe_benchmark":
+            assert arguments == {"name": "iperf"}
+            return json.dumps(
+                {
+                    "name": "iperf",
+                    "parameters": {
+                        "mv-params": {"required": True},
+                        "version-specific-option": {
+                            "type": "integer",
+                            "default": 1,
+                        },
+                    },
+                    "revision": "iperf-v1",
+                }
+            )
+        raise AssertionError(f"unexpected MCP tool {name}")
+
+
+class InstalledCrucibleSSH(ShimSSH):
+    """ShimSSH that also answers the Crucible installation probe."""
+
+    async def run(self, host, command, timeout=30, **kwargs):
+        if command == "test -x /opt/crucible/bin/crucible":
+            self.commands.append(command)
+            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+        return await super().run(host, command, timeout=timeout, **kwargs)
+
+
+@pytest.fixture
+def production_controller_tree(tmp_path):
+    """Production shape: the physical docs use the ``mcp-`` prefixed name."""
+    root = tmp_path / "opt" / "crucible"
+    root.mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / "docs" / "mcp-agentic-perf-workflow.md").write_text(
+        "# installed workflow\nUse the installed benchmark metadata.\n"
+    )
+    (root / "secrets").mkdir()
+    (root / "secrets" / "token.txt").write_text("secret")
+    return root
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_resolves_physical_alias_name(
+    production_controller_tree, tmp_path, monkeypatch
+):
+    """The logical bootstrap ref resolves to docs/mcp-agentic-perf-workflow.md."""
+    from providers.workspace.manager import WorkspaceManager
+
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    tree = production_controller_tree
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=None,
+            install_root=str(tree),
+            ticket_id="PERF-1491-ALIAS",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+
+    assert result["found"] is True
+    assert result["status"] == "partial"
+    assert result["reason"] == "controller_metadata_unavailable"
+    assert result["requested_ref"] == "docs/agentic-perf-workflow"
+    assert result["resolved_ref"] == "docs/mcp-agentic-perf-workflow.md"
+    assert result["document"]["ref"] == "docs/agentic-perf-workflow"
+    assert result["document"]["entrypoint"] is True
+    assert "installed workflow" in result["document"]["content"]
+    assert result["metadata_selectors"] == []
+    assert result["metadata_status"] == "not_configured"
+    assert "Configure the controller Crucible MCP" in result["next_action"]
+    cached = WorkspaceManager(
+        ticket_id="PERF-1491-ALIAS", agent_name="benchmark", phase="benchmark"
+    ).read_document("docs/agentic-perf-workflow")
+    assert cached["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_missing_document_keeps_metadata_selectors(
+    controller_tree, tmp_path, monkeypatch
+):
+    """A missing optional document must not hide the installed metadata channel,
+    and a structured missing verdict must not consult the MCP alias."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    adapter = InstalledMetadataMCP()
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-METADATA",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+
+    assert result["found"] is True
+    assert result["status"] == "partial"
+    assert result["reason"] == "controller_document_not_found"
+    assert result["metadata_status"] == "available"
+    assert {item["ref"] for item in result["metadata_selectors"]} == {
+        "endpoints",
+        "tools",
+        "tools/<name>",
+        "benchmarks",
+        "benchmark/<name>",
+    }
+    assert {item["ref"] for item in result["documents"]} == {
+        "endpoints",
+        "tools",
+        "benchmarks",
+    }
+    assert "Check the exact ref" in result["next_action"]
+    assert adapter.read_resource_calls == []
+    assert adapter.health_checks == 1
+
+    benchmark = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-METADATA",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="read",
+            path="benchmark/iperf",
+        )
+    )
+    assert benchmark["found"] is True
+    assert benchmark["document"]["benchmark"] == "iperf"
+    assert benchmark["document"]["revision"] == "iperf-v1"
+    content = json.loads(benchmark["document"]["content"])
+    assert content["parameters"]["version-specific-option"]["default"] == 1
+    assert adapter.tool_calls == [("describe_benchmark", {"name": "iperf"})]
+    # A plain read must not add another metadata health round trip.
+    assert adapter.health_checks == 1
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_structured_denial_stays_denied(
+    controller_tree, tmp_path, monkeypatch
+):
+    """A confinement verdict is final; metadata is still advertised but the
+    denied logical alias is never replaced by an MCP resource lookup."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    (controller_tree / "docs" / "agentic-perf-workflow").symlink_to(
+        "../secrets/token.txt"
+    )
+    adapter = InstalledMetadataMCP()
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-DENIED",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+
+    assert result["found"] is True
+    assert result["status"] == "partial"
+    assert result["reason"] == "controller_path_excluded"
+    assert result["path_type"] == "excluded"
+    assert result["metadata_selectors"]
+    assert "document" not in result
+    assert adapter.read_resource_calls == []
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_alias_candidate_denial_is_reported(
+    production_controller_tree, tmp_path, monkeypatch
+):
+    """Denial of the physical alias target is surfaced, not masked as missing."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    (production_controller_tree / "docs" / "mcp-agentic-perf-workflow.md").unlink()
+    (production_controller_tree / "docs" / "mcp-agentic-perf-workflow.md").symlink_to(
+        "/etc/hostname"
+    )
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(production_controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=None,
+            install_root=str(production_controller_tree),
+            ticket_id="PERF-1491-ALIAS-DENIED",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+
+    assert result["found"] is False
+    assert result["status"] == "unavailable"
+    assert result["reason"] == "controller_path_outside_root"
+    assert result["resolved_ref"] == "docs/mcp-agentic-perf-workflow.md"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_without_metadata_service_is_actionable(
+    controller_tree, tmp_path, monkeypatch
+):
+    """No document and no metadata service is an explicit unavailable result."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=None,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-NO-METADATA",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+
+    assert result["found"] is False
+    assert result["status"] == "unavailable"
+    assert result["reason"] == "controller_document_not_found"
+    assert result["metadata_status"] == "not_configured"
+    assert result["metadata_selectors"] == []
+    assert result["documents"] == []
+    assert "Configure the controller Crucible MCP" in result["next_action"]
+
+
+class UnavailableMetadataMCP(InstalledMetadataMCP):
+    def __init__(self) -> None:
+        super().__init__()
+        self.health_checks = 0
+
+    async def health_check(self) -> None:
+        self.health_checks += 1
+        raise RuntimeError("metadata service down")
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_reports_unreachable_metadata_service(
+    controller_tree, tmp_path, monkeypatch
+):
+    """A configured but unreachable metadata service is explicit, not assumed
+    available from adapter presence."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    adapter = UnavailableMetadataMCP()
+    missing = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            install_root=str(controller_tree),
+            ticket_id="PERF-1491-METADATA-DOWN",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+    assert missing["found"] is False
+    assert missing["status"] == "unavailable"
+    assert missing["metadata_status"] == "unavailable"
+    assert missing["metadata_selectors"] == []
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_document_present_metadata_unreachable_is_partial(
+    production_controller_tree, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    adapter = UnavailableMetadataMCP()
+    present = json.loads(
+        await controller_context_gateway(
+            ssh=_ssh(production_controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            install_root=str(production_controller_tree),
+            ticket_id="PERF-1491-METADATA-DOWN",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="bootstrap",
+        )
+    )
+    assert present["found"] is True
+    assert present["status"] == "partial"
+    assert present["reason"] == "controller_metadata_unavailable"
+    assert present["metadata_status"] == "unavailable"
+    assert present["metadata_selectors"] == []
+    assert "not available" in present["message"]
+
+
+@pytest.mark.asyncio
+async def test_skill_gateway_reports_partial_controller_source_and_reads_schema(
+    controller_tree, tmp_path, monkeypatch
+):
+    """End-to-end: source status is partial, selectors are visible, and the
+    installed benchmark schema is readable through the normal selector ref."""
+    import paths
+    from agents.skill_gateway import skill_context_gateway
+    from providers.skills.gateway import OrganizationSkillResolver
+
+    monkeypatch.setattr(paths, "TICKET_DIR", tmp_path / "tickets")
+    monkeypatch.setenv("CRUCIBLE_HOME", str(controller_tree))
+
+    class Provider:
+        organization_resolver = OrganizationSkillResolver.from_instance_config({})
+
+        async def get_all_private_config(self, harness):
+            return {}
+
+    adapter = InstalledMetadataMCP()
+    bootstrap = json.loads(
+        await skill_context_gateway(
+            Provider(),
+            ssh=InstalledCrucibleSSH(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            ticket_id="PERF-1491-SKILL",
+            agent_name="benchmark-agent",
+            phase="benchmark",
+            subject="harness/crucible",
+            operation="bootstrap",
+        )
+    )
+
+    assert bootstrap["found"] is True
+    controller_source = next(
+        item for item in bootstrap["sources"] if item["source"] == "controller"
+    )
+    assert controller_source["status"] == "partial"
+    assert controller_source["reason"] == "controller_document_not_found"
+    assert controller_source["metadata_selectors"]
+    assert controller_source["next_action"]
+    assert any(
+        item["ref"] == "skill://software/controller/harness/crucible/benchmarks"
+        for item in bootstrap["documents"]
+    )
+
+    benchmark = json.loads(
+        await skill_context_gateway(
+            Provider(),
+            ssh=InstalledCrucibleSSH(controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            ticket_id="PERF-1491-SKILL",
+            agent_name="benchmark-agent",
+            phase="benchmark",
+            subject="harness/crucible",
+            operation="read",
+            ref="skill://software/controller/harness/crucible/benchmark/iperf",
+        )
+    )
+    assert benchmark["found"] is True
+    assert benchmark["document"]["ref"] == (
+        "skill://software/controller/harness/crucible/benchmark/iperf"
+    )
+    assert benchmark["document"]["benchmark"] == "iperf"
+    assert "version-specific-option" in benchmark["document"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_skill_gateway_alias_document_is_available_through_software_ref(
+    production_controller_tree, tmp_path, monkeypatch
+):
+    """With both sources present, bootstrap reports available and the entrypoint
+    ref reads the physical alias file through the host reader."""
+    import paths
+    from agents.skill_gateway import skill_context_gateway
+    from providers.skills.gateway import OrganizationSkillResolver
+
+    monkeypatch.setattr(paths, "TICKET_DIR", tmp_path / "tickets")
+    monkeypatch.setenv("CRUCIBLE_HOME", str(production_controller_tree))
+
+    class Provider:
+        organization_resolver = OrganizationSkillResolver.from_instance_config({})
+
+        async def get_all_private_config(self, harness):
+            return {}
+
+    adapter = InstalledMetadataMCP()
+    bootstrap = json.loads(
+        await skill_context_gateway(
+            Provider(),
+            ssh=InstalledCrucibleSSH(production_controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            ticket_id="PERF-1491-SKILL-ALIAS",
+            agent_name="benchmark-agent",
+            phase="benchmark",
+            subject="harness/crucible",
+            operation="bootstrap",
+        )
+    )
+
+    controller_source = next(
+        item for item in bootstrap["sources"] if item["source"] == "controller"
+    )
+    assert controller_source["status"] == "available"
+    entrypoint = next(
+        ref for ref in bootstrap["entrypoints"] if "agentic-perf-workflow" in ref
+    )
+    document = json.loads(
+        await skill_context_gateway(
+            Provider(),
+            ssh=InstalledCrucibleSSH(production_controller_tree, tmp_path),
+            controller_host="controller",
+            mcp_adapter=adapter,
+            ticket_id="PERF-1491-SKILL-ALIAS",
+            agent_name="benchmark-agent",
+            phase="benchmark",
+            subject="harness/crucible",
+            operation="read",
+            ref=entrypoint,
+        )
+    )
+    assert document["found"] is True
+    assert "installed workflow" in document["document"]["content"]
