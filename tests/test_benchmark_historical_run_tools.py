@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agents.benchmark import server
+from agents.mcp_client import MCPToolCallError
 
 RUN_ID = "prior-iperf-run"
 RUN_ROOT = "/srv/crucible-data/runs"
@@ -264,6 +265,64 @@ async def test_summary_only_returns_successful_historical_result(
     assert result["run_status"] == "failed"
     assert result["summary_status"] == "available"
     assert result["summary"] == {"throughput": 42}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["transport", "structured"])
+async def test_summary_preserves_mcp_failure_when_no_historical_run_is_found(
+    initialized_benchmark, monkeypatch, failure_kind
+):
+    ticket, _adapter, _ssh = initialized_benchmark
+
+    class FailedSummaryAdapter:
+        async def call_tool(self, name, _arguments):
+            if name == "get_run_summary":
+                if failure_kind == "transport":
+                    raise OSError("connection refused")
+                raise MCPToolCallError(
+                    json.dumps(
+                        {
+                            "category": "framework",
+                            "code": "summary_backend_failed",
+                            "message": "summary backend failed",
+                        }
+                    ),
+                    "intentional_agent_retry",
+                )
+            if name == "list_local_runs":
+                return json.dumps({"runs": [], "complete": True})
+            raise AssertionError(f"unexpected MCP tool {name}")
+
+    class NoMatchSSH(_SSH):
+        async def run(self, host, command, *, timeout, mutating):
+            if "rickshaw-run.json" in command:
+                self.calls.append((host, command, timeout, mutating))
+                response = {
+                    "complete": True,
+                    "runs": [],
+                    "run_root": RUN_ROOT,
+                    "scanned": 0,
+                }
+                return SimpleNamespace(
+                    exit_code=0, stdout=json.dumps(response), stderr=""
+                )
+            return await super().run(host, command, timeout=timeout, mutating=mutating)
+
+    ticket["description"] = f"Run historical benchmark {RUN_ID}."
+    monkeypatch.setattr(server, "_crucible_mcp", FailedSummaryAdapter())
+    monkeypatch.setattr(server, "_ssh", NoMatchSSH())
+
+    result = json.loads(await server.get_run_summary(controller_ref="H1"))
+
+    assert result["status"] == "error"
+    assert result["run_id"] == RUN_ID
+    if failure_kind == "transport":
+        assert result["reason_code"] == "mcp_transport_error"
+        assert result["error_type"] == "OSError"
+    else:
+        assert result["reason_code"] == "summary_backend_failed"
+        assert result["message"] == "summary backend failed"
+        assert result["mcp_error"]["category"] == "framework"
 
 
 @pytest.mark.asyncio

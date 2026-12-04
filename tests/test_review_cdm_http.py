@@ -206,6 +206,78 @@ async def test_summary_only_uses_ssh_when_mcp_is_unavailable(review_mcp, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_summary_only_uses_ssh_when_mcp_transport_fails(review_mcp, monkeypatch):
+    class TransportDown:
+        async def call_tool(self, _name, _arguments):
+            raise OSError("connection refused")
+
+    adapter = TransportDown()
+
+    class SSH:
+        async def run(self, _host, command, *, timeout, mutating):
+            if "result-summary.json" in command:
+                payload = {
+                    "summary": {
+                        "status": "summary-file-status",
+                        "runs": [{"throughput": 84}],
+                    }
+                }
+            elif '"run_root":str(configured_run_root())' in command:
+                payload = {"run_root": "/var/lib/crucible/run"}
+            else:
+                payload = {
+                    "complete": True,
+                    "runs": [
+                        {
+                            "run_id": "historical-1",
+                            "path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1",
+                            "status": "failed",
+                        }
+                    ],
+                    "run_root": "/var/lib/crucible/run",
+                    "scanned": 1,
+                }
+            return SimpleNamespace(exit_code=0, stdout=json.dumps(payload), stderr="")
+
+    ssh = SSH()
+
+    async def ensure_ssh():
+        monkeypatch.setattr(review, "_ssh", ssh)
+
+    async def transport_failed_adapter(*_args, **_kwargs):
+        return adapter, None
+
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+    monkeypatch.setattr(review, "_ssh", None)
+    monkeypatch.setattr(review, "_ensure_init", ensure_ssh)
+    monkeypatch.setattr(review, "_review_adapter", transport_failed_adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "ok"
+    assert result["run_id"] == "historical-1"
+    assert result["run_status"] == "failed"
+    assert result["summary"] == {
+        "status": "summary-file-status",
+        "runs": [{"throughput": 84}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_summary_only_preserves_structured_mcp_application_error(
+    review_mcp, monkeypatch
+):
+    adapter = StructuredErrorMCP()
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "error"
+    assert result["reason"] == "result_unavailable"
+    assert result["message"] == "local run summary is unavailable"
+
+
+@pytest.mark.asyncio
 async def test_artifacts_use_full_pages_and_bounded_reads(review_mcp):
     first_page = json.loads(
         await review.read_run_results("controller.example", "job-1", listing_offset=0)

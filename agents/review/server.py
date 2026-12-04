@@ -25,7 +25,7 @@ if _project_root not in sys.path:
 
 from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
 from agents.mcp_audit import create_ticket_mcp
-from agents.mcp_client import MCPToolCallError
+from agents.mcp_client import MCPToolCallError, _exception_leaves
 from agents.server_utils import (
     build_crucible_context_gateway,
     build_repo_cache,
@@ -675,6 +675,18 @@ def _unknown_mcp_identifier(exc: Exception) -> bool:
     )
 
 
+def _mcp_transport_unavailable(exc: BaseException) -> bool:
+    """Allow safe SSH reads when MCP itself is unreachable."""
+    for leaf in _exception_leaves(exc):
+        if isinstance(leaf, (ConnectionError, OSError, TimeoutError)):
+            return True
+        if isinstance(leaf, MCPToolCallError) and getattr(
+            leaf, "retry_classification", None
+        ) in {"transport_before_send", "ambiguous_after_send", "service_unavailable"}:
+            return True
+    return False
+
+
 async def _find_local_run_path(
     adapter: Any,
     run_id: str,
@@ -965,7 +977,7 @@ async def get_run_summary(
             result["summary_status"] = "available"
         except Exception as exc:
             mcp_summary_error = exc
-            if not _unknown_mcp_identifier(exc):
+            if not _unknown_mcp_identifier(exc) and not _mcp_transport_unavailable(exc):
                 if not wants_runfile:
                     return _mcp_controller_error(
                         exc,

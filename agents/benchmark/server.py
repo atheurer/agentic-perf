@@ -2645,6 +2645,38 @@ def _crucible_run_summary_error(exc: BaseException) -> bool:
     )
 
 
+def _crucible_summary_mcp_failure(exc: BaseException, run_id: str) -> dict[str, Any]:
+    """Keep a failed MCP summary request distinct from an absent historical run."""
+    result: dict[str, Any] = {
+        "status": "error",
+        "run_id": run_id,
+        "reason_code": (
+            "mcp_transport_error"
+            if _is_controller_mcp_reachability_error(exc)
+            else "summary_unavailable"
+        ),
+        "message": "Crucible could not retrieve the requested run summary.",
+        "error_type": type(exc).__name__,
+    }
+    if isinstance(exc, MCPToolCallError):
+        try:
+            payload = json.loads(str(exc))
+        except (TypeError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            result["mcp_error"] = payload
+            code = payload.get("code")
+            message = payload.get("message")
+            if isinstance(code, str) and code:
+                result["reason_code"] = code
+            if isinstance(message, str) and message:
+                result["message"] = message
+        classification = getattr(exc, "retry_classification", None)
+        if isinstance(classification, str):
+            result["retry_classification"] = classification
+    return result
+
+
 @mcp.tool(meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
 async def get_run_summary(
     controller_ref: str,
@@ -2701,6 +2733,7 @@ async def get_run_summary(
     wants_runfile = "runfile" in details
     result: dict[str, Any] = {"status": "ok", "run_id": resolved_run_id}
     historical_run: dict[str, Any] | None = None
+    mcp_summary_error: BaseException | None = None
     if wants_summary:
         if _crucible_mcp is None:
             result["summary_status"] = "unavailable"
@@ -2722,6 +2755,7 @@ async def get_run_summary(
                 else:
                     raise ValueError("Crucible returned an invalid run summary")
             except Exception as exc:
+                mcp_summary_error = exc
                 result["summary_status"] = "unavailable"
                 if not _crucible_run_summary_error(exc):
                     result["summary_error"] = (
@@ -2746,6 +2780,17 @@ async def get_run_summary(
                 summary_error = "The historical Crucible run lookup failed."
                 lookup_failed = True
             if historical_run is None:
+                if (
+                    not wants_runfile
+                    and mcp_summary_error is not None
+                    and not _crucible_run_summary_error(mcp_summary_error)
+                ):
+                    return json.dumps(
+                        _crucible_summary_mcp_failure(
+                            mcp_summary_error,
+                            resolved_run_id,
+                        )
+                    )
                 result.update(
                     {
                         "status": "partial" if wants_runfile else "error",

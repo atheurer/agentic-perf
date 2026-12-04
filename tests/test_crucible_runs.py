@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import shlex
+import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
+import providers.crucible_runs as crucible_run_provider
 from providers.crucible_runs import (
     _REMOTE_RUN_ROOT_RESOLVER,
     MAX_CRUCIBLE_RUNFILE_BYTES,
@@ -29,6 +31,46 @@ RUN_PATH = (
     "0dd5b9cc-e20a-4b7d-952b-d52eda790f29"
 )
 RUN_ROOT = "/var/lib/crucible/run"
+
+
+def _set_remote_run_root_for_test(monkeypatch, root: str) -> None:
+    resolver = (
+        "import json,os,pathlib,sys\n"
+        f"_TEST_RUN_ROOT={root!r}\n"
+        "def configured_run_root(): return pathlib.Path(_TEST_RUN_ROOT).resolve(strict=True)\n"
+    )
+    monkeypatch.setattr(crucible_run_provider, "_REMOTE_RUN_ROOT_RESOLVER", resolver)
+
+
+def _execute_remote_reader_with_symlink_swap(
+    command: str,
+    *,
+    root: str,
+    watched_name: str,
+    outside_file: str,
+    monkeypatch,
+):
+    _set_remote_run_root_for_test(monkeypatch, root)
+    arguments = shlex.split(command)
+    script = arguments[2]
+    marker = "root=configured_run_root()"
+    race = f"""
+import os
+_WATCHED_NAME={watched_name!r}
+_OUTSIDE_FILE={outside_file!r}
+_REAL_OS_OPEN=os.open
+def _swap_to_symlink_before_open(path, flags, *args, **kwargs):
+  if path == _WATCHED_NAME:
+    parent_fd=kwargs.get("dir_fd")
+    os.unlink(path,dir_fd=parent_fd)
+    os.symlink(_OUTSIDE_FILE,path,dir_fd=parent_fd)
+  return _REAL_OS_OPEN(path,flags,*args,**kwargs)
+os.open=_swap_to_symlink_before_open
+"""
+    assert marker in script
+    arguments[2] = script.replace(marker, race + "\n" + marker, 1)
+    arguments[0] = sys.executable
+    return subprocess.run(arguments, capture_output=True, text=True, check=False)
 
 
 @pytest.mark.asyncio
@@ -211,6 +253,84 @@ def test_listed_run_path_is_confined_to_crucible_run_root():
         "/mnt/crucible/archive/run-1", run_root="/mnt/crucible/archive"
     ) == ("/mnt/crucible/archive/run-1", None)
     assert validate_crucible_run_path(RUN_PATH, run_root="/opt/crucible/run")[0] is None
+
+
+def test_summary_reader_rejects_symlink_swapped_at_open(tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    summary = root / "run-1" / "run" / "result-summary.json"
+    summary.parent.mkdir(parents=True)
+    summary.write_text('{"throughput": 1}', encoding="utf-8")
+    outside = tmp_path / "outside-summary.json"
+    outside.write_text('{"password": "outside-secret"}', encoding="utf-8")
+
+    _set_remote_run_root_for_test(monkeypatch, str(root))
+    command = crucible_result_summary_read_command(
+        str(summary.parents[1]), run_root=str(root)
+    )
+    result = _execute_remote_reader_with_symlink_swap(
+        command,
+        root=str(root),
+        watched_name="result-summary.json",
+        outside_file=str(outside),
+        monkeypatch=monkeypatch,
+    )
+
+    payload = json.loads(result.stdout)
+    assert result.returncode == 0
+    assert payload["error"] == "summary_path_invalid"
+    assert "outside-secret" not in result.stdout
+
+
+def test_runfile_reader_rejects_symlink_swapped_at_open(tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    run = root / "run-1"
+    config = run / "config" / "run-file.json"
+    config.parent.mkdir(parents=True)
+    config.write_text('{"safe": true}', encoding="utf-8")
+    outside = tmp_path / "outside-run-file.json"
+    outside.write_text('{"password": "outside-secret"}', encoding="utf-8")
+
+    _set_remote_run_root_for_test(monkeypatch, str(root))
+    command = crucible_runfile_read_command(str(run), run_root=str(root))
+    result = _execute_remote_reader_with_symlink_swap(
+        command,
+        root=str(root),
+        watched_name="run-file.json",
+        outside_file=str(outside),
+        monkeypatch=monkeypatch,
+    )
+
+    payload = json.loads(result.stdout)
+    assert result.returncode == 0
+    assert payload["error"] == "runfile_path_invalid"
+    assert "outside-secret" not in result.stdout
+
+
+def test_metadata_reader_rejects_symlink_swapped_at_open(tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    metadata = root / "run-1" / "run" / "rickshaw-run.json"
+    metadata.parent.mkdir(parents=True)
+    metadata.write_text('{"run-id": "selected-run"}', encoding="utf-8")
+    outside = tmp_path / "outside-metadata.json"
+    outside.write_text(
+        '{"run-id": "selected-run", "host": "outside"}', encoding="utf-8"
+    )
+
+    _set_remote_run_root_for_test(monkeypatch, str(root))
+    command = crucible_run_lookup_command("selected-run")
+    result = _execute_remote_reader_with_symlink_swap(
+        command,
+        root=str(root),
+        watched_name="rickshaw-run.json",
+        outside_file=str(outside),
+        monkeypatch=monkeypatch,
+    )
+
+    payload = json.loads(result.stdout)
+    assert result.returncode == 0
+    assert payload["complete"] is False
+    assert payload["error"] == "run metadata could not be read safely"
+    assert "outside" not in result.stdout
 
 
 @pytest.mark.asyncio

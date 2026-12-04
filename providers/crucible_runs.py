@@ -96,6 +96,47 @@ def configured_run_root():
   return canonical_run_root(installed_run_root(configured_home()))
 """
 
+_REMOTE_NOFOLLOW_OPEN_HELPER = r"""
+import os,stat
+if not hasattr(os,"O_NOFOLLOW") or not hasattr(os,"O_DIRECTORY"):
+  raise RuntimeError("safe no-follow file access is unavailable")
+_DIR_FLAGS=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|getattr(os,"O_CLOEXEC",0)
+_FILE_FLAGS=os.O_RDONLY|os.O_NOFOLLOW|getattr(os,"O_CLOEXEC",0)
+def open_beneath_directory(base_fd,parts):
+  current=os.dup(base_fd)
+  try:
+    for name in parts:
+      if not name or name in (".","..") or "/" in name:
+        raise OSError("unsafe path component")
+      following=os.open(name,_DIR_FLAGS,dir_fd=current)
+      os.close(current)
+      current=following
+    return current
+  except Exception:
+    os.close(current)
+    raise
+def open_beneath_file(base_fd,parts):
+  if not parts: raise OSError("empty file path")
+  current=os.dup(base_fd)
+  try:
+    for name in parts[:-1]:
+      if not name or name in (".","..") or "/" in name:
+        raise OSError("unsafe path component")
+      following=os.open(name,_DIR_FLAGS,dir_fd=current)
+      os.close(current)
+      current=following
+    name=parts[-1]
+    if not name or name in (".","..") or "/" in name:
+      raise OSError("unsafe path component")
+    fd=os.open(name,_FILE_FLAGS,dir_fd=current)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      os.close(fd)
+      raise OSError("not a regular file")
+    return fd
+  finally:
+    os.close(current)
+"""
+
 
 def decode_crucible_result(raw: object) -> dict[str, Any]:
     """Decode the JSON object returned by the Crucible MCP adapter."""
@@ -269,47 +310,69 @@ def crucible_run_lookup_command(run_id: str) -> str:
         raise ValueError("A valid exact Crucible run ID is required")
     script = (
         _REMOTE_RUN_ROOT_RESOLVER
+        + _REMOTE_NOFOLLOW_OPEN_HELPER
         + r"""
-import json,lzma,pathlib,shlex,sys
+import errno,json,lzma,os,pathlib,sys
 root=configured_run_root()
 target=sys.argv[1]
 limit=1048576; max_dirs=10000; matches=[]; scanned=0
 metadata_paths=("run/rickshaw-run.json","run/rickshaw-run.json.xz","config/rickshaw-run.json","config/rickshaw-run.json.xz")
-for entry in root.iterdir():
-  if not entry.is_dir(): continue
-  scanned+=1
-  if scanned>max_dirs:
-    print(json.dumps({"complete":False,"error":"run directory scan limit exceeded"})); raise SystemExit(0)
-  run=entry.resolve(strict=True)
-  if run==root or not run.is_relative_to(root):
-    print(json.dumps({"complete":False,"error":"run directory escaped approved root"})); raise SystemExit(0)
-  selected=None
-  for relative in metadata_paths:
-    candidate=run/relative
-    if candidate.exists(): selected=candidate; break
-  if selected is None: continue
-  metadata_path=selected.resolve(strict=True)
-  if not metadata_path.is_relative_to(run) or not metadata_path.is_file():
-    print(json.dumps({"complete":False,"error":"unsafe run metadata path"})); raise SystemExit(0)
-  if metadata_path.stat().st_size>limit:
-    print(json.dumps({"complete":False,"error":"run metadata exceeds 1 MiB"})); raise SystemExit(0)
-  try:
-    opener=lzma.open if metadata_path.suffix==".xz" else open
-    with opener(metadata_path,"rb") as source: raw=source.read(limit+1)
-    if len(raw)>limit:
-      print(json.dumps({"complete":False,"error":"decompressed run metadata exceeds 1 MiB"})); raise SystemExit(0)
-    metadata=json.loads(raw.decode("utf-8"))
-    if not isinstance(metadata,dict): raise ValueError("metadata root is not an object")
-  except Exception:
-    print(json.dumps({"complete":False,"error":"run metadata could not be read safely"})); raise SystemExit(0)
-  run_id=metadata.get("run-id") or metadata.get("id")
-  if run_id==target:
-    record={"run_id":run_id,"path":str(run)}
-    for key in ("status","state"):
-      if isinstance(metadata.get(key),str): record["status"]=metadata[key]; break
-    matches.append(record)
-    if len(matches)>1: break
-print(json.dumps({"complete":True,"runs":matches,"scanned":scanned,"run_root":str(root)}))
+root_fd=os.open(str(root),_DIR_FLAGS)
+try:
+  entries=os.listdir(root_fd)
+  for entry_name in entries:
+    try:
+      run_fd=open_beneath_directory(root_fd,(entry_name,))
+    except OSError as error:
+      if error.errno in (errno.ENOENT,errno.ENOTDIR,errno.ELOOP,errno.ENAMETOOLONG): continue
+      print(json.dumps({"complete":False,"error":"run directory could not be opened safely"})); raise SystemExit(0)
+    scanned+=1
+    if scanned>max_dirs:
+      os.close(run_fd)
+      print(json.dumps({"complete":False,"error":"run directory scan limit exceeded"})); raise SystemExit(0)
+    run=root/entry_name
+    selected_fd=None; selected_name=None
+    try:
+      for relative in metadata_paths:
+        try:
+          selected_fd=open_beneath_file(run_fd,tuple(relative.split("/")))
+          selected_name=relative
+          break
+        except FileNotFoundError:
+          continue
+      if selected_fd is None: continue
+      before=os.fstat(selected_fd)
+      if before.st_size>limit:
+        print(json.dumps({"complete":False,"error":"run metadata exceeds 1 MiB"})); raise SystemExit(0)
+      if selected_name.endswith(".xz"):
+        with os.fdopen(os.dup(selected_fd),"rb") as compressed:
+          with lzma.LZMAFile(compressed,"rb") as source: raw=source.read(limit+1)
+      else:
+        with os.fdopen(os.dup(selected_fd),"rb") as source: raw=source.read(limit+1)
+      after=os.fstat(selected_fd)
+      if len(raw)>limit:
+        print(json.dumps({"complete":False,"error":"decompressed run metadata exceeds 1 MiB"})); raise SystemExit(0)
+      if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+        print(json.dumps({"complete":False,"error":"run metadata changed while being read"})); raise SystemExit(0)
+      metadata=json.loads(raw.decode("utf-8"))
+      if not isinstance(metadata,dict): raise ValueError("metadata root is not an object")
+    except SystemExit:
+      raise
+    except Exception:
+      print(json.dumps({"complete":False,"error":"run metadata could not be read safely"})); raise SystemExit(0)
+    finally:
+      if selected_fd is not None: os.close(selected_fd)
+      os.close(run_fd)
+    run_id=metadata.get("run-id") or metadata.get("id")
+    if run_id==target:
+      record={"run_id":run_id,"path":str(run)}
+      for key in ("status","state"):
+        if isinstance(metadata.get(key),str): record["status"]=metadata[key]; break
+      matches.append(record)
+      if len(matches)>1: break
+  print(json.dumps({"complete":True,"runs":matches,"scanned":scanned,"run_root":str(root)}))
+finally:
+  os.close(root_fd)
 """
     )
     return "python3 -c " + shlex.quote(script) + " " + shlex.quote(run_id.strip())
@@ -424,24 +487,44 @@ def crucible_runfile_read_command(
         raise ValueError("run-file page size must be between 100 and 50000 bytes")
     script = (
         _REMOTE_RUN_ROOT_RESOLVER
+        + _REMOTE_NOFOLLOW_OPEN_HELPER
         + r"""
-import hashlib,json,pathlib,shlex,sys
+import hashlib,json,os,pathlib,sys
+# The selected historical artifact remains config/run-file.json.
 root=configured_run_root()
 expected_root=pathlib.Path(sys.argv[1]).resolve(strict=True)
-if root!=expected_root: raise SystemExit(20)
-run=pathlib.Path(sys.argv[2]).resolve(strict=True)
-if run==root or not run.is_relative_to(root): raise SystemExit(21)
-config=(run/"config/run-file.json").resolve(strict=True)
-if not config.is_relative_to(run) or not config.is_file(): raise SystemExit(22)
+if root!=expected_root:
+  print(json.dumps({"error":"configured_run_root_changed"})); raise SystemExit(0)
+requested_run=pathlib.Path(sys.argv[2])
+try: relative_run=requested_run.relative_to(root)
+except ValueError:
+  print(json.dumps({"error":"run_outside_configured_root"})); raise SystemExit(0)
+if not relative_run.parts or any(part in (".","..") for part in relative_run.parts):
+  print(json.dumps({"error":"run_path_invalid"})); raise SystemExit(0)
 offset=int(sys.argv[3]); limit=int(sys.argv[4])
-before=config.stat(); size=before.st_size
-if size>8388608:
-  print(json.dumps({"error":"runfile_exceeds_limit","file_size":size,"limit_bytes":8388608})); raise SystemExit(0)
-digest=hashlib.sha256()
-with config.open("rb") as source:
-  for block in iter(lambda: source.read(1024*1024), b""): digest.update(block)
-with config.open("rb") as source:
-  source.seek(offset); raw=source.read(limit)
+try:
+  root_fd=os.open(str(root),_DIR_FLAGS)
+  try:
+    run_fd=open_beneath_directory(root_fd,relative_run.parts)
+    try: config_fd=open_beneath_file(run_fd,("config","run-file.json"))
+    finally: os.close(run_fd)
+  finally: os.close(root_fd)
+except OSError:
+  print(json.dumps({"error":"runfile_path_invalid"})); raise SystemExit(0)
+try:
+  before=os.fstat(config_fd); size=before.st_size
+  if size>8388608:
+    print(json.dumps({"error":"runfile_exceeds_limit","file_size":size,"limit_bytes":8388608})); raise SystemExit(0)
+  digest=hashlib.sha256()
+  with os.fdopen(os.dup(config_fd),"rb") as source:
+    for block in iter(lambda: source.read(1024*1024), b""): digest.update(block)
+  with os.fdopen(os.dup(config_fd),"rb") as source:
+    source.seek(offset); raw=source.read(limit)
+  after=os.fstat(config_fd)
+finally:
+  os.close(config_fd)
+if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+  print(json.dumps({"error":"runfile_changed_while_reading"})); raise SystemExit(0)
 while raw:
   try: text=raw.decode("utf-8"); break
   except UnicodeDecodeError as error:
@@ -485,33 +568,40 @@ def crucible_result_summary_read_command(
         )
     script = (
         _REMOTE_RUN_ROOT_RESOLVER
+        + _REMOTE_NOFOLLOW_OPEN_HELPER
         + r"""
 import json,os,pathlib,sys
 root=configured_run_root()
 expected_root=pathlib.Path(sys.argv[1]).resolve(strict=True)
 if root!=expected_root:
   print(json.dumps({"error":"configured_run_root_changed"})); raise SystemExit(0)
-run=pathlib.Path(sys.argv[2]).resolve(strict=True)
-if run==root or not run.is_relative_to(root):
-  print(json.dumps({"error":"run_outside_configured_root"})); raise SystemExit(0)
-summary=run/"run/result-summary.json"
 try:
-  resolved=summary.resolve(strict=True)
+  requested_run=pathlib.Path(sys.argv[2])
+  relative_run=requested_run.relative_to(root)
+  if not relative_run.parts or any(part in (".","..") for part in relative_run.parts):
+    raise ValueError("invalid run path")
+  root_fd=os.open(str(root),_DIR_FLAGS)
+  try:
+    run_fd=open_beneath_directory(root_fd,relative_run.parts)
+    try: summary_fd=open_beneath_file(run_fd,("run","result-summary.json"))
+    finally: os.close(run_fd)
+  finally: os.close(root_fd)
 except FileNotFoundError:
   print(json.dumps({"error":"summary_missing"})); raise SystemExit(0)
-if not resolved.is_relative_to(run) or not resolved.is_file():
+except Exception:
   print(json.dumps({"error":"summary_path_invalid"})); raise SystemExit(0)
 limit=int(sys.argv[3])
 try:
-  with resolved.open("rb") as source:
-    before=os.fstat(source.fileno())
-    if before.st_size>limit:
-      print(json.dumps({"error":"summary_exceeds_limit","size_bytes":before.st_size,"limit_bytes":limit})); raise SystemExit(0)
-    raw=source.read(limit+1)
-    after=os.fstat(source.fileno())
+  before=os.fstat(summary_fd)
+  if before.st_size>limit:
+    print(json.dumps({"error":"summary_exceeds_limit","size_bytes":before.st_size,"limit_bytes":limit})); raise SystemExit(0)
+  with os.fdopen(os.dup(summary_fd),"rb") as source: raw=source.read(limit+1)
+  after=os.fstat(summary_fd)
 except OSError:
   print(json.dumps({"error":"summary_unreadable"})); raise SystemExit(0)
-if len(raw)>limit or (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns):
+finally:
+  os.close(summary_fd)
+if len(raw)>limit or (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
   print(json.dumps({"error":"summary_changed_or_oversized"})); raise SystemExit(0)
 try:
   payload=json.loads(raw.decode("utf-8"))
