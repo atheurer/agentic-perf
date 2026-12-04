@@ -122,7 +122,8 @@ DEFAULT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             r"api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|"
             r"credentials?|authorizations?)(?:[_-]?(?:value|values|val|vals|string|strings))?"
             r"[\"']?\s*[=:]\s*)"
-            r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;})\]]+)",
+            r"(?:\"(?:\\.|[^\"\\\r\n])*\"|"
+            r"'(?:\\.|[^'\\\r\n])*'|[^\s,;})\]]+)",
             re.IGNORECASE,
         ),
     ),
