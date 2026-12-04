@@ -1134,6 +1134,8 @@ async def test_benchmark_gateway_prefers_controller_params_and_requires_mcp(
     monkeypatch.setattr(paths, "TICKET_DIR", tmp_path / "tickets")
     monkeypatch.setenv("TICKET_ID", "PERF-A3D7B59F")
     monkeypatch.setattr(server, "_crucible_context", provider)
+    monkeypatch.setattr(server, "_crucible_mcp", None)
+    monkeypatch.setattr(server, "_ssh", None)
     monkeypatch.setattr(server, "_initialized", True)
     monkeypatch.setattr(
         server,

@@ -212,6 +212,15 @@ async def test_present_runfile_for_approval():
 @pytest.mark.asyncio
 async def test_execute_benchmark_accepts_llm_constructed_runfile(handlers_with_schema):
     """execute_benchmark uses the exact runfile returned by validation."""
+    import agents.benchmark.server as benchmark_server
+
+    benchmark_server._ticket["custom_fields"]["host_bindings"] = {
+        "H1": {
+            "host": "10.0.0.1",
+            "roles": ["client"],
+            "source": "ticket_input",
+        }
+    }
     llm_runfile = {
         "benchmarks": [{"name": "uperf", "ids": "1", "mv-params": {}}],
         "tags": {},

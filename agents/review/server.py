@@ -480,10 +480,28 @@ def _mcp_controller_error(
 
 def _review_adapter(controller: str) -> tuple[Any | None, str | None]:
     assigned_controller = ticket_controller_host(_ticket)
-    if not assigned_controller or controller != assigned_controller:
+    fields = _ticket.get("custom_fields") if isinstance(_ticket, dict) else None
+    bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
+    from providers.host_identity import resolve_app_host_reference
+
+    resolved_controller, error = resolve_app_host_reference(
+        controller,
+        bindings,
+        role="controller",
+        allow_exact_hosts={assigned_controller} if assigned_controller else set(),
+        identity_field="ssh_host",
+    )
+    if (
+        not assigned_controller
+        or error
+        or resolved_controller is None
+        or resolved_controller.rstrip(".").casefold()
+        != assigned_controller.rstrip(".").casefold()
+    ):
         return None, _controller_error(
             "controller_mismatch",
-            "The controller must match the ticket's assigned Crucible controller.",
+            error
+            or "The controller must match the ticket's assigned Crucible controller.",
         )
     if _crucible_mcp is None:
         return None, _controller_error(

@@ -621,6 +621,103 @@ class TestLegacyMode:
         assert r.status_code == 200
 
 
+class TestHostBindingsRegistry:
+    def test_registry_requires_conditional_writer_and_is_ticket_scoped(
+        self, admin_client
+    ):
+        seeded = admin_client.post(
+            "/api/v1/tickets",
+            json={
+                "summary": "registry seed attempt",
+                "description": "test",
+                "custom_fields": {
+                    "host_bindings": {"H1": {"host": "agent-invented.example.test"}}
+                },
+            },
+        )
+        assert seeded.status_code == 422
+
+        first = _create_ticket(admin_client)
+        second = _create_ticket(admin_client)
+        bindings = {"H1": {"host": "client.example.test", "roles": ["client"]}}
+
+        direct = admin_client.patch(
+            f"/api/v1/tickets/{first}/fields",
+            json={"fields": {"host_bindings": bindings}},
+        )
+        assert direct.status_code == 422
+
+        registered = admin_client.patch(
+            f"/api/v1/tickets/{first}/host-bindings",
+            json={
+                "bindings": bindings,
+                "expected_bindings": {},
+                "source": "ticket_allocation",
+            },
+        )
+        assert registered.status_code == 200
+
+        stale = admin_client.patch(
+            f"/api/v1/tickets/{first}/host-bindings",
+            json={
+                "bindings": {"H1": {"host": "attacker.example.test"}},
+                "expected_bindings": {},
+                "source": "ticket_allocation",
+            },
+        )
+        assert stale.status_code == 409
+        assert (
+            admin_client.get(f"/api/v1/tickets/{first}").json()["custom_fields"][
+                "host_bindings"
+            ]
+            == bindings
+        )
+        assert (
+            "host_bindings"
+            not in admin_client.get(f"/api/v1/tickets/{second}").json()["custom_fields"]
+        )
+
+    def test_user_correction_requires_admin_and_is_audited(self, admin_client, app):
+        owner_token = _create_user(admin_client, "registry-owner")
+        owner = _user_client(app, owner_token)
+        ticket_id = _create_ticket(owner)
+        correction = {
+            "H1": {
+                "host": "corrected.example.test",
+                "roles": ["client"],
+                "source": "authorized_user_correction",
+            }
+        }
+
+        denied = owner.patch(
+            f"/api/v1/tickets/{ticket_id}/host-bindings",
+            json={
+                "bindings": correction,
+                "expected_bindings": {},
+                "source": "authorized_user_correction",
+            },
+        )
+        assert denied.status_code == 403
+
+        admin_token = _create_user(admin_client, "registry-admin", is_admin=True)
+        authorized_admin = _user_client(app, admin_token)
+        accepted = authorized_admin.patch(
+            f"/api/v1/tickets/{ticket_id}/host-bindings",
+            json={
+                "bindings": correction,
+                "expected_bindings": {},
+                "source": "authorized_user_correction",
+            },
+        )
+        assert accepted.status_code == 200
+        stored = authorized_admin.get(f"/api/v1/tickets/{ticket_id}").json()[
+            "custom_fields"
+        ]["host_bindings"]["H1"]
+        assert stored["host"] == "corrected.example.test"
+        assert stored["provenance"]["source"] == "authorized_user_correction"
+        assert stored["provenance"]["actor"] == "registry-admin"
+
+
 class TestOwnersPersistence:
     def test_owners_survive_serialization(self, admin_client, app):
         token = _create_user(admin_client, "alice")

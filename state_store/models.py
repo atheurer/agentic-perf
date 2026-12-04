@@ -312,6 +312,8 @@ class CreateTicketRequest(BaseModel):
 
     @model_validator(mode="after")
     def _reject_reserved_validation_fields(self) -> "CreateTicketRequest":
+        if "host_bindings" in self.custom_fields:
+            raise ValueError("host_bindings is an application-owned registry")
         if "foreman_reinstall_state" in self.custom_fields:
             raise ValueError("Foreman reinstall checkpoints are server-owned")
         if contains_kernel_reserved(self.custom_fields):
@@ -377,6 +379,21 @@ class UpdateFieldsRequest(BaseModel):
     )
     expected_execution_plan: dict[str, Any] | None = None
     expected_comparison_evidence: ComparisonEvidenceSnapshot | None = None
+
+
+class HostBindingsRequest(BaseModel):
+    """Conditional update for the application-owned ticket host registry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    bindings: dict[str, Any]
+    expected_bindings: dict[str, Any] = Field(default_factory=dict)
+    source: Literal[
+        "ticket_allocation",
+        "crucible_metadata",
+        "resource_allocation",
+        "authorized_user_correction",
+    ]
 
 
 class ExtendIterationsRequest(BaseModel):
@@ -501,6 +518,10 @@ class ValidationRecordV1(BaseModel):
     )
     run_file: dict[str, Any]
     runfile_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    host_bindings_fingerprint: str | None = Field(
+        default=None,
+        pattern=r"^[a-f0-9]{64}$",
+    )
     harness: Literal["crucible"]
     controller: str = Field(min_length=1, max_length=255)
     params_fingerprint: str = Field(min_length=1, max_length=64)

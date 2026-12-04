@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -13,6 +14,7 @@ from ..models import (
     CreateTicketRequest,
     ExtendIterationsRequest,
     HarnessInstallsRequest,
+    HostBindingsRequest,
     KernelControlRequest,
     TicketStatus,
     UpdateFieldsRequest,
@@ -21,6 +23,7 @@ from ..store import (
     ClaimFenceError,
     ComparisonEvidenceChangedError,
     ExecutionPlanChangedError,
+    HostBindingsChangedError,
     TicketDispatchBlocked,
     TicketNotFound,
     ValidationSupersededError,
@@ -452,6 +455,72 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@router.patch("/{ticket_id}/host-bindings")
+def update_host_bindings(ticket_id: str, body: HostBindingsRequest, request: Request):
+    """Update app-owned host handles from a trusted source with compare-and-swap."""
+    store = _get_store(request)
+    principal = _get_principal(request)
+    try:
+        ticket = store.get_ticket(ticket_id)
+    except TicketNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    require_write_access(principal, ticket, _is_multi_user(request))
+    if body.source == "authorized_user_correction":
+        if not principal.is_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="host identity corrections require an authorized administrator",
+            )
+        bindings = {
+            ref: {
+                **binding,
+                "provenance": {
+                    "source": "authorized_user_correction",
+                    "actor": principal.username,
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                },
+            }
+            for ref, binding in body.bindings.items()
+            if isinstance(binding, dict)
+        }
+        if len(bindings) != len(body.bindings):
+            raise HTTPException(
+                status_code=422,
+                detail="host registry correction entries must be objects",
+            )
+    elif principal.kind != "service":
+        raise HTTPException(
+            status_code=403,
+            detail="host registry updates require trusted application authentication",
+        )
+
+    try:
+        session_id, epoch, claim_id, leader_only = mutation_fence(request)
+        return store.update_host_bindings(
+            ticket_id,
+            bindings if body.source == "authorized_user_correction" else body.bindings,
+            body.expected_bindings,
+            source=body.source,
+            actor=principal.username,
+            session_id=session_id,
+            epoch=epoch,
+            claim_id=claim_id,
+            leader_only=leader_only,
+        ).model_dump(mode="json")
+    except TicketNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HostBindingsChangedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ClaimFenceError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": exc.reason, "message": str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/{ticket_id}/claim", dependencies=[Depends(_require_claim_control)])

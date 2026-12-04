@@ -11,6 +11,7 @@ Connected via: AgentMCPClient (agents/mcp_client.py)
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import json
 import logging
@@ -233,7 +234,199 @@ def _requires_ssh_context(tool: Any) -> Any:
             await _ensure_ssh_context()
         except _SSHContextRequiredError:
             return _ssh_context_required_result()
-        return await tool(*args, **kwargs)
+
+        signature = inspect.signature(tool)
+        bound = signature.bind_partial(*args, **kwargs)
+        host_argument_names = {
+            "host",
+            "target_host",
+            "hosts",
+            "server_ssh_host",
+            "client_ssh_host",
+        }
+        has_host_target = any(
+            name in bound.arguments
+            and (
+                isinstance(bound.arguments[name], str)
+                or (
+                    name == "hosts"
+                    and isinstance(bound.arguments[name], list)
+                    and any(isinstance(item, str) for item in bound.arguments[name])
+                )
+            )
+            for name in host_argument_names
+        )
+        if not has_host_target:
+            return await tool(*args, **kwargs)
+
+        ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+        if not ticket_id:
+            return await tool(*args, **kwargs)
+        ticket = await _assert_ticket_active(ticket_id)
+        if ticket.get("status") == "rejected":
+            return json.dumps(ticket)
+        fields = ticket.get("custom_fields")
+        if not isinstance(fields, dict):
+            fields = {}
+
+        bindings = fields.get("host_bindings", {})
+        from providers.host_identity import (
+            is_host_ref,
+            parse_host_ref_argument,
+            resolve_app_host_reference,
+            ticket_host_identity_addresses,
+        )
+
+        allowed_arguments = {
+            "host": None,
+            "target_host": None,
+            "hosts": None,
+            "server_ssh_host": "server",
+            "client_ssh_host": "client",
+        }
+        resolved_to_ref: dict[str, str] = {}
+        for argument, role in allowed_arguments.items():
+            if argument not in bound.arguments:
+                continue
+            value = bound.arguments[argument]
+            values = (
+                value if argument == "hosts" and isinstance(value, list) else [value]
+            )
+            resolved_values: list[Any] = []
+            for candidate in values:
+                if not isinstance(candidate, str) or not candidate.strip():
+                    resolved_values.append(candidate)
+                    continue
+                ref = parse_host_ref_argument(candidate)
+                if is_host_ref(candidate):
+                    return json.dumps(
+                        {
+                            "status": "rejected",
+                            "reason_code": "ambiguous_host_reference_syntax",
+                            "message": (
+                                "Host handles in SSH tool arguments must use "
+                                "`host_ref:H<n>` syntax; bare H<n> values are "
+                                "ambiguous with literal host labels."
+                            ),
+                        }
+                    )
+                if ref is not None:
+                    lookup = ref
+                else:
+                    lookup = candidate
+                canonical, error = resolve_app_host_reference(
+                    lookup,
+                    bindings,
+                    role=role,
+                    allow_exact_hosts=ticket_host_identity_addresses(ticket),
+                    identity_field="ssh_host",
+                )
+                if error or canonical is None:
+                    return json.dumps(
+                        {
+                            "status": "rejected",
+                            "reason_code": "host_identity_unresolved",
+                            "message": error or "Host identity could not be resolved.",
+                        }
+                    )
+                if ref is not None:
+                    resolved_to_ref[canonical.casefold()] = f"host_ref:{ref}"
+                elif isinstance(bindings, dict):
+                    for binding_ref, binding in bindings.items():
+                        if isinstance(binding, dict) and canonical.casefold() in {
+                            str(binding.get("host") or "").casefold(),
+                            str(binding.get("ssh_host") or "").casefold(),
+                        }:
+                            resolved_to_ref[canonical.casefold()] = (
+                                f"host_ref:{binding_ref}"
+                            )
+                            break
+                resolved_values.append(canonical)
+            bound.arguments[argument] = (
+                resolved_values
+                if argument == "hosts" and isinstance(value, list)
+                else resolved_values[0]
+            )
+
+        if tool.__name__ == "verify_ssh_path":
+            assigned = fields.get("assigned_hardware_ips", {})
+            ssh_addresses = fields.get("ssh_hardware_ips", {})
+            controllers = set()
+            for address_set in (assigned, ssh_addresses):
+                if isinstance(address_set, dict):
+                    address = address_set.get("controller")
+                    if isinstance(address, str) and address:
+                        controllers.add(address.casefold())
+            source = str(bound.arguments.get("host", "")).casefold()
+            target = str(bound.arguments.get("target_host", "")).casefold()
+            endpoint_hosts = (
+                {
+                    str(binding.get("host") or "").casefold()
+                    for ref, binding in bindings.items()
+                    if isinstance(bindings, dict)
+                    and isinstance(binding, dict)
+                    and ref
+                    and "controller"
+                    not in {str(role).casefold() for role in binding.get("roles", [])}
+                }
+                | {
+                    str(binding.get("ssh_host") or "").casefold()
+                    for ref, binding in bindings.items()
+                    if isinstance(bindings, dict)
+                    and isinstance(binding, dict)
+                    and ref
+                    and binding.get("ssh_host")
+                    and "controller"
+                    not in {str(role).casefold() for role in binding.get("roles", [])}
+                }
+                if isinstance(bindings, dict)
+                else set()
+            )
+            if source in controllers and target in endpoint_hosts:
+                return json.dumps(
+                    {
+                        "status": "rejected",
+                        "reason_code": "controller_endpoint_ssh_owned_by_crucible",
+                        "message": (
+                            "Crucible owns controller-to-endpoint SSH for remotehosts. "
+                            "Use Crucible's validated run workflow; agentic-perf "
+                            "does not run SSH commands from the controller."
+                        ),
+                    }
+                )
+
+        result = await tool(*bound.args, **bound.kwargs)
+        if not resolved_to_ref or not isinstance(result, str):
+            return result
+        try:
+            payload = json.loads(result)
+        except json.JSONDecodeError:
+            payload = None
+        if payload is None:
+            return result
+
+        def redact_host_values(value: Any) -> Any:
+            if isinstance(value, str):
+                for canonical, host_ref in sorted(
+                    resolved_to_ref.items(), key=lambda item: len(item[0]), reverse=True
+                ):
+                    value = re.sub(
+                        re.escape(canonical),
+                        host_ref,
+                        value,
+                        flags=re.IGNORECASE,
+                    )
+                return value
+            if isinstance(value, list):
+                return [redact_host_values(item) for item in value]
+            if isinstance(value, dict):
+                return {
+                    redact_host_values(key): redact_host_values(item)
+                    for key, item in value.items()
+                }
+            return value
+
+        return json.dumps(redact_host_values(payload))
 
     return wrapped
 

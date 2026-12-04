@@ -82,6 +82,171 @@ def _endpoint_engine_roles(endpoint: dict[str, Any]) -> set[str]:
     return roles
 
 
+def extract_crucible_endpoint_identities(
+    metadata: object,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Extract exact remotehost identities only from a safe metadata view.
+
+    The metadata contract must explicitly expose a run-file-shaped
+    ``endpoints`` list. This function does not scan arbitrary strings for
+    hostnames and does not accept raw run-file content as a substitute for
+    the bounded Crucible metadata interface.
+    """
+    if not isinstance(metadata, dict):
+        return [], "safe run metadata is not a JSON object"
+    endpoints = metadata.get("endpoints")
+    if not isinstance(endpoints, list) or not endpoints:
+        return [], (
+            "safe run metadata does not include endpoint identities; exact "
+            "remotehost identities and roles are unavailable"
+        )
+
+    collected: dict[str, dict[str, Any]] = {}
+    saw_remotehosts = False
+    for endpoint_index, endpoint in enumerate(endpoints):
+        if not isinstance(endpoint, dict):
+            return [], f"safe run metadata endpoint {endpoint_index} is malformed"
+        endpoint_type = endpoint.get("type")
+        if endpoint_type != "remotehosts":
+            continue
+        saw_remotehosts = True
+        remotes = endpoint.get("remotes")
+        if not isinstance(remotes, list) or not remotes:
+            return [], (
+                f"safe run metadata remotehosts endpoint {endpoint_index} "
+                "has no remote identities"
+            )
+        parent_roles = _endpoint_engine_roles({"engines": endpoint.get("engines")})
+        for remote_index, remote in enumerate(remotes):
+            if not isinstance(remote, dict):
+                return [], (
+                    f"safe run metadata endpoint {endpoint_index} remote "
+                    f"{remote_index} is malformed"
+                )
+            config = remote.get("config")
+            host = config.get("host") if isinstance(config, dict) else None
+            roles = _endpoint_engine_roles(remote) or parent_roles
+            if not isinstance(host, str) or not host.strip():
+                return [], (
+                    f"safe run metadata endpoint {endpoint_index} remote "
+                    f"{remote_index} has no exact host identity"
+                )
+            if not roles:
+                return [], (
+                    f"safe run metadata endpoint {endpoint_index} remote "
+                    f"{remote_index} has no authoritative role"
+                )
+            identity = host.strip().rstrip(".").casefold()
+            existing = collected.get(identity)
+            if existing is None:
+                collected[identity] = {
+                    "host": host.strip().rstrip("."),
+                    "roles": set(roles),
+                }
+            else:
+                existing["roles"].update(roles)
+
+    if not saw_remotehosts or not collected:
+        return [], "safe run metadata contains no remotehosts endpoint identities"
+    return [
+        {"host": item["host"], "roles": sorted(item["roles"])}
+        for item in collected.values()
+    ], None
+
+
+def resolve_crucible_runfile_host_refs(
+    run_file: dict[str, Any], ticket: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve endpoint ``host_ref`` values before Crucible validation.
+
+    The ticket mapping remains the authority. References are role-checked at
+    this boundary and are replaced only in a private copy of the run file;
+    the submitted model payload and ticket mapping are not mutated.
+    """
+    from providers.host_identity import (
+        is_host_ref,
+        resolve_app_host_reference,
+        ticket_host_identity_addresses,
+    )
+
+    if not isinstance(run_file, dict):
+        return None, "run file must be an object"
+    fields = ticket.get("custom_fields") if isinstance(ticket, dict) else None
+    if not isinstance(fields, dict):
+        fields = {}
+    bindings = fields.get("host_bindings", {})
+    trusted_hosts = ticket_host_identity_addresses(ticket)
+    resolved = deepcopy(run_file)
+    endpoint_sets: list[tuple[str, list[Any]]] = []
+    endpoints = resolved.get("endpoints")
+    if isinstance(endpoints, list):
+        endpoint_sets.append(("endpoints", endpoints))
+    benchmarks = resolved.get("benchmarks")
+    if isinstance(benchmarks, list):
+        for benchmark_index, benchmark in enumerate(benchmarks):
+            if isinstance(benchmark, dict) and isinstance(
+                benchmark.get("endpoints"), list
+            ):
+                endpoint_sets.append(
+                    (f"benchmarks[{benchmark_index}].endpoints", benchmark["endpoints"])
+                )
+    for endpoint_path, endpoint_list in endpoint_sets:
+        for endpoint_index, endpoint in enumerate(endpoint_list):
+            if not isinstance(endpoint, dict) or endpoint.get("type") != "remotehosts":
+                continue
+            remotes = endpoint.get("remotes")
+            if not isinstance(remotes, list):
+                continue
+            parent_roles = _endpoint_engine_roles({"engines": endpoint.get("engines")})
+            for remote_index, remote in enumerate(remotes):
+                if not isinstance(remote, dict):
+                    continue
+                config = remote.get("config")
+                if not isinstance(config, dict):
+                    continue
+                host_ref = config.pop("host_ref", None)
+                host = config.get("host")
+                location = f"{endpoint_path}[{endpoint_index}].remotes[{remote_index}]"
+                if host_ref is not None and host is not None:
+                    return None, (
+                        f"{location}.config must provide host_ref or host, not both"
+                    )
+                submitted = host_ref if host_ref is not None else host
+                if not isinstance(submitted, str) or not submitted.strip():
+                    continue
+                if host_ref is not None and not is_host_ref(host_ref):
+                    return None, (
+                        f"{location}.config.host_ref must use a registered H<n> "
+                        f"reference; got {host_ref!r}"
+                    )
+                roles = _endpoint_engine_roles(remote) or parent_roles
+                if (host_ref is not None or is_host_ref(submitted)) and len(roles) != 1:
+                    return None, (
+                        f"{location} has an ambiguous or missing engine role for "
+                        "its host reference"
+                    )
+                role_values: list[str | None] = sorted(roles) if roles else [None]
+                canonical: str | None = None
+                for role in role_values:
+                    candidate, reason = resolve_app_host_reference(
+                        submitted,
+                        bindings,
+                        role=role,
+                        allow_exact_hosts=trusted_hosts,
+                    )
+                    if reason:
+                        return None, f"{location}: {reason}"
+                    if canonical is not None and candidate != canonical:
+                        return None, (
+                            f"{location} host reference resolves to conflicting "
+                            "identities by role"
+                        )
+                    canonical = candidate
+                if canonical is not None:
+                    config["host"] = canonical
+    return resolved, None
+
+
 def _run_file_is_paired(run_file: dict[str, Any]) -> bool:
     """True when the run file binds a client endpoint to a server endpoint.
 

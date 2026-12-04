@@ -20,6 +20,7 @@ from agents.benchmark.server import (
     _validation_output_descriptor,
 )
 from providers.execution import AuditedAsyncHTTPClient
+from providers.host_identity import host_bindings_fingerprint
 from providers.redaction import get_shared_redactor
 from providers.tracing import (
     bind_trace_context,
@@ -107,6 +108,38 @@ def test_validation_record_supports_legacy_and_mcp_contract_fields():
     assert parsed_mcp.crucible_idempotency_key == ("PERF-mcp:crucible:val-" + "d" * 32)
 
 
+def test_pre_registry_mcp_validation_is_compatible_only_without_host_bindings(
+    monkeypatch,
+):
+    import agents.benchmark.server as server
+
+    validation_id = "val-" + "e" * 32
+    record = _record(validation_id) | {
+        "execution_transport": "crucible_mcp",
+        "mcp_contract_version": "3",
+        "crucible_idempotency_key": f"external:crucible:{validation_id}",
+    }
+    monkeypatch.setattr(server, "_validation_records", {validation_id: record})
+
+    legacy_ticket = {"custom_fields": {"host_bindings": {}}}
+    run_file, error = _get_validated_runfile(
+        validation_id, "controller.example", "crucible", legacy_ticket
+    )
+    assert error is None
+    assert run_file == record["run_file"]
+
+    mapped_ticket = {
+        "custom_fields": {
+            "host_bindings": {"H1": {"host": "client.example", "roles": ["client"]}}
+        }
+    }
+    run_file, error = _get_validated_runfile(
+        validation_id, "controller.example", "crucible", mapped_ticket
+    )
+    assert run_file is None
+    assert "lacks a host registry fingerprint" in error
+
+
 def test_validation_output_uses_shared_redactor_for_all_persisted_surfaces():
     ticket_id = "PERF-shared-validation-redaction"
     sentinel = "arbitrary-non-regex-secret-821"
@@ -177,6 +210,38 @@ def test_concurrent_validation_cas_has_one_winner_and_no_lost_record(tmp_path):
         "records"
     ]
     assert set(records) == set(winners)
+
+
+def test_validation_append_cas_rejects_host_registry_change(tmp_path):
+    store = TicketStore(persist_dir=tmp_path)
+    ticket_id = _ticket(store)
+    initial = {"H1": {"host": "client.example", "roles": ["client"]}}
+    store.update_host_bindings(
+        ticket_id,
+        initial,
+        {},
+        source="ticket_allocation",
+        actor="benchmark-agent",
+    )
+    validated_fingerprint = host_bindings_fingerprint(initial)
+    changed = {"H1": {"host": "replacement.example", "roles": ["client"]}}
+    store.update_host_bindings(
+        ticket_id,
+        changed,
+        initial,
+        source="authorized_user_correction",
+        actor="registry-admin",
+    )
+
+    record = _record("val-host-binding-race") | {
+        "host_bindings_fingerprint": validated_fingerprint,
+    }
+    _, conflict = store.create_validation(ticket_id, record, 0)
+    assert conflict is not None
+    assert conflict["reason"] == "host_bindings_changed"
+    manifest = store.get_ticket(ticket_id).custom_fields["benchmark_validations"]
+    assert manifest["records"] == {}
+    assert manifest["version"] == 0
 
 
 def test_explicit_supersession_preserves_record_and_rejects_token(tmp_path):

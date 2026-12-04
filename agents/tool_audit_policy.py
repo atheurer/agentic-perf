@@ -135,6 +135,10 @@ TOOL_AUDIT_POLICY = (
         "agents/benchmark/server.py:reindex_benchmark_run",
     ),
     *_side_effecting(
+        "state_store.ticket_fields",
+        "agents/benchmark/server.py:discover_crucible_endpoint_handles",
+    ),
+    *_side_effecting(
         "agents.mcp_audit.MCPAuditMiddleware.operation_transition",
         "agents/benchmark/server.py:execute_benchmark",
         "agents/provisioning/server.py:reboot_hosts_and_verify",
@@ -396,6 +400,7 @@ POLICY_BY_REGISTRATION = {policy.registration: policy for policy in TOOL_AUDIT_P
 # plausible-looking owner label from becoming dead documentation.
 OPERATION_OWNER_CONTRACTS = {
     "state_store.ticket_transition": "agents/base.py:_transition_ticket",
+    "state_store.ticket_fields": "state_store/api/tickets.py:update_host_bindings",
     "providers.ssh.SSHExecutor": "providers/ssh.py:SSHExecutor",
     "agents.crucible_mcp.CrucibleMCPAdapter": (
         "agents/crucible_mcp.py:CrucibleMCPAdapter"

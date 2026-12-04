@@ -60,7 +60,10 @@ def _crucible_fixture(
     ticket = {
         "id": "T-788",
         "status": "executing_benchmark",
-        "custom_fields": {"benchmark_validations": {"records": {"val-788": record}}},
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "controller"},
+            "benchmark_validations": {"records": {"val-788": record}},
+        },
     }
     _set_crucible_context(monkeypatch, ticket)
     calls = []
@@ -366,7 +369,10 @@ async def test_execute_new_validation_attempt_launches_second_time(
     active = {
         "id": "T-788",
         "status": "executing_benchmark",
-        "custom_fields": {"benchmark_validations": {"records": {"val-789": record}}},
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "controller"},
+            "benchmark_validations": {"records": {"val-789": record}},
+        },
     }
 
     async def active_check(**kwargs):

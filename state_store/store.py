@@ -18,6 +18,7 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
+from providers.host_identity import host_bindings_fingerprint
 from providers.iteration_budget import (
     ITERATION_BUDGET_FIELD,
     STATUS_AGENT_MAP,
@@ -79,6 +80,10 @@ class ExecutionPlanChangedError(ValueError):
 
 class ComparisonEvidenceChangedError(ValueError):
     """A comparison receipt's ticket evidence changed before its plan write."""
+
+
+class HostBindingsChangedError(ValueError):
+    """A host registry update was based on a stale ticket snapshot."""
 
 
 class ClaimFenceError(Exception):
@@ -827,6 +832,8 @@ class TicketStore:
         with self._lock:
             self._global_seq += 1
             custom_fields = dict(request.custom_fields)
+            if "host_bindings" in custom_fields:
+                raise ValueError("host_bindings is an application-owned registry")
             if "foreman_reinstall_state" in custom_fields:
                 raise ValueError("Foreman reinstall checkpoints are server-owned")
             if self._contains_kernel_reserved(custom_fields):
@@ -1597,6 +1604,11 @@ class TicketStore:
     ) -> Ticket:
         with self._lock:
             ticket = self._resolve(ticket_id)
+            if "host_bindings" in fields:
+                raise ValueError(
+                    "host_bindings is application-owned; use the conditional "
+                    "host-bindings operation"
+                )
             self._validate_mutation_fence(
                 ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
@@ -1743,6 +1755,66 @@ class TicketStore:
             self._trace_mutation(ticket_id, "update_fields")
             return ticket.model_copy()
 
+    def update_host_bindings(
+        self,
+        ticket_id: str,
+        bindings: dict,
+        expected_bindings: dict,
+        *,
+        source: str,
+        actor: str,
+        session_id: uuid.UUID | None = None,
+        epoch: int | None = None,
+        claim_id: str | None = None,
+        leader_only: bool = False,
+    ) -> Ticket:
+        """Replace the app-owned host registry only from an exact snapshot."""
+        with self._lock:
+            ticket = self._resolve(ticket_id)
+            self._validate_mutation_fence(
+                ticket_id, session_id, epoch, claim_id, leader_only=leader_only
+            )
+            current = ticket.custom_fields.get("host_bindings", {})
+            if not isinstance(current, dict):
+                raise ValueError("ticket host_bindings is malformed")
+            if current != expected_bindings:
+                raise HostBindingsChangedError(
+                    "ticket host bindings changed before the registry update"
+                )
+            if not isinstance(bindings, dict):
+                raise ValueError("host_bindings must be an object")
+            for ref, binding in bindings.items():
+                if (
+                    not isinstance(ref, str)
+                    or not ref.upper().startswith("H")
+                    or not ref[1:].isdigit()
+                    or int(ref[1:]) < 1
+                    or not isinstance(binding, dict)
+                    or not isinstance(binding.get("host"), str)
+                    or not binding["host"].strip()
+                ):
+                    raise ValueError("host_bindings contains an invalid entry")
+            ticket.custom_fields["host_bindings"] = deepcopy(bindings)
+            ticket.updated_at = datetime.now(timezone.utc)
+            self._persist_ticket(ticket, require_durable=True)
+            self._tickets[ticket.id] = ticket
+            self._audit_log(
+                "host_bindings_updated",
+                ticket_id,
+                {
+                    "source": source,
+                    "actor": actor,
+                    "references": sorted(bindings),
+                    "expected_references": sorted(expected_bindings),
+                },
+            )
+            self._trace_mutation(
+                ticket_id,
+                "host_bindings_updated",
+                attributes={"source": source, "references": sorted(bindings)},
+            )
+            return ticket.model_copy(deep=True)
+
     @staticmethod
     def _contains_imported_fixture_reserved_field(value: object) -> bool:
         """Find protected fixture metadata at any nested update path."""
@@ -1821,6 +1893,32 @@ class TicketStore:
         with self._lock:
             ticket = self._resolve(ticket_id)
             manifest = self._validation_manifest(ticket)
+            expected_host_bindings = record.get("host_bindings_fingerprint")
+            if expected_host_bindings is not None:
+                current_host_bindings = ticket.custom_fields.get("host_bindings", {})
+                try:
+                    current_host_bindings_fingerprint = host_bindings_fingerprint(
+                        current_host_bindings
+                    )
+                except ValueError as exc:
+                    raise ValueError("ticket host_bindings is malformed") from exc
+                if current_host_bindings_fingerprint != expected_host_bindings:
+                    conflict = {
+                        **self._validation_conflict(ticket, manifest),
+                        "reason": "host_bindings_changed",
+                    }
+                    self._audit_log(
+                        "create_validation_rejected",
+                        ticket_id,
+                        conflict,
+                    )
+                    self._trace_mutation(
+                        ticket_id,
+                        "create_validation",
+                        rejected=True,
+                        attributes=conflict,
+                    )
+                    return None, conflict
             # Append-only validation evidence is safe to merge: concurrent
             # controller successes must not be thrown away merely because the
             # active-pointer version advanced.  Only a duplicate ID conflicts.

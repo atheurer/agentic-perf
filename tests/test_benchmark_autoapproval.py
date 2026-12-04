@@ -270,6 +270,7 @@ def _wire(
         "id": "T-788",
         "status": "executing_benchmark",
         "custom_fields": {
+            "assigned_hardware_ips": {"controller": "controller"},
             "benchmark_validations": {"records": {"val-788": record}},
             "directives": directives,
         },

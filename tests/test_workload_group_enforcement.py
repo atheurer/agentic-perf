@@ -447,7 +447,10 @@ def _group_plan_ticket(
     return {
         "id": "T-WG",
         "status": "executing_benchmark",
-        "custom_fields": {"execution_plan": plan},
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "controller"},
+            "execution_plan": plan,
+        },
     }
 
 

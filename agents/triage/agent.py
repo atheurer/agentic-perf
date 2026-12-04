@@ -614,7 +614,7 @@ def _resolve_triage_host_bindings(
     required_hosts: list[dict[str, Any]],
     result: dict[str, Any],
     ticket: dict[str, Any],
-) -> tuple[str | None, str, dict[str, dict[str, str]]]:
+) -> tuple[str | None, str, dict[str, dict[str, Any]]]:
     """Resolve host refs and exact free-text candidates to canonical strings.
 
     The model sees an enumerated H1..Hn table in its initial context. This
@@ -650,7 +650,7 @@ def _resolve_triage_host_bindings(
     if issues:
         return format_host_binding_issues(issues), "", {}
 
-    bindings: dict[str, dict[str, str]] = {}
+    bindings: dict[str, dict[str, Any]] = {}
     corrections: dict[str, str] = {}
     for entry, binding in pending:
         previous = entry.get("host")
@@ -666,8 +666,30 @@ def _resolve_triage_host_bindings(
             for key, value in binding.items()
             if key in {"ref", "host", "source", "author", "field", "resolution"}
         }
+        roles = entry.get("roles")
+        if isinstance(roles, list):
+            provenance["roles"] = sorted(
+                {
+                    role.strip().casefold()
+                    for role in roles
+                    if isinstance(role, str) and role.strip()
+                }
+            )
         entry["host_provenance"] = provenance
         if ref:
+            previous_binding = bindings.get(ref)
+            if previous_binding and previous_binding.get("host") != canonical:
+                return (
+                    f"REJECTED: host_ref {ref!r} maps to conflicting identities; "
+                    "re-run triage with the exact candidate selection.",
+                    "",
+                    {},
+                )
+            if previous_binding:
+                provenance["roles"] = sorted(
+                    set(provenance.get("roles", []))
+                    | set(previous_binding.get("roles", []))
+                )
             bindings[ref] = provenance
 
     for field_name in ("parsed_specs", "scoped_context"):
@@ -1752,7 +1774,7 @@ class TriageAgent(AgentBase):
         if not isinstance(required_hosts, list):
             required_hosts = []
         host_note = ""
-        host_bindings: dict[str, dict[str, str]] = {}
+        host_bindings: dict[str, dict[str, Any]] = {}
         validation_ticket = await self._ticket_for_validation(ticket_id)
         if validation_ticket is not None:
             host_error, host_note, host_bindings = _resolve_triage_host_bindings(
@@ -2031,8 +2053,27 @@ class TriageAgent(AgentBase):
             "directives": directives,
             "execution_model": execution_model,
         }
+        host_bindings_update: tuple[dict[str, Any], dict[str, Any]] | None = None
         if host_bindings:
-            fields["host_bindings"] = host_bindings
+            previous_bindings = (
+                (validation_ticket.get("custom_fields") or {}).get("host_bindings", {})
+                if isinstance(validation_ticket, dict)
+                else {}
+            )
+            merged_bindings = (
+                dict(previous_bindings) if isinstance(previous_bindings, dict) else {}
+            )
+            for ref, binding in host_bindings.items():
+                previous = merged_bindings.get(ref)
+                if isinstance(previous, dict) and previous.get("host") == binding.get(
+                    "host"
+                ):
+                    binding = dict(binding)
+                    binding["roles"] = sorted(
+                        set(binding.get("roles", [])) | set(previous.get("roles", []))
+                    )
+                merged_bindings[ref] = binding
+            host_bindings_update = (merged_bindings, previous_bindings)
         if hasattr(self._skill_provider, "get_source_provenance"):
             source_provenance = self._skill_provider.get_source_provenance("crucible")
             if source_provenance:
@@ -2247,6 +2288,17 @@ class TriageAgent(AgentBase):
             plan["current_step"] = 0
             fields["execution_plan"] = plan
 
+        if host_bindings_update is not None:
+            bindings, expected_bindings = host_bindings_update
+            response = await self._client.patch(
+                f"{self.store_url}/api/v1/tickets/{ticket_id}/host-bindings",
+                json={
+                    "bindings": bindings,
+                    "expected_bindings": expected_bindings,
+                    "source": "ticket_allocation",
+                },
+            )
+            response.raise_for_status()
         await self._update_fields(ticket_id, fields)
 
         summary = (

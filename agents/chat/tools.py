@@ -1606,6 +1606,17 @@ async def _update_ticket_fields(
         return err
     ticket_id = params["ticket_id"]
     fields = params["fields"]
+    if not isinstance(fields, dict):
+        return json.dumps({"error": "fields must be an object"})
+    if "host_bindings" in fields:
+        return json.dumps(
+            {
+                "error": (
+                    "host_bindings is an application-owned registry and cannot be "
+                    "written through update_ticket_fields"
+                )
+            }
+        )
 
     # Also update directives for known directive fields
     directive_keys = {

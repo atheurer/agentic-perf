@@ -57,6 +57,17 @@ def test_fragment_downgrades_presets_and_roles_to_optional() -> None:
     assert "`role` is optional" in prompt
 
 
+def test_historical_endpoint_discovery_is_conditional_and_tools_use_keywords() -> None:
+    prompt = " ".join(_crucible_fragment().split())
+
+    assert "only when reusing a prior Crucible run" in prompt
+    assert "newly allocated endpoints" in prompt
+    assert "do not discover an unrelated historical run" in prompt
+    assert 'validate_benchmark(controller_ref="H1", run_file=run_file,' in prompt
+    assert 'execute_benchmark(controller_ref="H1",' in prompt
+    assert "validation_id=validation_id" in prompt
+
+
 def test_crucible_system_prompt_includes_mcp_context_guidance() -> None:
     agent = BenchmarkAgent.__new__(BenchmarkAgent)
     agent._skill_provider = SimpleNamespace(default_harness="crucible")

@@ -461,13 +461,20 @@ class TestTextCompletionFallbackGate:
         agent._add_comment.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_json_text_completion_with_good_host_persists(self):
+    async def test_json_text_completion_with_good_host_persists(self, monkeypatch):
         from providers.llm.base import LLMResponse
 
         agent = _agent()
         agent._add_comment = AsyncMock()
         agent._transition_ticket = AsyncMock()
         agent._update_fields = AsyncMock()
+
+        class _Response:
+            def raise_for_status(self):
+                return None
+
+        patch = AsyncMock(return_value=_Response())
+        monkeypatch.setattr(agent._client, "patch", patch)
         response = LLMResponse(
             text=json.dumps(
                 {
@@ -485,5 +492,12 @@ class TestTextCompletionFallbackGate:
         )
         # The good host reaches the persist path: no rejection comment.
         await agent._handle_completion("PERF-TRIAGE-HOST", response)
+        patch.assert_awaited_once()
+        assert patch.await_args.args[0].endswith(
+            "/api/v1/tickets/PERF-TRIAGE-HOST/host-bindings"
+        )
+        assert patch.await_args.kwargs["json"]["bindings"]["H1"]["host"] == (
+            "u37-h12-000-r7725.rdu3.labs.perfscale.redhat.com"
+        )
         for call in agent._add_comment.await_args_list:
             assert not call.args[1].startswith("REJECTED")
