@@ -111,6 +111,96 @@ async def _trusted_ticket_controller(ticket_id: str) -> str:
     return controller
 
 
+def _resolve_infra_host_argument(
+    ticket: dict[str, Any],
+    value: str,
+    *,
+    argument: str,
+    role: str | None,
+    crucible_controller: bool = False,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve a tool host argument against the ticket-owned host registry.
+
+    Controller arguments are the one infra context where the shared catalog's
+    bare ``H<n>`` form is unambiguous. Other host-taking arguments continue to
+    require ``host_ref:H<n>`` so a handle cannot be confused with a literal
+    host label.
+    """
+    from providers.host_identity import (
+        is_host_ref,
+        parse_host_ref_argument,
+        resolve_app_host_reference,
+        ticket_host_identity_addresses,
+    )
+
+    fields = ticket.get("custom_fields")
+    if not isinstance(fields, dict):
+        fields = {}
+    bindings = fields.get("host_bindings", {})
+
+    ref = parse_host_ref_argument(value)
+    if is_host_ref(value):
+        if argument != "controller":
+            return (
+                None,
+                "Host handles in SSH tool arguments must use `host_ref:H<n>` syntax.",
+                None,
+            )
+        ref = value.strip().upper()
+    lookup = ref if ref is not None else value
+
+    # Crucible's controller address is the SSH/public identity. Preserve the
+    # established host identity for non-Crucible controller contexts.
+    identity_field = (
+        "ssh_host"
+        if argument == "controller" and crucible_controller
+        else ("host" if argument == "controller" else "ssh_host")
+    )
+    canonical, error = resolve_app_host_reference(
+        lookup,
+        bindings,
+        role=role,
+        allow_exact_hosts=ticket_host_identity_addresses(ticket),
+        identity_field=identity_field,
+    )
+    return canonical, error, ref
+
+
+async def _resolve_crucible_controller_argument(
+    controller: str,
+) -> tuple[str, str | None]:
+    """Resolve a literal or app-owned handle to the ticket's SSH controller."""
+    ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+    if not ticket_id:
+        raise RuntimeError("Ticket context is required for Crucible MCP access")
+    ticket = await _assert_ticket_active(ticket_id)
+    if ticket.get("status") == "rejected":
+        raise RuntimeError("The owning ticket is no longer active")
+    trusted = _ticket_controller_host(ticket)
+    if not trusted:
+        raise RuntimeError("The ticket has no assigned Crucible controller")
+
+    from providers.host_identity import is_host_ref, parse_host_ref_argument
+
+    if parse_host_ref_argument(controller) is None and not is_host_ref(controller):
+        if controller.strip().casefold() != trusted.strip().casefold():
+            raise _ControllerContextMismatchError
+        return trusted, None
+
+    resolved, error, _ref = _resolve_infra_host_argument(
+        ticket,
+        controller,
+        argument="controller",
+        role="controller",
+        crucible_controller=True,
+    )
+    if error or resolved is None:
+        raise ValueError(error or "Controller identity could not be resolved")
+    if resolved.strip().casefold() != trusted.strip().casefold():
+        raise _ControllerContextMismatchError
+    return resolved, _ref
+
+
 def _controller_mismatch_result() -> ToolResult:
     payload = {
         "status": "rejected",
@@ -271,13 +361,6 @@ def _requires_ssh_context(tool: Any) -> Any:
             fields = {}
 
         bindings = fields.get("host_bindings", {})
-        from providers.host_identity import (
-            is_host_ref,
-            parse_host_ref_argument,
-            resolve_app_host_reference,
-            ticket_host_identity_addresses,
-        )
-
         allowed_arguments = {
             "host": None,
             "target_host": None,
@@ -286,6 +369,8 @@ def _requires_ssh_context(tool: Any) -> Any:
             "server_ssh_host": "server",
             "client_ssh_host": "client",
         }
+        from providers.host_identity import is_host_ref
+
         resolved_to_ref: dict[str, str] = {}
         for argument, role in allowed_arguments.items():
             if argument not in bound.arguments:
@@ -299,35 +384,23 @@ def _requires_ssh_context(tool: Any) -> Any:
                 if not isinstance(candidate, str) or not candidate.strip():
                     resolved_values.append(candidate)
                     continue
-                ref = parse_host_ref_argument(candidate)
-                if is_host_ref(candidate):
-                    return json.dumps(
-                        {
-                            "status": "rejected",
-                            "reason_code": "ambiguous_host_reference_syntax",
-                            "message": (
-                                "Host handles in SSH tool arguments must use "
-                                "`host_ref:H<n>` syntax; bare H<n> values are "
-                                "ambiguous with literal host labels."
-                            ),
-                        }
-                    )
-                if ref is not None:
-                    lookup = ref
-                else:
-                    lookup = candidate
-                canonical, error = resolve_app_host_reference(
-                    lookup,
-                    bindings,
+                canonical, error, ref = _resolve_infra_host_argument(
+                    ticket,
+                    candidate,
+                    argument=argument,
                     role=role,
-                    allow_exact_hosts=ticket_host_identity_addresses(ticket),
-                    identity_field="host" if argument == "controller" else "ssh_host",
+                    crucible_controller=tool.__name__
+                    in {"crucible_service_probe", "crucible_service_logs"},
                 )
                 if error or canonical is None:
                     return json.dumps(
                         {
                             "status": "rejected",
-                            "reason_code": "host_identity_unresolved",
+                            "reason_code": (
+                                "ambiguous_host_reference_syntax"
+                                if argument != "controller" and is_host_ref(candidate)
+                                else "host_identity_unresolved"
+                            ),
                             "message": error or "Host identity could not be resolved.",
                         }
                     )
@@ -587,10 +660,16 @@ async def read_remote_file(host: str, remote_path: str, max_bytes: int = 10000) 
 @mcp.tool()
 async def list_controller_userenvs(controller: str) -> str | ToolResult:
     """List userenvs from a controller's Crucible MCP server."""
+    controller_ref: str | None = None
     try:
+        controller, controller_ref = await _resolve_crucible_controller_argument(
+            controller
+        )
         adapter = await _crucible_mcp_adapter(controller)
     except _ControllerContextMismatchError:
         return _controller_mismatch_result()
+    except Exception as exc:
+        return _infra_failure_result("controller_resolution_failed", str(exc))
     try:
         result = await adapter.list_userenvs()
     except Exception as exc:
@@ -622,7 +701,9 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         payload = {
             "status": "failed",
             "reason_code": "controller_mcp_unavailable",
-            "controller": controller,
+            "controller": f"host_ref:{controller_ref}"
+            if controller_ref
+            else controller,
             "message": message,
             "classification": (
                 probe.get("classification") if probe else "probe_unavailable"
@@ -630,19 +711,29 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
             "service_probe": probe,
             "probe_error": probe_error,
         }
+        if controller_ref:
+            from providers.host_identity import redact_host_identity_payload
+
+            payload = redact_host_identity_payload(
+                payload, {controller.casefold(): f"host_ref:{controller_ref}"}
+            )
         return ToolResult(
             content=json.dumps(payload, sort_keys=True),
             structured_content=payload,
             is_error=True,
         )
-    return json.dumps(
-        {
-            "controller": controller,
-            "source": "crucible_mcp",
-            **result,
-        },
-        indent=2,
-    )
+    payload = {
+        "controller": f"host_ref:{controller_ref}" if controller_ref else controller,
+        "source": "crucible_mcp",
+        **result,
+    }
+    if controller_ref:
+        from providers.host_identity import redact_host_identity_payload
+
+        payload = redact_host_identity_payload(
+            payload, {controller.casefold(): f"host_ref:{controller_ref}"}
+        )
+    return json.dumps(payload, indent=2)
 
 
 async def _crucible_service_token() -> str | None:

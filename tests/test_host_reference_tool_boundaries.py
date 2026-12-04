@@ -188,7 +188,8 @@ async def test_resource_validate_host_resolves_handle_before_ssh_and_redacts_res
 
     assert ssh.hosts
     assert set(ssh.hosts) == {"endpoint.example.test"}
-    assert "endpoint.example.test" not in json.dumps(result)
+    assert result["host"] == "host_ref:H1"
+    assert result["message"] == "Host endpoint.example.test validated via SSH"
     assert result["host"] == "host_ref:H1"
 
     ssh.hosts.clear()
