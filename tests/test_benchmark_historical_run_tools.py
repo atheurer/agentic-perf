@@ -326,6 +326,54 @@ async def test_summary_preserves_mcp_failure_when_no_historical_run_is_found(
 
 
 @pytest.mark.asyncio
+async def test_historical_summary_error_is_ticket_redacted(
+    initialized_benchmark, monkeypatch
+):
+    ticket, _adapter, _ssh = initialized_benchmark
+
+    class SummaryErrorAdapter(_RunAdapter):
+        async def call_tool(self, name, arguments):
+            if name == "get_local_run_summary":
+                raise MCPToolCallError(
+                    json.dumps(
+                        {
+                            "category": "user",
+                            "code": "result_unavailable",
+                            "message": "Authorization: Bearer summary-bearer-secret",
+                            "details": {"password": "summary-password-secret"},
+                        }
+                    ),
+                    "intentional_agent_retry",
+                )
+            return await super().call_tool(name, arguments)
+
+    from providers.redaction import Redactor
+
+    redactor = Redactor()
+    redactor.register("PERF-RUN-REFS", "summary_secret", "summary-registered-secret")
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: redactor,
+    )
+    ticket["description"] = f"Run historical benchmark {RUN_ID}."
+    monkeypatch.setattr(server, "_crucible_mcp", SummaryErrorAdapter())
+    monkeypatch.setattr(server, "_ssh", None)
+
+    result = json.loads(await server.get_run_summary(controller_ref="H1"))
+    rendered = json.dumps(result)
+
+    assert result["status"] == "partial"
+    assert result["summary_error_code"] == "result_unavailable"
+    assert "Authorization:" in result["summary_error"]
+    assert "summary-bearer-secret" not in result["summary_error"]
+    assert result["summary_mcp_error"]["details"]["password"] == (
+        "[REDACTED:sensitive_key]"
+    )
+    assert "summary-bearer-secret" not in rendered
+    assert "summary-password-secret" not in rendered
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail_persist", [False, True])
 async def test_registry_update_registers_host_refs_only_after_successful_cas(
     initialized_benchmark, monkeypatch, fail_persist

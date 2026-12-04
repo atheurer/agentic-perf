@@ -680,6 +680,11 @@ def _mcp_transport_unavailable(exc: BaseException) -> bool:
     for leaf in _exception_leaves(exc):
         if isinstance(leaf, (ConnectionError, OSError, TimeoutError)):
             return True
+        if isinstance(leaf, CrucibleMCPError) and getattr(leaf, "code", None) in {
+            "secret_missing",
+            "secret_unavailable",
+        }:
+            return True
         if isinstance(leaf, MCPToolCallError) and getattr(
             leaf, "retry_classification", None
         ) in {"transport_before_send", "ambiguous_after_send", "service_unavailable"}:

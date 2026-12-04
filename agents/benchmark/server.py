@@ -139,6 +139,22 @@ def _redact_ticket_text(text: str) -> str:
         return "[REDACTED:redaction_unavailable]"
 
 
+def _redact_ticket_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Redact an MCP error object with the same ticket scope as text output."""
+    ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
+    try:
+        from providers.redaction import get_shared_redactor
+
+        redacted = get_shared_redactor().redact(ticket_id or "unscoped", payload)
+    except Exception:
+        return None
+    if not isinstance(redacted, dict):
+        return None
+    if "redaction_error" in redacted and "original_keys" in redacted:
+        return None
+    return redacted
+
+
 def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
     """True when the controller MCP endpoint did not answer at all.
 
@@ -2664,13 +2680,22 @@ def _crucible_summary_mcp_failure(exc: BaseException, run_id: str) -> dict[str, 
         except (TypeError, json.JSONDecodeError):
             payload = None
         if isinstance(payload, dict):
-            result["mcp_error"] = payload
-            code = payload.get("code")
-            message = payload.get("message")
+            safe_payload = _redact_ticket_payload(payload)
+            if safe_payload is None:
+                result.update(
+                    {
+                        "reason_code": "redaction_unavailable",
+                        "message": "Crucible returned an error that could not be safely redacted.",
+                    }
+                )
+                return result
+            result["mcp_error"] = safe_payload
+            code = safe_payload.get("code")
+            message = safe_payload.get("message")
             if isinstance(code, str) and code:
-                result["reason_code"] = code
+                result["reason_code"] = _redact_ticket_text(code)
             if isinstance(message, str) and message:
-                result["message"] = message
+                result["message"] = _redact_ticket_text(message)
         classification = getattr(exc, "retry_classification", None)
         if isinstance(classification, str):
             result["retry_classification"] = classification
@@ -2813,11 +2838,32 @@ async def get_run_summary(
                     }
                 )
                 if summary is None:
+                    if isinstance(summary_error, MCPToolCallError):
+                        safe_failure = _crucible_summary_mcp_failure(
+                            summary_error,
+                            resolved_run_id,
+                        )
+                        safe_summary_error = safe_failure["message"]
+                        result["summary_error_code"] = safe_failure["reason_code"]
+                        if "mcp_error" in safe_failure:
+                            result["summary_mcp_error"] = safe_failure["mcp_error"]
+                        if "retry_classification" in safe_failure:
+                            result["retry_classification"] = safe_failure[
+                                "retry_classification"
+                            ]
+                    elif isinstance(summary_error, BaseException):
+                        safe_summary_error = _redact_ticket_text(str(summary_error))
+                    else:
+                        safe_summary_error = (
+                            _redact_ticket_text(str(summary_error))
+                            if summary_error
+                            else ""
+                        )
                     result.update(
                         {
                             "status": "partial",
                             "summary_status": "unavailable",
-                            "summary_error": str(summary_error)
+                            "summary_error": safe_summary_error
                             or "The historical result summary is unavailable.",
                         }
                     )

@@ -264,6 +264,107 @@ async def test_summary_only_uses_ssh_when_mcp_transport_fails(review_mcp, monkey
 
 
 @pytest.mark.asyncio
+async def test_summary_only_uses_ssh_when_mcp_secret_is_missing(
+    review_mcp, monkeypatch
+):
+    from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPSettings
+
+    class MissingSecretProvider:
+        async def get_secret(self, _name):
+            return None
+
+    adapter = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-REVIEW",
+        agent_id="review-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=MissingSecretProvider(),
+    )
+
+    class SSH:
+        async def run(self, _host, command, *, timeout, mutating):
+            if "result-summary.json" in command:
+                payload = {"summary": {"runs": [{"throughput": 84}]}}
+            elif '"run_root":str(configured_run_root())' in command:
+                payload = {"run_root": "/var/lib/crucible/run"}
+            else:
+                payload = {
+                    "complete": True,
+                    "runs": [
+                        {
+                            "run_id": "historical-1",
+                            "path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1",
+                            "status": "failed",
+                        }
+                    ],
+                    "run_root": "/var/lib/crucible/run",
+                    "scanned": 1,
+                }
+            return SimpleNamespace(exit_code=0, stdout=json.dumps(payload), stderr="")
+
+    ssh = SSH()
+
+    async def ensure_ssh():
+        monkeypatch.setattr(review, "_ssh", ssh)
+
+    async def return_adapter(*_args, **_kwargs):
+        return adapter, None
+
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+    monkeypatch.setattr(review, "_ssh", None)
+    monkeypatch.setattr(review, "_ensure_init", ensure_ssh)
+    monkeypatch.setattr(review, "_review_adapter", return_adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "ok"
+    assert result["summary_status"] == "available"
+    assert result["summary"]["runs"] == [{"throughput": 84}]
+
+
+@pytest.mark.asyncio
+async def test_summary_missing_mcp_secret_is_preserved_when_ssh_fails(
+    review_mcp, monkeypatch
+):
+    from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPSettings
+
+    class MissingSecretProvider:
+        async def get_secret(self, _name):
+            return None
+
+    adapter = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-REVIEW",
+        agent_id="review-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=MissingSecretProvider(),
+    )
+
+    class UnavailableSSH:
+        async def run(self, _host, _command, *, timeout, mutating):
+            return SimpleNamespace(exit_code=255, stdout="", stderr="SSH unavailable")
+
+    ssh = UnavailableSSH()
+
+    async def ensure_ssh():
+        monkeypatch.setattr(review, "_ssh", ssh)
+
+    async def return_adapter(*_args, **_kwargs):
+        return adapter, None
+
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+    monkeypatch.setattr(review, "_ssh", None)
+    monkeypatch.setattr(review, "_ensure_init", ensure_ssh)
+    monkeypatch.setattr(review, "_review_adapter", return_adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "error"
+    assert result["reason"] == "secret_missing"
+    assert "bearer token is missing" in result["message"]
+
+
+@pytest.mark.asyncio
 async def test_summary_only_preserves_structured_mcp_application_error(
     review_mcp, monkeypatch
 ):
