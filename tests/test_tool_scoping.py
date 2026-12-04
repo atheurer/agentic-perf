@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from agents.benchmark.agent import BenchmarkAgent
+from agents.tool_ownership import selected_harness_from_ticket
 from providers.llm.base import ToolDefinition
 
 
@@ -100,6 +103,9 @@ class TestHarnessToolScoping:
             "get_example_runfile",
             "get_execution_config",
             "execute_benchmark",
+            "setup_passwordless_ssh",
+            "replace_controller_host_key",
+            "verify_ssh_path",
         ]
         agent.tools = self._make_tools(all_names)
         agent._apply_tool_scoping(
@@ -108,6 +114,40 @@ class TestHarnessToolScoping:
         assert {tool.name for tool in agent.tools} == {
             "get_execution_config",
             "execute_benchmark",
+        }
+
+    @pytest.mark.parametrize("harness", ["crucible", "Crucible", " CRUCIBLE "])
+    def test_crucible_case_and_whitespace_variants_hide_ssh_tools(self, harness):
+        agent = self._make_agent()
+        agent.tools = self._make_tools(
+            [
+                "setup_passwordless_ssh",
+                "replace_controller_host_key",
+                "verify_ssh_path",
+                "execute_benchmark",
+            ]
+        )
+        agent._apply_tool_scoping(
+            {"custom_fields": {"directives": {"harness": harness}}}
+        )
+        assert {tool.name for tool in agent.tools} == {"execute_benchmark"}
+
+    def test_non_crucible_keeps_legacy_ssh_tools(self):
+        agent = self._make_agent()
+        agent.tools = self._make_tools(
+            [
+                "setup_passwordless_ssh",
+                "replace_controller_host_key",
+                "verify_ssh_path",
+            ]
+        )
+        agent._apply_tool_scoping(
+            {"custom_fields": {"directives": {"harness": "zathras"}}}
+        )
+        assert {tool.name for tool in agent.tools} == {
+            "setup_passwordless_ssh",
+            "replace_controller_host_key",
+            "verify_ssh_path",
         }
 
     def test_crucible_prompt_does_not_enumerate_local_skill_files(self):
@@ -281,3 +321,24 @@ class TestHarnessToolScoping:
         assert "workflow_input_build" in prompt
         assert "workflow_input_validate" in prompt
         assert "execute_arcaflow_workflow" in prompt
+
+
+@pytest.mark.parametrize(
+    "harness", ["crucible", "Crucible", " CRUCIBLE ", " crucible "]
+)
+def test_selected_harness_normalizes_case_and_whitespace(harness):
+    assert (
+        selected_harness_from_ticket(
+            {"custom_fields": {"directives": {"harness": harness}}}
+        )
+        == "crucible"
+    )
+
+
+def test_selected_harness_normalizes_provider_default():
+    assert (
+        selected_harness_from_ticket(
+            {"custom_fields": {}}, default_harness=" Crucible "
+        )
+        == "crucible"
+    )

@@ -778,6 +778,28 @@ async def test_single_host_list_works():
     assert results["h1"]["status"] == "success"
 
 
+@pytest.mark.parametrize("harness", ["crucible", "Crucible", " CRUCIBLE "])
+@pytest.mark.asyncio
+async def test_get_capability_catalog_filters_selected_harness(monkeypatch, harness):
+    import agents.provisioning.server as srv
+
+    handlers = make_provisioning_handlers(MockSSHExecutor(), MockSkillProvider())
+
+    monkeypatch.setattr(
+        srv, "_ticket", {"custom_fields": {"directives": {"harness": harness}}}
+    )
+    crucible = await handlers["get_capability_catalog"]()
+    crucible_tools = {entry["tool"] for entry in crucible["tools"]}
+    assert "setup_passwordless_ssh" not in crucible_tools
+    assert "verify_ssh_path" in crucible_tools
+
+    monkeypatch.setattr(
+        srv, "_ticket", {"custom_fields": {"directives": {"harness": "zathras"}}}
+    )
+    zathras = await handlers["get_capability_catalog"]()
+    assert "setup_passwordless_ssh" in {entry["tool"] for entry in zathras["tools"]}
+
+
 @pytest.mark.asyncio
 async def test_ensure_harness_installed_tool_in_definitions():
     """ensure_harness_installed tool exists in the tool definitions."""

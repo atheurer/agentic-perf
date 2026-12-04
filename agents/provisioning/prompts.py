@@ -92,8 +92,13 @@ installs the harness when it is missing, then verifies it, in one batched call.
    configuration first — some harnesses run benchmark tools inside
    containers and do not require host-level installation.
 
-4. **Do NOT set up SSH keys** between hosts. That is the benchmark
-   agent's responsibility (it runs as a pre-run step).
+4. **Provisioning owns agentic-perf host-to-endpoint bootstrap, not
+   controller-to-endpoint trust.** The selected harness owns any
+   controller-to-endpoint identity and trust its contract declares. Never
+   create, copy, remove, replace, or authorize keys for a harness-owned path.
+   Any other controller-to-endpoint setup is gated by the harness contract; if
+   required access is unavailable, fail closed and request clarification or
+   operator assistance.
 
 5. **Install the harness** — if the host is fresh (fresh_host is true),
    skip check_existing_install and proceed directly to install_harness.

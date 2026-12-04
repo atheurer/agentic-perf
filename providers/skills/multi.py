@@ -6,6 +6,8 @@ from .base import BenchmarkSuite, RunfileTemplate, SkillProvider
 from .gateway import OrganizationSkillResolver
 from .private import PrivateSkillProvider
 
+DEFAULT_HARNESS = "crucible"
+
 
 def _deep_merge(base: dict, override: dict) -> dict:
     """Merge override into base, recursing into nested dicts."""
@@ -31,7 +33,7 @@ class MultiHarnessSkillProvider(SkillProvider):
         self,
         harnesses: dict[str, SkillProvider],
         private: PrivateSkillProvider | None = None,
-        default_harness: str = "crucible",
+        default_harness: str = DEFAULT_HARNESS,
         project_context_source: Any | None = None,
         source_epoch: Any | None = None,
     ) -> None:

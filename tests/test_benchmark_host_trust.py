@@ -73,8 +73,12 @@ class FakeController:
         )
 
 
-def ticket(policy: str | None = None) -> dict:
-    directives = {"ssh_host_key_policy": policy} if policy else {}
+def ticket(policy: str | None = None, harness: str | None = None) -> dict:
+    directives: dict[str, str] = {}
+    if policy:
+        directives["ssh_host_key_policy"] = policy
+    if harness:
+        directives["harness"] = harness
     return {
         "status": "executing_benchmark",
         "custom_fields": {
@@ -141,6 +145,38 @@ def test_policy_is_available_in_triage_and_benchmark_tool_contracts():
     ]
     assert directive["enum"] == ["ask", "replace"]
     assert any(tool.name == "replace_controller_host_key" for tool in benchmark_tools)
+
+
+@pytest.mark.parametrize("harness", ["crucible", "Crucible", " CRUCIBLE "])
+@pytest.mark.asyncio
+async def test_crucible_rejects_host_key_replacement_before_ssh(
+    tmp_path, monkeypatch, harness
+):
+    import agents.server_utils as utils
+
+    ssh = FakeController(tmp_path)
+    agent = BenchmarkAgent.__new__(BenchmarkAgent)
+    agent._ticket_id = "PERF-123"
+    agent.store_url = "http://localhost:8090"
+    agent._add_comment = AsyncMock()
+    agent._request_human_input = AsyncMock()
+    current = ticket(harness=harness)
+
+    async def active(*args):
+        return current
+
+    build_ssh = AsyncMock()
+    monkeypatch.setattr(utils, "assert_ticket_active", active)
+    monkeypatch.setattr(utils, "build_ssh_from_ticket", build_ssh)
+
+    result = json.loads(
+        await agent._replace_changed_host_key("controller.example", "endpoint.example")
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "crucible_owns_controller_ssh"
+    build_ssh.assert_not_awaited()
+    assert ssh.mutations == 0
 
 
 @pytest.mark.asyncio

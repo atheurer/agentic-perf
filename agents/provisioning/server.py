@@ -52,6 +52,7 @@ from agents.server_utils import (
     build_secrets_provider,
     build_skill_provider_async,
     build_ssh_from_ticket,
+    fetch_ticket,
     read_skill_documents,
     ticket_controller_host,
 )
@@ -61,9 +62,11 @@ from agents.skill_gateway import (
     skill_config_view,
     skill_context_gateway,
 )
+from agents.tool_ownership import selected_harness_from_ticket
 from providers.crucible_identity import crucible_identity_probe_command
 from providers.llm.base import ToolDefinition
 from providers.rhel_kernel import KernelSpec
+from providers.skills.multi import DEFAULT_HARNESS
 from providers.ssh import SSHExecutor, annotate_host_key_error
 
 logger = logging.getLogger(__name__)
@@ -1354,11 +1357,16 @@ async def check_platform_contract(
 
 @mcp.tool()
 async def get_capability_catalog() -> str:
-    """Return the closed requirement vocabulary and tool capabilities."""
+    """Return the closed requirement vocabulary and this harness's capabilities."""
+    ticket = _ticket or await fetch_ticket()
+    default_harness = getattr(_skill_provider, "default_harness", DEFAULT_HARNESS)
+    if not isinstance(default_harness, str) or not default_harness.strip():
+        default_harness = DEFAULT_HARNESS
+    harness = selected_harness_from_ticket(ticket, default_harness=default_harness)
     return json.dumps(
         {
             "requirement_classes": sorted(REQUIREMENT_CLASSES),
-            "tools": capability_catalog(),
+            "tools": capability_catalog(harness=harness),
         },
         indent=2,
     )

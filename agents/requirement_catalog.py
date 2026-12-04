@@ -24,14 +24,20 @@ REQUIREMENT_CLASSES = frozenset(
 
 TOOL_CAPABILITIES: dict[str, dict[str, Any]] = {
     "setup_passwordless_ssh": {
-        "use_when": "A declared requirement needs controller-to-endpoint SSH access.",
+        "use_when": (
+            "Set up non-Crucible controller-to-endpoint SSH access from an "
+            "existing source identity. Crucible owns controller-to-endpoint "
+            "identity and trust and uses its supported CLI instead."
+        ),
         "satisfies": ["access.ssh-as-user"],
         "verifies": "verify_ssh_path",
+        "excluded_harnesses": ["crucible"],
     },
     "verify_ssh_path": {
         "use_when": "Check whether one host can authenticate to another as a user.",
         "satisfies": [],
         "verifies": "access.ssh-as-user",
+        "benchmark_excluded_harnesses": ["crucible"],
     },
     "test_port_connectivity": {
         "use_when": "Check reachability of a benchmark traffic port.",
@@ -96,8 +102,18 @@ TOOL_CAPABILITIES: dict[str, dict[str, Any]] = {
 }
 
 
-def capability_catalog() -> list[dict[str, Any]]:
+def capability_catalog(
+    harness: str | None = None, *, phase: str = ""
+) -> list[dict[str, Any]]:
+    """Return tools available to a harness, honoring data-driven exclusions."""
+    selected = (harness or "").strip().lower()
     entries: list[dict[str, Any]] = []
     for tool, capability in sorted(TOOL_CAPABILITIES.items()):
+        if selected and selected in capability.get("excluded_harnesses", []):
+            continue
+        if phase and selected:
+            phase_key = f"{phase}_excluded_harnesses"
+            if selected in capability.get(phase_key, []):
+                continue
         entries.append({"tool": tool, **capability})
     return entries

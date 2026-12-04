@@ -80,13 +80,14 @@ def selected_harness_from_ticket(
     if not isinstance(directives, dict):
         directives = {}
     if directives.get("workflow_source"):
-        return WORKFLOW_HARNESS
+        return WORKFLOW_HARNESS.strip().lower()
 
     selected = directives.get("harness") or custom_fields.get("harness")
-    if not isinstance(selected, str) or not selected:
+    if not isinstance(selected, str) or not selected.strip():
         selected = default_harness
-    if not isinstance(selected, str) or not selected:
+    if not isinstance(selected, str) or not selected.strip():
         return ""
+    selected = selected.strip().lower()
     return HARNESS_ALIASES.get(selected, selected)
 
 
@@ -102,7 +103,7 @@ def require_ticket_harness(
     selected_harness = selected_harness_from_ticket(
         ticket, default_harness=default_harness
     )
-    if selected_harness != owner_harness:
+    if selected_harness != owner_harness.strip().lower():
         raise ToolOwnershipError(
             f"Tool requires ticket harness {owner_harness!r}; "
             f"selected harness is {selected_harness or 'unset'!r}"

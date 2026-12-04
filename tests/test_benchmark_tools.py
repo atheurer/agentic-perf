@@ -129,8 +129,31 @@ async def test_get_execution_config_crucible(handlers):
     assert result["run_file_format"] == "json"
     assert result["results_dir_pattern"] == "/var/lib/crucible/run/*"
     assert "run_command" not in result
-    assert result["pre_run"] == ["ssh_key_setup"]
+    assert result["pre_run"] == []
     assert result["userenv_discovery"]["required"] is True
+
+
+@pytest.mark.parametrize("harness_name", ["crucible", "Crucible", " CRUCIBLE "])
+@pytest.mark.asyncio
+async def test_get_execution_config_filters_only_legacy_crucible_pre_run(
+    harness_name,
+):
+    provider = MockSkillProvider(
+        private_config={
+            "crucible": {
+                "execution": {
+                    "controller_required": True,
+                    "endpoint_type": "remotehosts",
+                    "pre_run": ["ssh_key_setup", "verify_access"],
+                }
+            }
+        }
+    )
+    handlers = make_benchmark_handlers(ssh=MockSSHExecutor(), skill_provider=provider)
+
+    result = await handlers["get_execution_config"](harness_name=harness_name)
+
+    assert result["pre_run"] == ["verify_access"]
 
 
 @pytest.mark.asyncio
@@ -1252,14 +1275,56 @@ async def test_get_tool_params_not_found():
 
 
 @pytest.mark.asyncio
-async def test_get_capability_catalog(handlers):
+async def test_get_capability_catalog_excludes_legacy_ssh_for_crucible(handlers):
     result = await handlers["get_capability_catalog"]()
 
     assert "access.ssh-as-user" in result["requirement_classes"]
     tools = {entry["tool"]: entry for entry in result["tools"]}
+    assert "setup_passwordless_ssh" not in tools
+    assert "verify_ssh_path" not in tools
+    assert tools["install_harness"]["satisfies"] == ["harness.install"]
+
+
+@pytest.mark.asyncio
+async def test_get_capability_catalog_includes_legacy_ssh_for_non_crucible(
+    handlers, monkeypatch
+):
+    import agents.benchmark.server as srv
+
+    monkeypatch.setattr(
+        srv,
+        "_ticket",
+        {"custom_fields": {"directives": {"harness": "zathras"}}},
+    )
+
+    result = await handlers["get_capability_catalog"]()
+
+    tools = {entry["tool"]: entry for entry in result["tools"]}
     assert tools["setup_passwordless_ssh"]["satisfies"] == ["access.ssh-as-user"]
     assert tools["verify_ssh_path"]["verifies"] == "access.ssh-as-user"
-    assert tools["install_harness"]["satisfies"] == ["harness.install"]
+    assert (
+        "Crucible owns controller-to-endpoint"
+        in tools["setup_passwordless_ssh"]["use_when"]
+    )
+
+
+@pytest.mark.parametrize("harness", ["crucible", "Crucible", " CRUCIBLE "])
+def test_capability_catalog_filters_harness_exclusions(harness):
+    from agents.requirement_catalog import capability_catalog
+
+    crucible = {
+        entry["tool"]
+        for entry in capability_catalog(harness=harness, phase="benchmark")
+    }
+    zathras = {
+        entry["tool"]
+        for entry in capability_catalog(harness="zathras", phase="benchmark")
+    }
+
+    assert "setup_passwordless_ssh" not in crucible
+    assert "verify_ssh_path" not in crucible
+    assert "setup_passwordless_ssh" in zathras
+    assert "verify_ssh_path" in zathras
 
 
 def test_capability_catalog_uses_closed_vocabulary():

@@ -18,26 +18,25 @@ sudo chmod 600 /root/.ssh/authorized_keys
 sudo systemctl restart sshd
 ```
 
-**Part B: Set up controller-to-endpoint passwordless root SSH.**
-Crucible SSHes FROM the controller TO each endpoint as root to deploy
-containers and collect data. The controller's root user needs a key
-pair, and its public key must be in each endpoint's authorized_keys.
-Run on the controller (as root, after Part A):
-```
-test -f /root/.ssh/id_rsa || ssh-keygen -t rsa -b 4096 -f /root/.ssh/id_rsa -N ""
-```
-Then for EACH endpoint, copy the controller's public key. Run on the
-controller:
-```
-ssh-copy-id -o StrictHostKeyChecking=no root@<endpoint-private-ip>
-```
-Or if ssh-copy-id is not available:
-```
-cat /root/.ssh/id_rsa.pub | ssh -o StrictHostKeyChecking=no root@<endpoint-private-ip> "cat >> /root/.ssh/authorized_keys"
-```
+**Part B: Set up controller-to-endpoint root SSH only when the harness
+contract requires provisioning to do it.**
+Provisioning owns agentic-perf host-to-endpoint bootstrap, including the root
+login established in Part A. Controller-to-endpoint access is a separate
+harness-owned trust domain. Crucible owns its controller-to-endpoint identity
+and trust, so do not create, copy, replace, or authorize keys for a Crucible
+ticket; verify the supported path and fail closed or request operator
+assistance if it is unavailable. For another harness, perform key setup only
+when its provisioning contract explicitly assigns that step to provisioning.
 
-**Part C: Verify.** From the controller, confirm passwordless root
-SSH to each endpoint works:
+When the harness contract assigns this step, use only an existing key on the
+controller. Never run `ssh-keygen`, never remove or replace `/root/.ssh/id_rsa*`,
+and never rewrite an existing `authorized_keys` line because its comment
+differs. On each endpoint, after confirming its authorized_keys exists and has
+restrictive permissions, append the exact existing public-key line only when
+it is absent.
+
+**Part C: Verify.** From the controller, confirm passwordless root SSH to each
+endpoint works:
 ```
 ssh -o StrictHostKeyChecking=no root@<endpoint-private-ip> hostname
 ```

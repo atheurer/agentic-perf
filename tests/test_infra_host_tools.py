@@ -13,6 +13,9 @@ from tests.conftest import MockSSHExecutor, SSHResult
 @pytest.fixture(autouse=True)
 def patch_ssh(monkeypatch):
     """Wire a MockSSHExecutor into the infra server module for each test."""
+    monkeypatch.delenv("AGENT_NAME", raising=False)
+    monkeypatch.delenv("TICKET_ID", raising=False)
+    monkeypatch.setattr(srv, "_ticket_id", None)
     mock = MockSSHExecutor()
     monkeypatch.setattr(srv, "_ssh", mock)
     return mock
@@ -495,6 +498,129 @@ class TestVerifySshPath:
         data = json.loads(result)
         assert data["reachable"] is False
         assert "hostname" not in data
+
+    @pytest.mark.parametrize("harness", ["crucible", "Crucible", " CRUCIBLE "])
+    @pytest.mark.asyncio
+    async def test_benchmark_crucible_is_rejected_before_ssh(
+        self, patch_ssh, monkeypatch, harness
+    ):
+        async def fetch_ticket(*args, **kwargs):
+            return {"custom_fields": {"directives": {"harness": harness}}}
+
+        monkeypatch.setenv("AGENT_NAME", "benchmark-agent")
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
+        monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+
+        result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
+        data = json.loads(result)
+
+        assert data["status"] == "rejected"
+        assert data["reason_code"] == "crucible_owns_controller_ssh"
+        assert data["reachable"] is False
+        assert patch_ssh.calls == []
+
+    @pytest.mark.asyncio
+    async def test_benchmark_non_crucible_keeps_ssh_check(self, patch_ssh, monkeypatch):
+        async def fetch_ticket(*args, **kwargs):
+            return {"custom_fields": {"directives": {"harness": "zathras"}}}
+
+        monkeypatch.setenv("AGENT_NAME", "benchmark-agent")
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
+        monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+
+        result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
+        data = json.loads(result)
+
+        assert data["reachable"] is True
+        assert patch_ssh.calls
+
+    @pytest.mark.asyncio
+    async def test_benchmark_crucible_rejected_before_ssh_initialization(
+        self, patch_ssh, monkeypatch
+    ):
+        async def fetch_ticket(*args, **kwargs):
+            return {"custom_fields": {}}
+
+        async def build_ssh(*args, **kwargs):
+            raise AssertionError("build_ssh_from_ticket must not run")
+
+        monkeypatch.setenv("AGENT_NAME", "benchmark-agent")
+        monkeypatch.delenv("TICKET_ID", raising=False)
+        monkeypatch.setattr(srv, "_ssh", None)
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
+        monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+        monkeypatch.setattr(srv, "build_ssh_from_ticket", build_ssh)
+
+        result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
+        data = json.loads(result)
+
+        assert data["status"] == "rejected"
+        assert data["reason_code"] == "crucible_owns_controller_ssh"
+        assert patch_ssh.calls == []
+
+    @pytest.mark.asyncio
+    async def test_benchmark_non_crucible_reuses_prefetched_ticket(
+        self, patch_ssh, monkeypatch
+    ):
+        snapshot = {"custom_fields": {"directives": {"harness": "zathras"}}}
+        fetches = []
+        built = []
+
+        async def fetch_ticket(*args, **kwargs):
+            fetches.append(1)
+            return snapshot
+
+        async def build_ssh(ticket_id, state_store_url, *, ticket=None):
+            built.append(ticket)
+            return patch_ssh, ticket
+
+        monkeypatch.setenv("AGENT_NAME", "benchmark-agent")
+        monkeypatch.delenv("TICKET_ID", raising=False)
+        monkeypatch.setattr(srv, "_ssh", None)
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
+        monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+        monkeypatch.setattr(srv, "build_ssh_from_ticket", build_ssh)
+
+        result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
+        data = json.loads(result)
+
+        assert data["reachable"] is True
+        assert fetches == [1]
+        assert built == [snapshot]
+
+    @pytest.mark.asyncio
+    async def test_verify_ssh_path_rejects_ticket_context_mismatch(
+        self, patch_ssh, monkeypatch
+    ):
+        async def fetch_ticket(*args, **kwargs):
+            raise AssertionError("ticket fetch must not run on context mismatch")
+
+        monkeypatch.setenv("AGENT_NAME", "benchmark-agent")
+        monkeypatch.setenv("TICKET_ID", "PERF-ENV")
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-BOUND")
+        monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+
+        result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
+        data = json.loads(result)
+
+        assert data["status"] == "rejected"
+        assert data["reason_code"] == "ticket_context_mismatch"
+        assert patch_ssh.calls == []
+
+    @pytest.mark.asyncio
+    async def test_provisioning_crucible_keeps_ssh_check(self, patch_ssh, monkeypatch):
+        async def fetch_ticket(*args, **kwargs):
+            return {"custom_fields": {"directives": {"harness": "crucible"}}}
+
+        monkeypatch.setenv("AGENT_NAME", "provisioning-agent")
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
+        monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+
+        result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
+        data = json.loads(result)
+
+        assert data["reachable"] is True
+        assert patch_ssh.calls
 
 
 # ---------------------------------------------------------------------------

@@ -102,6 +102,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "reindex_benchmark_run", "mcp"),
     ("agents/benchmark/server.py", "reindex_benchmark_run", "ssh"),
     ("agents/benchmark/server.py", "pause_for_reconciliation", "mutating_http_state"),
+    ("agents/benchmark/server.py", "_existing_source_public_key", "ssh"),
     ("agents/benchmark/server.py", "setup_passwordless_ssh", "ssh"),
     ("agents/benchmark/server.py", "validate_benchmark", "mcp"),
     ("agents/crucible_mcp.py", "call_tool", "mcp"),
@@ -1393,6 +1394,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/benchmark/server.py:pause_for_reconciliation",
+        "2027-12-31",
+    ),
+    ("agents/benchmark/server.py", "_existing_source_public_key", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:_existing_source_public_key",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "setup_passwordless_ssh", "ssh"): (
