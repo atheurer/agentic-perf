@@ -11,6 +11,8 @@ Connected via: AgentMCPClient (agents/mcp_client.py)
 """
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import logging
@@ -52,6 +54,7 @@ from agents.server_utils import (
     controller_context_gateway,
     crucible_context_gateway,
     crucible_controller_root,
+    fetch_ticket,
     is_self_host,
     read_skill_documents,
     ticket_controller_host,
@@ -87,14 +90,13 @@ from providers.skills.crucible import (
     crucible_failure_probe,
     crucible_runfile_contract_errors,
 )
+from providers.skills.multi import DEFAULT_HARNESS
 
 logger = logging.getLogger(__name__)
 
 mcp = create_ticket_mcp("benchmark-agent")
 _CRUCIBLE_TOOL_OWNER = "crucible"
 _BOOT_TIME_TOOL_OWNER = "boot-time"
-
-CONTROLLER_KEY_COMMENT = "agentic-perf-controller-key"
 
 _CRUCIBLE_ROOT = "/opt/crucible"
 _OPERATION_INLINE_RESULT_BYTES = 3000
@@ -1359,8 +1361,12 @@ async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
         )
 
 
-async def _ensure_init():
-    """Lazily initialize providers and SSH from env vars on first tool call."""
+async def _ensure_init(prefetched_ticket: dict[str, Any] | None = None):
+    """Lazily initialize providers and SSH from env vars on first tool call.
+
+    ``prefetched_ticket`` lets a caller reuse the ticket snapshot it already
+    read for a harness guard, so first-call setup performs one ticket read.
+    """
     global \
         _initialized, \
         _ssh, \
@@ -1371,7 +1377,10 @@ async def _ensure_init():
         _crucible_mcp
     if _initialized:
         return
-    _ssh, _ticket = await build_ssh_from_ticket()
+    if prefetched_ticket is None:
+        _ssh, _ticket = await build_ssh_from_ticket()
+    else:
+        _ssh, _ticket = await build_ssh_from_ticket(ticket=prefetched_ticket)
     _skill_provider = await build_skill_provider_async(skill_phase="benchmark")
     _crucible_context = build_crucible_context_gateway(catalog_only=False)
     try:
@@ -1751,9 +1760,21 @@ async def read_harness_doc(harness: str, doc_path: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _without_legacy_crucible_pre_run(execution: dict[str, Any]) -> dict[str, Any]:
+    """Hide the stale key-setup pre-run token for Crucible only."""
+    pre_run = execution.get("pre_run")
+    if not isinstance(pre_run, list):
+        return execution
+    return {
+        **execution,
+        "pre_run": [step for step in pre_run if step != "ssh_key_setup"],
+    }
+
+
 @mcp.tool()
 async def get_execution_config(harness_name: str) -> str:
     """Get execution settings for the harness that owns the benchmark. Crucible returns approved controller, endpoint, and default fields; deterministic action tools consume service-only commands. Read applicable guidance through get_skill_context. Other organization subjects require an approved view schema; unconfigured harnesses retain their legacy response."""
+    harness_name = (harness_name or "").strip().lower()
     await _ensure_init()
     if harness_name == "crucible" or organization_manages_harness(
         _skill_provider, harness_name
@@ -1770,6 +1791,8 @@ async def get_execution_config(harness_name: str) -> str:
                     "reason": "configuration_view_unavailable",
                 }
             )
+        if harness_name == "crucible" and isinstance(execution, dict):
+            execution = _without_legacy_crucible_pre_run(execution)
         return json.dumps(
             {"harness": harness_name, "found": bool(execution), **execution}
         )
@@ -1783,6 +1806,8 @@ async def get_execution_config(harness_name: str) -> str:
                 "message": f"No execution config found for harness '{harness_name}'",
             }
         )
+    if harness_name == "crucible":
+        execution = _without_legacy_crucible_pre_run(execution)
     result = {
         "harness": harness_name,
         "found": True,
@@ -1803,11 +1828,12 @@ async def get_execution_config(harness_name: str) -> str:
 
 @mcp.tool()
 async def get_capability_catalog() -> str:
-    """Return the closed requirement vocabulary and tool capabilities."""
+    """Return the closed requirement vocabulary and this harness's capabilities."""
+    _, harness = await _ticket_snapshot_and_harness()
     return json.dumps(
         {
             "requirement_classes": sorted(REQUIREMENT_CLASSES),
-            "tools": capability_catalog(),
+            "tools": capability_catalog(harness=harness, phase="benchmark"),
         },
         indent=2,
     )
@@ -2221,6 +2247,141 @@ async def get_example_runfile(
     )
 
 
+_PUBLIC_KEY_TYPES = frozenset(
+    {
+        "ssh-rsa",
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+)
+_SOURCE_PUBLIC_KEY_PATHS = (
+    "/root/.ssh/id_ed25519.pub",
+    "/root/.ssh/id_ecdsa.pub",
+    "/root/.ssh/id_rsa.pub",
+)
+
+
+def _parse_public_key(pubkey: str) -> tuple[str, str] | None:
+    """Return (type, blob) for a valid single-line OpenSSH public key."""
+    if not isinstance(pubkey, str):
+        return None
+    line = pubkey.strip()
+    if not line or "\n" in line or "\r" in line:
+        return None
+    parts = line.split()
+    if len(parts) < 2:
+        return None
+    key_type, blob = parts[0], parts[1]
+    if key_type not in _PUBLIC_KEY_TYPES:
+        return None
+    try:
+        decoded = base64.b64decode(blob, validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if not decoded:
+        return None
+    return key_type, blob
+
+
+def _aggregate_setup_status(results: dict[str, dict[str, Any]]) -> str:
+    """Map per-target outcomes to an overall setup status."""
+    ok = {"already_accessible", "configured"}
+    statuses = {result.get("status") for result in results.values()}
+    if statuses and statuses <= ok:
+        return "success"
+    if statuses & ok:
+        return "partial_failure"
+    return "failed"
+
+
+def _setup_status_message(status: str) -> str:
+    """Return the operator-facing summary for an aggregate setup status."""
+    return {
+        "success": "All targets accessible from source",
+        "partial_failure": "Some targets failed SSH setup",
+        "failed": "All targets failed SSH setup",
+    }[status]
+
+
+def _authorized_keys_append_command(
+    pubkey: str,
+    user: str,
+    *,
+    home_dir: str | None = None,
+) -> str:
+    """Build an append command that never corrupts or duplicates keys."""
+    parsed = _parse_public_key(pubkey)
+    if parsed is None:
+        raise ValueError("Invalid OpenSSH public key")
+    key_type, blob = parsed
+    # Ignore commented or inactive lines; field matching still accepts
+    # authorized_keys options before the key type.
+    awk_program = (
+        "'/^[[:space:]]*#/ {next} "
+        "{for (i = 1; i < NF; i++) "
+        "if ($i == t && $(i + 1) == b) {found = 1; exit}} "
+        "END {exit found ? 0 : 1}'"
+    )
+    if home_dir is None:
+        prefix = (
+            f"u={shlex.quote(user)}; "
+            'home=$(getent passwd "$u" | cut -d: -f6); '
+            'if [ -z "$home" ]; then echo "unknown SSH user" >&2; exit 1; fi; '
+        )
+    else:
+        prefix = f"home={shlex.quote(home_dir)}; "
+    return (
+        prefix + 'mkdir -p "$home/.ssh" && chmod 700 "$home/.ssh" && '
+        'touch "$home/.ssh/authorized_keys" && '
+        'chmod 600 "$home/.ssh/authorized_keys" && '
+        'f="$home/.ssh/authorized_keys"; '
+        "if ! awk -v t="
+        f"{shlex.quote(key_type)} -v b={shlex.quote(blob)} {awk_program} "
+        '"$f"; then '
+        'if [ -s "$f" ] && [ "$(tail -c 1 -- "$f" | wc -l)" -eq 0 ]; '
+        'then printf "\\n" >> "$f"; fi; '
+        f'printf "%s\\n" {shlex.quote(pubkey.strip())} >> "$f"; fi'
+    )
+
+
+async def _ticket_snapshot_and_harness() -> tuple[dict[str, Any], str]:
+    """Read one ticket snapshot and resolve its harness without SSH setup.
+
+    Before providers exist this can only use DEFAULT_HARNESS as the fallback;
+    once initialized, the provider's configured default_harness is honored.
+    """
+    ticket = _ticket
+    if not ticket:
+        ticket = await fetch_ticket()
+    default_harness = getattr(_skill_provider, "default_harness", DEFAULT_HARNESS)
+    if not isinstance(default_harness, str) or not default_harness.strip():
+        default_harness = DEFAULT_HARNESS
+    harness = selected_harness_from_ticket(ticket, default_harness=default_harness)
+    return ticket, harness
+
+
+async def _existing_source_public_key(source: str) -> tuple[str | None, bool]:
+    """Return the first valid existing public key and whether any was present.
+
+    Probe precedence is intentional: ed25519, then ecdsa, then rsa. The first
+    valid single-line key wins; no key is generated or replaced.
+    """
+    saw_key_file = False
+    for path in _SOURCE_PUBLIC_KEY_PATHS:
+        result = await _ssh.run(source, f"cat {shlex.quote(path)} 2>/dev/null")
+        candidate = result.stdout.strip()
+        if result.exit_code != 0 or not candidate:
+            continue
+        saw_key_file = True
+        if _parse_public_key(candidate) is not None:
+            return candidate, True
+    return None, saw_key_file
+
+
 @mcp.tool()
 async def setup_passwordless_ssh(
     source: str,
@@ -2228,11 +2389,18 @@ async def setup_passwordless_ssh(
     target_ssh_hosts: list[str] | None = None,
     ssh_user: str = "root",
 ) -> str:
-    """Set up passwordless SSH from a source host to target hosts.
+    """Preserve or extend non-Crucible SSH access from an existing source key.
 
-    Generates a key pair on the source if needed and copies the public
-    key to each target's authorized_keys. Safe to call multiple times —
-    existing keys are deduplicated by comment tag.
+    Crucible owns controller-to-endpoint identity and trust, so this tool
+    rejects Crucible tickets before constructing SSH or resolving credentials.
+    For other harnesses it first checks whether the source can already reach
+    each target; accessible targets are never mutated. If a target is
+    inaccessible, it reads an existing source public key (ed25519, ecdsa, or
+    rsa) and appends that exact line to the target user's authorized_keys only
+    when the key is absent. It never generates a key, removes or replaces an
+    identity, or rewrites an authorized_keys entry because a comment differs.
+    Missing or invalid source public keys fail closed with a structured reason
+    code.
 
     In cloud environments, targets may only be reachable via public IPs
     from the agent machine, but the source host reaches them via private
@@ -2240,54 +2408,45 @@ async def setup_passwordless_ssh(
     key injection, while targets contains the internal IPs that the
     source uses to connect after setup.
     """
-    await _ensure_init()
+    ticket, harness = await _ticket_snapshot_and_harness()
+    if harness == "crucible":
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "crucible_owns_controller_ssh",
+                "harness": "crucible",
+                "message": (
+                    "Crucible owns controller-to-endpoint SSH identity and trust. "
+                    "Use the supported Crucible CLI over an authenticated controller "
+                    "login; this legacy tool must not create, copy, replace, or "
+                    "authorize SSH keys for a Crucible ticket."
+                ),
+            }
+        )
+    await _ensure_init(prefetched_ticket=ticket)
     user = ssh_user
     ssh_hosts = target_ssh_hosts or targets
     if len(ssh_hosts) != len(targets):
         return json.dumps(
             {
                 "status": "failed",
+                "reason_code": "target_ssh_hosts_mismatch",
                 "message": (
                     f"target_ssh_hosts length ({len(ssh_hosts)}) must match "
                     f"targets length ({len(targets)})"
                 ),
             }
         )
-    logger.info(f"[benchmark] Setting up SSH keys: {source} -> {targets}")
+    logger.info(f"[benchmark] Checking SSH access: {source} -> {targets}")
 
-    pubkey_result = await _ssh.run(source, "cat /root/.ssh/id_rsa.pub 2>/dev/null")
-    if pubkey_result.exit_code != 0 or not pubkey_result.stdout.strip():
-        keygen_result = await _ssh.run(
-            source,
-            f'ssh-keygen -t rsa -b 4096 -f /root/.ssh/id_rsa -C "{CONTROLLER_KEY_COMMENT}" -N ""',
-        )
-        if keygen_result.exit_code != 0:
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "message": f"Key generation failed: {keygen_result.stderr}",
-                }
-            )
-        pubkey_result = await _ssh.run(source, "cat /root/.ssh/id_rsa.pub")
-
-    pubkey = pubkey_result.stdout.strip()
-    if CONTROLLER_KEY_COMMENT not in pubkey:
-        await _ssh.run(
-            source,
-            "rm -f /root/.ssh/id_rsa /root/.ssh/id_rsa.pub && "
-            f'ssh-keygen -t rsa -b 4096 -f /root/.ssh/id_rsa -C "{CONTROLLER_KEY_COMMENT}" -N ""',
-        )
-        pubkey_result = await _ssh.run(source, "cat /root/.ssh/id_rsa.pub")
-        pubkey = pubkey_result.stdout.strip()
-
-    results = {}
-
+    results: dict[str, dict[str, Any]] = {}
+    inaccessible: list[tuple[str, str]] = []
     for target, ssh_host in zip(targets, ssh_hosts):
         check = await _ssh.run(
             source,
             f"ssh -o ConnectTimeout=5 -o BatchMode=yes "
             f"-o StrictHostKeyChecking=accept-new "
-            f"{user}@{target} hostname",
+            f"{shlex.quote(f'{user}@{target}')} hostname",
         )
         if check.exit_code == 0:
             results[target] = {
@@ -2295,17 +2454,50 @@ async def setup_passwordless_ssh(
                 "hostname": check.stdout.strip(),
             }
             continue
+        inaccessible.append((target, ssh_host))
 
-        inject = await _ssh.run(
-            ssh_host,
-            f"mkdir -p /root/.ssh && "
-            f'sed -i "/{CONTROLLER_KEY_COMMENT}/d" /root/.ssh/authorized_keys 2>/dev/null; '
-            f'echo "{pubkey}" >> /root/.ssh/authorized_keys && '
-            f"chmod 600 /root/.ssh/authorized_keys",
+    if not inaccessible:
+        return json.dumps(
+            {
+                "status": "success",
+                "results": results,
+                "message": "All targets already accessible from source",
+            }
         )
+
+    pubkey, saw_key_file = await _existing_source_public_key(source)
+    if pubkey is None:
+        reason_code = (
+            "source_public_key_invalid" if saw_key_file else "source_public_key_missing"
+        )
+        missing = (
+            "No valid existing source public key was found. No key was generated "
+            "and no target authorization was changed; configure an existing "
+            "identity or request operator assistance."
+        )
+        for target, _ssh_host in inaccessible:
+            results[target] = {
+                "status": "failed",
+                "reason_code": reason_code,
+                "message": missing,
+            }
+        status = _aggregate_setup_status(results)
+        return json.dumps(
+            {
+                "status": status,
+                "reason_code": reason_code,
+                "results": results,
+                "message": _setup_status_message(status),
+            }
+        )
+
+    inject_command = _authorized_keys_append_command(pubkey, user)
+    for target, ssh_host in inaccessible:
+        inject = await _ssh.run(ssh_host, inject_command)
         if inject.exit_code != 0:
             results[target] = {
                 "status": "failed",
+                "reason_code": "authorization_append_failed",
                 "message": inject.stderr,
             }
             continue
@@ -2314,7 +2506,7 @@ async def setup_passwordless_ssh(
             source,
             f"ssh -o ConnectTimeout=5 -o BatchMode=yes "
             f"-o StrictHostKeyChecking=accept-new "
-            f"{user}@{target} hostname",
+            f"{shlex.quote(f'{user}@{target}')} hostname",
         )
         results[target] = {
             "status": "configured" if verify.exit_code == 0 else "failed",
@@ -2322,16 +2514,12 @@ async def setup_passwordless_ssh(
             "message": verify.stderr if verify.exit_code != 0 else "",
         }
 
-    all_ok = all(
-        r["status"] in ("already_accessible", "configured") for r in results.values()
-    )
+    status = _aggregate_setup_status(results)
     return json.dumps(
         {
-            "status": "success" if all_ok else "partial_failure",
+            "status": status,
             "results": results,
-            "message": "All targets accessible from source"
-            if all_ok
-            else "Some targets failed SSH setup",
+            "message": _setup_status_message(status),
         }
     )
 

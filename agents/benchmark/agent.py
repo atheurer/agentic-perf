@@ -133,9 +133,10 @@ _LOCAL_TOOLS = [
         name="replace_controller_host_key",
         description=(
             "Replace a changed controller-to-endpoint host key for an assigned "
-            "host. Inspects the presented fingerprint, asks the user unless "
-            "the ticket explicitly allows replacement, and updates only that "
-            "host's record. Use after a changed-host-key error."
+            "host in a non-Crucible harness. Inspects the presented "  # scope-ok: issue #1494 requires an explicit Crucible ownership boundary
+            "fingerprint, asks the user unless the ticket explicitly allows "
+            "replacement, and updates only that host's record. Crucible owns "  # scope-ok: issue #1494 requires an explicit Crucible ownership boundary
+            "controller-to-endpoint trust and rejects this tool."
         ),
         input_schema={
             "type": "object",
@@ -355,6 +356,25 @@ class BenchmarkAgent(AgentBase):
             return json.dumps(
                 {"status": "rejected", "message": "Ticket context is required."}
             )
+        ticket = await assert_ticket_active(
+            self._ticket_id, self.store_url, "executing_benchmark"
+        )
+        if ticket.get("status") == "rejected":
+            return json.dumps(ticket)
+        if self._ticket_harness(ticket) == "crucible":  # fmt: skip  # scope-ok: issue #1494 boundary
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "crucible_owns_controller_ssh",
+                    "harness": "crucible",  # scope-ok: issue #1494 requires an explicit Crucible ownership boundary
+                    "message": (
+                        "Crucible owns controller-to-endpoint SSH identity and "  # scope-ok: issue #1494 requires an explicit Crucible ownership boundary
+                        "trust. Do not replace or edit its host trust; use the "
+                        "supported Crucible operations or request operator "  # scope-ok: issue #1494 requires an explicit Crucible ownership boundary
+                        "assistance."
+                    ),
+                }
+            )
         try:
             validate_host(controller)
             validate_host(target_host)
@@ -404,11 +424,6 @@ class BenchmarkAgent(AgentBase):
             index, assigned_target, alias = matches[0]
             return assigned_controller, ssh_controller, index, assigned_target, alias
 
-        ticket = await assert_ticket_active(
-            self._ticket_id, self.store_url, "executing_benchmark"
-        )
-        if ticket.get("status") == "rejected":
-            return json.dumps(ticket)
         binding = authorized_binding(ticket)
         if binding is None:
             return json.dumps(
@@ -837,6 +852,9 @@ class BenchmarkAgent(AgentBase):
             "get_tool_params",
             "get_example_runfile",
             "get_crucible_benchmark_context",
+            "setup_passwordless_ssh",
+            "replace_controller_host_key",
+            "verify_ssh_path",
         },
         "kube-burner": {
             "list_harness_docs",

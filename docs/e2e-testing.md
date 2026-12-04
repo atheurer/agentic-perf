@@ -168,7 +168,7 @@ print(f'Ticket {tid} ready in executing_benchmark')
 
 ### Common failures
 
-- **SSH key injection** — if controller → endpoint SSH fails, check that the `agentic-perf-controller-key` in the endpoint's `authorized_keys` matches the controller's `/root/.ssh/id_rsa.pub`
+- **Controller-to-endpoint SSH** — Crucible owns controller-to-endpoint identity and trust. Do not install or replace keys with legacy passwordless-SSH setup; use supported Crucible operations and request operator assistance if its owned access path is unavailable. For a non-Crucible harness, the legacy tool only verifies existing access or appends an existing source public key; it never generates or replaces an identity.
 - **Blockbreaker rejection** — invalid run-file structure. Check the error message for which key or value is wrong.
 - **HITL re-dispatch** — after user approves and ticket returns to `executing_benchmark`, the orchestrator won't re-pick it up (the `was_dispatched` guard remembers). Restart the orchestrator to clear this state.
 - **Vertex auth** — if LLM calls fail, run `gcloud auth application-default login` to refresh credentials

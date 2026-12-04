@@ -61,6 +61,8 @@ tools listed below. Provider-specific tools are attached only when configured.
 
 Agent-specific filtering is assembled when the dispatcher creates the agent
 MCP client. A tool in this table is not evidence that every agent can call it.
+Harness-specific exclusions also apply: Crucible tickets do not receive
+controller-to-endpoint SSH setup or benchmark-side `verify_ssh_path` calls.
 For a live deployment, inspect the tool list in the agent startup event.
 
 ### Remote-host port preflight

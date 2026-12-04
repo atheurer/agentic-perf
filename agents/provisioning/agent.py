@@ -2239,8 +2239,12 @@ class ProvisioningAgent(AgentBase):
                 "user argument changes its ticket-bound SSH context. If "
                 "the required access cannot be established with available "
                 "tools, request clarification and report the missing "
-                "capability. Controller-to-endpoint key setup remains the "
-                "benchmark phase's responsibility."
+                "capability. Provisioning owns agentic-perf host-to-endpoint "
+                "bootstrap. Controller-to-endpoint identity and trust are "
+                "harness-owned: Crucible owns its controller-to-endpoint SSH, "  # scope-ok: issue #1494 requires an explicit Crucible ownership boundary
+                "and provisioning must not create, copy, replace, or authorize "
+                "keys for it. For other harnesses, any key setup is gated by "
+                "that harness contract."
             )
         if harness_fragment:
             prompt += f"\n\n{harness_fragment}"

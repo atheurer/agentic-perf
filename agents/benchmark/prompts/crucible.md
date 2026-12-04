@@ -79,13 +79,14 @@ the ticket for missing documentation. Call `request_clarification` only when
 the ticket itself lacks benchmark, endpoint, or parameter information needed
 to construct the run file.
 
-### Verified SSH Access
+### Controller-to-endpoint SSH ownership
 
-For `setup_passwordless_ssh`, use the controller's verified SSH address from
-`ssh_hardware_ips.controller` as `source`, the assigned endpoint identities as
-`targets`, and their verified controller-to-host SSH addresses as
-`target_ssh_hosts`. Benchmark traffic addresses are separate observations;
-do not substitute them for a verified SSH access path.
+Crucible owns controller-to-endpoint SSH identity and trust. Do not create,
+copy, replace, or authorize keys for that path, and do not directly edit
+Crucible's host trust. Use the supported Crucible CLI operations over an
+authenticated controller login. If controller-to-endpoint access or trust is
+unavailable, fail closed and request operator assistance with the observed
+error.
 
 ### Validation and Execution
 

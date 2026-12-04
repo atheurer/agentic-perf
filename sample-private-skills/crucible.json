@@ -11,7 +11,6 @@
         "endpoint_user": "root",
         "default_userenv": "discover",
         "default_osruntime": "podman",
-        "pre_run": ["ssh_key_setup"],
         "run_file_format": "json",
         "results_dir_pattern": "/var/lib/crucible/run/*",
         "notes": "Crucible requires a dedicated controller host that orchestrates the run. The controller SSHes into endpoints to deploy containers. Run files are JSON validated against rickshaw/schema/run-file.json."

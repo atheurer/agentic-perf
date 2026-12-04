@@ -226,7 +226,7 @@ def build_skill_provider(
     from providers.skills.k8s_netperf import K8sNetperfSkillProvider
     from providers.skills.kube_burner import KubeBurnerSkillProvider
     from providers.skills.local_context import LocalContextSource
-    from providers.skills.multi import MultiHarnessSkillProvider
+    from providers.skills.multi import DEFAULT_HARNESS, MultiHarnessSkillProvider
     from providers.skills.private import PrivateSkillProvider
     from providers.skills.source_epoch import SourceEpoch
     from providers.skills.vstorm import VstormSkillProvider
@@ -300,7 +300,7 @@ def build_skill_provider(
     return MultiHarnessSkillProvider(
         harnesses,
         private,
-        default_harness="crucible",
+        default_harness=DEFAULT_HARNESS,
         project_context_source=project_context_source,
         source_epoch=source_epoch,
     )
@@ -2854,14 +2854,44 @@ async def assert_ticket_active(
     return ticket
 
 
+async def fetch_ticket(
+    ticket_id: str | None = None,
+    state_store_url: str | None = None,
+) -> dict[str, Any]:
+    """Fetch a ticket payload without constructing SSH credentials.
+
+    Use this for read-only harness or directive decisions that must happen
+    before an SSH executor (and any Vault-resolved key) is created.
+    """
+    ticket_id = ticket_id or os.environ.get("TICKET_ID", "")
+    state_store_url = state_store_url or os.environ.get(
+        "STATE_STORE_URL", "http://localhost:8090"
+    )
+    if not ticket_id:
+        return {}
+
+    headers = {}
+    api_token = _state_store_token()
+    if api_token:
+        headers["Authorization"] = f"Bearer {api_token}"
+
+    async with AuditedAsyncHTTPClient(timeout=15.0, headers=headers) as client:
+        r = await client.get(f"{state_store_url}/api/v1/tickets/{ticket_id}")
+        r.raise_for_status()
+        return r.json()
+
+
 async def build_ssh_from_ticket(
     ticket_id: str | None = None,
     state_store_url: str | None = None,
+    *,
+    ticket: dict[str, Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """Fetch a ticket and create an SSHExecutor from its custom_fields.
+    """Create an SSHExecutor from a ticket snapshot and custom_fields.
 
     Returns (SSHExecutor, ticket_dict). If ticket_id is None, reads from
     TICKET_ID env var. If state_store_url is None, reads from STATE_STORE_URL.
+    Pass ``ticket`` to reuse a just-fetched snapshot and avoid a second read.
     """
     from providers.ssh import SSHExecutor
     from providers.tracing import (
@@ -2879,15 +2909,9 @@ async def build_ssh_from_ticket(
     if not ticket_id:
         return SSHExecutor(user="root"), {}
 
-    headers = {}
+    if ticket is None:
+        ticket = await fetch_ticket(ticket_id, state_store_url)
     api_token = _state_store_token()
-    if api_token:
-        headers["Authorization"] = f"Bearer {api_token}"
-
-    async with AuditedAsyncHTTPClient(timeout=15.0, headers=headers) as client:
-        r = await client.get(f"{state_store_url}/api/v1/tickets/{ticket_id}")
-        r.raise_for_status()
-        ticket = r.json()
 
     fields = ticket.get("custom_fields", {})
     ssh_key = fields.get("ssh_key_path")

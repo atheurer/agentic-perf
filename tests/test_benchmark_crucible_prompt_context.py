@@ -67,3 +67,29 @@ def test_crucible_system_prompt_includes_mcp_context_guidance() -> None:
 
     assert "docs/run-files" in prompt
     assert "benchmark/<name>" in prompt
+
+
+def test_fragment_removes_legacy_controller_ssh_instructions() -> None:
+    prompt = " ".join(_crucible_fragment().split())
+
+    assert "setup_passwordless_ssh" not in prompt
+    assert "replace_controller_host_key" not in prompt
+    assert "Crucible owns controller-to-endpoint SSH identity and trust" in prompt
+    assert "do not directly edit Crucible's host trust" in prompt
+    assert "fail closed and request operator assistance" in prompt
+
+
+def test_crucible_skill_states_controller_ssh_ownership() -> None:
+    skill = (
+        Path(__file__).resolve().parent.parent
+        / "skills"
+        / "crucible"
+        / "lab-host-known-errors.md"
+    ).read_text()
+    normalized = " ".join(skill.split())
+
+    assert "setup_passwordless_ssh" not in skill
+    assert "replace_controller_host_key" not in skill
+    assert "Crucible owns controller-to-endpoint identity and trust" in normalized
+    assert "must not create, copy, replace, or authorize keys" in normalized
+    assert "fail closed and request operator assistance" in normalized

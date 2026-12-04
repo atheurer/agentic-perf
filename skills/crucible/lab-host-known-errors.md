@@ -9,21 +9,17 @@ describes their symptoms and the agent tools available to address them.
 **Symptom:** an SSH step reports that the remote host identity has changed.
 Reimaging a host can change its host keys; other causes are possible.
 
-**Controller to endpoint:** the benchmark agent can call
-`replace_controller_host_key` with the assigned controller and target host.
-When the error reports a fingerprint, pass it as `observed_fingerprint` so
-the tool selects the key that caused the error.
-The tool displays the presented fingerprint and asks the user to approve
-replacement. If the ticket explicitly sets `ssh_host_key_policy: replace`,
-the tool replaces the changed record without a separate pause. Trusting the
-user-provided hostname under this policy also trusts the key presented via
-the network path to that hostname. The tool targets that host's entry and
-refuses a key that changes between inspection and replacement.
+**Controller to endpoint:** Crucible owns controller-to-endpoint identity and
+trust. Agents must not create, copy, replace, or authorize keys for that path,
+and must not directly edit Crucible's host trust. If controller-to-endpoint
+trust is unavailable, fail closed and request operator assistance with the
+observed host-key error.
 
-**Orchestrator to controller (agentic-perf host):** this tool does not update
-the orchestrator's host records. That trust domain is owned by the operator
-running the agentic-perf instance. If a changed key blocks every controller
-call, the operator can refresh both the hostname and resolved-IP entries:
+**Orchestrator to controller (agentic-perf host):** the benchmark agent does
+not update the orchestrator's host records. That trust domain is owned by the
+operator running the agentic-perf instance. If a changed key blocks every
+controller call, the operator can refresh both the hostname and resolved-IP
+entries:
 
 ```bash
 KNOWN_HOSTS="${KNOWN_HOSTS:-$HOME/.ssh/known_hosts}"
@@ -40,12 +36,10 @@ Verify the scanned fingerprints against a trusted source before accepting
 them. Treat this as a fallback for a real changed-key failure, not routine
 setup.
 
-Also re-establish the trust the workflow needs after a reimage:
-
-- the orchestrator host's key in each lab host's `/root/.ssh/authorized_keys`
-- the controller's key in the SUT's `authorized_keys` (crucible SSHes
-  controller → SUT). During benchmark pre-run, use the benchmark agent's
-  `setup_passwordless_ssh` tool to install the controller's public key.
+Also re-establish the orchestrator trust the workflow needs after a reimage:
+the orchestrator host's key in each lab host's `/root/.ssh/authorized_keys`.
+This is separate from Crucible's controller-to-endpoint trust, which agents
+must leave to Crucible.
 
 ## 2. Controller firewall blocks crucible coordination
 

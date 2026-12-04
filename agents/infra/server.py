@@ -49,10 +49,12 @@ from agents.server_utils import (
 )
 from agents.server_utils import (
     build_ssh_from_ticket,
+    fetch_ticket,
 )
 from agents.server_utils import (
     ticket_controller_host as _ticket_controller_host,
 )
+from agents.tool_ownership import selected_harness_from_ticket
 from providers.crucible_service import CrucibleServiceProbe
 from providers.execution import (
     AuditedFilesystem,
@@ -60,6 +62,7 @@ from providers.execution import (
     durable_filesystem_emitter,
 )
 from providers.redaction import get_shared_redactor
+from providers.skills.multi import DEFAULT_HARNESS
 from providers.ssh import _PID_SENTINEL, SSHExecutor, SSHResult, parse_pid_sentinel
 
 logger = logging.getLogger(__name__)
@@ -74,6 +77,8 @@ _secrets_provider = None
 _ticket_id: str | None = None
 _ssh_has_key = False
 _ssh_context_lock = asyncio.Lock()
+_prefetched_ticket: dict[str, Any] | None = None
+_prefetched_ticket_id: str | None = None
 _crucible_mcp: dict[str, CrucibleMCPAdapter] = {}
 
 
@@ -190,12 +195,15 @@ async def _initialize_ssh_context(ticket_id: str) -> tuple[SSHExecutor, bool]:
             )
 
         state_store_url = os.environ.get("STATE_STORE_URL", "http://localhost:8090")
+        prefetched = _prefetched_ticket if _prefetched_ticket_id == ticket_id else None
         # build_ssh_from_ticket binds the ticket launch trace context while it
         # fetches credentials. Keep that binding inside a child task so it
         # cannot replace the MCP request context for the rest of this call.
-        ssh, ticket = await asyncio.create_task(
-            build_ssh_from_ticket(ticket_id, state_store_url)
-        )
+        if prefetched is None:
+            init = build_ssh_from_ticket(ticket_id, state_store_url)
+        else:
+            init = build_ssh_from_ticket(ticket_id, state_store_url, ticket=prefetched)
+        ssh, ticket = await asyncio.create_task(init)
         fields = ticket.get("custom_fields", {})
         _ssh = ssh
         _ticket_id = ticket_id
@@ -939,13 +947,83 @@ async def get_cache_topology(
     return json.dumps(result, indent=2)
 
 
+def _verify_ssh_preflight(tool: Any) -> Any:
+    """Reject unsafe ticket/context combinations before SSH initialization."""
+
+    @wraps(tool)
+    async def wrapped(*args: Any, **kwargs: Any) -> Any:
+        global _prefetched_ticket, _prefetched_ticket_id
+        host = kwargs.get("host", args[0] if args else "")
+        target_host = kwargs.get("target_host", args[1] if len(args) > 1 else "")
+        expected_ticket_id = os.environ.get("TICKET_ID", "").strip()
+        bound_ticket_id = (_ticket_id or "").strip()
+        if (
+            bound_ticket_id
+            and expected_ticket_id
+            and bound_ticket_id != expected_ticket_id
+        ):
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "ticket_context_mismatch",
+                    "reachable": False,
+                    "from": host,
+                    "to": target_host,
+                    "message": (
+                        "The SSH context is bound to a different ticket than "
+                        "this MCP session."
+                    ),
+                }
+            )
+        if os.environ.get("AGENT_NAME") != "benchmark-agent":
+            return await tool(*args, **kwargs)
+        ticket_id = bound_ticket_id or expected_ticket_id
+        if not ticket_id:
+            return await tool(*args, **kwargs)
+        ticket = await fetch_ticket(
+            ticket_id, os.environ.get("STATE_STORE_URL", "http://localhost:8090")
+        )
+        harness = (
+            selected_harness_from_ticket(ticket, default_harness=DEFAULT_HARNESS)
+            .strip()
+            .lower()
+        )
+        if harness == "crucible":
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "crucible_owns_controller_ssh",
+                    "reachable": False,
+                    "from": host,
+                    "to": target_host,
+                    "message": (
+                        "Crucible owns controller-to-endpoint SSH identity and "
+                        "trust. Use the supported Crucible CLI over an "
+                        "authenticated controller login instead of a "
+                        "benchmark-agent SSH verification path."
+                    ),
+                }
+            )
+        _prefetched_ticket = ticket
+        _prefetched_ticket_id = ticket_id
+        try:
+            return await tool(*args, **kwargs)
+        finally:
+            _prefetched_ticket = None
+            _prefetched_ticket_id = None
+
+    return wrapped
+
+
 @mcp.tool()
+@_verify_ssh_preflight
 @_requires_ssh_context
 async def verify_ssh_path(host: str, target_host: str) -> str:
     """Verify SSH reachability from one host to another.
 
-    For example, use this to validate that crucible's controller can reach
-    its endpoints before starting a benchmark.
+    For non-Crucible harnesses, use this to validate a host-to-host SSH path.
+    Crucible benchmark tickets must use Crucible-owned controller-to-endpoint
+    operations instead.
     """
     ssh = _get_ssh()
     cmd = (
