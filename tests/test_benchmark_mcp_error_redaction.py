@@ -81,11 +81,13 @@ def test_summary_mcp_failure_redacts_registered_values_and_sensitive_keys(
         "code": "summary_backend_failed",
         "message": (
             "Authorization: Bearer bearer-secret-value; "
-            "registered-secret-value; request timed out"
+            "registered-secret-value; credential rejected: password=demo-secret; "
+            "database unavailable; password_policy=mandatory; token_count=3"
         ),
         "details": {
             "password": "nested-password-secret",
             "api_token": "nested-api-token-secret",
+            "info": "api_token=demo-token",
             "timeout_seconds": 30,
         },
     }
@@ -99,9 +101,13 @@ def test_summary_mcp_failure_redacts_registered_values_and_sensitive_keys(
     assert result["mcp_error"]["details"]["password"] == "[REDACTED:sensitive_key]"
     assert result["mcp_error"]["details"]["api_token"] == "[REDACTED:sensitive_key]"
     assert result["mcp_error"]["details"]["timeout_seconds"] == 30
-    assert "request timed out" in result["message"]
+    assert "database unavailable" in result["message"]
+    assert "password_policy=mandatory" in result["message"]
+    assert "token_count=3" in result["message"]
     assert "registered-secret-value" not in rendered
     assert "bearer-secret-value" not in rendered
+    assert "demo-secret" not in rendered
+    assert "demo-token" not in rendered
     assert "nested-password-secret" not in rendered
     assert "nested-api-token-secret" not in rendered
 

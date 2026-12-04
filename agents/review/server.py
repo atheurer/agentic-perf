@@ -486,6 +486,34 @@ def _mcp_controller_error(
     )
 
 
+def _mcp_controller_error_with_ssh_fallback_failure(exc: Exception) -> str:
+    """Keep the primary MCP setup/transport cause when its SSH fallback fails."""
+    try:
+        payload = json.loads(
+            _mcp_controller_error(
+                exc,
+                "The Crucible MCP summary request failed.",
+                fallback_reason="summary_query_failed",
+            )
+        )
+    except (TypeError, json.JSONDecodeError):
+        payload = {
+            "status": "error",
+            "reason": "mcp_transport_error",
+            "message": "The Crucible MCP summary request failed.",
+        }
+    if not isinstance(payload, dict):
+        payload = {
+            "status": "error",
+            "reason": "mcp_transport_error",
+            "message": "The Crucible MCP summary request failed.",
+        }
+    payload["ssh_fallback_error"] = (
+        "The authorized SSH historical run lookup also failed."
+    )
+    return json.dumps(payload)
+
+
 async def _review_adapter(
     controller: str,
     *,
@@ -1009,6 +1037,12 @@ async def get_run_summary(
             )
         except Exception as exc:
             if not wants_runfile:
+                if mcp_summary_error is not None and _mcp_transport_unavailable(
+                    mcp_summary_error
+                ):
+                    return _mcp_controller_error_with_ssh_fallback_failure(
+                        mcp_summary_error
+                    )
                 return _mcp_controller_error(
                     exc,
                     "The Crucible local-run lookup failed.",
@@ -1034,6 +1068,10 @@ async def get_run_summary(
                 )
             else:
                 if mcp_summary_error is not None:
+                    if _mcp_transport_unavailable(mcp_summary_error):
+                        return _mcp_controller_error_with_ssh_fallback_failure(
+                            mcp_summary_error
+                        )
                     return _mcp_controller_error(
                         mcp_summary_error,
                         "The Crucible MCP summary request failed.",

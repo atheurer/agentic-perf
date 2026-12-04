@@ -115,6 +115,18 @@ DEFAULT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(r"(?<=AWS_SECRET_ACCESS_KEY[=:])\s*\S+"),
     ),
     (
+        "credential_assignment",
+        re.compile(
+            r"((?:^|[\s,{;[(])[\"']?"
+            r"[a-z0-9_.-]*(?:password|passwd|secret|token|"
+            r"api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|"
+            r"credentials?|authorizations?)(?:[_-]?(?:value|values|val|vals|string|strings))?"
+            r"[\"']?\s*[=:]\s*)"
+            r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;})\]]+)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "password_cli_flag",
         re.compile(r"--password[= ]\S+"),
     ),

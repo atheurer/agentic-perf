@@ -323,8 +323,9 @@ async def test_summary_only_uses_ssh_when_mcp_secret_is_missing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
 async def test_summary_missing_mcp_secret_is_preserved_when_ssh_fails(
-    review_mcp, monkeypatch
+    review_mcp, monkeypatch, raises
 ):
     from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPSettings
 
@@ -342,6 +343,8 @@ async def test_summary_missing_mcp_secret_is_preserved_when_ssh_fails(
 
     class UnavailableSSH:
         async def run(self, _host, _command, *, timeout, mutating):
+            if raises:
+                raise OSError("SSH connection refused")
             return SimpleNamespace(exit_code=255, stdout="", stderr="SSH unavailable")
 
     ssh = UnavailableSSH()
@@ -362,6 +365,9 @@ async def test_summary_missing_mcp_secret_is_preserved_when_ssh_fails(
     assert result["status"] == "error"
     assert result["reason"] == "secret_missing"
     assert "bearer token is missing" in result["message"]
+    assert result["ssh_fallback_error"] == (
+        "The authorized SSH historical run lookup also failed."
+    )
 
 
 @pytest.mark.asyncio
