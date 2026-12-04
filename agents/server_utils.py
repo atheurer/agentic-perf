@@ -1321,15 +1321,16 @@ async def _inspect_controller_path_ssh_with_alias(
     """
     result = await _inspect_controller_path_ssh(ssh, host, install_root, relative)
     candidates = _BOOTSTRAP_DOCUMENT_ALIASES.get(relative, ())
-    # Path inspection reports a missing path as 21 and an existing path that
-    # is neither a regular file nor a directory as 24.
-    if result.exit_code not in {21, 24} or not candidates:
+    # Only a clean missing path (21) starts alias resolution. Exit 24 means the
+    # logical path exists but is neither a regular file nor a directory; that is
+    # a structured invalid-origin verdict and must not be replaced by an alias.
+    if result.exit_code != 21 or not candidates:
         return result, relative
     for candidate in candidates:
         candidate_result = await _inspect_controller_path_ssh(
             ssh, host, install_root, candidate
         )
-        if candidate_result.exit_code in {21, 24}:
+        if candidate_result.exit_code == 21:
             continue
         return candidate_result, candidate
     return result, relative

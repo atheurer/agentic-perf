@@ -1265,3 +1265,33 @@ async def test_skill_gateway_propagates_metadata_status_unavailable(
     assert controller_source["reason"] == "controller_document_not_found"
     assert controller_source["metadata_status"] == "unavailable"
     assert controller_source["metadata_selectors"] == []
+
+
+@pytest.mark.asyncio
+async def test_origin_alias_resolution_does_not_override_invalid_origin(
+    production_controller_tree, tmp_path, monkeypatch
+):
+    """An existing-but-unsupported logical origin is a structured verdict and
+    must not be replaced by the physical alias."""
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    os.mkfifo(production_controller_tree / "docs" / "agentic-perf-workflow")
+    ssh = _ssh(production_controller_tree, tmp_path)
+    result = json.loads(
+        await controller_context_gateway(
+            ssh=ssh,
+            controller_host="controller",
+            mcp_adapter=None,
+            install_root=str(production_controller_tree),
+            ticket_id="PERF-1491-ORIGIN-INVALID",
+            agent_name="benchmark",
+            phase="benchmark",
+            operation="read",
+            from_ref="docs/agentic-perf-workflow",
+            path="mcp-agentic-perf-workflow.md",
+        )
+    )
+    assert result["found"] is False
+    assert result["reason"] == "controller_origin_invalid"
+    assert not any(
+        "mcp-agentic-perf-workflow.md" in command for command in ssh.commands
+    )
