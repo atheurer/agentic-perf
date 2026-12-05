@@ -94,11 +94,28 @@ def test_version_six_upgrade_indexes_the_ordered_causal_scan(
             for sql in statements
             if sql.startswith("SELECT global_seq") and "trace_id =" in sql
         )
+        # Pin the captured production statement itself: the relaxed plan
+        # assertion below cannot distinguish a bounded, index-only size query
+        # from the same query without LIMIT or with a different projection.
+        assert scope_sql == (
+            "SELECT global_seq, length(CAST(event_json AS BLOB)) AS event_bytes "
+            f"FROM trace_events WHERE ticket_id = '{root.ticket_id}' "
+            f"AND trace_id = '{root.trace_id}' ORDER BY global_seq "
+            f"LIMIT {store.MAX_CAUSAL_EVENTS + 1}"
+        )
         plan = " ".join(
             row["detail"]
             for row in connection.execute("EXPLAIN QUERY PLAN " + scope_sql)
         )
-        assert f"SEARCH trace_events USING COVERING INDEX {index} " in plan
+        # SQLite reports expression indexes as covering only on some builds
+        # (e.g. 3.40 in the Python 3.13 CI image reports "USING INDEX"), so
+        # accept either form as long as the ordered scan uses the index and
+        # needs no TEMP B-TREE sort.
+        assert (
+            f"SEARCH trace_events USING COVERING INDEX {index} " in plan
+            or f"SEARCH trace_events USING INDEX {index} " in plan
+        )
+        assert "SCAN trace_events" not in plan
         assert "TEMP B-TREE" not in plan
 
 
