@@ -30,7 +30,9 @@ correction note rather than binding it silently.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import ipaddress
+import json
 import re
 from typing import Any
 
@@ -54,6 +56,804 @@ _IPV6_TOKEN = re.compile(
 
 _HOST_REF = re.compile(r"^[Hh][1-9][0-9]*$")
 _HOST_REF_TOKEN = re.compile(r"\b([Hh][1-9][0-9]*)\b")
+_HOST_REF_ARGUMENT = re.compile(r"^host_ref:([Hh][1-9][0-9]*)$", re.IGNORECASE)
+
+
+def is_host_ref(value: object) -> bool:
+    """Return whether *value* uses the app-owned H<n> handle syntax."""
+    return isinstance(value, str) and _HOST_REF.fullmatch(value.strip()) is not None
+
+
+def parse_host_ref_argument(value: object) -> str | None:
+    """Parse the unambiguous reference syntax used by SSH tool arguments."""
+    if not isinstance(value, str):
+        return None
+    match = _HOST_REF_ARGUMENT.fullmatch(value.strip())
+    return match.group(1).upper() if match else None
+
+
+def resolve_app_host_reference(
+    value: object,
+    bindings: object,
+    *,
+    role: str | None = None,
+    allow_exact_hosts: set[str] | None = None,
+    identity_field: str = "host",
+) -> tuple[str | None, str | None]:
+    """Resolve a host handle or exact bound identity at a trusted boundary.
+
+    The caller supplies ticket-owned ``host_bindings``. Handles resolve only
+    when exactly one binding exists. Literal identities are accepted only on
+    an exact normalized match when a binding registry is present. This keeps
+    abbreviations and unknown H<n> values from becoming SSH targets.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None, "host identity must be a non-empty string"
+    trusted_hosts = {
+        _host_key(host): _canonical_host(host)
+        for host in (allow_exact_hosts or set())
+        if isinstance(host, str) and host.strip()
+    }
+    if not isinstance(bindings, dict):
+        if is_host_ref(value):
+            return None, f"unknown host_ref {value!r}; host bindings are unavailable"
+        if role:
+            return (
+                None,
+                f"exact host identity {value!r} has no authoritative role binding",
+            )
+        canonical = _canonical_host(value)
+        if _host_key(canonical) not in trusted_hosts:
+            return None, f"unbound host identity {value!r}; use a registered host_ref"
+        return trusted_hosts.get(_host_key(canonical), canonical), None
+
+    records: list[tuple[str, dict[str, Any]]] = []
+    for ref, record in bindings.items():
+        if not is_host_ref(ref) or not isinstance(record, dict):
+            continue
+        host = record.get(identity_field) or record.get("host")
+        if isinstance(host, str) and host.strip():
+            records.append((str(ref), record))
+
+    submitted_ref = value.strip().casefold()
+    if is_host_ref(value):
+        matches = [record for ref, record in records if ref.casefold() == submitted_ref]
+        if len(matches) != 1:
+            reason = "ambiguous" if matches else "unknown"
+            return None, f"{reason} host_ref {value!r}; valid references: " + (
+                ", ".join(ref for ref, _ in records) or "none"
+            )
+        record = matches[0]
+        canonical = _canonical_host(str(record.get(identity_field) or record["host"]))
+        recorded_roles = _binding_roles(record)
+        if role and recorded_roles and not _binding_has_role(record, role):
+            return None, (
+                f"host_ref {value!r} is not bound to role {role!r}; "
+                f"recorded roles: {recorded_roles}"
+            )
+        if role and not recorded_roles:
+            return None, f"host_ref {value!r} has no authoritative role binding"
+        return canonical, None
+
+    submitted = _canonical_host(value)
+    normalized = _host_key(submitted)
+
+    def binding_identities(record: dict[str, Any]) -> set[str]:
+        values = [record.get("host"), record.get("ssh_host")]
+        aliases = record.get("identity_aliases", [])
+        if isinstance(aliases, list):
+            values.extend(aliases)
+        return {
+            _host_key(value)
+            for value in values
+            if isinstance(value, str) and value.strip()
+        }
+
+    all_matches = [
+        record for _ref, record in records if normalized in binding_identities(record)
+    ]
+    matches = [
+        record
+        for record in all_matches
+        if role is None or _binding_has_role(record, role)
+    ]
+    if len(matches) == 1:
+        return _canonical_host(
+            str(matches[0].get(identity_field) or matches[0]["host"])
+        ), None
+    if len(matches) > 1:
+        identities = {
+            _host_key(str(record.get(identity_field) or record.get("host") or ""))
+            for record in matches
+        }
+        if len(identities) == 1:
+            return _canonical_host(
+                str(matches[0].get(identity_field) or matches[0]["host"])
+            ), None
+        return None, f"ambiguous exact host identity {value!r} for role {role!r}"
+    if all_matches and role:
+        return None, f"exact host identity {value!r} is not bound to role {role!r}"
+    if role:
+        return None, f"exact host identity {value!r} has no authoritative role binding"
+    if normalized in trusted_hosts:
+        return trusted_hosts[normalized], None
+    if records:
+        closest = _closest_candidate(
+            submitted,
+            [{"host": record.get("host")} for _ref, record in records],
+        )
+        detail = f"unbound host identity {value!r}; use a registered host_ref"
+        if closest:
+            detail += f" (closest recorded identity: {closest!r})"
+        return None, detail
+    if trusted_hosts:
+        return None, f"unbound host identity {value!r}; use a registered host_ref"
+    return (
+        None,
+        f"unbound host identity {value!r}; no ticket-backed identity is available",
+    )
+
+
+def ticket_host_identity_addresses(ticket: object) -> set[str]:
+    """Return exact host addresses already recorded on a ticket."""
+    if not isinstance(ticket, dict):
+        return set()
+    fields = ticket.get("custom_fields")
+    result: set[str] = set()
+    if isinstance(fields, dict):
+        bindings = fields.get("host_bindings")
+        if isinstance(bindings, dict):
+            for binding in bindings.values():
+                if isinstance(binding, dict):
+                    for field_name in ("host", "ssh_host"):
+                        host = binding.get(field_name)
+                        if isinstance(host, str) and host.strip():
+                            result.add(_canonical_host(host))
+                    aliases = binding.get("identity_aliases", [])
+                    if isinstance(aliases, list):
+                        result.update(
+                            _canonical_host(host)
+                            for host in aliases
+                            if isinstance(host, str) and host.strip()
+                        )
+    text_parts = [ticket.get("summary", ""), ticket.get("description", "")]
+    comments = ticket.get("comments")
+    if isinstance(comments, list):
+        text_parts.extend(
+            comment.get("body", "")
+            for comment in comments
+            if is_human_authored_comment(comment)
+        )
+    for text in text_parts:
+        if isinstance(text, str):
+            result.update(
+                _canonical_host(host) for host in extract_host_identities(text)
+            )
+    return result
+
+
+def redact_host_identity_text(value: object, resolved_to_ref: dict[str, str]) -> object:
+    """Replace an exact host value without rewriting arbitrary text or data."""
+    if isinstance(value, str):
+        target = _host_key(value)
+        for host, ref in resolved_to_ref.items():
+            if target == _host_key(host):
+                return ref
+        return value
+    return value
+
+
+_HOST_IDENTITY_OUTPUT_FIELDS = frozenset(
+    {
+        "host",
+        "hostname",
+        "fqdn",
+        "ssh_host",
+        "target_host",
+        "server_ssh_host",
+        "client_ssh_host",
+        "controller",
+        "controller_host",
+        "source_host",
+        "destination_host",
+        "from",
+        "to",
+    }
+)
+_HOST_IDENTITY_LIST_FIELDS = frozenset(
+    {"hosts", "hostnames", "reachable", "unreachable"}
+)
+_HOST_IDENTITY_MAP_FIELDS = frozenset(
+    {"host_map", "hosts_by_name", "host_results", "per_host", "results"}
+)
+
+
+def redact_host_identity_payload(
+    value: object, resolved_to_ref: dict[str, str]
+) -> object:
+    """Redact host identities only in known identity fields of structured data.
+
+    Interface IPs, CIDRs, run-file text, and arbitrary stdout are data values,
+    so they are preserved even when they contain a host identity as a prefix.
+    """
+    if not resolved_to_ref:
+        return value
+    normalized_refs = {
+        _host_key(host): ref
+        for host, ref in resolved_to_ref.items()
+        if isinstance(host, str) and isinstance(ref, str)
+    }
+
+    def redact_host_value(item: object) -> object:
+        if isinstance(item, str):
+            return normalized_refs.get(_host_key(item), item)
+        if isinstance(item, list):
+            return [redact_host_value(part) for part in item]
+        if isinstance(item, tuple):
+            return tuple(redact_host_value(part) for part in item)
+        return redact_nested(item)
+
+    def redact_nested(item: object, parent_key: str = "") -> object:
+        if isinstance(item, dict):
+            result: dict[object, object] = {}
+            for key, child in item.items():
+                normalized_key = key.casefold() if isinstance(key, str) else ""
+                if normalized_key in _HOST_IDENTITY_OUTPUT_FIELDS:
+                    result[key] = redact_host_value(child)
+                elif normalized_key in _HOST_IDENTITY_LIST_FIELDS:
+                    result[key] = redact_host_value(child)
+                elif normalized_key in _HOST_IDENTITY_MAP_FIELDS and isinstance(
+                    child, dict
+                ):
+                    result[key] = {
+                        normalized_refs.get(_host_key(str(host_key)), host_key): (
+                            redact_nested(host_value)
+                        )
+                        for host_key, host_value in child.items()
+                    }
+                else:
+                    result[key] = redact_nested(child, normalized_key)
+            return result
+        if isinstance(item, list):
+            return [redact_nested(child, parent_key) for child in item]
+        if isinstance(item, tuple):
+            return tuple(redact_nested(child, parent_key) for child in item)
+        return item
+
+    return redact_nested(value)
+
+
+def host_bindings_fingerprint(bindings: object) -> str:
+    """Hash a ticket host registry for validation and launch fencing."""
+    if not isinstance(bindings, dict):
+        raise ValueError("ticket host_bindings must be an object")
+    encoded = json.dumps(
+        bindings,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def controller_assignment_fingerprint(ticket: object) -> str:
+    """Hash every ticket field that can select the Crucible controller.
+
+    These fields do not establish host trust by themselves. The validation
+    still binds the controller to an app-owned registry entry (or a legacy
+    validation record). This digest detects changes to the selected
+    allocation identity between validation and launch.
+    """
+    fields = ticket.get("custom_fields", {}) if isinstance(ticket, dict) else {}
+    if not isinstance(fields, dict):
+        fields = {}
+    context = fields.get("crucible_controller_context")
+    context = context if isinstance(context, dict) else {}
+    ssh_ips = fields.get("ssh_hardware_ips")
+    ssh_ips = ssh_ips if isinstance(ssh_ips, dict) else {}
+    assigned_ips = fields.get("assigned_hardware_ips")
+    assigned_ips = assigned_ips if isinstance(assigned_ips, dict) else {}
+
+    def host_value(value: object) -> str | None:
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    snapshot = {
+        "crucible_controller_context": {
+            key: host_value(context.get(key)) for key in ("host", "controller")
+        },
+        "ssh_hardware_ips_controller": host_value(ssh_ips.get("controller")),
+        "assigned_hardware_ips_controller": host_value(assigned_ips.get("controller")),
+    }
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _binding_roles(binding: dict[str, Any]) -> list[str]:
+    roles = binding.get("roles")
+    if not isinstance(roles, list):
+        role = binding.get("role")
+        roles = [role] if isinstance(role, str) else []
+    return sorted({str(item).strip().casefold() for item in roles if str(item).strip()})
+
+
+def _binding_has_role(binding: dict[str, Any], role: str) -> bool:
+    return role.strip().casefold() in _binding_roles(binding)
+
+
+def register_discovered_host_bindings(
+    existing: object,
+    endpoints: list[dict[str, Any]],
+    *,
+    provenance: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    """Add handles from a trusted, structured discovery result.
+
+    Repeating the same source and digest is idempotent. Re-reading a source
+    identity with a different digest fails closed so a stale run reference
+    cannot silently change which host a handle denotes.
+    """
+    if not isinstance(existing, dict):
+        return None, "ticket host_bindings are malformed"
+    source_id = provenance.get("source_id")
+    digest = provenance.get("digest")
+    if (
+        not isinstance(source_id, str)
+        or not source_id
+        or not isinstance(digest, str)
+        or not digest
+    ):
+        return None, "discovery provenance requires source_id and digest"
+
+    if not endpoints:
+        return None, "authoritative discovery returned no endpoint identities"
+    normalized_endpoints: dict[str, dict[str, Any]] = {}
+    for endpoint in endpoints:
+        host = endpoint.get("host") if isinstance(endpoint, dict) else None
+        roles = endpoint.get("roles") if isinstance(endpoint, dict) else None
+        if not isinstance(host, str) or not host.strip():
+            return None, "discovered endpoint is missing its exact host identity"
+        if (
+            not isinstance(roles, list)
+            or not roles
+            or any(not isinstance(item, str) or not item.strip() for item in roles)
+        ):
+            return None, f"discovered endpoint {host!r} has ambiguous or missing roles"
+        canonical = _canonical_host(host)
+        if not (is_ip_literal(canonical) or _HOST_TOKEN.fullmatch(canonical)):
+            return None, f"discovered endpoint identity {host!r} is not a host literal"
+        role_set = {item.strip().casefold() for item in roles}
+        key = _host_key(canonical)
+        current = normalized_endpoints.get(key)
+        if current is None:
+            normalized_endpoints[key] = {"host": canonical, "roles": role_set}
+        else:
+            current["roles"].update(role_set)
+
+    manifest = [
+        {
+            "host": endpoint["host"],
+            "roles": sorted(endpoint["roles"]),
+        }
+        for _, endpoint in sorted(normalized_endpoints.items())
+    ]
+    source_record = {**provenance, "endpoint_manifest": manifest}
+
+    result: dict[str, dict[str, Any]] = {}
+    seen_refs: set[str] = set()
+    max_ref = 0
+    by_host: dict[str, set[str]] = {}
+    same_source: list[tuple[str, dict[str, Any]]] = []
+    conflicting_source: list[dict[str, Any]] = []
+    for raw_ref, raw_binding in existing.items():
+        if not is_host_ref(raw_ref) or not isinstance(raw_binding, dict):
+            return None, f"ticket host_bindings contains an invalid entry {raw_ref!r}"
+        ref = str(raw_ref).upper()
+        if ref in seen_refs:
+            return None, f"ticket host_bindings has ambiguous reference {ref}"
+        seen_refs.add(ref)
+        try:
+            max_ref = max(max_ref, int(ref[1:]))
+        except ValueError:
+            return None, f"ticket host_bindings contains invalid reference {ref!r}"
+        binding = dict(raw_binding)
+        result[ref] = binding
+        identities = [binding.get("host"), binding.get("ssh_host")]
+        aliases = binding.get("identity_aliases", [])
+        if isinstance(aliases, list):
+            identities.extend(aliases)
+        for identity in identities:
+            if isinstance(identity, str) and identity.strip():
+                by_host.setdefault(_host_key(identity), set()).add(ref)
+        recorded_values = []
+        recorded_provenance = binding.get("provenance")
+        if isinstance(recorded_provenance, dict):
+            recorded_values.append(recorded_provenance)
+        discovery_provenance = binding.get("discovery_provenance", [])
+        if isinstance(discovery_provenance, list):
+            recorded_values.extend(
+                item for item in discovery_provenance if isinstance(item, dict)
+            )
+        for recorded_provenance in recorded_values:
+            same_controller_run = recorded_provenance.get(
+                "controller"
+            ) == provenance.get("controller") and recorded_provenance.get(
+                "run_id"
+            ) == provenance.get("run_id")
+            if recorded_provenance.get("source_id") == source_id:
+                same_source.append((ref, recorded_provenance))
+            elif same_controller_run and recorded_provenance.get(
+                "run_path"
+            ) != provenance.get("run_path"):
+                conflicting_source.append(recorded_provenance)
+
+    if conflicting_source:
+        return None, (
+            "conflicting discovery provenance for the same controller/run: "
+            "the authorized run path changed"
+        )
+    if any(len(refs) > 1 for refs in by_host.values()):
+        return None, "ticket host_bindings contains duplicate host identities"
+
+    if same_source:
+        old_digests = {str(recorded.get("digest") or "") for _, recorded in same_source}
+        if old_digests != {digest}:
+            return None, (
+                f"conflicting or stale discovery for {source_id!r}: "
+                f"recorded digest(s) {sorted(old_digests)!r}, received {digest!r}"
+            )
+        old_paths = {str(recorded.get("run_path") or "") for _, recorded in same_source}
+        if old_paths != {str(provenance.get("run_path") or "")}:
+            return None, (
+                f"conflicting discovery provenance for {source_id!r}: "
+                "the authorized run path changed"
+            )
+        old_manifests = [
+            recorded.get("endpoint_manifest")
+            for _, recorded in same_source
+            if "endpoint_manifest" in recorded
+        ]
+        if old_manifests and any(item != manifest for item in old_manifests):
+            return None, (
+                f"discovery source {source_id!r} no longer matches its recorded "
+                "endpoint identities or roles"
+            )
+        recorded_refs = {ref for ref, _ in same_source}
+        matched_refs: set[str] = set()
+        for key, endpoint in normalized_endpoints.items():
+            refs = by_host.get(key, set())
+            if len(refs) != 1:
+                return None, (
+                    f"discovery source {source_id!r} no longer maps endpoint "
+                    f"{endpoint['host']!r} to exactly one registered handle"
+                )
+            ref = next(iter(refs))
+            if ref not in recorded_refs:
+                return None, (
+                    f"discovery source {source_id!r} maps endpoint "
+                    f"{endpoint['host']!r} to a different registered handle"
+                )
+            if key not in {
+                _host_key(str(result[ref].get(field) or ""))
+                for field in ("host", "ssh_host")
+            }:
+                return None, (
+                    f"discovery source {source_id!r} no longer matches the "
+                    f"canonical identity for registered handle {ref}"
+                )
+            if not set(endpoint["roles"]).issubset(set(_binding_roles(result[ref]))):
+                return None, (
+                    f"discovery source {source_id!r} no longer matches roles "
+                    f"for registered handle {ref}"
+                )
+            matched_refs.add(ref)
+        if matched_refs != recorded_refs:
+            return None, (
+                f"discovery source {source_id!r} has missing or extra registered endpoints"
+            )
+        return result, None
+
+    for refs in by_host.values():
+        if len(refs) > 1:
+            return None, "ticket host_bindings contains duplicate host identities"
+
+    for key, endpoint in normalized_endpoints.items():
+        refs = by_host.get(key, set())
+        if refs:
+            ref = next(iter(refs))
+            binding = result[ref]
+            primary_keys = {
+                _host_key(str(binding.get(field) or ""))
+                for field in ("host", "ssh_host")
+            }
+            if key not in primary_keys:
+                previous_host = binding.get("host")
+                if isinstance(previous_host, str) and previous_host.strip():
+                    aliases = binding.get("identity_aliases", [])
+                    if not isinstance(aliases, list):
+                        return (
+                            None,
+                            f"host reference {ref} has malformed identity aliases",
+                        )
+                    if _host_key(previous_host) != key and all(
+                        _host_key(item) != _host_key(previous_host)
+                        for item in aliases
+                        if isinstance(item, str)
+                    ):
+                        aliases = [*aliases, previous_host]
+                    binding["identity_aliases"] = aliases
+                binding["host"] = endpoint["host"]
+            old_roles = set(_binding_roles(binding))
+            new_roles = set(endpoint["roles"])
+            if ("controller" in old_roles) != ("controller" in new_roles):
+                return None, (
+                    f"discovered roles conflict with existing controller binding {ref}"
+                )
+            binding["roles"] = sorted(old_roles | new_roles)
+            history = binding.get("discovery_provenance", [])
+            if not isinstance(history, list):
+                return None, f"host reference {ref} has malformed discovery provenance"
+            binding["discovery_provenance"] = [*history, source_record]
+            continue
+
+        max_ref += 1
+        ref = f"H{max_ref}"
+        result[ref] = {
+            "ref": ref,
+            "host": endpoint["host"],
+            "source": "crucible_run_config",
+            "roles": sorted(endpoint["roles"]),
+            "provenance": source_record,
+        }
+    return result, None
+
+
+def register_allocated_host_bindings(
+    existing: object,
+    endpoints: list[dict[str, Any]],
+    *,
+    provenance: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]] | None, str | None]:
+    """Merge provider-assigned host identities without changing stable handles."""
+    if not isinstance(existing, dict):
+        return None, "ticket host_bindings are malformed"
+    source_id = provenance.get("source_id")
+    digest = provenance.get("digest")
+    if (
+        not isinstance(source_id, str)
+        or not source_id
+        or not isinstance(digest, str)
+        or not digest
+    ):
+        return None, "allocation provenance requires source_id and digest"
+
+    result: dict[str, dict[str, Any]] = {}
+    by_host: dict[str, set[str]] = {}
+    seen_refs: set[str] = set()
+    max_ref = 0
+    source_seen: list[dict[str, Any]] = []
+    for raw_ref, raw_binding in existing.items():
+        if not is_host_ref(raw_ref) or not isinstance(raw_binding, dict):
+            return None, f"ticket host_bindings contains an invalid entry {raw_ref!r}"
+        ref = str(raw_ref).upper()
+        if ref in seen_refs:
+            return None, f"ticket host_bindings has ambiguous reference {ref}"
+        seen_refs.add(ref)
+        host = raw_binding.get("host")
+        if not isinstance(host, str) or not host.strip():
+            return None, f"ticket host_bindings entry {ref} has no host identity"
+        identities = [raw_binding.get("host"), raw_binding.get("ssh_host")]
+        aliases = raw_binding.get("identity_aliases", [])
+        if isinstance(aliases, list):
+            identities.extend(aliases)
+        for identity in identities:
+            if isinstance(identity, str) and identity.strip():
+                by_host.setdefault(_host_key(identity), set()).add(ref)
+        try:
+            max_ref = max(max_ref, int(ref[1:]))
+        except ValueError:
+            return None, f"ticket host_bindings contains invalid reference {raw_ref!r}"
+        binding = dict(raw_binding)
+        allocation_provenance = binding.get("allocation_provenance", [])
+        if not isinstance(allocation_provenance, list):
+            return None, f"host reference {ref} has malformed allocation provenance"
+        for recorded in allocation_provenance:
+            if isinstance(recorded, dict) and recorded.get("source_id") == source_id:
+                source_seen.append(recorded)
+        result[ref] = binding
+
+    normalized_endpoints: list[dict[str, Any]] = []
+    endpoint_by_host: dict[str, dict[str, Any]] = {}
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            return None, "allocation endpoint record is malformed"
+        host = endpoint.get("host")
+        ssh_host = endpoint.get("ssh_host")
+        roles = endpoint.get("roles", [])
+        if not isinstance(host, str) or not host.strip():
+            return None, "allocated endpoint is missing its exact host identity"
+        if ssh_host is not None and (
+            not isinstance(ssh_host, str) or not ssh_host.strip()
+        ):
+            return None, "allocated endpoint has an invalid SSH identity"
+        if not isinstance(roles, list) or any(
+            not isinstance(role, str) or not role.strip() for role in roles
+        ):
+            return None, f"allocated endpoint {host!r} has malformed roles"
+        canonical = _canonical_host(host)
+        canonical_ssh = _canonical_host(ssh_host) if ssh_host else None
+        key = _host_key(canonical)
+        current = endpoint_by_host.get(key)
+        normalized = {
+            "host": canonical,
+            "roles": sorted({role.strip().casefold() for role in roles}),
+        }
+        if canonical_ssh and _host_key(canonical_ssh) != key:
+            normalized["ssh_host"] = canonical_ssh
+        if current is None:
+            endpoint_by_host[key] = normalized
+            normalized_endpoints.append(normalized)
+            continue
+        if (
+            current.get("ssh_host")
+            and normalized.get("ssh_host")
+            and _host_key(current["ssh_host"]) != _host_key(normalized["ssh_host"])
+        ):
+            return (
+                None,
+                f"allocated endpoint {canonical!r} has conflicting SSH identities",
+            )
+        current["roles"] = sorted(set(current["roles"]) | set(normalized["roles"]))
+        if normalized.get("ssh_host"):
+            current["ssh_host"] = normalized["ssh_host"]
+
+    if source_seen:
+        if any(record.get("digest") != digest for record in source_seen):
+            return None, (
+                f"conflicting allocation provenance for {source_id!r}; "
+                "the same reservation now identifies different hosts"
+            )
+        recorded_manifest = {
+            (
+                _host_key(str(record.get("host") or "")),
+                _host_key(str(record.get("ssh_host") or "")),
+                tuple(sorted(record.get("roles", [])))
+                if isinstance(record.get("roles"), list)
+                else (),
+            )
+            for record in source_seen
+        }
+        current_manifest = {
+            (
+                _host_key(endpoint["host"]),
+                _host_key(str(endpoint.get("ssh_host") or "")),
+                tuple(endpoint["roles"]),
+            )
+            for endpoint in normalized_endpoints
+        }
+        if recorded_manifest != current_manifest:
+            return None, f"incomplete retry for allocation source {source_id!r}"
+        for endpoint in normalized_endpoints:
+            refs = set()
+            for identity in (endpoint["host"], endpoint.get("ssh_host")):
+                if identity:
+                    refs.update(by_host.get(_host_key(identity), set()))
+            if len(refs) != 1:
+                return None, (
+                    f"allocation source {source_id!r} no longer maps every "
+                    "endpoint to exactly one handle"
+                )
+            binding = result[next(iter(refs))]
+            primary_keys = {
+                _host_key(str(binding.get(field) or ""))
+                for field in ("host", "ssh_host")
+            }
+            if _host_key(endpoint["host"]) not in primary_keys or (
+                endpoint.get("ssh_host")
+                and _host_key(endpoint["ssh_host"]) not in primary_keys
+            ):
+                return None, (
+                    f"allocation source {source_id!r} no longer matches the "
+                    "canonical endpoint identities"
+                )
+            if not set(endpoint["roles"]).issubset(set(_binding_roles(binding))):
+                return None, (
+                    f"allocation source {source_id!r} no longer matches the "
+                    "registered endpoint roles"
+                )
+        return result, None
+
+    for endpoint in normalized_endpoints:
+        matched_refs: set[str] = set()
+        for identity in (endpoint["host"], endpoint.get("ssh_host")):
+            if identity:
+                matched_refs.update(by_host.get(_host_key(identity), set()))
+        if len(matched_refs) > 1:
+            return None, "allocated endpoint identities map to multiple host references"
+        ref = next(iter(matched_refs)) if matched_refs else None
+        if ref is None:
+            max_ref += 1
+            ref = f"H{max_ref}"
+            binding = dict(endpoint)
+            binding["provenance"] = dict(provenance)
+            binding["allocation_provenance"] = []
+            result[ref] = binding
+            by_host.setdefault(_host_key(endpoint["host"]), set()).add(ref)
+            if endpoint.get("ssh_host"):
+                by_host.setdefault(_host_key(endpoint["ssh_host"]), set()).add(ref)
+        else:
+            binding = result[ref]
+            existing_ssh = binding.get("ssh_host")
+            new_ssh = endpoint.get("ssh_host")
+            if (
+                isinstance(existing_ssh, str)
+                and isinstance(new_ssh, str)
+                and _host_key(existing_ssh) != _host_key(new_ssh)
+            ):
+                return None, (
+                    f"host reference {ref} already has a different SSH identity"
+                )
+            if new_ssh:
+                binding["ssh_host"] = new_ssh
+            if _host_key(str(binding.get("host") or "")) != _host_key(endpoint["host"]):
+                previous_host = binding.get("host")
+                aliases = binding.get("identity_aliases", [])
+                if not isinstance(aliases, list):
+                    return None, f"host reference {ref} has malformed identity aliases"
+                if (
+                    isinstance(previous_host, str)
+                    and previous_host.strip()
+                    and all(
+                        _host_key(item) != _host_key(previous_host)
+                        for item in aliases
+                        if isinstance(item, str)
+                    )
+                ):
+                    aliases = [*aliases, previous_host]
+                binding["host"] = endpoint["host"]
+                binding["identity_aliases"] = aliases
+            known_identities = {
+                _host_key(value)
+                for value in (binding.get("host"), binding.get("ssh_host"))
+                if isinstance(value, str) and value.strip()
+            }
+            alias_values = binding.get("identity_aliases", [])
+            if not isinstance(alias_values, list):
+                return None, f"host reference {ref} has malformed identity aliases"
+            alias_values = [
+                value
+                for value in alias_values
+                if isinstance(value, str) and value.strip()
+            ]
+            for identity in (endpoint["host"], endpoint.get("ssh_host")):
+                if (
+                    identity
+                    and _host_key(identity) not in known_identities
+                    and _host_key(identity)
+                    not in {_host_key(value) for value in alias_values}
+                ):
+                    alias_values.append(identity)
+                    by_host.setdefault(_host_key(identity), set()).add(ref)
+            if alias_values:
+                binding["identity_aliases"] = alias_values
+            binding["roles"] = sorted(
+                set(_binding_roles(binding)) | set(endpoint["roles"])
+            )
+            allocation_provenance = binding.get("allocation_provenance", [])
+            if not isinstance(allocation_provenance, list):
+                return None, f"host reference {ref} has malformed allocation provenance"
+            binding["allocation_provenance"] = list(allocation_provenance)
+        result[ref].setdefault("allocation_provenance", []).append(
+            {
+                "source_id": source_id,
+                "digest": digest,
+                "host": endpoint["host"],
+                "ssh_host": endpoint.get("ssh_host"),
+                "roles": list(endpoint["roles"]),
+            }
+        )
+    if not normalized_endpoints:
+        return None, "provider allocation returned no authoritative endpoint identities"
+    return result, None
 
 
 def is_ip_literal(value: str) -> bool:
@@ -172,6 +972,33 @@ def collect_host_candidates(ticket: object) -> list[dict[str, str]]:
             if author:
                 candidate["author"] = author
             candidates.append(candidate)
+
+    custom_fields = ticket.get("custom_fields")
+    existing_bindings = (
+        custom_fields.get("host_bindings") if isinstance(custom_fields, dict) else None
+    )
+    if isinstance(existing_bindings, dict) and existing_bindings:
+        existing_refs: dict[str, list[str]] = {}
+        next_index = 1
+        for ref, binding in existing_bindings.items():
+            if not is_host_ref(ref) or not isinstance(binding, dict):
+                continue
+            normalized_ref = str(ref).upper()
+            next_index = max(next_index, int(normalized_ref[1:]) + 1)
+            identities = [binding.get("host"), binding.get("ssh_host")]
+            aliases = binding.get("identity_aliases", [])
+            if isinstance(aliases, list):
+                identities.extend(aliases)
+            for host in identities:
+                if isinstance(host, str) and host.strip():
+                    existing_refs.setdefault(_host_key(host), []).append(normalized_ref)
+        for candidate in candidates:
+            matches = existing_refs.get(_host_key(candidate["host"]), [])
+            if matches:
+                candidate["ref"] = sorted(matches, key=lambda ref: int(ref[1:]))[0]
+            else:
+                candidate["ref"] = f"H{next_index}"
+                next_index += 1
     return candidates
 
 

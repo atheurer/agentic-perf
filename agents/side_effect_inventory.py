@@ -19,6 +19,30 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/platform/foreman_workflow.py", "_prepare_host", "ssh"),
     ("agents/platform/foreman_workflow.py", "_save_state", "mutating_http_state"),
     ("agents/resource/server.py", "discover_quads_os_catalog", "cloud_resource"),
+    # These helpers consume only provider-returned allocation identities and
+    # ticket-owned role requirements before registering opaque host handles.
+    (
+        "agents/resource/server.py",
+        "_allocated_endpoint_identities",
+        "cloud_resource",
+    ),
+    (
+        "agents/resource/server.py",
+        "_persist_allocated_host_bindings",
+        "cloud_resource",
+    ),
+    (
+        "agents/resource/server.py",
+        "_register_allocated_hosts_if_available",
+        "cloud_resource",
+    ),
+    ("agents/resource/server.py", "consume_existing_allocation", "cloud_resource"),
+    ("agents/resource/server.py", "host_key", "cloud_resource"),
+    (
+        "agents/resource/server.py",
+        "_persist_allocated_host_bindings",
+        "mutating_http_state",
+    ),
     ("providers/resource/quads.py", "discover_os_catalog", "cloud_resource"),
     ("agents/resource/server.py", "_quads_reserve_without_os", "cloud_resource"),
     ("agents/resource/server.py", "_without_reservation_os", "cloud_resource"),
@@ -53,6 +77,31 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "_endpoint_failure_diagnostics", "ssh"),
     ("agents/benchmark/server.py", "_prepare_operation_result", "filesystem"),
     ("agents/benchmark/server.py", "_persist_validated_runfile", "mutating_http_state"),
+    ("agents/benchmark/server.py", "get_run_summary", "mcp"),
+    ("agents/benchmark/server.py", "start_crucible_run", "mcp"),
+    (
+        "agents/benchmark/server.py",
+        "update_registry_from_run_id",
+        "mutating_http_state",
+    ),
+    (
+        "agents/benchmark/server.py",
+        "_claim_host_bindings_launch_fence",
+        "mutating_http_state",
+    ),
+    (
+        "agents/benchmark/server.py",
+        "_release_host_bindings_launch_fence",
+        "mutating_http_state",
+    ),
+    ("providers/crucible_runs.py", "find_local_crucible_run_over_ssh", "ssh"),
+    ("providers/crucible_runs.py", "get_configured_crucible_run_root", "ssh"),
+    ("providers/crucible_runs.py", "read_crucible_runfile", "ssh"),
+    (
+        "providers/crucible_runs.py",
+        "read_crucible_result_summary_over_ssh",
+        "ssh",
+    ),
     (
         "agents/benchmark/server.py",
         "_autoconsume_runfile_approval",
@@ -120,6 +169,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/chat/tools.py", "_start_ticket", "mutating_http_state"),
     ("agents/chat/tools.py", "_stop_ticket", "mutating_http_state"),
     ("agents/chat/tools.py", "_update_ticket_fields", "mutating_http_state"),
+    ("agents/triage/agent.py", "_handle_completion", "mutating_http_state"),
     ("agents/fleet/agent.py", "_add_comment", "mutating_http_state"),
     ("agents/fleet/agent.py", "_transition", "mutating_http_state"),
     ("agents/fleet/agent.py", "_update_fields", "mutating_http_state"),
@@ -370,6 +420,8 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/resource/server.py", "parse_host_config", "cloud_resource"),
     ("agents/resource/server.py", "reserve_resources", "cloud_resource"),
     ("agents/resource/server.py", "_record_reservation_selection", "cloud_resource"),
+    ("agents/resource/server.py", "_redact_resource_host_ref_output", "cloud_resource"),
+    ("agents/resource/server.py", "wrapped", "cloud_resource"),
     ("agents/resource/server.py", "validate_host", "cloud_resource"),
     ("agents/resource/server.py", "validate_host", "ssh"),
     ("agents/review/agent.py", "_handle_completion", "filesystem"),
@@ -923,13 +975,29 @@ INVENTORIED_SIDE_EFFECTS = (
     ("state_store/api/stop.py", "stop_ticket", "mutating_http_state"),
     ("state_store/api/tickets.py", "archive_ticket", "mutating_http_state"),
     ("state_store/api/tickets.py", "claim_ticket", "mutating_http_state"),
+    (
+        "state_store/api/tickets.py",
+        "claim_host_bindings_launch_fence",
+        "mutating_http_state",
+    ),
     ("state_store/api/tickets.py", "create_ticket", "mutating_http_state"),
     ("state_store/api/tickets.py", "extend_iterations", "mutating_http_state"),
     ("state_store/api/tickets.py", "kernel_control", "mutating_http_state"),
     ("state_store/api/tickets.py", "record_harness_installs", "mutating_http_state"),
     ("state_store/api/tickets.py", "release_claim", "mutating_http_state"),
+    (
+        "state_store/api/tickets.py",
+        "release_host_bindings_launch_fence",
+        "mutating_http_state",
+    ),
+    (
+        "state_store/api/tickets.py",
+        "reconcile_release_host_bindings_launch_fence",
+        "mutating_http_state",
+    ),
     ("state_store/api/tickets.py", "renew_claim", "mutating_http_state"),
     ("state_store/api/tickets.py", "update_fields", "mutating_http_state"),
+    ("state_store/api/tickets.py", "update_host_bindings", "mutating_http_state"),
     ("state_store/api/trace_operations.py", "acquire", "mutating_http_state"),
     ("state_store/api/trace_operations.py", "register", "mutating_http_state"),
     ("state_store/api/trace_operations.py", "transition", "mutating_http_state"),
@@ -1040,6 +1108,58 @@ INVENTORY_DISPOSITIONS = {
         "agents/resource/server.py:discover_quads_os_catalog",
         "2027-12-31",
     ),
+    (
+        "agents/resource/server.py",
+        "_allocated_endpoint_identities",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/server.py:_allocated_endpoint_identities",
+        "2027-12-31",
+    ),
+    (
+        "agents/resource/server.py",
+        "_persist_allocated_host_bindings",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/server.py:_persist_allocated_host_bindings",
+        "2027-12-31",
+    ),
+    (
+        "agents/resource/server.py",
+        "_register_allocated_hosts_if_available",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/server.py:_register_allocated_hosts_if_available",
+        "2027-12-31",
+    ),
+    ("agents/resource/server.py", "consume_existing_allocation", "cloud_resource"): (
+        "system_only",
+        "observability-maintainers",
+        "agents/resource/server.py:consume_existing_allocation",
+        "2027-12-31",
+    ),
+    ("agents/resource/server.py", "host_key", "cloud_resource"): (
+        "system_only",
+        "observability-maintainers",
+        "agents/resource/server.py:host_key",
+        "2027-12-31",
+    ),
+    (
+        "agents/resource/server.py",
+        "_persist_allocated_host_bindings",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/server.py:_persist_allocated_host_bindings",
+        "2027-12-31",
+    ),
     ("providers/resource/quads.py", "discover_os_catalog", "cloud_resource"): (
         "audited",
         "observability-maintainers",
@@ -1128,6 +1248,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/base.py:_update_fields",
+        "2027-12-31",
+    ),
+    ("agents/triage/agent.py", "_handle_completion", "mutating_http_state"): (
+        "audited",
+        "observability-maintainers",
+        "agents/triage/agent.py:_handle_completion",
         "2027-12-31",
     ),
     ("agents/benchmark/agent.py", "_system_prompt", "filesystem"): (
@@ -1286,6 +1412,12 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/server.py:execute_benchmark",
         "2027-12-31",
     ),
+    ("agents/benchmark/server.py", "start_crucible_run", "mcp"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:start_crucible_run",
+        "2027-12-31",
+    ),
     ("agents/benchmark/server.py", "_crucible_identity_preflight", "ssh"): (
         "audited",
         "observability-maintainers",
@@ -1376,6 +1508,70 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/benchmark/server.py:reindex_benchmark_run",
+        "2027-12-31",
+    ),
+    ("agents/benchmark/server.py", "get_run_summary", "mcp"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:get_run_summary",
+        "2027-12-31",
+    ),
+    (
+        "agents/benchmark/server.py",
+        "update_registry_from_run_id",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:update_registry_from_run_id",
+        "2027-12-31",
+    ),
+    (
+        "agents/benchmark/server.py",
+        "_claim_host_bindings_launch_fence",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "state-store-maintainers",
+        "agents/benchmark/server.py:_claim_host_bindings_launch_fence",
+        "2027-12-31",
+    ),
+    (
+        "agents/benchmark/server.py",
+        "_release_host_bindings_launch_fence",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "state-store-maintainers",
+        "agents/benchmark/server.py:_release_host_bindings_launch_fence",
+        "2027-12-31",
+    ),
+    ("providers/crucible_runs.py", "find_local_crucible_run_over_ssh", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:find_local_crucible_run_over_ssh",
+        "2027-12-31",
+    ),
+    ("providers/crucible_runs.py", "get_configured_crucible_run_root", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:get_configured_crucible_run_root",
+        "2027-12-31",
+    ),
+    ("providers/crucible_runs.py", "read_crucible_runfile", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:read_crucible_runfile",
+        "2027-12-31",
+    ),
+    (
+        "providers/crucible_runs.py",
+        "read_crucible_result_summary_over_ssh",
+        "ssh",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:read_crucible_result_summary_over_ssh",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "get_run_logs", "mcp"): (
@@ -2686,6 +2882,22 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/resource/server.py:_record_reservation_selection",
+        "2027-12-31",
+    ),
+    (
+        "agents/resource/server.py",
+        "_redact_resource_host_ref_output",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/server.py:_redact_resource_host_ref_output",
+        "2027-12-31",
+    ),
+    ("agents/resource/server.py", "wrapped", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "agents/resource/server.py:wrapped",
         "2027-12-31",
     ),
     ("agents/resource/server.py", "validate_host", "cloud_resource"): (
@@ -5024,6 +5236,16 @@ INVENTORY_DISPOSITIONS = {
         "state_store/api/tickets.py:claim_ticket",
         "2027-12-31",
     ),
+    (
+        "state_store/api/tickets.py",
+        "claim_host_bindings_launch_fence",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "state-store-maintainers",
+        "state_store/api/tickets.py:claim_host_bindings_launch_fence",
+        "2027-12-31",
+    ),
     ("state_store/api/tickets.py", "create_ticket", "mutating_http_state"): (
         "system_only",
         "state-store-maintainers",
@@ -5054,6 +5276,26 @@ INVENTORY_DISPOSITIONS = {
         "state_store/api/tickets.py:release_claim",
         "2027-12-31",
     ),
+    (
+        "state_store/api/tickets.py",
+        "release_host_bindings_launch_fence",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "state-store-maintainers",
+        "state_store/api/tickets.py:release_host_bindings_launch_fence",
+        "2027-12-31",
+    ),
+    (
+        "state_store/api/tickets.py",
+        "reconcile_release_host_bindings_launch_fence",
+        "mutating_http_state",
+    ): (
+        "audited",
+        "state-store-maintainers",
+        "state_store/api/tickets.py:reconcile_release_host_bindings_launch_fence",
+        "2027-12-31",
+    ),
     ("state_store/api/tickets.py", "renew_claim", "mutating_http_state"): (
         "system_only",
         "state-store-maintainers",
@@ -5064,6 +5306,12 @@ INVENTORY_DISPOSITIONS = {
         "system_only",
         "state-store-maintainers",
         "state_store/api/tickets.py:update_fields",
+        "2027-12-31",
+    ),
+    ("state_store/api/tickets.py", "update_host_bindings", "mutating_http_state"): (
+        "audited",
+        "state-store-maintainers",
+        "state_store/api/tickets.py:update_host_bindings",
         "2027-12-31",
     ),
     ("state_store/api/trace_operations.py", "acquire", "mutating_http_state"): (

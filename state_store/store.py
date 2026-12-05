@@ -18,6 +18,10 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
+from providers.host_identity import (
+    controller_assignment_fingerprint,
+    host_bindings_fingerprint,
+)
 from providers.iteration_budget import (
     ITERATION_BUDGET_FIELD,
     STATUS_AGENT_MAP,
@@ -79,6 +83,10 @@ class ExecutionPlanChangedError(ValueError):
 
 class ComparisonEvidenceChangedError(ValueError):
     """A comparison receipt's ticket evidence changed before its plan write."""
+
+
+class HostBindingsChangedError(ValueError):
+    """A host registry update was based on a stale ticket snapshot."""
 
 
 class ClaimFenceError(Exception):
@@ -827,6 +835,8 @@ class TicketStore:
         with self._lock:
             self._global_seq += 1
             custom_fields = dict(request.custom_fields)
+            if "host_bindings" in custom_fields:
+                raise ValueError("host_bindings is an application-owned registry")
             if "foreman_reinstall_state" in custom_fields:
                 raise ValueError("Foreman reinstall checkpoints are server-owned")
             if self._contains_kernel_reserved(custom_fields):
@@ -1597,9 +1607,22 @@ class TicketStore:
     ) -> Ticket:
         with self._lock:
             ticket = self._resolve(ticket_id)
+            if "host_bindings" in fields:
+                raise ValueError(
+                    "host_bindings is application-owned; use the conditional "
+                    "host-bindings operation"
+                )
             self._validate_mutation_fence(
                 ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
+            if ticket.custom_fields.get("host_bindings_launch_fence") and {
+                "crucible_controller_context",
+                "ssh_hardware_ips",
+                "assigned_hardware_ips",
+            }.intersection(fields):
+                raise ValueError(
+                    "controller assignment fields are fenced during benchmark launch"
+                )
             if (
                 expected_execution_plan is not None
                 and ticket.custom_fields.get("execution_plan")
@@ -1743,6 +1766,211 @@ class TicketStore:
             self._trace_mutation(ticket_id, "update_fields")
             return ticket.model_copy()
 
+    def update_host_bindings(
+        self,
+        ticket_id: str,
+        bindings: dict,
+        expected_bindings: dict,
+        *,
+        source: str,
+        actor: str,
+        session_id: uuid.UUID | None = None,
+        epoch: int | None = None,
+        claim_id: str | None = None,
+        leader_only: bool = False,
+    ) -> Ticket:
+        """Replace the app-owned host registry only from an exact snapshot."""
+        with self._lock:
+            ticket = self._resolve(ticket_id)
+            self._validate_mutation_fence(
+                ticket_id, session_id, epoch, claim_id, leader_only=leader_only
+            )
+            if ticket.custom_fields.get("host_bindings_launch_fence"):
+                raise HostBindingsChangedError(
+                    "host bindings are fenced while a validated benchmark launch is in progress"
+                )
+            current = ticket.custom_fields.get("host_bindings", {})
+            if not isinstance(current, dict):
+                raise ValueError("ticket host_bindings is malformed")
+            if current != expected_bindings:
+                raise HostBindingsChangedError(
+                    "ticket host bindings changed before the registry update"
+                )
+            if not isinstance(bindings, dict):
+                raise ValueError("host_bindings must be an object")
+            for ref, binding in bindings.items():
+                if (
+                    not isinstance(ref, str)
+                    or not ref.upper().startswith("H")
+                    or not ref[1:].isdigit()
+                    or int(ref[1:]) < 1
+                    or not isinstance(binding, dict)
+                    or not isinstance(binding.get("host"), str)
+                    or not binding["host"].strip()
+                ):
+                    raise ValueError("host_bindings contains an invalid entry")
+            working = ticket.model_copy(deep=True)
+            working.custom_fields["host_bindings"] = deepcopy(bindings)
+            working.updated_at = datetime.now(timezone.utc)
+            self._persist_ticket(working, require_durable=True)
+            self._tickets[working.id] = working
+            self._audit_log(
+                "host_bindings_updated",
+                ticket_id,
+                {
+                    "source": source,
+                    "actor": actor,
+                    "references": sorted(bindings),
+                    "expected_references": sorted(expected_bindings),
+                },
+            )
+            self._trace_mutation(
+                ticket_id,
+                "host_bindings_updated",
+                attributes={"source": source, "references": sorted(bindings)},
+            )
+            return working.model_copy(deep=True)
+
+    def claim_host_bindings_launch_fence(
+        self,
+        ticket_id: str,
+        *,
+        launch_id: str,
+        validation_id: str,
+        expected_fingerprint: str,
+        expected_controller_assignment_fingerprint: str | None = None,
+        session_id: uuid.UUID | None = None,
+        epoch: int | None = None,
+        claim_id: str | None = None,
+        leader_only: bool = False,
+    ) -> Ticket:
+        """Durably fence registry corrections across the external launch call."""
+        with self._lock:
+            ticket = self._resolve(ticket_id)
+            self._validate_mutation_fence(
+                ticket_id, session_id, epoch, claim_id, leader_only=leader_only
+            )
+            bindings = ticket.custom_fields.get("host_bindings", {})
+            if not isinstance(bindings, dict):
+                raise HostBindingsChangedError("ticket host bindings are malformed")
+            if host_bindings_fingerprint(bindings) != expected_fingerprint:
+                raise HostBindingsChangedError(
+                    "ticket host bindings changed after benchmark validation"
+                )
+            current_assignment_fingerprint = controller_assignment_fingerprint(
+                ticket.model_dump(mode="json")
+            )
+            if (
+                expected_controller_assignment_fingerprint is not None
+                and current_assignment_fingerprint
+                != expected_controller_assignment_fingerprint
+            ):
+                raise HostBindingsChangedError(
+                    "ticket controller assignment changed after benchmark validation"
+                )
+            current = ticket.custom_fields.get("host_bindings_launch_fence")
+            fence = {
+                "launch_id": launch_id,
+                "validation_id": validation_id,
+                "host_bindings_fingerprint": expected_fingerprint,
+                "controller_assignment_fingerprint": current_assignment_fingerprint,
+                "claimed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if current:
+                if current == fence or (
+                    isinstance(current, dict)
+                    and current.get("launch_id") == launch_id
+                    and current.get("validation_id") == validation_id
+                    and current.get("host_bindings_fingerprint") == expected_fingerprint
+                    and current.get("controller_assignment_fingerprint")
+                    == current_assignment_fingerprint
+                ):
+                    return ticket.model_copy(deep=True)
+                raise HostBindingsChangedError(
+                    "another benchmark launch currently fences host bindings"
+                )
+            working = ticket.model_copy(deep=True)
+            working.custom_fields["host_bindings_launch_fence"] = fence
+            working.updated_at = datetime.now(timezone.utc)
+            self._persist_ticket(working, require_durable=True)
+            self._tickets[working.id] = working
+            self._audit_log(
+                "host_bindings_launch_fenced",
+                ticket_id,
+                {
+                    "launch_id": launch_id,
+                    "validation_id": validation_id,
+                    "host_bindings_fingerprint": expected_fingerprint,
+                    "controller_assignment_fingerprint": (
+                        current_assignment_fingerprint
+                    ),
+                },
+            )
+            self._trace_mutation(
+                ticket_id,
+                "host_bindings_launch_fenced",
+                attributes={
+                    "launch_id": launch_id,
+                    "validation_id": validation_id,
+                    "host_bindings_fingerprint": expected_fingerprint,
+                    "controller_assignment_fingerprint": (
+                        current_assignment_fingerprint
+                    ),
+                },
+            )
+            return working.model_copy(deep=True)
+
+    def release_host_bindings_launch_fence(
+        self,
+        ticket_id: str,
+        *,
+        launch_id: str,
+        resolution: str = "start_response_received",
+        resolution_reference: str | None = None,
+        session_id: uuid.UUID | None = None,
+        epoch: int | None = None,
+        claim_id: str | None = None,
+        leader_only: bool = False,
+    ) -> Ticket:
+        """Release the launch fence only when its exact owner is finished."""
+        with self._lock:
+            ticket = self._resolve(ticket_id)
+            self._validate_mutation_fence(
+                ticket_id, session_id, epoch, claim_id, leader_only=leader_only
+            )
+            current = ticket.custom_fields.get("host_bindings_launch_fence")
+            if current is None:
+                # DELETE is idempotent so callers can safely retry after a
+                # successful release whose response was lost.
+                return ticket.model_copy(deep=True)
+            if not isinstance(current, dict) or current.get("launch_id") != launch_id:
+                raise HostBindingsChangedError(
+                    "host bindings launch fence is missing or owned by another launch"
+                )
+            working = ticket.model_copy(deep=True)
+            working.custom_fields.pop("host_bindings_launch_fence", None)
+            working.updated_at = datetime.now(timezone.utc)
+            self._persist_ticket(working, require_durable=True)
+            self._tickets[working.id] = working
+            self._audit_log(
+                "host_bindings_launch_fence_released",
+                ticket_id,
+                {
+                    "launch_id": launch_id,
+                    "resolution": resolution,
+                    "resolution_reference": resolution_reference,
+                },
+            )
+            self._trace_mutation(
+                ticket_id,
+                "host_bindings_launch_fence_released",
+                attributes={
+                    "resolution": resolution,
+                    "resolution_reference": resolution_reference,
+                },
+            )
+            return working.model_copy(deep=True)
+
     @staticmethod
     def _contains_imported_fixture_reserved_field(value: object) -> bool:
         """Find protected fixture metadata at any nested update path."""
@@ -1821,6 +2049,56 @@ class TicketStore:
         with self._lock:
             ticket = self._resolve(ticket_id)
             manifest = self._validation_manifest(ticket)
+            expected_host_bindings = record.get("host_bindings_fingerprint")
+            if expected_host_bindings is not None:
+                current_host_bindings = ticket.custom_fields.get("host_bindings", {})
+                try:
+                    current_host_bindings_fingerprint = host_bindings_fingerprint(
+                        current_host_bindings
+                    )
+                except ValueError as exc:
+                    raise ValueError("ticket host_bindings is malformed") from exc
+                if current_host_bindings_fingerprint != expected_host_bindings:
+                    conflict = {
+                        **self._validation_conflict(ticket, manifest),
+                        "reason": "host_bindings_changed",
+                    }
+                    self._audit_log(
+                        "create_validation_rejected",
+                        ticket_id,
+                        conflict,
+                    )
+                    self._trace_mutation(
+                        ticket_id,
+                        "create_validation",
+                        rejected=True,
+                        attributes=conflict,
+                    )
+                    return None, conflict
+            expected_controller_assignment = record.get(
+                "controller_assignment_fingerprint"
+            )
+            if expected_controller_assignment is not None:
+                current_controller_assignment = controller_assignment_fingerprint(
+                    ticket.model_dump(mode="json")
+                )
+                if current_controller_assignment != expected_controller_assignment:
+                    conflict = {
+                        **self._validation_conflict(ticket, manifest),
+                        "reason": "controller_assignment_changed",
+                    }
+                    self._audit_log(
+                        "create_validation_rejected",
+                        ticket_id,
+                        conflict,
+                    )
+                    self._trace_mutation(
+                        ticket_id,
+                        "create_validation",
+                        rejected=True,
+                        attributes=conflict,
+                    )
+                    return None, conflict
             # Append-only validation evidence is safe to merge: concurrent
             # controller successes must not be thrown away merely because the
             # active-pointer version advanced.  Only a duplicate ID conflicts.

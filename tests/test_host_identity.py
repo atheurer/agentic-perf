@@ -853,6 +853,7 @@ class TestAutomaticHostIdentityRetry:
         agent._request_human_input = AsyncMock()
         agent._client.get = AsyncMock()
         agent._client.patch = AsyncMock()
+        agent._client.patch.return_value = MagicMock()
         agent._client.post = AsyncMock()
 
         try:

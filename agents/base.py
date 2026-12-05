@@ -874,6 +874,7 @@ class AgentBase(ABC):
             )
         else:
             messages = self._build_messages(ticket)
+        messages = self._attach_host_reference_catalog(messages, ticket)
         initial_messages = self._include_investigation_context(
             messages, investigation_ctx
         )
@@ -2240,6 +2241,82 @@ class AgentBase(ABC):
         if supplemental:
             parts.append(f"## Additional context:\n{supplemental}")
         return "\n\n".join(parts)
+
+    @staticmethod
+    def _attach_host_reference_catalog(
+        messages: list[dict[str, Any]], ticket: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Expose ticket-owned host handles without exposing their identities."""
+        marker = "<!-- app-host-reference-catalog:start -->"
+        cleaned: list[dict[str, Any]] = []
+        for original in messages:
+            message = dict(original)
+            content = message.get("content")
+            if isinstance(content, str) and marker in content:
+                message["content"] = content.split(marker, 1)[0].rstrip()
+            cleaned.append(message)
+        messages = cleaned
+        fields = ticket.get("custom_fields")
+        bindings = fields.get("host_bindings") if isinstance(fields, dict) else None
+        if not isinstance(bindings, dict) or not bindings:
+            return messages
+
+        from providers.host_identity import is_host_ref
+
+        valid = [
+            (str(ref).upper(), binding)
+            for ref, binding in bindings.items()
+            if is_host_ref(ref) and isinstance(binding, dict)
+        ]
+        if not valid:
+            return messages
+        valid.sort(key=lambda item: int(item[0][1:]))
+        lines = [
+            marker,
+            "## App-owned Host References",
+            "This ticket-scoped catalog is application-owned and read-only to agents. "
+            'Use `host_ref:H<n>` in SSH tool arguments. Use `host_ref: "H<n>"` '
+            "in a Crucible remotehost config. Pass the listed `H<n>` directly "  # scope-ok: shared context catalog must explain the Crucible runfile consumer
+            "for tool parameters named `controller` or `controller_ref`. Never infer "
+            "or copy endpoint identities from shorthand labels.",
+            "| Reference | Roles | Source |",
+            "| --- | --- | --- |",
+        ]
+        for ref, binding in valid:
+            roles = binding.get("roles", [])
+            role_text = (
+                ", ".join(sorted(str(role) for role in roles if isinstance(role, str)))
+                if isinstance(roles, list)
+                else ""
+            )
+            provenance = binding.get("provenance")
+            source = (
+                provenance.get("source")
+                if isinstance(provenance, dict)
+                else binding.get("source", "unknown")
+            )
+            lines.append(f"| {ref} | {role_text or 'unspecified'} | {source} |")
+        catalog = "\n".join(lines)
+
+        last_user_index = next(
+            (
+                index
+                for index in range(len(messages) - 1, -1, -1)
+                if messages[index].get("role") == "user"
+            ),
+            None,
+        )
+        if last_user_index is None:
+            messages.append({"role": "user", "content": catalog})
+            return messages
+        message = dict(messages[last_user_index])
+        content = message.get("content")
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False)
+        content = content.split(marker, 1)[0].rstrip()
+        message["content"] = f"{content}\n\n{catalog}" if content else catalog
+        messages[last_user_index] = message
+        return messages
 
     @staticmethod
     def _is_machine_comment_author(author: Any) -> bool:

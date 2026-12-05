@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import functools
+import inspect
 import ipaddress
 import json
 import logging
@@ -49,6 +51,7 @@ from agents.ethtool import (
 from agents.mcp_audit import create_ticket_mcp
 from agents.requirement_catalog import REQUIREMENT_CLASSES, capability_catalog
 from agents.server_utils import (
+    assert_ticket_active,
     build_secrets_provider,
     build_skill_provider_async,
     build_ssh_from_ticket,
@@ -106,6 +109,212 @@ async def _ensure_init():
         skill_phase="provisioning",
     )
     _initialized = True
+
+
+_HOST_ARGUMENT_NAMES = {
+    "host",
+    "hosts",
+    "target_host",
+    "controller_host",
+    "server_ssh_host",
+    "client_ssh_host",
+}
+
+
+def _contains_host_identity(value: Any, *, host_value: bool = False) -> bool:
+    if isinstance(value, str):
+        return host_value and bool(value.strip())
+    if isinstance(value, dict):
+        return any(
+            _contains_host_identity(
+                item, host_value=key in _HOST_ARGUMENT_NAMES or key == "host"
+            )
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(
+            _contains_host_identity(item, host_value=host_value) for item in value
+        )
+    if hasattr(value, "model_dump"):
+        return _contains_host_identity(value.model_dump(), host_value=True)
+    return False
+
+
+def _contains_registered_host_ref(value: Any, *, host_value: bool = False) -> bool:
+    from providers.host_identity import is_host_ref, parse_host_ref_argument
+
+    if isinstance(value, str):
+        return parse_host_ref_argument(value) is not None or (
+            host_value and is_host_ref(value)
+        )
+    if isinstance(value, dict):
+        return any(
+            _contains_registered_host_ref(
+                item, host_value=key in _HOST_ARGUMENT_NAMES or key == "host"
+            )
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(
+            _contains_registered_host_ref(item, host_value=host_value) for item in value
+        )
+    if hasattr(value, "model_dump"):
+        return _contains_registered_host_ref(value.model_dump(), host_value=True)
+    return False
+
+
+async def _resolve_host_reference_arguments(
+    tool: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[tuple[Any, ...], dict[str, Any], str | None, dict[str, str]]:
+    """Resolve app-owned host handles in a provisioning tool call."""
+    signature = inspect.signature(tool)
+    bound = signature.bind_partial(*args, **kwargs)
+    referenced = any(
+        _contains_host_identity(
+            value,
+            host_value=name in _HOST_ARGUMENT_NAMES or name == "targets",
+        )
+        for name, value in bound.arguments.items()
+        if name in _HOST_ARGUMENT_NAMES or name == "targets"
+    )
+    if not referenced:
+        return args, kwargs, None, {}
+
+    from providers.host_identity import (
+        is_host_ref,
+        parse_host_ref_argument,
+        resolve_app_host_reference,
+        ticket_host_identity_addresses,
+    )
+
+    ticket_id = os.environ.get("TICKET_ID", "").strip() or str(_ticket.get("id") or "")
+    if not ticket_id:
+        if any(
+            _contains_registered_host_ref(
+                value, host_value=name in _HOST_ARGUMENT_NAMES or name == "targets"
+            )
+            for name, value in bound.arguments.items()
+            if name in _HOST_ARGUMENT_NAMES or name == "targets"
+        ):
+            return args, kwargs, "host references require an owning ticket", {}
+        return args, kwargs, None, {}
+    try:
+        ticket = await assert_ticket_active(ticket_id)
+    except Exception:
+        logger.exception("Could not refresh ticket before resolving host references")
+        return (
+            args,
+            kwargs,
+            "ticket state is unavailable; host reference was not resolved",
+            {},
+        )
+    if ticket.get("status") == "rejected":
+        return args, kwargs, "the owning ticket is no longer active", {}
+    fields = ticket.get("custom_fields")
+    bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
+    trusted_hosts = ticket_host_identity_addresses(ticket)
+
+    class _HostReferenceError(ValueError):
+        pass
+
+    resolved_to_ref: dict[str, str] = {}
+
+    def resolve_value(
+        value: Any, *, host_value: bool = False, role: str | None = None
+    ) -> Any:
+        if isinstance(value, str) and host_value:
+            ref = parse_host_ref_argument(value)
+            if is_host_ref(value):
+                raise _HostReferenceError(
+                    "Host handles in tool arguments must use `host_ref:H<n>` syntax."
+                )
+            lookup = ref if ref is not None else value
+            canonical, error = resolve_app_host_reference(
+                lookup,
+                bindings,
+                allow_exact_hosts=trusted_hosts,
+                identity_field="ssh_host",
+                role=role,
+            )
+            if error or canonical is None:
+                raise _HostReferenceError(
+                    error or "host reference could not be resolved"
+                )
+            if ref is not None:
+                resolved_to_ref[canonical.casefold()] = f"host_ref:{ref}"
+            return canonical
+        if isinstance(value, dict):
+            return {
+                key: resolve_value(
+                    item,
+                    host_value=key in _HOST_ARGUMENT_NAMES or key == "host",
+                    role="controller" if key == "controller_host" else None,
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [resolve_value(item, host_value=host_value) for item in value]
+        if isinstance(value, tuple):
+            return tuple(resolve_value(item, host_value=host_value) for item in value)
+        if hasattr(value, "model_dump") and hasattr(value, "model_copy"):
+            data = resolve_value(value.model_dump())
+            return value.model_copy(update=data)
+        return value
+
+    try:
+        for name, value in list(bound.arguments.items()):
+            if name in _HOST_ARGUMENT_NAMES:
+                # `hosts` is a list of host strings; direct host fields are
+                # scalar identities. Nested host fields are handled below.
+                bound.arguments[name] = resolve_value(
+                    value,
+                    host_value=True,
+                    role="controller" if name == "controller_host" else None,
+                )
+            elif name == "targets":
+                bound.arguments[name] = resolve_value(value, host_value=True)
+    except _HostReferenceError as exc:
+        return args, kwargs, str(exc), {}
+    return bound.args, bound.kwargs, None, resolved_to_ref
+
+
+def _redact_resolved_host_refs(value: Any, resolved_to_ref: dict[str, str]) -> Any:
+    from providers.host_identity import redact_host_identity_payload
+
+    return redact_host_identity_payload(value, resolved_to_ref)
+
+
+def _resolve_host_references(tool: Any) -> Any:
+    """Expose the same ticket-owned handles to provisioning SSH tools."""
+
+    @functools.wraps(tool)
+    async def wrapped(*args: Any, **kwargs: Any) -> str:
+        (
+            resolved_args,
+            resolved_kwargs,
+            error,
+            resolved_to_ref,
+        ) = await _resolve_host_reference_arguments(tool, args, kwargs)
+        if error:
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "host_identity_unresolved",
+                    "message": error,
+                }
+            )
+        result = await tool(*resolved_args, **resolved_kwargs)
+        if not isinstance(result, str):
+            return result
+        if not resolved_to_ref:
+            return result
+        try:
+            payload = json.loads(result)
+        except (TypeError, ValueError):
+            return _redact_resolved_host_refs(result, resolved_to_ref)
+        return json.dumps(_redact_resolved_host_refs(payload, resolved_to_ref))
+
+    return wrapped
 
 
 # ---------------------------------------------------------------------------
@@ -1343,6 +1552,7 @@ async def _ensure_harness_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def check_platform_contract(
     hosts: list[str], harness_name: str, user: str = "root"
 ) -> str:
@@ -1373,6 +1583,7 @@ async def get_capability_catalog() -> str:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def check_host_prerequisites(hosts: list[str], user: str = "root") -> str:
     """Check if hosts have the required software installed (podman, git, jq, curl). Returns the status of each prerequisite per host."""
     await _ensure_init()
@@ -1381,6 +1592,7 @@ async def check_host_prerequisites(hosts: list[str], user: str = "root") -> str:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def install_packages(targets: list[dict], user: str = "root") -> str:
     """Install required packages on multiple hosts via the system package manager. Each target is {"host": "...", "packages": ["pkg1", "pkg2"]}."""
     await _ensure_init()
@@ -1397,6 +1609,7 @@ async def install_packages(targets: list[dict], user: str = "root") -> str:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def ensure_prerequisites(
     hosts: list[str],
     extra_packages: list[str] | None = None,
@@ -1450,6 +1663,7 @@ async def ensure_prerequisites(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def install_harness(
     hosts: list[str],
     harness_name: str,
@@ -1481,6 +1695,7 @@ async def install_harness(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def verify_harness_install(
     hosts: list[str],
     harness_name: str,
@@ -1507,6 +1722,7 @@ async def verify_harness_install(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def check_crucible_coordination_ports(
     hosts: list[str],
     controller_host: str = "",
@@ -1582,6 +1798,7 @@ async def check_crucible_coordination_ports(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def check_existing_install(
     hosts: list[str],
     harness_name: str,
@@ -1608,6 +1825,7 @@ async def check_existing_install(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def update_install(
     hosts: list[str],
     harness_name: str,
@@ -1634,6 +1852,7 @@ async def update_install(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def uninstall_harness(
     hosts: list[str],
     harness_name: str,
@@ -1659,6 +1878,7 @@ async def uninstall_harness(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def install_k3s(hosts: list[str], user: str = "root") -> str:
     """Install K3s (lightweight Kubernetes) on multiple hosts. K3s provides a single-node Kubernetes cluster that crucible uses for kube endpoints."""
     await _ensure_init()
@@ -1713,6 +1933,7 @@ async def read_skills(docs: list[dict]) -> str:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def disable_firewall(host: str, user: str = "root") -> str:
     """Flush all iptables/ip6tables rules and set default policies to ACCEPT on a host. Use this on dedicated benchmark hosts before running connectivity checks or benchmarks — fresh lab hosts often block benchmark ports (30002/30003 for uperf, etc.) by default. Do NOT call this on shared or production hosts."""
     await _ensure_init()
@@ -1753,6 +1974,7 @@ async def disable_firewall(host: str, user: str = "root") -> str:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def open_firewall_port(
     host: str,
     ports: list[int],
@@ -1962,6 +2184,7 @@ async def _tune_nic_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def tune_nic(
     host: str,
     interface: str,
@@ -2061,6 +2284,7 @@ async def _read_xps(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def configure_xps(
     host: str,
     interface: str,
@@ -2273,6 +2497,7 @@ async def _configure_xps_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def get_nic_state(
     host: str,
     interface: str,
@@ -2794,6 +3019,7 @@ async def _reset_flow_steering_one(host: str, interface: str) -> dict:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def configure_flow_steering(
     host: str,
     interface: str,
@@ -2833,6 +3059,7 @@ async def configure_flow_steering(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def get_flow_steering_rules(targets: list[FlowSteeringTarget]) -> str:
     """Read the active RX ntuple flow-steering rules from a NIC.
 
@@ -2882,6 +3109,7 @@ async def get_flow_steering_rules(targets: list[FlowSteeringTarget]) -> str:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def reset_flow_steering(
     host: str,
     interface: str,
@@ -2977,6 +3205,7 @@ async def _tune_tcp_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def tune_tcp(
     host: str,
     interface: str | None = None,
@@ -3604,6 +3833,7 @@ async def _pin_irq_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def get_irq_affinity(
     host: str,
     interface: str = "",
@@ -3765,6 +3995,7 @@ async def _get_irq_affinity_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def pin_irq(
     host: str,
     interface: str = "",
@@ -3987,6 +4218,7 @@ async def _reset_irq_pinning_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def reset_irq_pinning(
     host: str,
     interface: str = "",
@@ -4391,6 +4623,7 @@ async def _verify_host_tuning_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def verify_host_tuning(
     host: str,
     interface: str,
@@ -4431,6 +4664,7 @@ async def verify_host_tuning(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def tune_hosts(targets: list[dict]) -> str:
     """Apply tuning to multiple hosts in one call. Runs tune_nic → tune_tcp → pin_irq → configure_xps (if requested) → disable_firewall (if requested) → verify_host_tuning for each host concurrently. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address."""
     await _ensure_init()
@@ -4646,6 +4880,7 @@ async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def nm_set_mtu(host: str, interface: str, mtu: int, user: str = "root") -> str:
     """Set the MTU on a network interface persistently via NetworkManager. Using 'ip link set mtu' is NOT persistent — NM overrides it on connection events. This tool modifies the NM connection profile and brings it up. Read skills/general/network-manager.md before calling. MTU 9000 requires end-to-end switch support — do not set it unless the user explicitly requests jumbo frames."""
     await _ensure_init()
@@ -4653,6 +4888,7 @@ async def nm_set_mtu(host: str, interface: str, mtu: int, user: str = "root") ->
 
 
 @mcp.tool()
+@_resolve_host_references
 async def nm_set_ip(
     host: str,
     interface: str,
@@ -4703,6 +4939,7 @@ async def nm_set_ip(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def nm_set_dhcp(host: str, interface: str, user: str = "root") -> str:
     """Switch an interface to DHCP via NetworkManager."""
     await _ensure_init()
@@ -4725,6 +4962,7 @@ async def nm_set_dhcp(host: str, interface: str, user: str = "root") -> str:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def nm_show_connection(host: str, interface: str, user: str = "root") -> str:
     """Show the current NetworkManager connection profile for an interface. Returns IP method, addresses, MTU, and connection name. Use this to audit actual interface configuration before a benchmark."""
     await _ensure_init()
@@ -4751,6 +4989,7 @@ async def nm_show_connection(host: str, interface: str, user: str = "root") -> s
 
 
 @mcp.tool()
+@_resolve_host_references
 async def nm_verify_interface(
     host: str,
     interface: str,
@@ -4808,6 +5047,7 @@ async def nm_verify_interface(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def ensure_harness_installed(
     hosts: list[str],
     harness_name: str,
@@ -5578,6 +5818,7 @@ async def _select_default_kernel_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def get_kernel_inventory(
     hosts: list[str],
     kernel: str = "",
@@ -5623,6 +5864,7 @@ async def get_kernel_inventory(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def prepare_kernel_change(
     hosts: list[str],
     kernel: str,
@@ -5721,6 +5963,7 @@ async def prepare_kernel_change(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def install_kernel(
     hosts: list[str],
     kernel: str,
@@ -5815,6 +6058,7 @@ async def install_kernel(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def select_default_kernel(
     hosts: list[str],
     kernel: str,
@@ -6155,6 +6399,7 @@ async def _reboot_and_verify_one(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def reboot_hosts_and_verify(
     hosts: list[str],
     expected_kernel: str,
@@ -6415,6 +6660,7 @@ async def reboot_hosts_and_verify(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def verify_kernel_state(
     hosts: list[str],
     expected_kernel: str,
@@ -6793,6 +7039,7 @@ async def _write_repo_cleanup_checkpoint(
 
 
 @mcp.tool()
+@_resolve_host_references
 async def run_repo_cleanup(hosts: list[str]) -> str:
     """Remove this ticket's kernel repository file from the assigned hosts. Idempotent; runs at the end of the final kernel transition so the unauthenticated package source does not outlive the ticket."""
     await _ensure_init()
@@ -6988,6 +7235,7 @@ async def run_repo_cleanup(hosts: list[str]) -> str:
 
 
 @mcp.tool()
+@_resolve_host_references
 async def capture_environment_fingerprint(
     hosts: list[str],
 ) -> str:

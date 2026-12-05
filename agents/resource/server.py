@@ -12,7 +12,9 @@ Connected via: AgentMCPClient (agents/mcp_client.py)
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -28,10 +30,12 @@ if _project_root not in sys.path:
 
 from agents.mcp_audit import create_ticket_mcp
 from agents.server_utils import (
+    assert_ticket_active,
     build_organization_skill_resolver_async,
     build_secrets_provider,
     build_ssh_from_ticket,
     get_board_selector,
+    ticket_state_headers,
 )
 from agents.skill_gateway import SKILL_GATEWAY_TOOL_DESCRIPTION, skill_context_gateway
 from paths import get_default_ssh_key
@@ -105,6 +109,101 @@ async def _ensure_init():
     fields = _ticket.get("custom_fields", {})
     if fields.get("resource_reservation_outcome_unknown") is True:
         _latch_unknown_reservation()
+
+
+def _resolve_resource_host_reference(tool: Any) -> Any:
+    """Resolve a ticket-owned host handle before resource-agent SSH probes."""
+
+    @functools.wraps(tool)
+    async def wrapped(*args: Any, **kwargs: Any) -> str:
+        bound = inspect.signature(tool).bind_partial(*args, **kwargs)
+        host = bound.arguments.get("host")
+        if not isinstance(host, str):
+            return await tool(*args, **kwargs)
+        from providers.host_identity import (
+            is_host_ref,
+            parse_host_ref_argument,
+            resolve_app_host_reference,
+            ticket_host_identity_addresses,
+        )
+
+        ref = parse_host_ref_argument(host)
+        if is_host_ref(host):
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "ambiguous_host_reference_syntax",
+                    "message": "Host handles in tool arguments must use `host_ref:H<n>` syntax.",
+                }
+            )
+        ticket_id = os.environ.get("TICKET_ID", "").strip() or str(
+            _ticket.get("id") or ""
+        )
+        if not ticket_id:
+            if ref is None:
+                return await tool(*args, **kwargs)
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "host_identity_unresolved",
+                    "message": "host references require an owning ticket",
+                }
+            )
+        try:
+            ticket = await assert_ticket_active(ticket_id)
+        except Exception:
+            logger.exception("Could not refresh ticket before resolving host reference")
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "host_identity_unresolved",
+                    "message": "ticket state is unavailable; host reference was not resolved",
+                }
+            )
+        if ticket.get("status") == "rejected":
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "ticket_inactive",
+                    "message": "the owning ticket is no longer active",
+                }
+            )
+        fields = ticket.get("custom_fields")
+        bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
+        canonical, error = resolve_app_host_reference(
+            ref if ref is not None else host,
+            bindings,
+            allow_exact_hosts=ticket_host_identity_addresses(ticket),
+            identity_field="ssh_host",
+        )
+        if error or canonical is None:
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "host_identity_unresolved",
+                    "message": error or "host reference could not be resolved",
+                }
+            )
+        bound.arguments["host"] = canonical
+        result = await tool(*bound.args, **bound.kwargs)
+        if isinstance(result, str) and ref is not None:
+            try:
+                payload = json.loads(result)
+            except (TypeError, ValueError):
+                return result
+
+            return json.dumps(_redact_resource_host_ref_output(payload, canonical, ref))
+        return result
+
+    return wrapped
+
+
+def _redact_resource_host_ref_output(value: Any, canonical: str, ref: str) -> Any:
+    from providers.host_identity import redact_host_identity_payload
+
+    return redact_host_identity_payload(
+        value, {canonical.casefold(): f"host_ref:{ref}"}
+    )
 
 
 async def _get_skill_provider():
@@ -292,6 +391,383 @@ def _record_reservation_selection(
     history.append(record)
     metadata["reservation_selections"] = history
     result["provider_metadata"] = metadata
+
+
+def _allocated_endpoint_identities(
+    ticket_fields: dict[str, Any],
+    hosts: Any,
+    provider: str,
+    selection: dict[str, Any],
+    provider_metadata: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Map provider-returned hosts to authoritative ticket roles and IPs."""
+    if not isinstance(hosts, list) or any(
+        not isinstance(host, str) or not host.strip() for host in hosts
+    ):
+        return [], "provider returned no complete host identity list"
+    allocated_hosts = [host.strip() for host in hosts]
+
+    def host_key(value: str) -> str:
+        return value.strip().rstrip(".").casefold()
+
+    if len({host_key(host) for host in allocated_hosts}) != len(allocated_hosts):
+        return [], "provider returned duplicate host identities"
+
+    provider_roles: list[str] = []
+    # AWS emits one host batch per instance_specs entry, in selection order.
+    # _get_instance_ips restores the EC2 response to instance_ids order, so
+    # these roles are authoritative for the corresponding returned hosts.
+    specs = selection.get("instance_specs") if provider == "aws" else None
+    if isinstance(specs, list):
+        for spec in specs:
+            role = spec.get("role") if isinstance(spec, dict) else None
+            try:
+                count = int(spec.get("count", 1)) if isinstance(spec, dict) else 0
+            except (TypeError, ValueError):
+                count = 0
+            if not isinstance(role, str) or not role.strip() or count < 1:
+                provider_roles = []
+                break
+            provider_roles.extend([role.strip().casefold()] * count)
+        if len(provider_roles) != len(allocated_hosts):
+            provider_roles = []
+
+    required = ticket_fields.get("required_hosts")
+    required_hosts = (
+        [item for item in required if isinstance(item, dict)]
+        if isinstance(required, list)
+        else []
+    )
+    managed = [item for item in required_hosts if not item.get("host")]
+
+    role_sets: list[list[str]] = []
+    for required_host in managed:
+        raw_roles = required_host.get("roles") or []
+        if isinstance(raw_roles, str):
+            raw_roles = [raw_roles]
+        role_sets.append(
+            sorted(
+                {
+                    role.strip().casefold()
+                    for role in raw_roles
+                    if isinstance(role, str) and role.strip()
+                }
+            )
+        )
+
+    ip_mapping = provider_metadata.get("ip_mapping")
+    ip_mapping = ip_mapping if isinstance(ip_mapping, dict) else {}
+    current_identity_keys = {host_key(host) for host in allocated_hosts}
+    for public, private in ip_mapping.items():
+        if not isinstance(public, str) or not isinstance(private, str):
+            continue
+        if (
+            host_key(public) in current_identity_keys
+            or host_key(private) in current_identity_keys
+        ):
+            current_identity_keys.update({host_key(public), host_key(private)})
+
+    remaining_slots = list(role_sets)
+
+    def consume_existing_allocation(roles: list[str]) -> bool:
+        normalized = sorted(
+            set(role.strip().casefold() for role in roles if role.strip())
+        )
+        exact = [
+            index for index, slot in enumerate(remaining_slots) if slot == normalized
+        ]
+        if not exact:
+            exact = [
+                index
+                for index, slot in enumerate(remaining_slots)
+                if normalized and set(normalized).issubset(set(slot))
+            ]
+        if not exact:
+            return False
+        if len({tuple(remaining_slots[index]) for index in exact}) > 1:
+            return False
+        remaining_slots.pop(exact[0])
+        return True
+
+    if required_hosts:
+        existing_bindings = ticket_fields.get("host_bindings", {})
+        if not isinstance(existing_bindings, dict):
+            return [], "ticket host registry is malformed during role accounting"
+        for binding in existing_bindings.values():
+            if not isinstance(binding, dict):
+                continue
+            allocations = binding.get("allocation_provenance", [])
+            if not isinstance(allocations, list) or not allocations:
+                continue
+            identities = {
+                host_key(value)
+                for value in (binding.get("host"), binding.get("ssh_host"))
+                if isinstance(value, str) and value.strip()
+            }
+            if identities.intersection(current_identity_keys):
+                # A replay of this same provider batch must remain idempotent.
+                continue
+            recorded_roles = None
+            for allocation in allocations:
+                if isinstance(allocation, dict) and isinstance(
+                    allocation.get("roles"), list
+                ):
+                    recorded_roles = allocation["roles"]
+                    break
+            if not isinstance(recorded_roles, list):
+                recorded_roles = binding.get("roles", [])
+            if not consume_existing_allocation(
+                [role for role in recorded_roles if isinstance(role, str)]
+            ):
+                return [], (
+                    "existing provider allocations cannot be matched one-to-one "
+                    "to the remaining required host roles"
+                )
+
+    quads_roles_in_provider_order: list[list[str]] = []
+    if provider == "quads" and required_hosts:
+        selected_hostnames = selection.get("hostnames")
+        # QUADS selection validation normalizes hostnames into requirement
+        # order, and reserve returns that exact list unchanged. Require equality
+        # here so a provider response that violates the contract fails closed.
+        if (
+            isinstance(selected_hostnames, list)
+            and len(selected_hostnames) == len(allocated_hosts)
+            and len(role_sets) == len(allocated_hosts)
+            and all(isinstance(host, str) for host in selected_hostnames)
+            and [host.strip().rstrip(".").casefold() for host in selected_hostnames]
+            == [host.rstrip(".").casefold() for host in allocated_hosts]
+        ):
+            quads_roles_in_provider_order = role_sets
+
+    assignments: list[tuple[str, list[str]]] = []
+    if required_hosts:
+        if provider_roles:
+            if len(provider_roles) != len(allocated_hosts):
+                return (
+                    [],
+                    "provider role mapping does not match its returned host batch",
+                )
+            for host, provider_role in zip(allocated_hosts, provider_roles):
+                if not remaining_slots:
+                    return [], (
+                        "provider role mapping exceeds the remaining required "
+                        f"host count at role {provider_role!r}"
+                    )
+                matches = [
+                    index
+                    for index, roles in enumerate(remaining_slots)
+                    if not roles or provider_role in roles
+                ]
+                if not matches:
+                    return [], (
+                        "provider selection roles do not match the remaining "
+                        f"ticket requirements for role {provider_role!r}"
+                    )
+                distinct_matches = {tuple(remaining_slots[index]) for index in matches}
+                if len(distinct_matches) > 1:
+                    return [], (
+                        "provider role maps to multiple distinct remaining ticket "
+                        f"requirements for role {provider_role!r}"
+                    )
+                slot_index = matches[0]
+                matched_roles = remaining_slots.pop(slot_index)
+                assignments.append((host, matched_roles or [provider_role]))
+        elif quads_roles_in_provider_order:
+            if not all(quads_roles_in_provider_order):
+                return [], "QUADS host order has no authoritative role mapping"
+            for host, roles in zip(allocated_hosts, quads_roles_in_provider_order):
+                matches = [
+                    index for index, slot in enumerate(remaining_slots) if slot == roles
+                ]
+                if not matches:
+                    return [], "QUADS host batch exceeds the remaining ticket roles"
+                remaining_slots.pop(matches[0])
+                assignments.append((host, roles))
+        elif (
+            len(allocated_hosts) == 1
+            and len(remaining_slots) == 1
+            and remaining_slots[0]
+        ):
+            assignments = [(allocated_hosts[0], remaining_slots.pop(0))]
+        elif (
+            remaining_slots
+            and remaining_slots[0]
+            and all(roles == remaining_slots[0] for roles in remaining_slots)
+            and len(allocated_hosts) <= len(remaining_slots)
+        ):
+            # Positional host order is harmless only when every host has the
+            # exact same authoritative role set.
+            assignments = [(host, remaining_slots.pop(0)) for host in allocated_hosts]
+        else:
+            return [], (
+                "provider host order cannot be tied to distinct ticket roles; "
+                "an explicit provider role mapping is required"
+            )
+    else:
+        if not provider_roles:
+            return [], (
+                "provider allocation has no role mapping from the ticket selection"
+            )
+        assignments = [
+            (
+                host,
+                [provider_roles[index]] if provider_roles else [],
+            )
+            for index, host in enumerate(allocated_hosts)
+        ]
+
+    reverse_mapping = {
+        str(private): str(public)
+        for public, private in ip_mapping.items()
+        if isinstance(public, str) and isinstance(private, str)
+    }
+    endpoints: list[dict[str, Any]] = []
+    for provider_host, roles in assignments:
+        endpoint = provider_host
+        ssh_host = provider_host
+        if isinstance(ip_mapping.get(provider_host), str):
+            endpoint = ip_mapping[provider_host]
+        elif provider_host in reverse_mapping:
+            ssh_host = reverse_mapping[provider_host]
+        binding: dict[str, Any] = {
+            "host": endpoint,
+            "roles": roles,
+        }
+        if ssh_host.casefold() != endpoint.casefold():
+            binding["ssh_host"] = ssh_host
+        endpoints.append(binding)
+    if not endpoints:
+        return [], "provider allocation has no managed endpoints to register"
+    return endpoints, None
+
+
+async def _register_allocated_hosts_if_available(
+    ticket_id: str | None,
+    provider: str,
+    selection: dict[str, Any],
+    result: dict[str, Any],
+) -> None:
+    """Register exact successful provider identities through app-owned state."""
+    resolved_ticket_id = (
+        ticket_id or os.environ.get("TICKET_ID", "") or _ticket.get("id", "")
+    )
+    hosts = result.get("hosts")
+    metadata = result.get("provider_metadata")
+    if not resolved_ticket_id or not isinstance(hosts, list) or not hosts:
+        return
+    ticket = await assert_ticket_active(resolved_ticket_id)
+    if ticket.get("status") == "rejected":
+        result["host_bindings_status"] = "unavailable"
+        result["host_bindings_reason"] = "ticket is no longer active"
+        return
+    fields = ticket.get("custom_fields")
+    endpoints, error = _allocated_endpoint_identities(
+        fields if isinstance(fields, dict) else {},
+        hosts,
+        provider,
+        selection,
+        metadata if isinstance(metadata, dict) else {},
+    )
+    if error:
+        logger.warning(
+            "[resource] Could not derive ticket host bindings from %s allocation: %s",
+            provider,
+            error,
+        )
+        result["host_bindings_status"] = "unavailable"
+        result["host_bindings_reason"] = error
+        return
+    reservation_id = _reservation_identity(result)
+    if not reservation_id:
+        result["host_bindings_status"] = "unavailable"
+        result["host_bindings_reason"] = "allocation has no stable reservation identity"
+        return
+    try:
+        references, error = await _persist_allocated_host_bindings(
+            resolved_ticket_id,
+            provider,
+            reservation_id,
+            endpoints,
+        )
+    except Exception as exc:
+        logger.exception("[resource] Could not register provider-assigned hosts")
+        references, error = None, f"state-store update failed ({type(exc).__name__})"
+    if error or references is None:
+        logger.warning(
+            "[resource] Could not persist host bindings for %s allocation: %s",
+            provider,
+            error or "unknown registry error",
+        )
+        result["host_bindings_status"] = "unavailable"
+        result["host_bindings_reason"] = error or "host registry update failed"
+        return
+    result["host_bindings_status"] = "registered"
+    result["host_references"] = references
+
+
+async def _persist_allocated_host_bindings(
+    ticket_id: str,
+    provider: str,
+    reservation_id: str,
+    endpoints: list[dict[str, Any]],
+) -> tuple[list[str] | None, str | None]:
+    """Persist trusted provider identities through the ticket registry CAS."""
+    from providers.execution import AuditedAsyncHTTPClient
+    from providers.host_identity import (
+        host_bindings_fingerprint,
+        register_allocated_host_bindings,
+    )
+
+    endpoint_digest = host_bindings_fingerprint({"endpoints": endpoints})
+    source_id = f"resource:{provider}:{reservation_id}"
+    provenance = {
+        "source": "resource_allocation",
+        "source_id": source_id,
+        "provider": provider,
+        "reservation_id": reservation_id,
+        "digest": endpoint_digest,
+    }
+    store_url = os.environ.get("STATE_STORE_URL", "http://localhost:8090")
+    for _attempt in range(3):
+        ticket = await assert_ticket_active(ticket_id)
+        if ticket.get("status") == "rejected":
+            return None, "ticket is no longer active"
+        fields = ticket.get("custom_fields")
+        existing = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
+        merged, error = register_allocated_host_bindings(
+            existing,
+            endpoints,
+            provenance=provenance,
+        )
+        if error or merged is None:
+            return None, error or "host bindings could not be merged"
+        async with AuditedAsyncHTTPClient(
+            timeout=10.0, headers=ticket_state_headers()
+        ) as client:
+            response = await client.patch(
+                f"{store_url}/api/v1/tickets/{ticket_id}/host-bindings",
+                json={
+                    "bindings": merged,
+                    "expected_bindings": existing,
+                    "source": "resource_allocation",
+                },
+            )
+        if response.status_code == 409:
+            continue
+        response.raise_for_status()
+        handles = [
+            ref
+            for ref, binding in merged.items()
+            if isinstance(binding, dict)
+            and any(
+                str(binding.get("host", "")).casefold()
+                == str(endpoint.get("host", "")).casefold()
+                for endpoint in endpoints
+            )
+        ]
+        return sorted(set(handles), key=lambda ref: int(ref[1:])), None
+    return None, "host registry changed repeatedly during allocation registration"
 
 
 def _split_reservation_ids(value: Any) -> list[str]:
@@ -1449,6 +1925,24 @@ async def reserve_resources(
         else:
             _reservation_uncertain = False
             _resources_allocated = resources_allocated_before
+
+    if not unknown_outcome and not reservation_failed(result):
+        try:
+            await _register_allocated_hosts_if_available(
+                ticket_id,
+                provider,
+                selection,
+                result,
+            )
+        except Exception as exc:
+            logger.exception(
+                "[resource] Allocated hosts could not be registered in ticket state"
+            )
+            result["host_bindings_status"] = "unavailable"
+            result["host_bindings_reason"] = (
+                f"ticket registry update failed ({type(exc).__name__})"
+            )
+
     if unknown_outcome:
         _latch_unknown_reservation()
     if not reservation_failed(result):
@@ -1525,6 +2019,7 @@ async def get_reservation_status(provider: str, reservation_id: str) -> str:
 
 
 @mcp.tool()
+@_resolve_resource_host_reference
 async def validate_host(
     host: str, ssh_key_path: str = "", ssh_user: str = "root"
 ) -> str:

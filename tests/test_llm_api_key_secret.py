@@ -61,7 +61,8 @@ class TestAPIKeySecretConfig:
 
         assert config.get_agent_llm_config("review")["api_key_secret"] == "llm/key"
 
-    def test_effective_safety_profiles_do_not_use_mock_fallback(self):
+    def test_effective_safety_profiles_do_not_use_mock_fallback(self, monkeypatch):
+        monkeypatch.delenv("CLOUD_ML_REGION", raising=False)
         secret_ref_field = "".join(("api", "_", "key", "_", "secret"))
         config = _config(
             {

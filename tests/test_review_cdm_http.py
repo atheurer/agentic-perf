@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -23,11 +24,19 @@ class ReviewMCP:
             assert arguments == {"limit": 1000, "offset": 0}
             return json.dumps(
                 {
-                    "runs": [{"run_id": "historical-1", "path": "/runs/historical-1"}],
+                    "runs": [
+                        {
+                            "run_id": "historical-1",
+                            "path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1",
+                            "status": "failed",
+                        }
+                    ],
                     "complete": True,
                 }
             )
         if name == "get_local_run_summary":
+            if arguments["run_path"].endswith("no-summary"):
+                raise RuntimeError("result-summary unavailable")
             return json.dumps({"summary": {"status": "historical"}})
         if name == "list_run_artifacts":
             if "mcp_job_id" in arguments and arguments["mcp_job_id"] != "job-1":
@@ -82,35 +91,297 @@ def review_mcp(monkeypatch):
     adapter = ReviewMCP()
     monkeypatch.setattr(review, "_cdm_initialized", True)
     monkeypatch.setattr(review, "_initialized", False)
-    monkeypatch.setattr(
-        review,
-        "_ticket",
-        {
-            "id": "PERF-REVIEW",
-            "custom_fields": {
-                "assigned_hardware_ips": {"controller": "controller.example"}
+    ticket = {
+        "id": "PERF-REVIEW",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {
+                    "host": "controller.example",
+                    "roles": ["controller"],
+                }
             },
         },
-    )
+    }
+    monkeypatch.setattr(review, "_ticket", ticket)
     monkeypatch.setattr(review, "_crucible_mcp", adapter)
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return ticket
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return Response()
+
+    monkeypatch.setattr(review, "AuditedAsyncHTTPClient", lambda **_kwargs: Client())
     return adapter
 
 
 @pytest.mark.asyncio
 async def test_summary_uses_direct_mcp_job_and_bounded_historical_lookup(review_mcp):
-    direct = json.loads(await review.get_run_summary("controller.example", "job-1"))
+    direct = json.loads(await review.get_run_summary("H1", "job-1"))
     assert direct["identifier_type"] == "mcp_job"
     assert direct["summary"] == {"status": "completed"}
     assert ("get_run_summary", {"mcp_job_id": "job-1"}) in review_mcp.calls
 
-    historical = json.loads(
-        await review.get_run_summary("controller.example", "historical-1")
-    )
+    historical = json.loads(await review.get_run_summary("H1", "historical-1"))
     assert historical["identifier_type"] == "historical_run"
     assert historical["summary"] == {"status": "historical"}
-    assert ("get_local_run_summary", {"run_path": "/runs/historical-1"}) in (
-        review_mcp.calls
+    assert (
+        "get_local_run_summary",
+        {"run_path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1"},
+    ) in (review_mcp.calls)
+
+
+@pytest.mark.asyncio
+async def test_summary_only_uses_ssh_when_mcp_is_unavailable(review_mcp, monkeypatch):
+    monkeypatch.setattr(review, "_crucible_mcp", None)
+
+    class SSH:
+        async def run(self, _host, command, *, timeout, mutating):
+            if "result-summary.json" in command:
+                payload = {
+                    "summary": {
+                        "status": "status-from-file",
+                        "run_status": "run-status-from-file",
+                        "run_id": "run-id-from-file",
+                        "runs": [{"throughput": 84}],
+                    }
+                }
+            elif '"run_root":str(configured_run_root())' in command:
+                payload = {"run_root": "/var/lib/crucible/run"}
+            else:
+                payload = {
+                    "complete": True,
+                    "runs": [
+                        {
+                            "run_id": "historical-1",
+                            "path": (
+                                "/var/lib/crucible/run/iperf--2026-12-03--historical-1"
+                            ),
+                            "status": "failed",
+                        }
+                    ],
+                    "run_root": "/var/lib/crucible/run",
+                    "scanned": 1,
+                }
+            return SimpleNamespace(exit_code=0, stdout=json.dumps(payload), stderr="")
+
+    ssh = SSH()
+
+    async def ensure_ssh():
+        monkeypatch.setattr(review, "_ssh", ssh)
+
+    async def missing_mcp_adapter(*_args, **_kwargs):
+        return None, None
+
+    monkeypatch.setattr(review, "_ssh", None)
+    monkeypatch.setattr(review, "_ensure_init", ensure_ssh)
+    monkeypatch.setattr(review, "_review_adapter", missing_mcp_adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "ok"
+    assert result["summary_status"] == "available"
+    assert result["identifier_type"] == "historical_run"
+    assert result["run_id"] == "historical-1"
+    assert result["run_status"] == "failed"
+    assert "summary_error" not in result
+    assert result["summary"] == {
+        "status": "status-from-file",
+        "run_status": "run-status-from-file",
+        "run_id": "run-id-from-file",
+        "runs": [{"throughput": 84}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_summary_only_uses_ssh_when_mcp_transport_fails(review_mcp, monkeypatch):
+    class TransportDown:
+        async def call_tool(self, _name, _arguments):
+            raise OSError("connection refused")
+
+    adapter = TransportDown()
+
+    class SSH:
+        async def run(self, _host, command, *, timeout, mutating):
+            if "result-summary.json" in command:
+                payload = {
+                    "summary": {
+                        "status": "summary-file-status",
+                        "runs": [{"throughput": 84}],
+                    }
+                }
+            elif '"run_root":str(configured_run_root())' in command:
+                payload = {"run_root": "/var/lib/crucible/run"}
+            else:
+                payload = {
+                    "complete": True,
+                    "runs": [
+                        {
+                            "run_id": "historical-1",
+                            "path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1",
+                            "status": "failed",
+                        }
+                    ],
+                    "run_root": "/var/lib/crucible/run",
+                    "scanned": 1,
+                }
+            return SimpleNamespace(exit_code=0, stdout=json.dumps(payload), stderr="")
+
+    ssh = SSH()
+
+    async def ensure_ssh():
+        monkeypatch.setattr(review, "_ssh", ssh)
+
+    async def transport_failed_adapter(*_args, **_kwargs):
+        return adapter, None
+
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+    monkeypatch.setattr(review, "_ssh", None)
+    monkeypatch.setattr(review, "_ensure_init", ensure_ssh)
+    monkeypatch.setattr(review, "_review_adapter", transport_failed_adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "ok"
+    assert result["run_id"] == "historical-1"
+    assert result["run_status"] == "failed"
+    assert result["summary"] == {
+        "status": "summary-file-status",
+        "runs": [{"throughput": 84}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_summary_only_uses_ssh_when_mcp_secret_is_missing(
+    review_mcp, monkeypatch
+):
+    from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPSettings
+
+    class MissingSecretProvider:
+        async def get_secret(self, _name):
+            return None
+
+    adapter = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-REVIEW",
+        agent_id="review-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=MissingSecretProvider(),
     )
+
+    class SSH:
+        async def run(self, _host, command, *, timeout, mutating):
+            if "result-summary.json" in command:
+                payload = {"summary": {"runs": [{"throughput": 84}]}}
+            elif '"run_root":str(configured_run_root())' in command:
+                payload = {"run_root": "/var/lib/crucible/run"}
+            else:
+                payload = {
+                    "complete": True,
+                    "runs": [
+                        {
+                            "run_id": "historical-1",
+                            "path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1",
+                            "status": "failed",
+                        }
+                    ],
+                    "run_root": "/var/lib/crucible/run",
+                    "scanned": 1,
+                }
+            return SimpleNamespace(exit_code=0, stdout=json.dumps(payload), stderr="")
+
+    ssh = SSH()
+
+    async def ensure_ssh():
+        monkeypatch.setattr(review, "_ssh", ssh)
+
+    async def return_adapter(*_args, **_kwargs):
+        return adapter, None
+
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+    monkeypatch.setattr(review, "_ssh", None)
+    monkeypatch.setattr(review, "_ensure_init", ensure_ssh)
+    monkeypatch.setattr(review, "_review_adapter", return_adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "ok"
+    assert result["summary_status"] == "available"
+    assert result["summary"]["runs"] == [{"throughput": 84}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_summary_missing_mcp_secret_is_preserved_when_ssh_fails(
+    review_mcp, monkeypatch, raises
+):
+    from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPSettings
+
+    class MissingSecretProvider:
+        async def get_secret(self, _name):
+            return None
+
+    adapter = CrucibleMCPAdapter(
+        controller="controller.example",
+        ticket_id="PERF-REVIEW",
+        agent_id="review-agent",
+        settings=CrucibleMCPSettings(),
+        secrets_provider=MissingSecretProvider(),
+    )
+
+    class UnavailableSSH:
+        async def run(self, _host, _command, *, timeout, mutating):
+            if raises:
+                raise OSError("SSH connection refused")
+            return SimpleNamespace(exit_code=255, stdout="", stderr="SSH unavailable")
+
+    ssh = UnavailableSSH()
+
+    async def ensure_ssh():
+        monkeypatch.setattr(review, "_ssh", ssh)
+
+    async def return_adapter(*_args, **_kwargs):
+        return adapter, None
+
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+    monkeypatch.setattr(review, "_ssh", None)
+    monkeypatch.setattr(review, "_ensure_init", ensure_ssh)
+    monkeypatch.setattr(review, "_review_adapter", return_adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "error"
+    assert result["reason"] == "secret_missing"
+    assert "bearer token is missing" in result["message"]
+    assert result["ssh_fallback_error"] == (
+        "The authorized SSH historical run lookup also failed."
+    )
+
+
+@pytest.mark.asyncio
+async def test_summary_only_preserves_structured_mcp_application_error(
+    review_mcp, monkeypatch
+):
+    adapter = StructuredErrorMCP()
+    monkeypatch.setattr(review, "_crucible_mcp", adapter)
+
+    result = json.loads(await review.get_run_summary("H1", "historical-1"))
+
+    assert result["status"] == "error"
+    assert result["reason"] == "result_unavailable"
+    assert result["message"] == "local run summary is unavailable"
 
 
 @pytest.mark.asyncio
@@ -155,7 +426,11 @@ async def test_artifacts_use_full_pages_and_bounded_reads(review_mcp):
     assert historical_second["complete"]
     assert (
         "list_run_artifacts",
-        {"run_path": "/runs/historical-1", "limit": 1000, "offset": 1},
+        {
+            "run_path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1",
+            "limit": 1000,
+            "offset": 1,
+        },
     ) in review_mcp.calls
 
     payload = json.loads(
@@ -172,7 +447,7 @@ async def test_artifacts_use_full_pages_and_bounded_reads(review_mcp):
     assert (
         "get_run_artifact",
         {
-            "run_path": "/runs/historical-1",
+            "run_path": "/var/lib/crucible/run/iperf--2026-12-03--historical-1",
             "artifact_path": "results.json",
             "offset": 13,
             "limit": 100,
@@ -757,23 +1032,87 @@ async def test_comparison_reports_ambiguous_periods_without_query(review_mcp):
 
 
 @pytest.mark.asyncio
-async def test_review_tools_reject_controller_and_contract_mismatches(monkeypatch):
+async def test_review_tools_reject_controller_and_contract_mismatches(
+    review_mcp, monkeypatch
+):
     monkeypatch.setattr(review, "_cdm_initialized", True)
-    monkeypatch.setattr(review, "_ticket", {})
     monkeypatch.setattr(review, "_crucible_mcp", None)
+    monkeypatch.setattr(
+        review.CrucibleMCPAdapter, "from_config", lambda **_kwargs: None
+    )
     mismatch = json.loads(await review.get_run_summary("other.example", "job-1"))
     assert mismatch["reason"] == "controller_mismatch"
 
-    monkeypatch.setattr(
-        review,
-        "_ticket",
-        {
-            "custom_fields": {
-                "assigned_hardware_ips": {"controller": "controller.example"}
-            }
-        },
-    )
     unsupported = json.loads(
         await review.get_run_summary("controller.example", "job-1")
     )
-    assert unsupported["reason"] == "unsupported_controller"
+    assert unsupported["reason"] == "historical_lookup_unavailable"
+
+
+def _install_legacy_review_ticket(monkeypatch, *, run_id="historical-1"):
+    ticket = {
+        "id": "PERF-LEGACY-REVIEW",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "run_id": run_id,
+            "benchmark_validation": {
+                "validation_id": "legacy-validation-1",
+                "harness": "crucible",
+                "controller": "controller.example",
+            },
+        },
+    }
+    monkeypatch.setattr(review, "_ticket", ticket)
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return ticket
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return Response()
+
+    monkeypatch.setattr(review, "AuditedAsyncHTTPClient", lambda **_kwargs: Client())
+
+
+@pytest.mark.asyncio
+async def test_legacy_inflight_review_uses_only_validated_ticket_run(
+    review_mcp, monkeypatch
+):
+    monkeypatch.setattr(review, "_cdm_initialized", True)
+    _install_legacy_review_ticket(monkeypatch)
+
+    summary = json.loads(
+        await review.get_run_summary("controller.example", "historical-1")
+    )
+    assert summary["summary_status"] == "available"
+    assert summary["identifier_type"] == "historical_run"
+    assert summary["run_id"] == "historical-1"
+    assert any(call[0] == "get_run_summary" for call in review_mcp.calls)
+
+
+@pytest.mark.asyncio
+async def test_legacy_review_rejects_unrecorded_run_and_controller(
+    review_mcp, monkeypatch
+):
+    monkeypatch.setattr(review, "_cdm_initialized", True)
+    _install_legacy_review_ticket(monkeypatch)
+
+    unknown_run = json.loads(
+        await review.get_run_summary("controller.example", "agent-invented-run")
+    )
+    assert unknown_run["reason"] == "controller_mismatch"
+    wrong_controller = json.loads(
+        await review.get_run_summary("other.example", "historical-1")
+    )
+    assert wrong_controller["reason"] == "controller_mismatch"
+    assert review_mcp.calls == []

@@ -79,23 +79,60 @@ the ticket for missing documentation. Call `request_clarification` only when
 the ticket itself lacks benchmark, endpoint, or parameter information needed
 to construct the run file.
 
-### Controller-to-endpoint SSH ownership
+### Crucible endpoint identity and SSH boundaries
 
-Crucible owns controller-to-endpoint SSH identity and trust. Do not create,
-copy, replace, or authorize keys for that path, and do not directly edit
-Crucible's host trust. Use the supported Crucible CLI operations over an
-authenticated controller login. If controller-to-endpoint access or trust is
-unavailable, fail closed and request operator assistance with the observed
-error.
+- For newly allocated endpoints and other runs with endpoint identities
+  already assigned to the ticket, use that existing identity path; do not
+  discover an unrelated historical run. Only when reusing a prior Crucible
+  run and a required endpoint identity is missing, call
+  `update_registry_from_run_id(controller_ref="H1")`; pass `run_id`
+  only when it is not already present in ticket context. The application
+  verifies the exact run ID through Crucible's complete `list_local_runs`
+  result, reads the bounded run file through the assigned controller's SSH
+  connection, extracts exact identities and roles, and stores app-owned
+  references. The returned handles (for example `H2` and `H3`) identify
+  configured historical intent; they do not prove that an endpoint is still
+  reachable.
+- To inspect the historical configuration without changing the registry, call
+  `get_run_summary(controller_ref="H1", requested_details=["runfile"],
+  runfile_max_bytes=4000)` and continue with the returned `next_offset` as
+  `runfile_offset`. This is read-only and preserves the stored configuration
+  apart from credential redaction. Registry population is a separate call to
+  `update_registry_from_run_id`; do not copy host values into ticket state.
+- If the listed run file lacks exact remote endpoint identities or explicit
+  roles, registration reports a partial result and leaves the registry
+  unchanged. Do not block a fresh run whose endpoint identities are already
+  assigned. Never use shorthand labels or infer a host from task prose.
+- For remotehost run-file entries, use `config.host_ref: "H2"` and the exact
+  recorded client/server role. The application resolves the handle to the
+  canonical identity immediately before Crucible validation. Do not provide
+  both `host_ref` and `host`.
+- For endpoint SSH tools such as `check_hosts` and
+  `test_port_connectivity`, pass `host_ref:H2` in each SSH-host argument.
+  The adapter resolves it from the current ticket binding and returns the
+  handle in its response. Use interface inventory to discover separate
+  dataplane IPs.
+- Crucible owns controller-to-endpoint SSH identity and trust. Do not create,
+  copy, replace, or authorize keys for that path, and do not directly edit
+  Crucible's host trust. Use the supported Crucible CLI operations over an
+  authenticated controller login. If controller-to-endpoint access or trust
+  is unavailable, fail closed and request operator assistance with the
+  observed error.
 
 ### Validation and Execution
 
-- **Validate:** `validate_benchmark(controller, run_file, harness)`.
-  Save the returned `validation_id`.
+- **Validate:** Call
+  `validate_benchmark(controller_ref="H1", run_file=run_file,
+  harness="crucible")`. Use the listed controller handle and save the returned
+  `validation_id`.
 
-- **Execute:** `execute_benchmark(controller, validation_id, harness,
-  run_command)`. Do not pass a run-file: this tool accepts only the exact
-  run-file saved by successful validation.
+- **Execute:** Call `execute_benchmark(controller_ref="H1",
+  validation_id=validation_id, harness="crucible",
+  run_command="crucible run")`. Include `approval_request_id` when the approval
+  flow returned one. Use the same listed controller handle. Do not pass a
+  run-file: execution accepts only the exact document saved by successful
+  validation, and refuses to launch if the ticket host registry changed after
+  validation.
 
 - **Verify results:** If status is "completed" and `result_summary` is
   present, submit with status "completed". Include the `validation_id`

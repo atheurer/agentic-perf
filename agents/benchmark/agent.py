@@ -1374,12 +1374,24 @@ class BenchmarkAgent(AgentBase):
                     f"```json\n{json.dumps(ssh_hw, indent=2)}\n```\n"
                 )
         elif cf.get("ssh_hardware_ips"):
-            content += f"\n## Controller SSH Addresses\nUse these addresses for Crucible remotehost `config.host` values only after verifying controller-to-host SSH reachability. They may be hostnames or IPs and are independent from benchmark dataplane addresses.\n```json\n{json.dumps(cf['ssh_hardware_ips'], indent=2)}\n```\n"
+            ssh_addresses = cf["ssh_hardware_ips"]
+            controller_address = (
+                ssh_addresses.get("controller")
+                if isinstance(ssh_addresses, dict)
+                else None
+            )
+            content += (
+                "\n## Controller SSH Address\nUse this only for the Crucible "  # scope-ok: benchmark handoff needs the Crucible controller trust boundary
+                "controller argument. Endpoint SSH identities are represented "
+                "by app-owned Host References below.\n"
+                f"`{controller_address}`\n"
+            )
             content += f"\n## Assigned Network Addresses\nThese are candidates for benchmark dataplane connectivity. Do not use them as Crucible remotehost `config.host` values unless the controller independently verifies SSH access through them.\n```json\n{json.dumps(cf.get('assigned_hardware_ips', {}), indent=2)}\n```\n"
         elif cf.get("assigned_hardware_ips"):
             content += f"\n## Assigned Hardware\n```json\n{json.dumps(cf['assigned_hardware_ips'], indent=2)}\n```\n"
         if cf.get("ssh_user"):
             content += f"\n**SSH User:** {cf['ssh_user']}\n"
+
         if cf.get("directives"):
             content += f"\n## User Directives\n```json\n{json.dumps(cf['directives'], indent=2)}\n```\n"
 

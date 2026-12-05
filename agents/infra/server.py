@@ -11,6 +11,7 @@ Connected via: AgentMCPClient (agents/mcp_client.py)
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import json
 import logging
@@ -108,6 +109,182 @@ async def _trusted_ticket_controller(ticket_id: str) -> str:
     if not controller:
         raise RuntimeError("The ticket has no assigned Crucible controller")
     return controller
+
+
+def _resolve_infra_host_argument(
+    ticket: dict[str, Any],
+    value: str,
+    *,
+    argument: str,
+    role: str | None,
+    crucible_controller: bool = False,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve a tool host argument against the ticket-owned host registry.
+
+    Controller arguments are the one infra context where the shared catalog's
+    bare ``H<n>`` form is unambiguous. Other host-taking arguments continue to
+    require ``host_ref:H<n>`` so a handle cannot be confused with a literal
+    host label.
+    """
+    from providers.host_identity import (
+        is_host_ref,
+        parse_host_ref_argument,
+        resolve_app_host_reference,
+        ticket_host_identity_addresses,
+    )
+
+    fields = ticket.get("custom_fields")
+    if not isinstance(fields, dict):
+        fields = {}
+    bindings = fields.get("host_bindings", {})
+
+    ref = parse_host_ref_argument(value)
+    if is_host_ref(value):
+        if argument != "controller":
+            return (
+                None,
+                "Host handles in SSH tool arguments must use `host_ref:H<n>` syntax.",
+                None,
+            )
+        ref = value.strip().upper()
+    lookup = ref if ref is not None else value
+
+    # Crucible's controller address is the SSH/public identity. Preserve the
+    # established host identity for non-Crucible controller contexts.
+    identity_field = (
+        "ssh_host"
+        if argument == "controller" and crucible_controller
+        else ("host" if argument == "controller" else "ssh_host")
+    )
+    canonical, error = resolve_app_host_reference(
+        lookup,
+        bindings,
+        role=role,
+        allow_exact_hosts=ticket_host_identity_addresses(ticket),
+        identity_field=identity_field,
+    )
+    return canonical, error, ref
+
+
+def _legacy_validated_controller_for_diagnostics(
+    ticket: dict[str, Any], value: str, *, tool_name: str
+) -> str | None:
+    """Allow only an active app-validated controller on pre-registry tickets."""
+    if tool_name not in {"crucible_service_probe", "crucible_service_logs"}:
+        return None
+    from providers.host_identity import (
+        controller_assignment_fingerprint,
+        is_host_ref,
+        parse_host_ref_argument,
+    )
+
+    if is_host_ref(value) or parse_host_ref_argument(value) is not None:
+        return None
+    fields = ticket.get("custom_fields")
+    if ticket.get("status") != "executing_benchmark" or not isinstance(fields, dict):
+        return None
+    bindings = fields.get("host_bindings")
+    if "host_bindings" in fields and not isinstance(bindings, dict):
+        return None
+    if isinstance(bindings, dict) and bindings:
+        return None
+    assigned = _ticket_controller_host(ticket)
+    if not isinstance(assigned, str) or value.strip() != assigned.strip():
+        return None
+
+    manifest = fields.get("benchmark_validations")
+    canonical_manifest = "benchmark_validations" in fields
+    if canonical_manifest:
+        if not isinstance(manifest, dict):
+            return None
+        records = manifest.get("records")
+        active_id = manifest.get("active_validation_id")
+        if (
+            manifest.get("schema_version") != 1
+            or type(manifest.get("version")) is not int
+            or manifest["version"] < 0
+            or not isinstance(records, dict)
+            or not isinstance(active_id, str)
+            or not active_id.strip()
+        ):
+            return None
+        record = records.get(active_id)
+        if not isinstance(record, dict):
+            return None
+        if (
+            record.get("record_type") not in {"validation", "legacy_validation"}
+            or record.get("validation_id") != active_id
+            or not isinstance(record.get("runfile_fingerprint"), str)
+            or not re.fullmatch(r"[a-f0-9]{64}", record["runfile_fingerprint"])
+        ):
+            return None
+        if any(
+            isinstance(item, dict)
+            and item.get("record_type") == "supersession"
+            and item.get("supersedes_validation_id") == active_id
+            for item in records.values()
+        ):
+            return None
+    else:
+        legacy = fields.get("benchmark_validation")
+        record = legacy if isinstance(legacy, dict) else None
+    if not isinstance(record, dict):
+        return None
+    if not canonical_manifest and not (
+        isinstance(record.get("runfile_fingerprint"), str)
+        or isinstance(record.get("run_file"), dict)
+    ):
+        return None
+    if (
+        record.get("harness") != "crucible"
+        or "host_bindings_fingerprint" in record
+        or record.get("record_type", "validation")
+        not in {"validation", "legacy_validation"}
+        or record.get("state") in {"superseded", "revoked", "invalidated"}
+        or record.get("controller") != assigned
+    ):
+        return None
+    expected_assignment = record.get("controller_assignment_fingerprint")
+    if isinstance(expected_assignment, str) and (
+        controller_assignment_fingerprint(ticket) != expected_assignment
+    ):
+        return None
+    return assigned.strip()
+
+
+async def _resolve_crucible_controller_argument(
+    controller: str,
+) -> tuple[str, str | None]:
+    """Resolve a literal or app-owned handle to the ticket's SSH controller."""
+    ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+    if not ticket_id:
+        raise RuntimeError("Ticket context is required for Crucible MCP access")
+    ticket = await _assert_ticket_active(ticket_id)
+    if ticket.get("status") == "rejected":
+        raise RuntimeError("The owning ticket is no longer active")
+    trusted = _ticket_controller_host(ticket)
+    if not trusted:
+        raise RuntimeError("The ticket has no assigned Crucible controller")
+
+    from providers.host_identity import is_host_ref, parse_host_ref_argument
+
+    if parse_host_ref_argument(controller) is None and not is_host_ref(controller):
+        if controller.strip().casefold() != trusted.strip().casefold():
+            raise _ControllerContextMismatchError
+        return trusted, None
+
+    resolved, error, _ref = _resolve_infra_host_argument(
+        ticket,
+        controller,
+        argument="controller",
+        role="controller",
+        crucible_controller=True,
+    )
+    if error or resolved is None:
+        raise ValueError(error or "Controller identity could not be resolved")
+    if resolved.strip().casefold() != trusted.strip().casefold():
+        raise _ControllerContextMismatchError
+    return resolved, _ref
 
 
 def _controller_mismatch_result() -> ToolResult:
@@ -233,7 +410,197 @@ def _requires_ssh_context(tool: Any) -> Any:
             await _ensure_ssh_context()
         except _SSHContextRequiredError:
             return _ssh_context_required_result()
-        return await tool(*args, **kwargs)
+
+        signature = inspect.signature(tool)
+        bound = signature.bind_partial(*args, **kwargs)
+        host_argument_names = {
+            "host",
+            "target_host",
+            "hosts",
+            "server_ssh_host",
+            "client_ssh_host",
+            "controller",
+        }
+        has_host_target = any(
+            name in bound.arguments
+            and (
+                isinstance(bound.arguments[name], str)
+                or (
+                    name == "hosts"
+                    and isinstance(bound.arguments[name], list)
+                    and any(isinstance(item, str) for item in bound.arguments[name])
+                )
+            )
+            for name in host_argument_names
+        )
+        if not has_host_target:
+            return await tool(*args, **kwargs)
+
+        ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+        if not ticket_id:
+            return await tool(*args, **kwargs)
+        ticket = await _assert_ticket_active(ticket_id)
+        if ticket.get("status") == "rejected":
+            return json.dumps(ticket)
+        fields = ticket.get("custom_fields")
+        if not isinstance(fields, dict):
+            fields = {}
+
+        bindings = fields.get("host_bindings", {})
+        allowed_arguments = {
+            "host": None,
+            "target_host": None,
+            "hosts": None,
+            "controller": "controller",
+            "server_ssh_host": "server",
+            "client_ssh_host": "client",
+        }
+        from providers.host_identity import is_host_ref
+
+        resolved_to_ref: dict[str, str] = {}
+        for argument, role in allowed_arguments.items():
+            if argument not in bound.arguments:
+                continue
+            value = bound.arguments[argument]
+            values = (
+                value if argument == "hosts" and isinstance(value, list) else [value]
+            )
+            resolved_values: list[Any] = []
+            for candidate in values:
+                if not isinstance(candidate, str) or not candidate.strip():
+                    resolved_values.append(candidate)
+                    continue
+                canonical, error, ref = _resolve_infra_host_argument(
+                    ticket,
+                    candidate,
+                    argument=argument,
+                    role=role,
+                    crucible_controller=tool.__name__
+                    in {"crucible_service_probe", "crucible_service_logs"},
+                )
+                if (
+                    error
+                    and argument == "controller"
+                    and tool.__name__
+                    in {"crucible_service_probe", "crucible_service_logs"}
+                ):
+                    canonical = _legacy_validated_controller_for_diagnostics(
+                        ticket, candidate, tool_name=tool.__name__
+                    )
+                    if canonical is not None:
+                        error = None
+                        ref = None
+                if error or canonical is None:
+                    return json.dumps(
+                        {
+                            "status": "rejected",
+                            "reason_code": (
+                                "ambiguous_host_reference_syntax"
+                                if argument != "controller" and is_host_ref(candidate)
+                                else "host_identity_unresolved"
+                            ),
+                            "message": error or "Host identity could not be resolved.",
+                        }
+                    )
+                if ref is not None:
+                    resolved_to_ref[canonical.casefold()] = f"host_ref:{ref}"
+                elif isinstance(bindings, dict):
+                    for binding_ref, binding in bindings.items():
+                        if isinstance(binding, dict) and canonical.casefold() in {
+                            str(binding.get("host") or "").casefold(),
+                            str(binding.get("ssh_host") or "").casefold(),
+                        }:
+                            resolved_to_ref[canonical.casefold()] = (
+                                f"host_ref:{binding_ref}"
+                            )
+                            break
+                resolved_values.append(canonical)
+            bound.arguments[argument] = (
+                resolved_values
+                if argument == "hosts" and isinstance(value, list)
+                else resolved_values[0]
+            )
+
+        if tool.__name__ == "verify_ssh_path":
+            from agents.tool_ownership import selected_harness_from_ticket
+
+            directives = fields.get("directives", {})
+            endpoint_type = (
+                directives.get("endpoint_type")
+                if isinstance(directives, dict)
+                else None
+            )
+            crucible_remotehosts = selected_harness_from_ticket(
+                ticket
+            ) == "crucible" and endpoint_type in {None, "remotehosts"}
+            controllers = (
+                {
+                    str(host).casefold()
+                    for binding in bindings.values()
+                    if isinstance(binding, dict)
+                    and "controller"
+                    in {str(role).casefold() for role in binding.get("roles", [])}
+                    for host in (binding.get("host"), binding.get("ssh_host"))
+                    if isinstance(host, str) and host
+                }
+                if isinstance(bindings, dict)
+                else set()
+            )
+            source = str(bound.arguments.get("host", "")).casefold()
+            target = str(bound.arguments.get("target_host", "")).casefold()
+            endpoint_hosts = (
+                {
+                    str(binding.get("host") or "").casefold()
+                    for ref, binding in bindings.items()
+                    if isinstance(bindings, dict)
+                    and isinstance(binding, dict)
+                    and ref
+                    and "controller"
+                    not in {str(role).casefold() for role in binding.get("roles", [])}
+                }
+                | {
+                    str(binding.get("ssh_host") or "").casefold()
+                    for ref, binding in bindings.items()
+                    if isinstance(bindings, dict)
+                    and isinstance(binding, dict)
+                    and ref
+                    and binding.get("ssh_host")
+                    and "controller"
+                    not in {str(role).casefold() for role in binding.get("roles", [])}
+                }
+                if isinstance(bindings, dict)
+                else set()
+            )
+            if (
+                crucible_remotehosts
+                and source in controllers
+                and target in endpoint_hosts
+            ):
+                return json.dumps(
+                    {
+                        "status": "rejected",
+                        "reason_code": "controller_endpoint_ssh_owned_by_crucible",
+                        "message": (
+                            "Crucible owns controller-to-endpoint SSH for remotehosts. "
+                            "Use Crucible's validated run workflow; agentic-perf "
+                            "does not run SSH commands from the controller."
+                        ),
+                    }
+                )
+
+        result = await tool(*bound.args, **bound.kwargs)
+        if not resolved_to_ref or not isinstance(result, str):
+            return result
+        try:
+            payload = json.loads(result)
+        except json.JSONDecodeError:
+            payload = None
+        if payload is None:
+            return result
+
+        from providers.host_identity import redact_host_identity_payload
+
+        return json.dumps(redact_host_identity_payload(payload, resolved_to_ref))
 
     return wrapped
 
@@ -391,10 +758,16 @@ async def read_remote_file(host: str, remote_path: str, max_bytes: int = 10000) 
 @mcp.tool()
 async def list_controller_userenvs(controller: str) -> str | ToolResult:
     """List userenvs from a controller's Crucible MCP server."""
+    controller_ref: str | None = None
     try:
+        controller, controller_ref = await _resolve_crucible_controller_argument(
+            controller
+        )
         adapter = await _crucible_mcp_adapter(controller)
     except _ControllerContextMismatchError:
         return _controller_mismatch_result()
+    except Exception as exc:
+        return _infra_failure_result("controller_resolution_failed", str(exc))
     try:
         result = await adapter.list_userenvs()
     except Exception as exc:
@@ -426,7 +799,9 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         payload = {
             "status": "failed",
             "reason_code": "controller_mcp_unavailable",
-            "controller": controller,
+            "controller": f"host_ref:{controller_ref}"
+            if controller_ref
+            else controller,
             "message": message,
             "classification": (
                 probe.get("classification") if probe else "probe_unavailable"
@@ -434,19 +809,29 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
             "service_probe": probe,
             "probe_error": probe_error,
         }
+        if controller_ref:
+            from providers.host_identity import redact_host_identity_payload
+
+            payload = redact_host_identity_payload(
+                payload, {controller.casefold(): f"host_ref:{controller_ref}"}
+            )
         return ToolResult(
             content=json.dumps(payload, sort_keys=True),
             structured_content=payload,
             is_error=True,
         )
-    return json.dumps(
-        {
-            "controller": controller,
-            "source": "crucible_mcp",
-            **result,
-        },
-        indent=2,
-    )
+    payload = {
+        "controller": f"host_ref:{controller_ref}" if controller_ref else controller,
+        "source": "crucible_mcp",
+        **result,
+    }
+    if controller_ref:
+        from providers.host_identity import redact_host_identity_payload
+
+        payload = redact_host_identity_payload(
+            payload, {controller.casefold(): f"host_ref:{controller_ref}"}
+        )
+    return json.dumps(payload, indent=2)
 
 
 async def _crucible_service_token() -> str | None:

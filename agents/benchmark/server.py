@@ -79,16 +79,25 @@ from providers.benchmark_identity import (
     comparison_step_requested,
 )
 from providers.crucible_identity import crucible_identity_probe_command
+from providers.crucible_runs import (
+    find_local_crucible_run,
+    get_local_crucible_run_summary,
+    page_runfile_text,
+    read_crucible_runfile,
+    validate_crucible_run_path,
+)
 from providers.crucible_service import CrucibleServiceProbe
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
     durable_filesystem_emitter,
 )
+from providers.host_identity import register_discovered_host_bindings
 from providers.skills.crucible import (
     CRUCIBLE_MCP_SERVICE_START_COMMAND,
     crucible_failure_probe,
     crucible_runfile_contract_errors,
+    extract_crucible_endpoint_identities,
 )
 from providers.skills.multi import DEFAULT_HARNESS
 
@@ -128,6 +137,22 @@ def _redact_ticket_text(text: str) -> str:
         return get_shared_redactor().redact_string(ticket_id or "unscoped", text)
     except Exception:
         return "[REDACTED:redaction_unavailable]"
+
+
+def _redact_ticket_payload(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Redact an MCP error object with the same ticket scope as text output."""
+    ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
+    try:
+        from providers.redaction import get_shared_redactor
+
+        redacted = get_shared_redactor().redact(ticket_id or "unscoped", payload)
+    except Exception:
+        return None
+    if not isinstance(redacted, dict):
+        return None
+    if "redaction_error" in redacted and "original_keys" in redacted:
+        return None
+    return redacted
 
 
 def _is_controller_mcp_reachability_error(exc: BaseException) -> bool:
@@ -288,6 +313,439 @@ def _runfile_fingerprint(run_file: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _ticket_context_identity_error(ticket: object) -> str | None:
+    """Reject ticket-bearing contexts that lost their authenticated ID."""
+    ticket_id = str(ticket.get("id") or "").strip() if isinstance(ticket, dict) else ""
+    env_ticket_id = os.environ.get("TICKET_ID", "").strip()
+    if ticket_id and not env_ticket_id:
+        return (
+            "Ticket context is unavailable: this call has a ticket object but no "
+            "TICKET_ID. Reconnect through the ticket-scoped benchmark agent."
+        )
+    if ticket_id and env_ticket_id and ticket_id != env_ticket_id:
+        return (
+            "Ticket context is unavailable: the ticket object does not match "
+            "TICKET_ID. Refresh the ticket-scoped benchmark agent context."
+        )
+    return None
+
+
+def _is_ticket_context_identity_error(error: str | None) -> bool:
+    return bool(error and error.startswith("Ticket context is unavailable:"))
+
+
+def _resolve_controller_reference(
+    value: object, ticket: dict[str, Any]
+) -> tuple[str | None, str | None]:
+    """Resolve an app-owned controller handle or exact assigned controller."""
+    context_error = _ticket_context_identity_error(ticket)
+    if context_error:
+        return None, context_error
+    assigned = ticket_controller_host(ticket)
+    if not isinstance(assigned, str) or not assigned.strip():
+        from providers.host_identity import is_host_ref
+
+        if (
+            not os.environ.get("TICKET_ID")
+            and not (ticket.get("id") if isinstance(ticket, dict) else None)
+            and isinstance(value, str)
+            and value.strip()
+            and not is_host_ref(value)
+        ):
+            # Preserve direct, ticketless harness test/CLI calls. Production MCP
+            # runs always carry TICKET_ID and remain bound to allocation state.
+            return value.strip(), None
+        return None, "ticket has no assigned Crucible controller"
+    from providers.host_identity import is_host_ref
+
+    if (
+        not os.environ.get("TICKET_ID")
+        and not (ticket.get("id") if isinstance(ticket, dict) else None)
+        and isinstance(value, str)
+        and value.strip()
+        and not is_host_ref(value)
+        and value.strip().rstrip(".").casefold()
+        == assigned.strip().rstrip(".").casefold()
+    ):
+        # Truly ticketless direct handler/CLI integrations may use the exact
+        # controller in their supplied context. Ticket objects and authenticated
+        # invocations still require a role-bearing app binding.
+        return assigned, None
+    fields = ticket.get("custom_fields") if isinstance(ticket, dict) else None
+    bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
+    from providers.host_identity import resolve_app_host_reference
+
+    resolved, error = resolve_app_host_reference(
+        value,
+        bindings,
+        role="controller",
+        allow_exact_hosts={assigned},
+        identity_field="ssh_host",
+    )
+    if error or resolved is None:
+        if not bindings and (ticket.get("id") or os.environ.get("TICKET_ID")):
+            return None, (
+                "This ticket was allocated before host references were recorded. "
+                "Its legacy assigned_hardware_ips fields do not establish a "
+                "trusted controller identity. An authorized ticket owner must "
+                "restore the app-owned host registry from verified reservation "
+                "evidence, or correct it through the authorized host-binding "
+                "flow, before benchmark validation can proceed."
+            )
+        return None, error or "controller reference could not be resolved"
+    if resolved.rstrip(".").casefold() != assigned.rstrip(".").casefold():
+        return (
+            None,
+            "controller reference does not match the ticket-assigned controller",
+        )
+    return assigned, None
+
+
+async def _refresh_controller_for_tool(
+    requested: object,
+) -> tuple[str | None, str | None]:
+    """Refresh assigned controller identity and its Crucible adapter per call."""
+    global _ticket, _crucible_mcp
+    context_error = _ticket_context_identity_error(_ticket or {})
+    if context_error:
+        return None, context_error
+    ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
+    if ticket_id:
+        from agents.server_utils import assert_ticket_active
+
+        current = await assert_ticket_active(
+            ticket_id=ticket_id,
+            expected_status="executing_benchmark",
+        )
+        if current.get("status") == "rejected":
+            return None, current.get("reason", "ticket is not active")
+        if current.get("id") != ticket_id:
+            return (
+                None,
+                "Ticket context could not be refreshed for the assigned controller.",
+            )
+        _ticket = current
+    assigned, error = _resolve_controller_reference(requested, _ticket or {})
+    if error or not assigned:
+        return None, error or "The assigned controller could not be resolved."
+    if ticket_id and (
+        _crucible_mcp is None
+        or getattr(_crucible_mcp, "controller", None) != assigned
+        or getattr(_crucible_mcp, "ticket_id", ticket_id) != ticket_id
+    ):
+        try:
+            _crucible_mcp = CrucibleMCPAdapter.from_config(
+                controller=assigned,
+                ticket_id=ticket_id,
+                agent_id="benchmark-agent",
+            )
+        except Exception as exc:
+            return (
+                None,
+                f"Could not bind Crucible tools to the refreshed controller ({type(exc).__name__}).",
+            )
+    return assigned, None
+
+
+async def _rebind_crucible_adapter(controller: str, ticket_id: str) -> str | None:
+    """Rebind a real Crucible adapter when refreshed ticket identity changes."""
+    global _crucible_mcp
+    adapter = _crucible_mcp
+    if not isinstance(adapter, CrucibleMCPAdapter):
+        # Test doubles do not own a real connection or expose its binding.
+        return None
+    if adapter.controller == controller and adapter.ticket_id == ticket_id:
+        return None
+    try:
+        replacement = CrucibleMCPAdapter.from_config(
+            controller=controller,
+            ticket_id=ticket_id,
+            agent_id="benchmark-agent",
+        )
+    except Exception as exc:
+        return (
+            "Could not bind Crucible MCP to the refreshed ticket/controller "
+            f"({type(exc).__name__})."
+        )
+    _crucible_mcp = replacement
+    try:
+        await adapter.close()
+    except Exception:
+        logger.warning("Failed to close stale Crucible MCP adapter", exc_info=True)
+    return None
+
+
+def _legacy_validated_controller(
+    value: object, ticket: dict[str, Any], validation_id: str | None
+) -> str | None:
+    """Allow an in-flight pre-registry validation's exact controller only.
+
+    Older tickets can have an app-owned Crucible validation record but no host
+    registry. In that narrow case, the assigned controller is usable only when
+    it exactly matches both the caller's value and the controller bound into
+    that stored validation. This does not authorize arbitrary legacy ticket
+    fields for new validation or other host operations.
+    """
+    if not isinstance(validation_id, str) or not validation_id.strip():
+        return None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    fields = ticket.get("custom_fields") if isinstance(ticket, dict) else None
+    if not isinstance(fields, dict):
+        return None
+    bindings = fields.get("host_bindings")
+    if isinstance(bindings, dict) and bindings:
+        return None
+    validations = fields.get("benchmark_validations")
+    records = validations.get("records") if isinstance(validations, dict) else None
+    record = records.get(validation_id) if isinstance(records, dict) else None
+    if not isinstance(record, dict):
+        return None
+    if record.get("harness") != "crucible" or "host_bindings_fingerprint" in record:
+        return None
+    assigned = ticket_controller_host(ticket)
+    validated = record.get("controller")
+    if (
+        isinstance(assigned, str)
+        and assigned.strip()
+        and isinstance(validated, str)
+        and validated.strip()
+        and value.strip() == assigned.strip() == validated.strip()
+    ):
+        return assigned.strip()
+    return None
+
+
+def _ticket_host_bindings_fingerprint(ticket: dict[str, Any]) -> str:
+    fields = ticket.get("custom_fields") if isinstance(ticket, dict) else None
+    bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
+    from providers.host_identity import host_bindings_fingerprint
+
+    return host_bindings_fingerprint(bindings)
+
+
+def _ticket_controller_assignment_fingerprint(ticket: dict[str, Any]) -> str:
+    from providers.host_identity import controller_assignment_fingerprint
+
+    return controller_assignment_fingerprint(ticket)
+
+
+class HostBindingsLaunchFenceClaimUncertain(RuntimeError):
+    """The fence claim could not be confirmed after an idempotent retry."""
+
+    def __init__(self, launch_id: str, detail: str):
+        super().__init__(detail)
+        self.launch_id = launch_id
+
+
+class HostBindingsLaunchFenceReleaseUncertain(RuntimeError):
+    """The fence release may have committed, but its response is unconfirmed."""
+
+    def __init__(self, launch_id: str, detail: str):
+        super().__init__(detail)
+        self.launch_id = launch_id
+
+
+def _host_bindings_launch_fence_id(ticket_id: str, validation_id: str) -> str:
+    """Stable launch fence identity so a retry adopts a persisted claim."""
+    name = f"agentic-perf-host-bindings-launch:{ticket_id}:{validation_id}"
+    return f"launch-{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
+
+
+async def _refresh_ticket_for_validation(
+    ticket: dict[str, Any], *, expected_status: str | None = None
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Refresh the ticket snapshot when this tool runs under a ticket ID."""
+    ticket_id = os.environ.get("TICKET_ID", "")
+    if not ticket_id:
+        return ticket, None
+    from agents.server_utils import assert_ticket_active
+
+    current = await assert_ticket_active(
+        ticket_id=ticket_id,
+        expected_status=expected_status,
+    )
+    if current.get("status") == "rejected":
+        return None, current
+    return current, None
+
+
+async def _current_registry_rejection(
+    validation_record: dict[str, Any], fallback_ticket: dict[str, Any]
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Refresh and compare the registry immediately before a Crucible side effect."""
+    expected = validation_record.get("host_bindings_fingerprint")
+    current, rejection = await _refresh_ticket_for_validation(
+        fallback_ticket,
+        expected_status="executing_benchmark",
+    )
+    if rejection is not None:
+        return rejection, None
+    if current is None:
+        return (
+            {
+                "status": "rejected",
+                "reason_code": "ticket_context_unavailable",
+                "message": "Could not refresh ticket host bindings before Crucible execution.",
+            },
+            None,
+        )
+    current_fields = current.get("custom_fields")
+    registry = (
+        current_fields.get("host_bindings", {})
+        if isinstance(current_fields, dict)
+        else {}
+    )
+    expected_assignment = validation_record.get("controller_assignment_fingerprint")
+    current_assignment = _ticket_controller_assignment_fingerprint(current)
+    if isinstance(expected_assignment, str):
+        if current_assignment != expected_assignment:
+            return (
+                {
+                    "status": "rejected",
+                    "reason_code": "controller_assignment_changed",
+                    "message": "The ticket's assigned controller identity changed after validation; revalidate before execution.",
+                },
+                current,
+            )
+    elif (current.get("id") or os.environ.get("TICKET_ID")) and ticket_controller_host(
+        current
+    ) != validation_record.get("controller"):
+        # Older app-owned validations did not carry the full assignment
+        # digest. Keep them executable only while their exact controller
+        # assignment still matches the stored validation.
+        return (
+            {
+                "status": "rejected",
+                "reason_code": "controller_assignment_changed",
+                "message": "The legacy validation's assigned controller changed; revalidate before execution.",
+            },
+            current,
+        )
+    if not isinstance(expected, str):
+        if isinstance(registry, dict) and not registry:
+            # In-flight pre-registry records remain executable on tickets that
+            # have no app host bindings to go stale. Mapped tickets must revalidate.
+            return None, current
+        return (
+            {
+                "status": "rejected",
+                "reason_code": "host_bindings_fingerprint_missing",
+                "message": "Ticket host bindings exist but this validation predates their fingerprint; revalidate before execution.",
+            },
+            current,
+        )
+    try:
+        current_digest = _ticket_host_bindings_fingerprint(current)
+    except ValueError:
+        return (
+            {
+                "status": "rejected",
+                "reason_code": "host_registry_malformed",
+                "message": "Ticket host bindings are malformed; revalidate before execution.",
+            },
+            current,
+        )
+    if current_digest != expected:
+        return (
+            {
+                "status": "rejected",
+                "reason_code": "host_bindings_changed",
+                "message": "Ticket host bindings changed after validation; revalidate before execution.",
+            },
+            current,
+        )
+    return None, current
+
+
+async def _claim_host_bindings_launch_fence(
+    ticket_id: str,
+    validation_id: str,
+    ticket: dict[str, Any],
+    launch_id: str,
+) -> str | None:
+    """Atomically fence the checked registry snapshot before Crucible start."""
+    from agents.server_utils import ticket_state_headers
+    from providers.execution import AuditedAsyncHTTPClient
+
+    try:
+        fingerprint = _ticket_host_bindings_fingerprint(ticket)
+        assignment_fingerprint = _ticket_controller_assignment_fingerprint(ticket)
+    except ValueError as exc:
+        return str(exc)
+    url = (
+        f"{os.environ.get('STATE_STORE_URL', 'http://localhost:8090')}"
+        f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence"
+    )
+    payload = {
+        "launch_id": launch_id,
+        "validation_id": validation_id,
+        "host_bindings_fingerprint": fingerprint,
+        "controller_assignment_fingerprint": assignment_fingerprint,
+    }
+    last_error: Exception | None = None
+    try:
+        async with AuditedAsyncHTTPClient(
+            timeout=10.0, headers=ticket_state_headers()
+        ) as client:
+            for _attempt in range(2):
+                try:
+                    response = await client.post(url, json=payload)
+                    if response.status_code == 409:
+                        return "Ticket host bindings or controller assignment changed, or another launch owns the fence; revalidate or reconcile before execution."
+                    response.raise_for_status()
+                    return None
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Launch fence claim attempt failed for %s; retrying the same ID",
+                        launch_id,
+                        exc_info=True,
+                    )
+    except Exception as exc:
+        last_error = exc
+    if last_error is not None and last_error.__traceback__ is not None:
+        logger.error(
+            "Could not confirm Crucible launch fence claim %s",
+            launch_id,
+            exc_info=(type(last_error), last_error, last_error.__traceback__),
+        )
+    else:
+        logger.error("Could not confirm Crucible launch fence claim %s", launch_id)
+    raise HostBindingsLaunchFenceClaimUncertain(
+        launch_id,
+        f"Could not confirm launch fence {launch_id} after retry "
+        f"({type(last_error).__name__ if last_error else 'unknown error'}).",
+    )
+
+
+async def _release_host_bindings_launch_fence(ticket_id: str, launch_id: str) -> None:
+    """Release the exact fence, retrying the same idempotent DELETE once."""
+    from agents.server_utils import ticket_state_headers
+    from providers.execution import AuditedAsyncHTTPClient
+
+    url = (
+        f"{os.environ.get('STATE_STORE_URL', 'http://localhost:8090')}"
+        f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}"
+    )
+    last_error: Exception | None = None
+    async with AuditedAsyncHTTPClient(
+        timeout=10.0, headers=ticket_state_headers()
+    ) as client:
+        for _attempt in range(2):
+            try:
+                response = await client.delete(url)
+                response.raise_for_status()
+                return
+            except Exception as exc:
+                last_error = exc
+    raise HostBindingsLaunchFenceReleaseUncertain(
+        launch_id,
+        f"Could not confirm release of launch fence {launch_id} "
+        f"({type(last_error).__name__ if last_error else 'unknown error'}).",
+    )
+
+
 def _execution_plan_fingerprint(cf: dict[str, Any]) -> str:
     """Digest every current-step parameter, not only mv_params."""
     plan = cf.get("execution_plan", {})
@@ -392,6 +850,8 @@ async def _persist_validated_runfile(
     validator_version: str,
     execution_transport: str = "",
     mcp_contract_version: str = "",
+    host_bindings_digest: str | None = None,
+    controller_assignment_digest: str | None = None,
 ) -> str | None:
     """Persist a runfile validation record and return its opaque ID.
 
@@ -427,6 +887,10 @@ async def _persist_validated_runfile(
             ticket_id, validation_output
         ),
     }
+    if host_bindings_digest is not None:
+        record["host_bindings_fingerprint"] = host_bindings_digest
+    if controller_assignment_digest is not None:
+        record["controller_assignment_fingerprint"] = controller_assignment_digest
     if execution_transport == "crucible_mcp":
         record.update(
             {
@@ -463,7 +927,24 @@ async def _persist_validated_runfile(
                 f"{state_store_url}/api/v1/tickets/{ticket_id}",
             )
             ticket_response.raise_for_status()
-            ticket_cf = ticket_response.json().get("custom_fields") or {}
+            current_ticket = ticket_response.json()
+            ticket_cf = current_ticket.get("custom_fields") or {}
+            if (
+                host_bindings_digest is not None
+                and _ticket_host_bindings_fingerprint(current_ticket)
+                != host_bindings_digest
+            ):
+                raise ValueError(
+                    "ticket host bindings changed while validation was being persisted"
+                )
+            if (
+                controller_assignment_digest is not None
+                and _ticket_controller_assignment_fingerprint(current_ticket)
+                != controller_assignment_digest
+            ):
+                raise ValueError(
+                    "ticket controller assignment changed while validation was being persisted"
+                )
             plan = ticket_cf.get("execution_plan") or {}
             if isinstance(plan.get("current_step"), int):
                 record["execution_plan_step_id"] = str(plan["current_step"])
@@ -1487,6 +1968,46 @@ def _get_validated_runfile(
         return None, "Validation record does not contain a runfile"
     if record.get("runfile_fingerprint") != _runfile_fingerprint(run_file):
         return None, "validation token has invalid runfile fingerprint"
+    if record.get("execution_transport") == "crucible_mcp":
+        recorded_bindings = record.get("host_bindings_fingerprint")
+        recorded_assignment = record.get("controller_assignment_fingerprint")
+        current_ticket = (
+            ticket if isinstance(ticket.get("custom_fields"), dict) else (_ticket or {})
+        )
+        current_fields = current_ticket.get("custom_fields")
+        registry = (
+            current_fields.get("host_bindings", {})
+            if isinstance(current_fields, dict)
+            else {}
+        )
+        if not isinstance(recorded_bindings, str):
+            if isinstance(registry, dict) and registry:
+                return (
+                    None,
+                    "validation token lacks a host registry fingerprint; revalidate",
+                )
+            if not isinstance(registry, dict):
+                return None, "ticket host registry is malformed; revalidate"
+        try:
+            current_bindings = _ticket_host_bindings_fingerprint(current_ticket)
+        except ValueError:
+            return None, "ticket host registry is malformed; revalidate"
+        if recorded_bindings is not None and current_bindings != recorded_bindings:
+            return None, "ticket host bindings changed after validation; revalidate"
+        current_assignment = _ticket_controller_assignment_fingerprint(current_ticket)
+        if isinstance(recorded_assignment, str):
+            if current_assignment != recorded_assignment:
+                return (
+                    None,
+                    "ticket controller assignment changed after validation; revalidate",
+                )
+        elif (
+            current_ticket.get("id") or os.environ.get("TICKET_ID")
+        ) and ticket_controller_host(current_ticket) != record.get("controller"):
+            return (
+                None,
+                "legacy validation controller no longer matches the ticket assignment; revalidate",
+            )
     return run_file, None
 
 
@@ -2137,6 +2658,578 @@ async def get_crucible_benchmark_context(*args, **kwargs) -> str:
     subject-scoped schema from ``get_skill_context``.
     """
     return await _legacy_get_crucible_benchmark_context(*args, **kwargs)
+
+
+def _requested_crucible_run_id(ticket: dict[str, Any], run_id: str) -> str | None:
+    """Use an explicit run ID or the application-owned ticket run ID."""
+    if isinstance(run_id, str) and run_id.strip():
+        return run_id.strip()
+    fields = ticket.get("custom_fields")
+    if isinstance(fields, dict):
+        value = fields.get("run_id")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _ticket_authorizes_crucible_run(ticket: dict[str, Any], run_id: str) -> bool:
+    """Require human-authored intent before using a run as registry evidence.
+
+    Generic ticket fields such as ``run_id`` and ``benchmark_result`` are
+    writable by agent workflows and therefore authorize read requests only.
+    """
+    from providers.host_identity import is_human_authored_comment
+
+    text_parts = [ticket.get("summary", ""), ticket.get("description", "")]
+    comments = ticket.get("comments")
+    if isinstance(comments, list):
+        text_parts.extend(
+            comment.get("body", "")
+            for comment in comments
+            if is_human_authored_comment(comment)
+        )
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_-]){re.escape(run_id)}(?![A-Za-z0-9_-])",
+        re.IGNORECASE,
+    )
+    return any(isinstance(text, str) and pattern.search(text) for text in text_parts)
+
+
+async def _listed_crucible_run(
+    adapter: Any | None, run_id: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        run, error = await find_local_crucible_run(
+            adapter,
+            run_id,
+            ssh=_ssh,
+            controller=ticket_controller_host(_ticket or {}),
+        )
+    except Exception:
+        return None, "The historical Crucible run lookup failed."
+    if error or run is None:
+        return None, error
+    run_root = run.pop("_run_root", None)
+    path, path_error = validate_crucible_run_path(run.get("path"), run_root=run_root)
+    if path_error or path is None:
+        return None, path_error or "Crucible returned an invalid run path."
+    return {**run, "path": path}, None
+
+
+async def _read_listed_crucible_runfile(
+    adapter: Any, controller: str, run_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    run, error = await _listed_crucible_run(adapter, run_id)
+    if error or run is None:
+        return None, None, error
+    runfile, error = await read_crucible_runfile(_ssh, controller, run["path"])
+    return run, runfile, error
+
+
+def _crucible_run_summary_error(exc: BaseException) -> bool:
+    text = str(exc).casefold()
+    return any(
+        token in text for token in ("unknown_mcp_job", "unknown mcp job", "jobnotfound")
+    )
+
+
+def _crucible_summary_mcp_failure(exc: BaseException, run_id: str) -> dict[str, Any]:
+    """Keep a failed MCP summary request distinct from an absent historical run."""
+    result: dict[str, Any] = {
+        "status": "error",
+        "run_id": run_id,
+        "reason_code": (
+            "mcp_transport_error"
+            if _is_controller_mcp_reachability_error(exc)
+            else "summary_unavailable"
+        ),
+        "message": "Crucible could not retrieve the requested run summary.",
+        "error_type": type(exc).__name__,
+    }
+    if isinstance(exc, MCPToolCallError):
+        try:
+            payload = json.loads(str(exc))
+        except (TypeError, json.JSONDecodeError):
+            payload = None
+        if isinstance(payload, dict):
+            safe_payload = _redact_ticket_payload(payload)
+            if safe_payload is None:
+                result.update(
+                    {
+                        "reason_code": "redaction_unavailable",
+                        "message": "Crucible returned an error that could not be safely redacted.",
+                    }
+                )
+                return result
+            result["mcp_error"] = safe_payload
+            code = safe_payload.get("code")
+            message = safe_payload.get("message")
+            if isinstance(code, str) and code:
+                result["reason_code"] = _redact_ticket_text(code)
+            if isinstance(message, str) and message:
+                result["message"] = _redact_ticket_text(message)
+        classification = getattr(exc, "retry_classification", None)
+        if isinstance(classification, str):
+            result["retry_classification"] = classification
+    return result
+
+
+@mcp.tool(meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
+async def get_run_summary(
+    controller_ref: str,
+    run_id: str = "",
+    requested_details: list[str] | None = None,
+    runfile_offset: int = 0,
+    runfile_max_bytes: int = 4000,
+) -> str:
+    """Get a Crucible summary and optionally a paged historical run file.
+
+    ``requested_details`` defaults to summary-only. Pass ``["runfile"]`` to
+    retrieve the stored run configuration through the ticket controller's
+    bounded SSH reader. Run-file content is read-only and secret-redacted;
+    use the separate update_registry_from_run_id tool to register endpoint
+    references from an authorized historical run.
+    """
+    await _require_tool_owner(_CRUCIBLE_TOOL_OWNER)
+    details = requested_details or []
+    if any(item not in {"summary", "runfile"} for item in details):
+        return json.dumps({"status": "error", "reason_code": "invalid_details"})
+    if not details:
+        details = ["summary"]
+    if type(runfile_offset) is not int or runfile_offset < 0:
+        return json.dumps({"status": "error", "reason_code": "invalid_offset"})
+
+    from agents.server_utils import assert_ticket_active
+
+    ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
+    if ticket_id:
+        ticket = await assert_ticket_active(ticket_id=ticket_id)
+        if ticket.get("status") == "rejected":
+            return json.dumps(ticket)
+        _ticket.update(ticket)
+    ticket = _ticket or {}
+    resolved_run_id = _requested_crucible_run_id(ticket, run_id)
+    if not resolved_run_id:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason_code": "run_id_required",
+                "message": "Supply a run ID or use the run_id recorded on the ticket.",
+            }
+        )
+    controller, controller_error = _resolve_controller_reference(controller_ref, ticket)
+    if controller_error or not controller:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason_code": "controller_mismatch",
+                "message": controller_error or "Controller reference is invalid.",
+            }
+        )
+    wants_summary = "summary" in details
+    wants_runfile = "runfile" in details
+    result: dict[str, Any] = {"status": "ok", "run_id": resolved_run_id}
+    historical_run: dict[str, Any] | None = None
+    mcp_summary_error: BaseException | None = None
+    if wants_summary:
+        if _crucible_mcp is None:
+            result["summary_status"] = "unavailable"
+            result["summary_error"] = "Crucible MCP is unavailable for run summaries."
+        else:
+            try:
+                raw_summary = await _crucible_mcp.call_tool(
+                    "get_run_summary", {"mcp_job_id": resolved_run_id}
+                )
+                summary = (
+                    json.loads(raw_summary)
+                    if isinstance(raw_summary, str)
+                    else raw_summary
+                )
+                if isinstance(summary, dict):
+                    result.update(summary)
+                    result["summary_status"] = "available"
+                    result["identifier_type"] = "mcp_job"
+                else:
+                    raise ValueError("Crucible returned an invalid run summary")
+            except Exception as exc:
+                mcp_summary_error = exc
+                result["summary_status"] = "unavailable"
+                if not _crucible_run_summary_error(exc):
+                    result["summary_error"] = (
+                        "Crucible could not retrieve the requested summary."
+                    )
+        if result.get("summary_status") == "unavailable":
+            lookup_failed = False
+            try:
+                (
+                    summary,
+                    historical_run,
+                    summary_error,
+                ) = await get_local_crucible_run_summary(
+                    _crucible_mcp,
+                    resolved_run_id,
+                    ssh=_ssh,
+                    controller=controller,
+                    ticket_id=ticket_id,
+                )
+            except Exception:
+                summary, historical_run = None, None
+                summary_error = "The historical Crucible run lookup failed."
+                lookup_failed = True
+            if historical_run is None:
+                if (
+                    not wants_runfile
+                    and mcp_summary_error is not None
+                    and not _crucible_run_summary_error(mcp_summary_error)
+                ):
+                    return json.dumps(
+                        _crucible_summary_mcp_failure(
+                            mcp_summary_error,
+                            resolved_run_id,
+                        )
+                    )
+                result.update(
+                    {
+                        "status": "partial" if wants_runfile else "error",
+                        "summary_error": summary_error
+                        or "The historical Crucible run was not found.",
+                    }
+                )
+                if not wants_runfile:
+                    result["reason_code"] = (
+                        "historical_lookup_unavailable"
+                        if lookup_failed
+                        else "run_not_found"
+                    )
+            else:
+                result.update(
+                    {
+                        "identifier_type": "historical_run",
+                        "run_path": historical_run["path"],
+                        "run_status": historical_run.get("status"),
+                    }
+                )
+                if summary is None:
+                    if isinstance(summary_error, MCPToolCallError):
+                        safe_failure = _crucible_summary_mcp_failure(
+                            summary_error,
+                            resolved_run_id,
+                        )
+                        safe_summary_error = safe_failure["message"]
+                        result["summary_error_code"] = safe_failure["reason_code"]
+                        if "mcp_error" in safe_failure:
+                            result["summary_mcp_error"] = safe_failure["mcp_error"]
+                        if "retry_classification" in safe_failure:
+                            result["retry_classification"] = safe_failure[
+                                "retry_classification"
+                            ]
+                    elif isinstance(summary_error, BaseException):
+                        safe_summary_error = _redact_ticket_text(str(summary_error))
+                    else:
+                        safe_summary_error = (
+                            _redact_ticket_text(str(summary_error))
+                            if summary_error
+                            else ""
+                        )
+                    result.update(
+                        {
+                            "status": "partial",
+                            "summary_status": "unavailable",
+                            "summary_error": safe_summary_error
+                            or "The historical result summary is unavailable.",
+                        }
+                    )
+                else:
+                    result.update(summary)
+                    result["summary_status"] = "available"
+                    result["status"] = "ok"
+                    result.pop("summary_error", None)
+
+    run: dict[str, Any] | None = None
+    if wants_runfile:
+        if historical_run is None:
+            run, error = await _listed_crucible_run(_crucible_mcp, resolved_run_id)
+        else:
+            run, error = historical_run, None
+        runfile = None
+        if run is not None and error is None:
+            runfile, error = await read_crucible_runfile(_ssh, controller, run["path"])
+        if error or runfile is None or run is None:
+            result.update(
+                {
+                    "status": "partial",
+                    "runfile_status": "unavailable",
+                    "runfile_error": error or "The historical run file is unavailable.",
+                }
+            )
+        else:
+            from providers.crucible_runs import redact_runfile_text
+
+            safe_text, redact_error = redact_runfile_text(ticket_id, runfile["text"])
+            chunk, next_offset, page_error = (
+                page_runfile_text(
+                    safe_text,
+                    offset=runfile_offset,
+                    max_bytes=runfile_max_bytes,
+                )
+                if safe_text is not None
+                else (None, None, redact_error)
+            )
+            if page_error or chunk is None:
+                result.update(
+                    {
+                        "status": "partial",
+                        "runfile_status": "unavailable",
+                        "runfile_error": page_error,
+                    }
+                )
+            else:
+                result.update(
+                    {
+                        "runfile_status": "available",
+                        "run_path": run["path"],
+                        "run_status": run.get("status"),
+                        "runfile": {
+                            "content": chunk,
+                            "offset": runfile_offset,
+                            "next_offset": next_offset,
+                            "size_bytes": len(safe_text.encode("utf-8")),
+                            "sha256": runfile["sha256"],
+                            "truncated": next_offset is not None,
+                        },
+                    }
+                )
+    return json.dumps(result)
+
+
+@mcp.tool(meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
+async def update_registry_from_run_id(
+    controller_ref: str,
+    run_id: str = "",
+) -> str:
+    """Register ticket-scoped host references from a listed historical run.
+
+    The application resolves the run ID through the assigned Crucible
+    controller's complete local-run listing, reads the bounded run file, and
+    extracts exact endpoint identities and roles. Historical run configuration
+    records configured intent; it does not prove current endpoint reachability.
+    """
+    global _ticket
+    await _require_tool_owner(_CRUCIBLE_TOOL_OWNER)
+    from agents.server_utils import (
+        assert_ticket_active,
+        emit_private_tool_audit_event,
+        ticket_state_headers,
+    )
+    from providers.execution.http import AuditedAsyncHTTPClient
+
+    ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
+    if not ticket_id:
+        return json.dumps({"status": "rejected", "reason_code": "ticket_required"})
+    ticket = await assert_ticket_active(
+        ticket_id=ticket_id,
+        expected_status="executing_benchmark",
+    )
+    if ticket.get("status") == "rejected":
+        return json.dumps(ticket)
+    _ticket = ticket
+    resolved_run_id = _requested_crucible_run_id(ticket, run_id)
+    if not resolved_run_id:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "run_id_required",
+                "message": "Supply a run ID or use the run_id recorded on the ticket.",
+            }
+        )
+    if not _ticket_authorizes_crucible_run(ticket, resolved_run_id):
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "run_not_authorized_by_ticket",
+                "message": (
+                    "Registry updates require a run ID recorded in trusted ticket "
+                    "context or explicitly named by a human ticket author."
+                ),
+            }
+        )
+    controller, controller_error = _resolve_controller_reference(controller_ref, ticket)
+    if controller_error or not controller:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "controller_mismatch",
+                "message": controller_error or "Controller reference is invalid.",
+            }
+        )
+    if _ssh is None:
+        return json.dumps(
+            {"status": "unavailable", "reason_code": "run_data_unavailable"}
+        )
+
+    run, runfile, error = await _read_listed_crucible_runfile(
+        _crucible_mcp, controller, resolved_run_id
+    )
+    if error or run is None or runfile is None:
+        return json.dumps(
+            {
+                "status": "unavailable",
+                "reason_code": "runfile_unavailable",
+                "message": error or "The listed run file is unavailable.",
+            }
+        )
+    try:
+        run_document = json.loads(runfile["text"])
+    except json.JSONDecodeError:
+        return json.dumps(
+            {
+                "status": "partial",
+                "reason_code": "endpoint_roles_unavailable",
+                "message": "The listed run file is not valid JSON; no host bindings changed.",
+                "run_path": run["path"],
+                "run_id": resolved_run_id,
+            }
+        )
+    endpoints, error = extract_crucible_endpoint_identities(run_document)
+    if error:
+        return json.dumps(
+            {
+                "status": "partial",
+                "reason_code": "endpoint_roles_unavailable",
+                "message": f"{error}; no host bindings changed.",
+                "run_path": run["path"],
+                "run_id": resolved_run_id,
+            }
+        )
+
+    # Refresh before constructing the CAS update. The expected snapshot below
+    # prevents a concurrent trusted correction from being overwritten.
+    ticket = await assert_ticket_active(
+        ticket_id=ticket_id,
+        expected_status="executing_benchmark",
+    )
+    if ticket.get("status") == "rejected":
+        return json.dumps(ticket)
+    if not _ticket_authorizes_crucible_run(ticket, resolved_run_id):
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "run_authorization_changed",
+                "message": "Ticket authorization for this run changed during discovery.",
+            }
+        )
+    current_controller, controller_error = _resolve_controller_reference(
+        controller_ref, ticket
+    )
+    if controller_error or current_controller != controller:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "controller_changed_during_discovery",
+                "message": controller_error
+                or "The assigned controller changed while the run file was read.",
+            }
+        )
+    fields = ticket.get("custom_fields")
+    if not isinstance(fields, dict) or not isinstance(
+        fields.get("host_bindings", {}), dict
+    ):
+        return json.dumps(
+            {"status": "rejected", "reason_code": "host_bindings_unavailable"}
+        )
+    source_id = f"crucible:{controller}:{resolved_run_id}"
+    provenance = {
+        "source": "crucible_run_config_ssh",
+        "source_id": source_id,
+        "controller": controller,
+        "run_id": resolved_run_id,
+        "run_path": run["path"],
+        "digest": runfile["sha256"],
+        "identity_status": "historical_run_intent",
+    }
+    bindings, error = register_discovered_host_bindings(
+        fields.get("host_bindings", {}), endpoints, provenance=provenance
+    )
+    if error or bindings is None:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "host_binding_conflict",
+                "message": error
+                or "The discovered host registry could not be updated.",
+            }
+        )
+    try:
+        if bindings != fields.get("host_bindings", {}):
+            async with AuditedAsyncHTTPClient(
+                timeout=15.0, headers=ticket_state_headers()
+            ) as client:
+                response = await client.patch(
+                    f"{os.environ.get('STATE_STORE_URL', 'http://localhost:8090')}"
+                    f"/api/v1/tickets/{ticket_id}/host-bindings",
+                    json={
+                        "bindings": bindings,
+                        "expected_bindings": fields.get("host_bindings", {}),
+                        "source": "crucible_run_config",
+                    },
+                )
+                response.raise_for_status()
+                _ticket = response.json()
+        else:
+            _ticket = ticket
+    except Exception:
+        logger.warning("Could not persist historical host bindings", exc_info=True)
+        return json.dumps(
+            {
+                "status": "failed",
+                "reason_code": "host_binding_persistence_failed",
+                "message": "The registry update failed; no references were reported as saved.",
+            }
+        )
+
+    handles = [
+        {
+            "host_ref": ref,
+            "roles": binding.get("roles", []),
+            "identity_status": "historical_run_intent",
+        }
+        for ref, binding in bindings.items()
+        if isinstance(binding, dict)
+        and (
+            binding.get("provenance", {}).get("source_id") == source_id
+            or any(
+                isinstance(item, dict) and item.get("source_id") == source_id
+                for item in binding.get("discovery_provenance", [])
+            )
+        )
+    ]
+    emit_private_tool_audit_event(
+        ticket_id,
+        agent_name="benchmark-agent",
+        tool_name="update_registry_from_run_id",
+        event_type="host_identity_discovery",
+        data={
+            "controller": controller,
+            "run_id": resolved_run_id,
+            "run_path": run["path"],
+            "runfile_digest": runfile["sha256"],
+            "handles": handles,
+            "identity_status": "historical_run_intent",
+        },
+    )
+    return json.dumps(
+        {
+            "status": "ok",
+            "source": {
+                "controller": controller,
+                "run_id": resolved_run_id,
+                "run_path": run["path"],
+                "digest": runfile["sha256"],
+                "identity_status": "historical_run_intent",
+            },
+            "endpoints": handles,
+        }
+    )
 
 
 @mcp.tool()
@@ -3197,12 +4290,13 @@ async def _add_execution_note(ticket_id: str, body: str) -> None:
 
 @mcp.tool()
 async def execute_benchmark(
-    controller: str,
+    controller: str | None = None,
     validation_id: str | None = None,
     approval_request_id: str | None = None,
     harness: str | None = None,
     run_command: str | None = None,
     run_file: dict | None = None,
+    controller_ref: str | None = None,
 ) -> str:
     """Execute a previously validated benchmark configuration.
 
@@ -3212,6 +4306,7 @@ async def execute_benchmark(
     different runfile between validation and execution.  Other harnesses keep
     the legacy runfile argument until they gain the same validation contract.
     """
+    global _ticket
     await _ensure_init()
     default_harness = getattr(_skill_provider, "default_harness", "")
     harness_name = selected_harness_from_ticket(
@@ -3273,11 +4368,45 @@ async def execute_benchmark(
             }
         )
 
+    controller_value = controller_ref if controller_ref is not None else controller
+    if harness_name == "crucible":
+        canonical_controller, controller_error = _resolve_controller_reference(
+            controller_value, _ticket or {}
+        )
+        if controller_error and not _is_ticket_context_identity_error(controller_error):
+            legacy_controller = _legacy_validated_controller(
+                controller_value, _ticket or {}, validation_id
+            )
+            if legacy_controller is not None:
+                canonical_controller, controller_error = legacy_controller, None
+        if controller_error or not canonical_controller:
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": (
+                        "ticket_context_unavailable"
+                        if _is_ticket_context_identity_error(controller_error)
+                        else "controller_mismatch"
+                    ),
+                    "message": controller_error or "Controller reference is invalid.",
+                }
+            )
+        controller = canonical_controller
+
     from agents.server_utils import assert_ticket_active
 
     active_check = await assert_ticket_active(
         expected_status="executing_benchmark",
     )
+    context_error = _ticket_context_identity_error(active_check)
+    if context_error:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "ticket_context_unavailable",
+                "message": context_error,
+            }
+        )
     if active_check.get("status") == "rejected":
         # A terminal replay is safe even after the ticket has advanced or
         # paused. Resolve it before enforcing the current execution status so
@@ -3288,6 +4417,36 @@ async def execute_benchmark(
         if replay_payload is not None:
             return replay_payload
         return json.dumps(active_check)
+
+    if harness_name == "crucible":
+        current_ticket = (
+            active_check
+            if isinstance(active_check.get("custom_fields"), dict)
+            else (_ticket or {})
+        )
+        current_controller, controller_error = _resolve_controller_reference(
+            controller_value, current_ticket
+        )
+        if controller_error and not _is_ticket_context_identity_error(controller_error):
+            legacy_controller = _legacy_validated_controller(
+                controller_value, current_ticket, validation_id
+            )
+            if legacy_controller is not None:
+                current_controller, controller_error = legacy_controller, None
+        if controller_error or current_controller != controller:
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": (
+                        "ticket_context_unavailable"
+                        if _is_ticket_context_identity_error(controller_error)
+                        else "controller_mismatch"
+                    ),
+                    "message": controller_error
+                    or "Controller binding changed; revalidate with the current controller reference.",
+                }
+            )
+        controller = current_controller
 
     # #1425: a terminal replay is resolved before any preflight so a
     # retry of a completed run still returns its durable result even
@@ -3386,6 +4545,10 @@ async def execute_benchmark(
                 if "superseded" in validation_error
                 else "legacy_unapproved"
                 if "legacy" in validation_error
+                else "host_bindings_changed"
+                if "host bindings changed" in validation_error
+                else "host_bindings_fingerprint_missing"
+                if "host registry fingerprint" in validation_error
                 else "fingerprint_mismatch"
                 if "mismatched" in validation_error
                 else "unknown"
@@ -5185,6 +6348,54 @@ async def execute_benchmark(
 
     idempotency_key = str(record.get("crucible_idempotency_key"))
     launch_attempted = False
+    start_response_received = False
+    fence_claim_in_flight = False
+    launch_fence_id: str | None = None
+    launch_fence_ticket_id = ""
+    fence_release_unconfirmed = False
+    mcp_job_id: str | None = None
+
+    async def release_launch_fence() -> bool:
+        nonlocal launch_fence_id, fence_release_unconfirmed
+        if not launch_fence_id:
+            return True
+        try:
+            await _release_host_bindings_launch_fence(
+                launch_fence_ticket_id, launch_fence_id
+            )
+        except Exception:
+            fence_release_unconfirmed = True
+            logger.exception(
+                "Could not confirm release of Crucible launch fence %s",
+                launch_fence_id,
+            )
+            return False
+        launch_fence_id = None
+        fence_release_unconfirmed = False
+        return True
+
+    async def start_crucible_run(plan_handle_value: str) -> str:
+        nonlocal launch_attempted, start_response_received
+        launch_attempted = True
+        try:
+            raw = await _crucible_mcp.call_tool(
+                "start_run",
+                {
+                    "idempotency_key": idempotency_key,
+                    "document": run_file,
+                    "plan_handle": plan_handle_value,
+                },
+            )
+        except MCPToolCallError as exc:
+            if (
+                _is_expired_plan_handle(exc)
+                or getattr(exc, "retry_classification", None) != "ambiguous_after_send"
+            ):
+                launch_attempted = False
+            raise
+        launch_attempted = False
+        start_response_received = True
+        return raw
 
     def decode_mcp_result(raw: str) -> dict[str, Any]:
         try:
@@ -5201,6 +6412,20 @@ async def execute_benchmark(
         *,
         reconcile: bool = False,
     ) -> str:
+        if fence_release_unconfirmed and launch_fence_id:
+            response.setdefault("launch_fence_id", launch_fence_id)
+            response["launch_fence_cleanup"] = "unconfirmed"
+            response["message"] = (
+                str(response.get("message") or "Benchmark execution finished.")
+                + " The Crucible job identity is recorded, but release of the "
+                f"host-registry fence {launch_fence_id} is unconfirmed. Verify "
+                "the run outcome, then POST "
+                f"/api/v1/tickets/{launch_fence_ticket_id}/host-bindings/"
+                f"launch-fence/{launch_fence_id}/reconcile-release with "
+                "resolution=launch_confirmed and the run ID as "
+                "resolution_reference."
+            )
+            reconcile = True
         if operation_guard and operation_owned:
             assert operation_record is not None
             try:
@@ -5244,6 +6469,17 @@ async def execute_benchmark(
         return json.dumps(response)
 
     try:
+        if harness_name == "crucible":
+            registry_rejection, current_ticket = await _current_registry_rejection(
+                record,
+                active_check
+                if isinstance(active_check.get("custom_fields"), dict)
+                else (_ticket or {}),
+            )
+            if registry_rejection is not None:
+                return await finish_execution(registry_rejection, "fail")
+            if current_ticket is not None:
+                _ticket = current_ticket
         if operation_guard and operation_owned:
             assert operation_record is not None
             try:
@@ -5352,33 +6588,28 @@ async def execute_benchmark(
                         }
                     )
 
-        launch_attempted = True
-        try:
-            raw_start = await _crucible_mcp.call_tool(
-                "start_run",
-                {
-                    "idempotency_key": idempotency_key,
-                    "document": run_file,
-                    "plan_handle": plan_handle,
-                },
+        registry_rejection, current_ticket = await _current_registry_rejection(
+            record,
+            active_check
+            if isinstance(active_check.get("custom_fields"), dict)
+            else (_ticket or {}),
+        )
+        if registry_rejection is not None:
+            return await finish_execution(registry_rejection, "fail")
+        if current_ticket is not None:
+            _ticket = current_ticket
+
+        # A ticket object also establishes ticket scope. Missing TICKET_ID is
+        # rejected before this point, so it cannot silently skip the fence.
+        launch_fence_ticket_id = str(
+            (_ticket or {}).get("id")
+            or active_check.get("id")
+            or os.environ.get("TICKET_ID", "")
+        )
+        if harness_name == "crucible" and launch_fence_ticket_id:
+            launch_fence_id = _host_bindings_launch_fence_id(
+                launch_fence_ticket_id, validation_id
             )
-        except MCPToolCallError as exc:
-            if not _is_expired_plan_handle(exc):
-                raise
-            raw_plan = await _crucible_mcp.call_tool(
-                "prepare_run",
-                {"document": run_file, "persist": True},
-            )
-            plan = decode_mcp_result(raw_plan)
-            plan_validation = plan.get("validation")
-            retry_handle = plan.get("plan_handle")
-            if (
-                not isinstance(plan_validation, dict)
-                or plan_validation.get("valid") is not True
-                or not isinstance(retry_handle, str)
-                or not retry_handle
-            ):
-                raise
             if operation_guard and operation_owned:
                 assert operation_record is not None
                 operation_record = await operation_guard.transition(
@@ -5386,32 +6617,152 @@ async def execute_benchmark(
                     operation_record,
                     external_ids={
                         **(operation_record.get("external_ids") or {}),
-                        "crucible_plan_handle": retry_handle,
-                        "crucible_idempotency_key": idempotency_key,
+                        "host_bindings_launch_fence_id": launch_fence_id,
                     },
                 )
-            plan_handle = retry_handle
-            raw_start = await _crucible_mcp.call_tool(
-                "start_run",
-                {
-                    "idempotency_key": idempotency_key,
-                    "document": run_file,
-                    "plan_handle": plan_handle,
-                },
-            )
+            try:
+                fence_claim_in_flight = True
+                fence_error = await _claim_host_bindings_launch_fence(
+                    launch_fence_ticket_id,
+                    validation_id,
+                    current_ticket or _ticket or {},
+                    launch_fence_id,
+                )
+                fence_claim_in_flight = False
+            except HostBindingsLaunchFenceClaimUncertain as exc:
+                fence_claim_in_flight = False
+                message = (
+                    f"The launch fence claim for {exc.launch_id} could not be "
+                    "confirmed after retry; Crucible start_run was not called. "
+                    "A retry for this validation reuses the same fence ID. If the "
+                    "ticket remains fenced, verify no run was started, then use "
+                    f"POST /api/v1/tickets/{launch_fence_ticket_id}/"
+                    "host-bindings/launch-fence/"
+                    f"{exc.launch_id}/reconcile-release with "
+                    "resolution=launch_not_started and a "
+                    "resolution_reference."
+                )
+                await pause_for_reconciliation(message)
+                return await finish_execution(
+                    {
+                        "status": "indeterminate",
+                        "validation_id": validation_id,
+                        "launch_fence_id": exc.launch_id,
+                        "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                        "message": message,
+                    },
+                    "indeterminate",
+                )
+            except Exception:
+                fence_claim_in_flight = False
+                raise
+            if fence_error:
+                return await finish_execution(
+                    {
+                        "status": "rejected",
+                        "validation_id": validation_id,
+                        "launch_fence_id": launch_fence_id,
+                        "reason_code": "host_bindings_launch_fence_failed",
+                        "message": fence_error,
+                    },
+                    "fail",
+                )
+
+        try:
+            raw_start = await start_crucible_run(plan_handle)
+        except MCPToolCallError as exc:
+            if not _is_expired_plan_handle(exc):
+                if not launch_attempted and launch_fence_id:
+                    await release_launch_fence()
+                raise
+            launch_attempted = False
+            try:
+                raw_plan = await _crucible_mcp.call_tool(
+                    "prepare_run",
+                    {"document": run_file, "persist": True},
+                )
+                plan = decode_mcp_result(raw_plan)
+                plan_validation = plan.get("validation")
+                retry_handle = plan.get("plan_handle")
+                if (
+                    not isinstance(plan_validation, dict)
+                    or plan_validation.get("valid") is not True
+                    or not isinstance(retry_handle, str)
+                    or not retry_handle
+                ):
+                    raise ValueError(
+                        "Crucible could not prepare the expired plan retry"
+                    )
+                if operation_guard and operation_owned:
+                    assert operation_record is not None
+                    operation_record = await operation_guard.transition(
+                        "external-id",
+                        operation_record,
+                        external_ids={
+                            **(operation_record.get("external_ids") or {}),
+                            "crucible_plan_handle": retry_handle,
+                            "crucible_idempotency_key": idempotency_key,
+                        },
+                    )
+                plan_handle = retry_handle
+                registry_rejection, current_ticket = await _current_registry_rejection(
+                    record,
+                    active_check
+                    if isinstance(active_check.get("custom_fields"), dict)
+                    else (_ticket or {}),
+                )
+                if registry_rejection is not None:
+                    if not await release_launch_fence():
+                        message = (
+                            "The first start attempt was definitively rejected as "
+                            "expired, but the launch fence could not be confirmed "
+                            "released. Verify no run was started, then POST "
+                            f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                            "host-bindings/launch-fence/"
+                            f"{launch_fence_id}/reconcile-release with "
+                            "resolution=launch_not_started and a "
+                            "resolution_reference."
+                        )
+                        return await finish_execution(
+                            {
+                                "status": "indeterminate",
+                                "validation_id": validation_id,
+                                "launch_fence_id": launch_fence_id,
+                                "reason_code": "host_bindings_launch_fence_release_uncertain",
+                                "message": message,
+                            },
+                            "indeterminate",
+                        )
+                    return await finish_execution(registry_rejection, "fail")
+                if current_ticket is not None:
+                    _ticket = current_ticket
+                raw_start = await start_crucible_run(plan_handle)
+            except BaseException:
+                if not launch_attempted and launch_fence_id:
+                    await asyncio.shield(release_launch_fence())
+                raise
         start_result = decode_mcp_result(raw_start)
         job = start_result.get("job")
         mcp_job_id = job.get("mcp_job_id") if isinstance(job, dict) else ""
         if not isinstance(mcp_job_id, str) or not mcp_job_id:
-            await pause_for_reconciliation("MCP job identity was not returned")
+            cleanup_ok = await release_launch_fence()
+            message = "MCP start succeeded but did not return a job identity."
+            if not cleanup_ok:
+                message += (
+                    f" Fence {launch_fence_id} could not be confirmed released; "
+                    "verify whether Crucible started the run before reconciling."
+                )
+            if cleanup_ok:
+                await pause_for_reconciliation(message)
             return await finish_execution(
                 {
                     "status": "indeterminate",
                     "harness": "crucible",
                     "validation_id": validation_id,
                     "crucible_idempotency_key": idempotency_key,
+                    "launch_fence_id": launch_fence_id,
                     "reason_code": "mcp_job_id_missing",
-                    "message": "MCP start succeeded but did not return a job identity.",
+                    "message": message,
                 },
                 "indeterminate",
                 reconcile=False,
@@ -5421,6 +6772,11 @@ async def execute_benchmark(
             **((operation_record or {}).get("external_ids") or {}),
             "crucible_mcp_job_id": mcp_job_id,
             "crucible_idempotency_key": idempotency_key,
+            **(
+                {"host_bindings_launch_fence_id": launch_fence_id}
+                if launch_fence_id
+                else {}
+            ),
         }
 
         if operation_guard and operation_owned:
@@ -5448,9 +6804,15 @@ async def execute_benchmark(
                         "status": "indeterminate",
                         "operation_id": intent_key,
                         "crucible_mcp_job_id": mcp_job_id,
+                        "launch_fence_id": launch_fence_id,
                         "reason_code": "external_id_persistence_failed",
                     }
                 )
+
+        if launch_fence_id:
+            # The returned job identity is now durable. A lost DELETE response
+            # can be retried safely, and must not erase the known run ID.
+            await release_launch_fence()
 
         response: dict[str, Any] = {
             "status": "running",
@@ -5559,6 +6921,8 @@ async def execute_benchmark(
             return True
 
         while True:
+            if launch_fence_id and fence_release_unconfirmed:
+                await release_launch_fence()
             raw_status = await _crucible_mcp.call_tool(
                 "get_run_status", {"mcp_job_id": mcp_job_id}
             )
@@ -5707,7 +7071,7 @@ async def execute_benchmark(
             return await finish_execution(response, "complete")
     except Exception:
         logger.warning("[benchmark] Crucible MCP execution failed", exc_info=True)
-        if launch_attempted:
+        if launch_attempted or start_response_received:
             return await finish_execution(
                 {
                     "status": "indeterminate",
@@ -5715,14 +7079,36 @@ async def execute_benchmark(
                     "execution_transport": "crucible_mcp",
                     "mcp_contract_version": "3",
                     "crucible_idempotency_key": idempotency_key,
+                    "crucible_mcp_job_id": mcp_job_id,
+                    "launch_fence_id": launch_fence_id,
                     "reason_code": "mcp_execution_outcome_unknown",
                     "message": (
-                        "The MCP run launch or polling outcome is ambiguous; "
-                        "reconciliation is required and the run was not relaunched."
+                        "The MCP run launch or polling outcome is ambiguous. "
+                        "Use the recorded idempotency key and known job ID to "
+                        "reconcile; do not launch a second run."
                     ),
                 },
                 "indeterminate",
                 reconcile=True,
+            )
+        if launch_fence_id and not await release_launch_fence():
+            message = (
+                "Crucible start_run was not confirmed as attempted, but launch "
+                f"fence {launch_fence_id} could not be confirmed released. "
+                "Verify that no run started, then POST "
+                f"/api/v1/tickets/{launch_fence_ticket_id}/host-bindings/"
+                f"launch-fence/{launch_fence_id}/reconcile-release with "
+                "resolution=launch_not_started and a resolution_reference."
+            )
+            return await finish_execution(
+                {
+                    "status": "indeterminate",
+                    "validation_id": validation_id,
+                    "launch_fence_id": launch_fence_id,
+                    "reason_code": "host_bindings_launch_fence_release_uncertain",
+                    "message": message,
+                },
+                "indeterminate",
             )
         return await finish_execution(
             {
@@ -5737,27 +7123,64 @@ async def execute_benchmark(
         )
 
     except asyncio.CancelledError:
+        cancellation_uncertain = (
+            fence_claim_in_flight or launch_attempted or start_response_received
+        )
+        if launch_fence_id and not fence_claim_in_flight and not launch_attempted:
+            try:
+                await asyncio.shield(release_launch_fence())
+            except BaseException:
+                fence_release_unconfirmed = True
+                cancellation_uncertain = True
         if operation_guard and operation_owned:
             try:
+                cancellation_outcome = (
+                    "indeterminate"
+                    if cancellation_uncertain or fence_release_unconfirmed
+                    else "fail"
+                )
                 await operation_guard.terminalize(
                     operation_record,
-                    "indeterminate",
+                    cancellation_outcome,
                     {
-                        "outcome": "indeterminate",
-                        "reason_code": "ticket_cancelled_during_polling",
+                        "outcome": cancellation_outcome,
+                        "reason_code": (
+                            "ticket_cancelled_with_launch_outcome_unknown"
+                            if cancellation_uncertain
+                            else "ticket_cancelled_before_launch"
+                        ),
                         "polling_stopped": True,
                         "crucible_stopped": False,
+                        "known_external_ids": {
+                            **(
+                                {"crucible_mcp_job_id": mcp_job_id}
+                                if isinstance(mcp_job_id, str) and mcp_job_id
+                                else {}
+                            ),
+                            **(
+                                {"host_bindings_launch_fence_id": launch_fence_id}
+                                if launch_fence_id
+                                else {}
+                            ),
+                            "crucible_idempotency_key": idempotency_key,
+                        },
                     },
                 )
             finally:
                 await operation_guard.close()
+        if cancellation_uncertain or fence_release_unconfirmed:
+            await pause_for_reconciliation(
+                "Benchmark execution was cancelled; check the recorded launch "
+                f"fence {launch_fence_id or 'ID'} and idempotency key before retrying."
+            )
         raise
 
 
 @mcp.tool(meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
 async def validate_benchmark(
-    controller: str,
-    run_file: dict,
+    controller: str | dict | None = None,
+    run_file: dict | None = None,
+    controller_ref: str | None = None,
     harness: str | None = None,
 ) -> str:
     """Validate a benchmark run-file on its controller without executing it.
@@ -5767,8 +7190,24 @@ async def validate_benchmark(
     validation. This tool never starts a benchmark, deploys endpoints, or
     starts supporting services.
     """
+    global _ticket
+    ticket_at_entry = _ticket
     await _require_tool_owner(_CRUCIBLE_TOOL_OWNER)
-    run_file = _apply_runfile_safety_directives(run_file)
+
+    # Preserve the legacy controller-first positional call while allowing new
+    # callers to pass only run_file plus controller_ref.
+    if isinstance(controller, dict) and run_file is None:
+        run_file = controller
+        controller = None
+    if not isinstance(run_file, dict):
+        return json.dumps(
+            {
+                "status": "invalid",
+                "valid": False,
+                "reason_code": "run_file_required",
+                "errors": ["A run-file object is required."],
+            }
+        )
 
     harness_name = harness or "crucible"
     if harness_name != "crucible":
@@ -5784,6 +7223,102 @@ async def validate_benchmark(
             }
         )
 
+    # Reject malformed model documents locally before controller resolution or
+    # network I/O, preserving the existing validation contract ordering.
+    preliminary_run_file = _apply_runfile_safety_directives(run_file)
+    preliminary_errors = crucible_runfile_contract_errors(preliminary_run_file)
+    if preliminary_errors:
+        return json.dumps(
+            {
+                "status": "invalid",
+                "valid": False,
+                "harness": harness_name,
+                "errors": preliminary_errors,
+            }
+        )
+
+    cached_context_error = _ticket_context_identity_error(ticket_at_entry or {})
+    if not cached_context_error:
+        cached_context_error = _ticket_context_identity_error(_ticket or {})
+    if cached_context_error:
+        return json.dumps(
+            {
+                "status": "failed",
+                "valid": False,
+                "reason_code": "ticket_context_unavailable",
+                "errors": [cached_context_error],
+            }
+        )
+
+    current_ticket, ticket_rejection = await _refresh_ticket_for_validation(
+        _ticket or {}, expected_status="executing_benchmark"
+    )
+    if ticket_rejection is not None:
+        return json.dumps(ticket_rejection)
+    if current_ticket is None:
+        return json.dumps(
+            {
+                "status": "failed",
+                "valid": False,
+                "reason_code": "ticket_context_unavailable",
+                "errors": ["Current ticket host identity context is unavailable."],
+            }
+        )
+    _ticket = current_ticket
+    controller_value = controller_ref if controller_ref is not None else controller
+    assigned_controller, controller_error = _resolve_controller_reference(
+        controller_value, current_ticket
+    )
+    if controller_error or not assigned_controller:
+        context_error = _is_ticket_context_identity_error(controller_error)
+        return json.dumps(
+            {
+                "status": "failed",
+                "valid": False,
+                **(
+                    {"reason_code": "ticket_context_unavailable"}
+                    if context_error
+                    else {}
+                ),
+                "harness": harness_name,
+                "errors": [controller_error or "Controller reference is invalid."],
+            }
+        )
+    controller = assigned_controller
+    ticket_id = str(current_ticket.get("id") or os.environ.get("TICKET_ID", ""))
+    if ticket_id:
+        adapter_error = await _rebind_crucible_adapter(controller, ticket_id)
+        if adapter_error:
+            return json.dumps(
+                {
+                    "status": "failed",
+                    "valid": False,
+                    "reason_code": "controller_mcp_binding_failed",
+                    "harness": harness_name,
+                    "errors": [adapter_error],
+                }
+            )
+    run_file = _apply_runfile_safety_directives(run_file)
+    from providers.skills.crucible import resolve_crucible_runfile_host_refs
+
+    run_file, identity_error = resolve_crucible_runfile_host_refs(
+        run_file, current_ticket
+    )
+    if identity_error:
+        return json.dumps(
+            {
+                "status": "invalid",
+                "valid": False,
+                "harness": harness_name,
+                "errors": [f"Host identity resolution failed: {identity_error}"],
+            }
+        )
+    assert run_file is not None
+    host_bindings_digest = _ticket_host_bindings_fingerprint(current_ticket)
+    controller_assignment_digest = _ticket_controller_assignment_fingerprint(
+        current_ticket
+    )
+
     contract_errors = crucible_runfile_contract_errors(run_file)
     if contract_errors:
         return json.dumps(
@@ -5795,19 +7330,6 @@ async def validate_benchmark(
             }
         )
 
-    assigned_controller = _controller_host()
-    if not assigned_controller or controller != assigned_controller:
-        return json.dumps(
-            {
-                "status": "failed",
-                "valid": False,
-                "harness": harness_name,
-                "controller": controller,
-                "errors": [
-                    "Validation controller does not match the ticket's assigned controller"
-                ],
-            }
-        )
     if _crucible_mcp is None:
         return json.dumps(
             {
@@ -5860,32 +7382,61 @@ async def validate_benchmark(
         else:
             valid = result.get("status") == "valid"
         if valid:
-            # Re-read the ticket: the plan may have been corrected since this
-            # MCP server process started (e.g. an operator fixing an interface
-            # override). Computing the fingerprint from a cached _ticket would
-            # mint a validation bound to a stale plan and fail persistence
-            # forever (observed on PERF-8C8B42B6).
-            global _ticket
+            # Re-read after controller validation. The endpoint bindings and
+            # execution plan must still be the exact snapshot that produced
+            # the validated canonical document.
             try:
-                _tid = ticket_id or os.environ.get("TICKET_ID", "")
-                if _tid:
-                    from agents.server_utils import ticket_state_headers
-                    from providers.execution.http import AuditedAsyncHTTPClient
-
-                    async with AuditedAsyncHTTPClient(
-                        timeout=15.0, headers=ticket_state_headers()
-                    ) as _client:
-                        _store = os.environ.get(
-                            "STATE_STORE_URL", "http://localhost:8090"
-                        )
-                        _resp = await _client.get(f"{_store}/api/v1/tickets/{_tid}")
-                        _resp.raise_for_status()
-                        _ticket = _resp.json()
+                latest_ticket, ticket_rejection = await _refresh_ticket_for_validation(
+                    current_ticket,
+                    expected_status="executing_benchmark",
+                )
+                if ticket_rejection is not None:
+                    return json.dumps(ticket_rejection)
+                if latest_ticket is None:
+                    raise ValueError("current ticket snapshot is unavailable")
+                if (
+                    _ticket_host_bindings_fingerprint(latest_ticket)
+                    != host_bindings_digest
+                ):
+                    return json.dumps(
+                        {
+                            "status": "failed",
+                            "valid": False,
+                            "reason_code": "host_bindings_changed_during_validation",
+                            "errors": [
+                                "Ticket host bindings changed while Crucible was validating. Rebuild and revalidate the run file."
+                            ],
+                        }
+                    )
+                if (
+                    _ticket_controller_assignment_fingerprint(latest_ticket)
+                    != controller_assignment_digest
+                ):
+                    return json.dumps(
+                        {
+                            "status": "failed",
+                            "valid": False,
+                            "reason_code": "controller_assignment_changed_during_validation",
+                            "errors": [
+                                "Ticket controller assignment changed while Crucible was validating. Rebuild and revalidate the run file."
+                            ],
+                        }
+                    )
+                _ticket = latest_ticket
             except Exception:
                 logger.warning(
-                    "[benchmark] could not refresh the ticket before "
-                    "validation persist; using the cached copy",
+                    "[benchmark] could not refresh the ticket after validation",
                     exc_info=True,
+                )
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "valid": False,
+                        "reason_code": "ticket_refresh_failed",
+                        "errors": [
+                            "Ticket identity state could not be refreshed after Crucible validation. No validation was recorded."
+                        ],
+                    }
                 )
             fields = _ticket.get("custom_fields", {}) if _ticket else {}
             params_fingerprint = _compute_params_fingerprint(fields)
@@ -5907,6 +7458,8 @@ async def validate_benchmark(
                 ),
                 execution_transport="crucible_mcp",
                 mcp_contract_version="3",
+                host_bindings_digest=host_bindings_digest,
+                controller_assignment_digest=controller_assignment_digest,
             )
             if validation_id is None:
                 return json.dumps(
@@ -6007,18 +7560,19 @@ async def get_run_logs(
     byte_limit = min(max_kb, 200) * 1024
 
     if harness in {None, "crucible"}:
-        assigned_controller = _controller_host()
-        if not assigned_controller or controller != assigned_controller:
+        assigned_controller, controller_error = await _refresh_controller_for_tool(
+            controller
+        )
+        if controller_error or not assigned_controller:
             return json.dumps(
                 {
                     "status": "error",
                     "reason": "controller_mismatch",
-                    "message": (
-                        "The controller must match the ticket's assigned "
-                        "Crucible controller."
-                    ),
+                    "message": controller_error
+                    or "The controller must match the ticket's assigned Crucible controller.",
                 }
             )
+        controller = assigned_controller
         if run_id.startswith("/"):
             return json.dumps(
                 {
@@ -6190,18 +7744,17 @@ async def get_controller_diagnostics(
 ) -> str:
     """Collect bounded controller evidence for a benchmark failure."""
     await _ensure_init()
-    assigned = _controller_host()
-    if not assigned or controller != assigned:
+    assigned, controller_error = await _refresh_controller_for_tool(controller)
+    if controller_error or not assigned:
         return json.dumps(
             {
                 "status": "error",
                 "reason": "controller_mismatch",
-                "message": (
-                    "The controller must match the ticket's assigned Crucible "
-                    "controller."
-                ),
+                "message": controller_error
+                or "The controller must match the ticket's assigned Crucible controller.",
             }
         )
+    controller = assigned
     window = max(1, min(int(window_minutes), 240))
     line_limit = max(1, min(int(lines), 2000))
     evidence: dict[str, Any] = {
@@ -6335,18 +7888,17 @@ async def reindex_benchmark_run(
 ) -> str:
     """Request a safe re-index of a preserved Crucible run."""
     await _ensure_init()
-    assigned = _controller_host()
-    if not assigned or controller != assigned:
+    assigned, controller_error = await _refresh_controller_for_tool(controller)
+    if controller_error or not assigned:
         return json.dumps(
             {
                 "status": "error",
                 "reason": "controller_mismatch",
-                "message": (
-                    "The controller must match the ticket's assigned Crucible "
-                    "controller."
-                ),
+                "message": controller_error
+                or "The controller must match the ticket's assigned Crucible controller.",
             }
         )
+    controller = assigned
     if not confirm:
         return json.dumps(
             {

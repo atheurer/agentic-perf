@@ -19,12 +19,15 @@ Use batch and discovery tools to minimize iterations:
 - **In-flight `jq_filter` parameter** — pass `jq_filter` in JSON-returning
   tool calls to receive the exact filtered slice immediately.
 - **check_hosts(hosts)** — verify SSH connectivity to multiple hosts in
-  one call (not check_host per host).
+  one call (not check_host per host). For ticket-registered endpoints, pass
+  `host_ref:H<n>` values from the Host References table; do not pass prose
+  shorthand or copy a hostname from another tool response.
 - **test_port_connectivity(server_ssh_host, client_ssh_host,
   server_test_ip, port=N, protocol="tcp"|"udp")** or
   **test_port_connectivity(..., ports=[N, N+1, ...], protocol=...)** —
   verify port reachability using the benchmark workload's protocol.
   UDP success requires the listener to receive the probe payload.
+  Use `host_ref:H<n>` for registered endpoint SSH identities.
   Use only for `endpoint_type: remotehosts` benchmarks that run on regular
   hosts (including bare-metal hosts). Do not use it for Kubernetes (`kube`)
   endpoints, where workloads run in pods and networking is managed by the

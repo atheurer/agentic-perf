@@ -20,6 +20,20 @@ from agents.mcp_client import (
 )
 from providers.tracing import LifecycleState, OperationOutcome, RetryKind, TraceContext
 
+
+@pytest.fixture(autouse=True)
+def _disable_remote_trace_delivery_for_reconnect_unit_tests(monkeypatch):
+    """Keep reconnection tests independent of ambient process credentials.
+
+    These tests exercise transport replacement and routing, not state-store
+    trace delivery. An API token or store URL inherited from another test would
+    make every client create a real recorder whose close fails without a live
+    state store, obscuring the reconnect assertions.
+    """
+    monkeypatch.delenv("AGENTIC_PERF_API_TOKEN", raising=False)
+    monkeypatch.delenv("STATE_STORE_URL", raising=False)
+
+
 # ---------------------------------------------------------------------------
 # Unit tests for _is_disconnect_error
 # ---------------------------------------------------------------------------

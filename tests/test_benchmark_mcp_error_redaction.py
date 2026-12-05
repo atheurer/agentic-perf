@@ -60,6 +60,64 @@ def test_redact_ticket_text_fails_closed_when_redactor_raises(monkeypatch) -> No
     )
 
 
+def test_summary_mcp_failure_redacts_registered_values_and_sensitive_keys(
+    monkeypatch,
+) -> None:
+    import json
+
+    from agents.mcp_client import MCPToolCallError
+    from providers.redaction import Redactor
+
+    redactor = Redactor()
+    redactor.register("PERF-TEST", "registered_secret", "registered-secret-value")
+    monkeypatch.setattr(
+        "providers.redaction.get_shared_redactor",
+        lambda: redactor,
+    )
+    monkeypatch.setattr(benchmark, "_ticket", {"id": "PERF-TEST"})
+
+    payload = {
+        "category": "framework",
+        "code": "summary_backend_failed",
+        "message": (
+            "Authorization: Bearer bearer-secret-value; "
+            "registered-secret-value; credential rejected: password=demo-secret; "
+            'password="alpha\\"omega"; database unavailable; '
+            "password_policy=mandatory; token_count=3; "
+            "api_token='beta\\'omega'; service ready"
+        ),
+        "details": {
+            "password": "nested-password-secret",
+            "api_token": "nested-api-token-secret",
+            "info": "api_token=demo-token",
+            "timeout_seconds": 30,
+        },
+    }
+    failure = MCPToolCallError(json.dumps(payload), "intentional_agent_retry")
+
+    result = benchmark._crucible_summary_mcp_failure(failure, "run-1")
+    rendered = json.dumps(result)
+
+    assert result["reason_code"] == "summary_backend_failed"
+    assert result["mcp_error"]["category"] == "framework"
+    assert result["mcp_error"]["details"]["password"] == "[REDACTED:sensitive_key]"
+    assert result["mcp_error"]["details"]["api_token"] == "[REDACTED:sensitive_key]"
+    assert result["mcp_error"]["details"]["timeout_seconds"] == 30
+    assert "database unavailable" in result["message"]
+    assert "service ready" in result["message"]
+    assert "password_policy=mandatory" in result["message"]
+    assert "token_count=3" in result["message"]
+    assert "registered-secret-value" not in rendered
+    assert "bearer-secret-value" not in rendered
+    assert "demo-secret" not in rendered
+    assert "demo-token" not in rendered
+    assert "alpha" not in rendered
+    assert "beta" not in rendered
+    assert "omega" not in rendered
+    assert "nested-password-secret" not in rendered
+    assert "nested-api-token-secret" not in rendered
+
+
 import json
 from types import SimpleNamespace
 

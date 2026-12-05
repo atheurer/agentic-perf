@@ -461,6 +461,80 @@ async def test_reserve_resources_sets_allocated_flag():
 
 
 @pytest.mark.asyncio
+async def test_successful_reservation_registers_app_owned_host_references(monkeypatch):
+    """Provider output is mapped to ticket roles before registration."""
+    import agents.resource.server as srv
+
+    mock_provider = AsyncMock()
+    mock_provider.reserve = AsyncMock(
+        return_value={
+            "status": "success",
+            "reservation_id": "i-client,i-server",
+            "hosts": ["198.51.100.10", "198.51.100.11"],
+            "provider_metadata": {
+                "ip_mapping": {
+                    "198.51.100.10": "10.0.0.10",
+                    "198.51.100.11": "10.0.0.11",
+                }
+            },
+        }
+    )
+    registry = MagicMock()
+    registry.get_provider = AsyncMock(return_value=mock_provider)
+    srv._initialized = True
+    srv._registry = registry
+    srv._ticket = {
+        "id": "PERF-ALLOC-REFS",
+        "custom_fields": {
+            "required_hosts": [
+                {"roles": ["client"]},
+                {"roles": ["server"]},
+            ]
+        },
+    }
+    monkeypatch.setenv("TICKET_ID", "PERF-ALLOC-REFS")
+    monkeypatch.setattr(
+        srv, "assert_ticket_active", AsyncMock(return_value=srv._ticket)
+    )
+    persist = AsyncMock(return_value=(["H1", "H2"], None))
+    monkeypatch.setattr(srv, "_persist_allocated_host_bindings", persist)
+
+    result = json.loads(
+        await srv.reserve_resources(
+            provider="aws",
+            selection={
+                "instance_specs": [
+                    {"role": "client", "count": 1},
+                    {"role": "server", "count": 1},
+                ]
+            },
+            description="allocate reference test hosts",
+            ticket_id="PERF-ALLOC-REFS",
+        )
+    )
+
+    assert result["host_bindings_status"] == "registered"
+    assert result["host_references"] == ["H1", "H2"]
+    assert persist.await_args.args == (
+        "PERF-ALLOC-REFS",
+        "aws",
+        "i-client,i-server",
+        [
+            {
+                "host": "10.0.0.10",
+                "roles": ["client"],
+                "ssh_host": "198.51.100.10",
+            },
+            {
+                "host": "10.0.0.11",
+                "roles": ["server"],
+                "ssh_host": "198.51.100.11",
+            },
+        ],
+    )
+
+
+@pytest.mark.asyncio
 async def test_reserve_resources_error_does_not_set_flag():
     """A failed reserve_resources call does NOT set _resources_allocated."""
     import agents.resource.server as srv

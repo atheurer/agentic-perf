@@ -31,18 +31,30 @@ async def test_ssh_tool_lazily_initializes_from_ticket_identity(monkeypatch):
     ssh = MockSSHExecutor()
     monkeypatch.setenv("TICKET_ID", "PERF-LAZY-SSH")
     monkeypatch.setenv("STATE_STORE_URL", "http://state-store.test")
-    build_ssh = AsyncMock(
-        return_value=(
-            ssh,
-            {"custom_fields": {"ssh_key_path": "~/.ssh/id_ed25519"}},
-        )
-    )
+    ticket = {
+        "custom_fields": {
+            "ssh_key_path": "~/.ssh/id_ed25519",
+            "assigned_hardware_ips": {"targets": ["sut.example"]},
+            "host_bindings": {
+                "H2": {
+                    "host": "sut.example",
+                    "ssh_host": "sut.example",
+                    "roles": ["target"],
+                    "source": "controller_allocation",
+                }
+            },
+        }
+    }
+    build_ssh = AsyncMock(return_value=(ssh, ticket))
     monkeypatch.setattr(srv, "build_ssh_from_ticket", build_ssh)
+    active_ticket = AsyncMock(return_value=ticket)
+    monkeypatch.setattr(srv, "_assert_ticket_active", active_ticket)
 
     result = json.loads(await srv.check_host("sut.example"))
 
     assert result["reachable"] is True
     build_ssh.assert_awaited_once_with("PERF-LAZY-SSH", "http://state-store.test")
+    active_ticket.assert_awaited_once_with("PERF-LAZY-SSH")
     assert len(ssh.calls) == 2
     assert {call["host"] for call in ssh.calls} == {"sut.example"}
 

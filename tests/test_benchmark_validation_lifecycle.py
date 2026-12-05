@@ -20,6 +20,10 @@ from agents.benchmark.server import (
     _validation_output_descriptor,
 )
 from providers.execution import AuditedAsyncHTTPClient
+from providers.host_identity import (
+    controller_assignment_fingerprint,
+    host_bindings_fingerprint,
+)
 from providers.redaction import get_shared_redactor
 from providers.tracing import (
     bind_trace_context,
@@ -100,11 +104,45 @@ def test_validation_record_supports_legacy_and_mcp_contract_fields():
         "execution_transport": "crucible_mcp",
         "mcp_contract_version": "3",
         "crucible_idempotency_key": "PERF-mcp:crucible:val-" + "d" * 32,
+        "controller_assignment_fingerprint": "f" * 64,
     }
     parsed_mcp = ValidationRecordV1.model_validate(mcp)
     assert parsed_mcp.execution_transport == "crucible_mcp"
     assert parsed_mcp.mcp_contract_version == "3"
     assert parsed_mcp.crucible_idempotency_key == ("PERF-mcp:crucible:val-" + "d" * 32)
+    assert parsed_mcp.controller_assignment_fingerprint == "f" * 64
+
+
+def test_pre_registry_mcp_validation_is_compatible_only_without_host_bindings(
+    monkeypatch,
+):
+    import agents.benchmark.server as server
+
+    validation_id = "val-" + "e" * 32
+    record = _record(validation_id) | {
+        "execution_transport": "crucible_mcp",
+        "mcp_contract_version": "3",
+        "crucible_idempotency_key": f"external:crucible:{validation_id}",
+    }
+    monkeypatch.setattr(server, "_validation_records", {validation_id: record})
+
+    legacy_ticket = {"custom_fields": {"host_bindings": {}}}
+    run_file, error = _get_validated_runfile(
+        validation_id, "controller.example", "crucible", legacy_ticket
+    )
+    assert error is None
+    assert run_file == record["run_file"]
+
+    mapped_ticket = {
+        "custom_fields": {
+            "host_bindings": {"H1": {"host": "client.example", "roles": ["client"]}}
+        }
+    }
+    run_file, error = _get_validated_runfile(
+        validation_id, "controller.example", "crucible", mapped_ticket
+    )
+    assert run_file is None
+    assert "lacks a host registry fingerprint" in error
 
 
 def test_validation_output_uses_shared_redactor_for_all_persisted_surfaces():
@@ -177,6 +215,38 @@ def test_concurrent_validation_cas_has_one_winner_and_no_lost_record(tmp_path):
         "records"
     ]
     assert set(records) == set(winners)
+
+
+def test_validation_append_cas_rejects_host_registry_change(tmp_path):
+    store = TicketStore(persist_dir=tmp_path)
+    ticket_id = _ticket(store)
+    initial = {"H1": {"host": "client.example", "roles": ["client"]}}
+    store.update_host_bindings(
+        ticket_id,
+        initial,
+        {},
+        source="ticket_allocation",
+        actor="benchmark-agent",
+    )
+    validated_fingerprint = host_bindings_fingerprint(initial)
+    changed = {"H1": {"host": "replacement.example", "roles": ["client"]}}
+    store.update_host_bindings(
+        ticket_id,
+        changed,
+        initial,
+        source="authorized_user_correction",
+        actor="registry-admin",
+    )
+
+    record = _record("val-host-binding-race") | {
+        "host_bindings_fingerprint": validated_fingerprint,
+    }
+    _, conflict = store.create_validation(ticket_id, record, 0)
+    assert conflict is not None
+    assert conflict["reason"] == "host_bindings_changed"
+    manifest = store.get_ticket(ticket_id).custom_fields["benchmark_validations"]
+    assert manifest["records"] == {}
+    assert manifest["version"] == 0
 
 
 def test_explicit_supersession_preserves_record_and_rejects_token(tmp_path):
@@ -466,6 +536,146 @@ def _app(tmp_path) -> FastAPI:
         ],
     )
     return app
+
+
+async def test_validation_producer_uses_real_api_assignment_cas(tmp_path, monkeypatch):
+    """Exercise producer schema and state-store CAS through real ASGI routes."""
+    app = _app(tmp_path)
+    app.state.store._persist_ticket = lambda _ticket, **_kwargs: None
+    ticket = app.state.store.create_ticket(
+        CreateTicketRequest(
+            summary="controller CAS",
+            description="controller CAS",
+            custom_fields={"assigned_hardware_ips": {"controller": "198.51.100.10"}},
+        )
+    )
+    ticket_id = ticket.id
+    app.state.store.update_host_bindings(
+        ticket_id,
+        {
+            "H1": {
+                "host": "10.0.0.10",
+                "ssh_host": "198.51.100.10",
+                "roles": ["controller"],
+            }
+        },
+        {},
+        source="ticket_allocation",
+        actor="benchmark-agent",
+    )
+    ticket_snapshot = app.state.store.get_ticket(ticket_id).model_dump(mode="json")
+    bindings_digest = host_bindings_fingerprint(
+        ticket_snapshot["custom_fields"]["host_bindings"]
+    )
+    assignment_digest = controller_assignment_fingerprint(ticket_snapshot)
+
+    state = {"mutate_before_validation": False, "mutated": False, "responses": []}
+
+    class ASGIClient:
+        def __init__(self, **kwargs):
+            kwargs.pop("emit", None)
+            self._client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            await self._client.__aenter__()
+            return self
+
+        async def __aexit__(self, *args):
+            return await self._client.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._client.get(url, **kwargs)
+
+        async def post(self, url, **kwargs):
+            if (
+                state["mutate_before_validation"]
+                and url.rstrip("/").endswith("/validations")
+                and not state["mutated"]
+            ):
+                app.state.store.update_fields(
+                    ticket_id,
+                    {"assigned_hardware_ips": {"controller": "198.51.100.11"}},
+                )
+                state["mutated"] = True
+            response = await self._client.post(url, **kwargs)
+            if url.rstrip("/").endswith("/validations"):
+                state["responses"].append((response.status_code, response.json()))
+            return response
+
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient",
+        lambda **kwargs: ASGIClient(**kwargs),
+    )
+    monkeypatch.setattr(
+        "agents.server_utils.ticket_state_headers",
+        lambda: {"Authorization": "Bearer service"},
+    )
+    monkeypatch.setenv("TICKET_ID", ticket_id)
+    monkeypatch.setenv("STATE_STORE_URL", "http://state.test")
+    monkeypatch.setenv("AGENTIC_PERF_BENCHMARK_VALIDATOR_TOKEN", "validator")
+    monkeypatch.setenv("AGENTIC_PERF_REQUEST_ID", "request-cas")
+
+    context = new_trace_context(ticket_id=ticket_id, agent_id="benchmark-agent")
+    trace_token = bind_trace_context(context)
+    try:
+        successful_validation_id = await _persist_validated_runfile(
+            {"benchmarks": [{"name": "sleep"}]},
+            "crucible",
+            "198.51.100.10",
+            "params",
+            _execution_plan_fingerprint({}),
+            "crucible run",
+            "crucible validate",
+            "valid",
+            "1.0",
+            host_bindings_digest=bindings_digest,
+            controller_assignment_digest=assignment_digest,
+        )
+        assert successful_validation_id is not None
+        stored_records = app.state.store.get_ticket(ticket_id).custom_fields[
+            "benchmark_validations"
+        ]["records"]
+        assert (
+            stored_records[successful_validation_id][
+                "controller_assignment_fingerprint"
+            ]
+            == assignment_digest
+        )
+
+        state["mutate_before_validation"] = True
+        stale_validation_id = await _persist_validated_runfile(
+            {"benchmarks": [{"name": "sleep", "seconds": 2}]},
+            "crucible",
+            "198.51.100.10",
+            "params",
+            _execution_plan_fingerprint({}),
+            "crucible run",
+            "crucible validate",
+            "valid",
+            "1.0",
+            host_bindings_digest=bindings_digest,
+            controller_assignment_digest=assignment_digest,
+        )
+    finally:
+        reset_trace_context(trace_token)
+
+    assert state["mutated"] is True
+    assert stale_validation_id is None
+    rejected = [payload for status, payload in state["responses"] if status == 409]
+    assert rejected
+    assert rejected[0]["detail"]["reason"] == "controller_assignment_changed"
+    assert (
+        len(
+            app.state.store.get_ticket(ticket_id).custom_fields[
+                "benchmark_validations"
+            ]["records"]
+        )
+        == 1
+    )
 
 
 async def test_audited_http_preserves_validation_capability_binding(tmp_path):

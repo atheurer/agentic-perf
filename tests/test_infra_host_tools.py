@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -325,12 +326,52 @@ async def trusted_controller(_ticket_id: str) -> str:
     return "controller.example"
 
 
+def split_controller_ticket(*, harness: str = "crucible") -> dict:
+    return {
+        "status": "active",
+        "custom_fields": {
+            "harness": harness,
+            "assigned_hardware_ips": {"controller": "10.0.0.1"},
+            "ssh_hardware_ips": {"controller": "198.51.100.1"},
+            "host_bindings": {
+                "H1": {
+                    "host": "10.0.0.1",
+                    "ssh_host": "198.51.100.1",
+                    "roles": ["controller"],
+                }
+            },
+        },
+    }
+
+
+async def active_split_controller_ticket(_ticket_id: str) -> dict:
+    return split_controller_ticket()
+
+
+async def active_workflow_split_controller_ticket(_ticket_id: str) -> dict:
+    ticket = split_controller_ticket(harness="iperf")
+    ticket["custom_fields"]["directives"] = {"workflow_source": "test-workflow"}
+    return ticket
+
+
+async def active_legacy_controller_ticket(_ticket_id: str) -> dict:
+    return {
+        "status": "active",
+        "custom_fields": {
+            "crucible_controller_context": {"host": "controller.example"}
+        },
+    }
+
+
 class TestListControllerUserenvs:
     @pytest.mark.asyncio
     async def test_uses_crucible_mcp_and_caches_adapter(self, monkeypatch):
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_crucible_mcp", {})
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
+        monkeypatch.setattr(
+            srv, "_assert_ticket_active", active_legacy_controller_ticket
+        )
         monkeypatch.setattr(srv, "CrucibleMCPAdapter", FakeCrucibleMCPAdapter)
 
         first = await srv.list_controller_userenvs("controller.example")
@@ -355,6 +396,9 @@ class TestListControllerUserenvs:
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_crucible_mcp", {})
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
+        monkeypatch.setattr(
+            srv, "_assert_ticket_active", active_legacy_controller_ticket
+        )
         monkeypatch.setattr(srv, "CrucibleMCPAdapter", FailingCrucibleMCPAdapter)
 
         result = await srv.list_controller_userenvs("controller.example")
@@ -372,6 +416,9 @@ class TestListControllerUserenvs:
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
         monkeypatch.setattr(srv, "_crucible_mcp", {})
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
+        monkeypatch.setattr(
+            srv, "_assert_ticket_active", active_legacy_controller_ticket
+        )
         monkeypatch.setattr(srv, "CrucibleMCPAdapter", FakeCrucibleMCPAdapter)
 
         result = await srv.list_controller_userenvs("untrusted.example")
@@ -388,6 +435,245 @@ class TestListControllerUserenvs:
         assert FakeCrucibleMCPAdapter.created == []
         assert srv._crucible_mcp == {}
         assert patch_ssh.calls == []
+
+    @pytest.mark.parametrize("controller_ref", ["H1", "host_ref:H1"])
+    async def test_userenvs_resolves_controller_handle_to_ssh_identity(
+        self, monkeypatch, controller_ref
+    ):
+        FakeCrucibleMCPAdapter.created.clear()
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(srv, "_crucible_mcp", {})
+        monkeypatch.setattr(
+            srv, "_assert_ticket_active", active_workflow_split_controller_ticket
+        )
+        monkeypatch.setattr(srv, "_trusted_ticket_controller", active_public_controller)
+        monkeypatch.setattr(srv, "CrucibleMCPAdapter", FakeCrucibleMCPAdapter)
+
+        result = await srv.list_controller_userenvs(controller_ref)
+
+        payload = json.loads(result)
+        assert payload["controller"] == "host_ref:H1"
+        assert "198.51.100.1" not in json.dumps(payload)
+        assert list(srv._crucible_mcp) == ["198.51.100.1"]
+
+
+def _public_controller() -> str:
+    return "198.51.100.1"
+
+
+async def active_public_controller(_ticket_id: str) -> str:
+    return _public_controller()
+
+
+def legacy_validated_controller_ticket() -> dict:
+    validation_id = "val-" + "a" * 32
+    controller = _public_controller()
+    return {
+        "id": "PERF-LEGACY-CONTROLLER",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "assigned_hardware_ips": {"controller": controller},
+            "benchmark_validations": {
+                "schema_version": 1,
+                "version": 1,
+                "active_validation_id": validation_id,
+                "records": {
+                    validation_id: {
+                        "record_type": "validation",
+                        "validation_id": validation_id,
+                        "harness": "crucible",
+                        "controller": controller,
+                        "runfile_fingerprint": "a" * 64,
+                    }
+                },
+            },
+        },
+    }
+
+
+async def active_legacy_validated_controller_ticket(_ticket_id: str) -> dict:
+    return legacy_validated_controller_ticket()
+
+
+class TestInfraControllerReferences:
+    @pytest.mark.parametrize("controller_ref", ["H1", "host_ref:H1"])
+    @pytest.mark.asyncio
+    async def test_crucible_probe_uses_public_ssh_identity(
+        self, monkeypatch, patch_ssh, controller_ref
+    ):
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(
+            srv, "_assert_ticket_active", active_workflow_split_controller_ticket
+        )
+        monkeypatch.setattr(srv, "_trusted_ticket_controller", active_public_controller)
+        seen: list[str] = []
+
+        class Probe:
+            async def probe(self, controller: str, **_kwargs: object) -> dict:
+                seen.append(controller)
+                return {"status": "ok"}
+
+        async def service_context(controller: str):
+            seen.append(f"context:{controller}")
+            return object(), Probe(), "token", "https", "health.example", 443, True
+
+        monkeypatch.setattr(srv, "_crucible_service_context", service_context)
+
+        result = await srv.crucible_service_probe(controller_ref)
+
+        assert json.loads(result) == {"status": "ok"}
+        assert seen == ["context:198.51.100.1", "198.51.100.1"]
+        assert patch_ssh.calls == []
+
+    @pytest.mark.asyncio
+    async def test_crucible_logs_resolves_bare_controller_handle(self, monkeypatch):
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(
+            srv, "_assert_ticket_active", active_workflow_split_controller_ticket
+        )
+        monkeypatch.setattr(srv, "_trusted_ticket_controller", active_public_controller)
+        seen: list[str] = []
+
+        class Probe:
+            async def logs(self, controller: str, **_kwargs: object) -> dict:
+                seen.append(controller)
+                return {"lines": []}
+
+        async def service_context(controller: str):
+            seen.append(f"context:{controller}")
+            return object(), Probe(), "token", "https", "health.example", 443, True
+
+        monkeypatch.setattr(srv, "_crucible_service_context", service_context)
+
+        result = await srv.crucible_service_logs("H1")
+
+        assert json.loads(result) == {"lines": []}
+        assert seen == ["context:198.51.100.1", "198.51.100.1"]
+
+    @pytest.mark.parametrize("tool_name", ["probe", "logs"])
+    @pytest.mark.asyncio
+    async def test_legacy_diagnostics_use_only_validated_controller(
+        self, monkeypatch, patch_ssh, tool_name
+    ):
+        monkeypatch.setattr(srv, "_ticket_id", "PERF-LEGACY-CONTROLLER")
+        monkeypatch.setattr(
+            srv, "_assert_ticket_active", active_legacy_validated_controller_ticket
+        )
+        monkeypatch.setattr(srv, "_trusted_ticket_controller", active_public_controller)
+        seen: list[str] = []
+
+        class Probe:
+            async def probe(self, controller: str, **_kwargs: object) -> dict:
+                seen.append(controller)
+                return {"status": "ok"}
+
+            async def logs(self, controller: str, **_kwargs: object) -> dict:
+                seen.append(controller)
+                return {"lines": []}
+
+        async def service_context(controller: str):
+            seen.append(f"context:{controller}")
+            return object(), Probe(), "token", "https", "health.example", 443, True
+
+        monkeypatch.setattr(srv, "_crucible_service_context", service_context)
+
+        if tool_name == "probe":
+            result = await srv.crucible_service_probe(_public_controller())
+            expected = {"status": "ok"}
+        else:
+            result = await srv.crucible_service_logs(_public_controller())
+            expected = {"lines": []}
+
+        assert json.loads(result) == expected
+        assert seen == ["context:198.51.100.1", "198.51.100.1"]
+        assert patch_ssh.calls == []
+
+        seen.clear()
+        if tool_name == "probe":
+            mismatch = await srv.crucible_service_probe("198.51.100.22")
+        else:
+            mismatch = await srv.crucible_service_logs("198.51.100.22")
+        assert json.loads(mismatch)["status"] == "rejected"
+        assert seen == []
+
+    @pytest.mark.asyncio
+    async def test_non_crucible_controller_keeps_host_identity(self):
+        ticket = split_controller_ticket(harness="iperf")
+
+        resolved, error, ref = srv._resolve_infra_host_argument(
+            ticket, "host_ref:H1", argument="controller", role="controller"
+        )
+
+        assert error is None
+        assert resolved == "10.0.0.1"
+        assert ref == "H1"
+
+    def test_legacy_snapshot_is_ignored_when_canonical_manifest_is_inactive(self):
+        ticket = legacy_validated_controller_ticket()
+        fields = ticket["custom_fields"]
+        manifest = fields["benchmark_validations"]
+        active_id = next(iter(manifest["records"]))
+        stale_record = dict(manifest["records"][active_id])
+        fields["benchmark_validation"] = stale_record
+        manifest["active_validation_id"] = None
+        manifest["records"]["sup-stale"] = {
+            "record_type": "supersession",
+            "state": "superseded",
+            "supersedes_validation_id": active_id,
+            "replacement_validation_id": None,
+        }
+
+        resolved = srv._legacy_validated_controller_for_diagnostics(
+            ticket, _public_controller(), tool_name="crucible_service_logs"
+        )
+
+        assert resolved is None
+
+    @pytest.mark.parametrize("invalid_record", ["missing_fingerprint", "revoked"])
+    def test_legacy_diagnostics_reject_malformed_or_revoked_active_records(
+        self, invalid_record
+    ):
+        ticket = legacy_validated_controller_ticket()
+        manifest = ticket["custom_fields"]["benchmark_validations"]
+        active_id = manifest["active_validation_id"]
+        record = manifest["records"][active_id]
+        if invalid_record == "missing_fingerprint":
+            record.pop("runfile_fingerprint")
+        else:
+            record["state"] = "revoked"
+
+        resolved = srv._legacy_validated_controller_for_diagnostics(
+            ticket, _public_controller(), tool_name="crucible_service_logs"
+        )
+
+        assert resolved is None
+
+    def test_legacy_snapshot_requires_a_well_formed_empty_registry(self):
+        ticket = legacy_validated_controller_ticket()
+        fields = ticket["custom_fields"]
+        manifest = fields.pop("benchmark_validations")
+        active_id = manifest["active_validation_id"]
+        fields["benchmark_validation"] = manifest["records"][active_id]
+        fields["host_bindings"] = "malformed"
+
+        resolved = srv._legacy_validated_controller_for_diagnostics(
+            ticket, _public_controller(), tool_name="crucible_service_probe"
+        )
+
+        assert resolved is None
+
+    def test_legacy_snapshot_remains_supported_without_canonical_manifest(self):
+        ticket = legacy_validated_controller_ticket()
+        fields = ticket["custom_fields"]
+        manifest = fields.pop("benchmark_validations")
+        active_id = manifest["active_validation_id"]
+        fields["benchmark_validation"] = manifest["records"][active_id]
+
+        resolved = srv._legacy_validated_controller_for_diagnostics(
+            ticket, _public_controller(), tool_name="crucible_service_probe"
+        )
+
+        assert resolved == _public_controller()
 
 
 # ---------------------------------------------------------------------------
@@ -522,11 +808,23 @@ class TestVerifySshPath:
     @pytest.mark.asyncio
     async def test_benchmark_non_crucible_keeps_ssh_check(self, patch_ssh, monkeypatch):
         async def fetch_ticket(*args, **kwargs):
-            return {"custom_fields": {"directives": {"harness": "zathras"}}}
+            return {
+                "custom_fields": {
+                    "directives": {"harness": "zathras"},
+                    "host_bindings": {
+                        "H1": {"host": "10.0.0.1", "roles": ["client"]},
+                        "H2": {"host": "10.0.0.2", "roles": ["server"]},
+                    },
+                }
+            }
+
+        async def assert_active(*args, **kwargs):
+            return await fetch_ticket()
 
         monkeypatch.setenv("AGENT_NAME", "benchmark-agent")
         monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
         monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+        monkeypatch.setattr(srv, "_assert_ticket_active", assert_active)
 
         result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
         data = json.loads(result)
@@ -562,12 +860,23 @@ class TestVerifySshPath:
     async def test_benchmark_non_crucible_reuses_prefetched_ticket(
         self, patch_ssh, monkeypatch
     ):
-        snapshot = {"custom_fields": {"directives": {"harness": "zathras"}}}
+        snapshot = {
+            "custom_fields": {
+                "directives": {"harness": "zathras"},
+                "host_bindings": {
+                    "H1": {"host": "10.0.0.1", "roles": ["client"]},
+                    "H2": {"host": "10.0.0.2", "roles": ["server"]},
+                },
+            }
+        }
         fetches = []
         built = []
 
         async def fetch_ticket(*args, **kwargs):
             fetches.append(1)
+            return snapshot
+
+        async def assert_active(*args, **kwargs):
             return snapshot
 
         async def build_ssh(ticket_id, state_store_url, *, ticket=None):
@@ -579,6 +888,7 @@ class TestVerifySshPath:
         monkeypatch.setattr(srv, "_ssh", None)
         monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
         monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+        monkeypatch.setattr(srv, "_assert_ticket_active", assert_active)
         monkeypatch.setattr(srv, "build_ssh_from_ticket", build_ssh)
 
         result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
@@ -610,11 +920,23 @@ class TestVerifySshPath:
     @pytest.mark.asyncio
     async def test_provisioning_crucible_keeps_ssh_check(self, patch_ssh, monkeypatch):
         async def fetch_ticket(*args, **kwargs):
-            return {"custom_fields": {"directives": {"harness": "crucible"}}}
+            return {
+                "custom_fields": {
+                    "directives": {"harness": "crucible"},
+                    "host_bindings": {
+                        "H1": {"host": "10.0.0.1", "roles": ["client"]},
+                        "H2": {"host": "10.0.0.2", "roles": ["server"]},
+                    },
+                }
+            }
+
+        async def assert_active(*args, **kwargs):
+            return await fetch_ticket()
 
         monkeypatch.setenv("AGENT_NAME", "provisioning-agent")
         monkeypatch.setattr(srv, "_ticket_id", "PERF-123")
         monkeypatch.setattr(srv, "fetch_ticket", fetch_ticket)
+        monkeypatch.setattr(srv, "_assert_ticket_active", assert_active)
 
         result = await srv.verify_ssh_path("10.0.0.1", "10.0.0.2")
         data = json.loads(result)
@@ -889,6 +1211,25 @@ class TestCrucibleServiceTools:
             return (None, fake, "token", "https", "proxy.example", 9443, True)
 
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(
+            srv,
+            "_assert_ticket_active",
+            AsyncMock(
+                return_value={
+                    "id": "PERF-TEST",
+                    "custom_fields": {
+                        "assigned_hardware_ips": {"controller": "controller.example"},
+                        "host_bindings": {
+                            "H1": {
+                                "host": "controller.example",
+                                "ssh_host": "controller.example",
+                                "roles": ["controller"],
+                            }
+                        },
+                    },
+                }
+            ),
+        )
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
         monkeypatch.setattr(srv, "_crucible_service_context", context)
 
@@ -908,6 +1249,25 @@ class TestCrucibleServiceTools:
             return (None, fake, "token", "https", "proxy.example", 9443, True)
 
         monkeypatch.setattr(srv, "_ticket_id", "PERF-TEST")
+        monkeypatch.setattr(
+            srv,
+            "_assert_ticket_active",
+            AsyncMock(
+                return_value={
+                    "id": "PERF-TEST",
+                    "custom_fields": {
+                        "assigned_hardware_ips": {"controller": "controller.example"},
+                        "host_bindings": {
+                            "H1": {
+                                "host": "controller.example",
+                                "ssh_host": "controller.example",
+                                "roles": ["controller"],
+                            }
+                        },
+                    },
+                }
+            ),
+        )
         monkeypatch.setattr(srv, "_trusted_ticket_controller", trusted_controller)
         monkeypatch.setattr(srv, "_crucible_service_context", context)
 

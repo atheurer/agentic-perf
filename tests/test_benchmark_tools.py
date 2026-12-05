@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import dataclass
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -20,6 +22,7 @@ def _crucible_ticket_context(tmp_path, monkeypatch):
     import agents.benchmark.server as server
     import paths
 
+    original_api_token = os.environ.get("AGENTIC_PERF_API_TOKEN")
     monkeypatch.setattr(paths, "TRACE_DB_PATH", tmp_path / "trace.db")
     monkeypatch.delenv("AGENTIC_PERF_API_TOKEN", raising=False)
     monkeypatch.delenv("TICKET_ID", raising=False)
@@ -29,6 +32,17 @@ def _crucible_ticket_context(tmp_path, monkeypatch):
         "_ticket",
         {"custom_fields": {"directives": {"harness": "crucible"}}},
     )
+    try:
+        yield
+    finally:
+        # Ticket-scoped helpers may load the sandbox token and export it to
+        # os.environ. monkeypatch.delenv cannot undo a value written after it
+        # deleted an initially absent variable, so restore the process value
+        # explicitly to keep subsequent unit tests independent.
+        if original_api_token is None:
+            os.environ.pop("AGENTIC_PERF_API_TOKEN", None)
+        else:
+            os.environ["AGENTIC_PERF_API_TOKEN"] = original_api_token
 
 
 @pytest.fixture
@@ -206,6 +220,8 @@ class BenchmarkMCP:
         launch=None,
         run_error=None,
         prepare_error=None,
+        retry_start_error=None,
+        retry_prepare_error=None,
         validation_response: dict[str, object] | None = None,
         logs: list[dict] | None = None,
     ) -> None:
@@ -226,6 +242,8 @@ class BenchmarkMCP:
         self.launch = launch
         self.run_error = run_error
         self.prepare_error = prepare_error
+        self.retry_start_error = retry_start_error
+        self.retry_prepare_error = retry_prepare_error
         self.validation_response = validation_response
         self.log_responses = logs or [{"text": "progress line", "next_offset": None}]
         self.calls: list[tuple[str, dict]] = []
@@ -246,6 +264,8 @@ class BenchmarkMCP:
         if name == "prepare_run":
             if self.prepare_error is not None:
                 raise self.prepare_error
+            if self.prepare_count > 0 and self.retry_prepare_error is not None:
+                raise self.retry_prepare_error
             if self.prepare_too_large:
                 raise MCPToolCallError(
                     json.dumps({"code": "too_large"}), "request_too_large"
@@ -260,6 +280,8 @@ class BenchmarkMCP:
         if name == "start_run":
             if self.launch is not None:
                 await self.launch()
+            if self.start_count > 0 and self.retry_start_error is not None:
+                raise self.retry_start_error
             if self.run_error is not None:
                 raise self.run_error
             self.start_count += 1
@@ -354,6 +376,9 @@ def benchmark_mcp(tmp_path, monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -388,6 +413,234 @@ async def test_validate_benchmark_uses_mcp_without_execution(benchmark_mcp):
 
 
 @pytest.mark.asyncio
+async def test_pre_registry_ticket_before_first_validation_gets_recovery_path(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "id": "PERF-PRE-REGISTRY-VALIDATION",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "ssh_hardware_ips": {"controller": "198.51.100.10"},
+            "resource_provider": "quads",
+            "resource_reservation_id": "reservation-legacy-1",
+        },
+    }
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(
+        server,
+        "_refresh_ticket_for_validation",
+        AsyncMock(return_value=(ticket, None)),
+    )
+
+    result = await _benchmark_handlers_with_mcp()["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf", "mv-params": {}}], "tags": {}},
+        harness="crucible",
+    )
+
+    assert result["status"] == "failed"
+    assert "allocated before host references were recorded" in result["errors"][0]
+    assert "verified reservation evidence" in result["errors"][0]
+    assert benchmark_mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_ticket_object_without_ticket_id_fails_closed_before_validation_or_launch(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    monkeypatch.delenv("TICKET_ID", raising=False)
+    ticket = {
+        "id": "PERF-MISSING-TICKET-ENV",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+            },
+        },
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    claim_fence = AsyncMock(return_value=None)
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim_fence)
+
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        controller="controller.example",
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        harness="crucible",
+    )
+    assert validation["status"] == "failed"
+    assert validation["reason_code"] == "ticket_context_unavailable"
+    assert (
+        "Reconnect through the ticket-scoped benchmark agent" in validation["errors"][0]
+    )
+    assert benchmark_mcp.calls == []
+
+    monkeypatch.setenv("TICKET_ID", "PERF-OTHER-TICKET")
+    resolved, mismatch = server._resolve_controller_reference(
+        "controller.example", ticket
+    )
+    assert resolved is None
+    assert "does not match TICKET_ID" in mismatch
+    monkeypatch.delenv("TICKET_ID")
+
+    # An active ticket returned by state verification is also scoped, even if
+    # the initial cached object was empty.
+    monkeypatch.setattr(server, "_ticket", {"custom_fields": ticket["custom_fields"]})
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
+    monkeypatch.setattr(
+        server, "_crucible_identity_preflight", AsyncMock(return_value=None)
+    )
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        validation_id="val-missing-ticket-context",
+        harness="crucible",
+    )
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ticket_context_unavailable"
+    assert benchmark_mcp.calls == []
+    claim_fence.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_validate_rejects_cached_ticket_id_drift_before_refresh_or_mcp_call(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    cached_ticket = {
+        "id": "PERF-CACHED-A",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller-a.example"},
+            "host_bindings": {
+                "H1": {"host": "controller-a.example", "roles": ["controller"]}
+            },
+        },
+    }
+    refreshed_ticket = {
+        "id": "PERF-AUTH-B",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller-b.example"},
+            "host_bindings": {
+                "H1": {"host": "controller-b.example", "roles": ["controller"]}
+            },
+        },
+    }
+    monkeypatch.setenv("TICKET_ID", refreshed_ticket["id"])
+    monkeypatch.setattr(server, "_ticket", cached_ticket)
+    refresh = AsyncMock(return_value=(refreshed_ticket, None))
+    monkeypatch.setattr(server, "_refresh_ticket_for_validation", refresh)
+    benchmark_mcp.controller = "controller-a.example"
+    benchmark_mcp.ticket_id = cached_ticket["id"]
+
+    result = await _benchmark_handlers_with_mcp()["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        harness="crucible",
+    )
+
+    assert result["status"] == "failed"
+    assert result["reason_code"] == "ticket_context_unavailable"
+    assert "does not match TICKET_ID" in result["errors"][0]
+    refresh.assert_not_awaited()
+    assert benchmark_mcp.calls == []
+
+
+@pytest.mark.asyncio
+async def test_validate_rebinds_crucible_adapter_to_refreshed_controller(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+    from agents.crucible_mcp import CrucibleMCPAdapter
+
+    ticket_id = "PERF-CONTROLLER-REBOUND"
+    old_ticket = {
+        "id": ticket_id,
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller-a.example"},
+            "host_bindings": {
+                "H1": {"host": "controller-a.example", "roles": ["controller"]}
+            },
+        },
+    }
+    current_ticket = {
+        "id": ticket_id,
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller-b.example"},
+            "host_bindings": {
+                "H1": {"host": "controller-b.example", "roles": ["controller"]}
+            },
+        },
+    }
+
+    class BoundAdapter(CrucibleMCPAdapter):
+        def __init__(self, controller: str, ticket_id: str):
+            super().__init__(controller=controller, ticket_id=ticket_id)
+            self.calls = []
+            self.closed = False
+
+        async def health_check(self):
+            return None
+
+        async def call_tool(self, name, arguments):
+            self.calls.append((name, arguments))
+            return json.dumps({"valid": False, "errors": ["test validation result"]})
+
+        async def close(self):
+            self.closed = True
+
+    previous_adapter = BoundAdapter("controller-a.example", ticket_id)
+    refreshed_adapter = BoundAdapter("controller-b.example", ticket_id)
+    rebind_calls = []
+
+    def create_rebound_adapter(*, controller, ticket_id, agent_id):
+        rebind_calls.append((controller, ticket_id, agent_id))
+        return refreshed_adapter
+
+    monkeypatch.setenv("TICKET_ID", ticket_id)
+    monkeypatch.setattr(server, "_ticket", old_ticket)
+    monkeypatch.setattr(server, "_crucible_mcp", previous_adapter)
+    monkeypatch.setattr(
+        "agents.server_utils.assert_ticket_active",
+        AsyncMock(return_value=current_ticket),
+    )
+    monkeypatch.setattr(
+        CrucibleMCPAdapter,
+        "from_config",
+        classmethod(lambda cls, **kwargs: create_rebound_adapter(**kwargs)),
+    )
+
+    result = await _benchmark_handlers_with_mcp()["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        harness="crucible",
+    )
+
+    assert result["status"] != "valid"
+    assert rebind_calls == [("controller-b.example", ticket_id, "benchmark-agent")]
+    assert previous_adapter.closed
+    assert previous_adapter.calls == []
+    assert [name for name, _ in refreshed_adapter.calls] == ["validate_run"]
+
+
+@pytest.mark.asyncio
 async def test_validate_benchmark_maps_structured_mcp_errors(monkeypatch):
     import agents.benchmark.server as server
 
@@ -400,6 +653,9 @@ async def test_validate_benchmark_maps_structured_mcp_errors(monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -432,6 +688,9 @@ async def test_validate_benchmark_rejects_contradictory_valid_false_with_valid_s
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -461,6 +720,9 @@ async def test_validate_benchmark_uses_status_fallback_when_valid_absent(monkeyp
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -552,6 +814,584 @@ async def test_crucible_execution_uses_prepare_start_and_distinct_ids(benchmark_
         "document": run_file,
         "plan_handle": "plan-1",
     }
+
+
+@pytest.mark.asyncio
+async def test_reference_runfile_is_validated_approved_and_launched_resolved(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = {
+        "status": "executing_benchmark",
+        "summary": "benchmark with trusted endpoints",
+        "description": "Use the registered client and server endpoints.",
+        "custom_fields": {
+            "directives": {
+                "harness": "crucible",
+                "user_pre_run_approval": False,
+            },
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+                "H2": {"host": "client.example", "roles": ["client"]},
+                "H3": {"host": "server.example", "roles": ["server"]},
+            },
+            "claim": {"claim_id": "attempt-1"},
+        },
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(
+        server, "_terminal_replay_payload", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
+
+    class TestOperation:
+        def __init__(self, *_args):
+            self.record = {"external_ids": {}}
+
+        async def acquire(self):
+            return self.record, "acquired"
+
+        async def peek_terminal(self):
+            return None
+
+        async def start_renewal(self, _record):
+            return None
+
+        async def transition(self, _state, _record, **kwargs):
+            self.record.update(kwargs)
+            return self.record
+
+        async def terminalize(self, _record, _outcome, _descriptor):
+            return True
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(server, "_BenchmarkOperation", TestOperation)
+    claim_launch_fence = AsyncMock(return_value=None)
+    release_launch_fence = AsyncMock(return_value=None)
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim_launch_fence)
+    monkeypatch.setattr(
+        server, "_release_host_bindings_launch_fence", release_launch_fence
+    )
+    monkeypatch.setattr(
+        server,
+        "_autoconsume_runfile_approval",
+        AsyncMock(
+            return_value={
+                "status": "ok",
+                "approval_request_id": "apr-" + "a" * 32,
+                "already_consumed": True,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        server.asyncio,
+        "sleep",
+        AsyncMock(return_value=None),
+    )
+
+    requested = {
+        "benchmarks": [{"name": "uperf", "mv-params": {}}],
+        "tags": {},
+        "endpoints": [
+            {
+                "type": "remotehosts",
+                "remotes": [
+                    {
+                        "engines": [{"role": "client"}],
+                        "config": {"host_ref": "H2"},
+                    },
+                    {
+                        "engines": [{"role": "server"}],
+                        "config": {"host_ref": "H3"},
+                    },
+                ],
+            }
+        ],
+    }
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        run_file=requested,
+        controller_ref="H1",
+        harness="crucible",
+    )
+    assert validation["status"] == "valid"
+    validated_document = next(
+        arguments["document"]
+        for name, arguments in benchmark_mcp.calls
+        if name == "validate_run"
+    )
+    assert validated_document["endpoints"][0]["remotes"][0]["config"]["host"] == (
+        "client.example"
+    )
+    assert "host_ref" not in validated_document["endpoints"][0]["remotes"][0]["config"]
+
+    validation_record = server._validation_records[validation["validation_id"]]
+    validation_record["crucible_idempotency_key"] = (
+        f"external:crucible:{validation['validation_id']}"
+    )
+    ticket["custom_fields"]["benchmark_validations"] = {
+        "version": 1,
+        "active_validation_id": validation["validation_id"],
+        "records": {validation["validation_id"]: validation_record},
+    }
+    result = await handlers["execute_benchmark"](
+        controller_ref="H1",
+        validation_id=validation["validation_id"],
+        harness="crucible",
+    )
+    assert result["status"] == "completed", result
+    # This direct-handler integration is truly ticketless, so ticket-store
+    # launch fencing is not attempted. Authenticated fence behavior is covered
+    # by the ticket-scoped idempotency tests.
+    claim_launch_fence.assert_not_awaited()
+    release_launch_fence.assert_not_awaited()
+    prepare_document = next(
+        arguments["document"]
+        for name, arguments in benchmark_mcp.calls
+        if name == "prepare_run"
+    )
+    start_document = next(
+        arguments["document"]
+        for name, arguments in benchmark_mcp.calls
+        if name == "start_run"
+    )
+    assert prepare_document == validated_document == start_document
+    assert all(
+        "host_ref" not in remote["config"]
+        for endpoint in prepare_document["endpoints"]
+        for remote in endpoint["remotes"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_runfile_validation_fails_if_registry_changes_during_controller_validation(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+                "H2": {"host": "client.example", "roles": ["client"]},
+            },
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(server, "_validation_records", {})
+    original_call = benchmark_mcp.call_tool
+
+    async def change_binding_during_validation(name, arguments):
+        result = await original_call(name, arguments)
+        if name == "validate_run":
+            ticket["custom_fields"]["host_bindings"]["H2"]["host"] = (
+                "changed-client.example"
+            )
+        return result
+
+    monkeypatch.setattr(benchmark_mcp, "call_tool", change_binding_during_validation)
+    handlers = _benchmark_handlers_with_mcp()
+    result = await handlers["validate_benchmark"](
+        run_file={
+            "benchmarks": [{"name": "uperf", "mv-params": {}}],
+            "tags": {},
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "remotes": [
+                        {
+                            "engines": [{"role": "client"}],
+                            "config": {"host_ref": "H2"},
+                        }
+                    ],
+                }
+            ],
+        },
+        controller_ref="H1",
+        harness="crucible",
+    )
+    assert result["status"] == "failed"
+    assert result["reason_code"] == "host_bindings_changed_during_validation"
+    assert not server._validation_records
+
+
+@pytest.mark.asyncio
+async def test_runfile_validation_fails_if_controller_assignment_changes_during_validation(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+            },
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(server, "_validation_records", {})
+    original_call = benchmark_mcp.call_tool
+
+    async def change_assignment_during_validation(name, arguments):
+        result = await original_call(name, arguments)
+        if name == "validate_run":
+            ticket["custom_fields"]["assigned_hardware_ips"]["controller"] = (
+                "changed-controller.example"
+            )
+        return result
+
+    monkeypatch.setattr(benchmark_mcp, "call_tool", change_assignment_during_validation)
+    result = await _benchmark_handlers_with_mcp()["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf", "mv-params": {}}], "tags": {}},
+        harness="crucible",
+    )
+
+    assert result["status"] == "failed"
+    assert result["reason_code"] == "controller_assignment_changed_during_validation"
+    assert not server._validation_records
+
+
+@pytest.mark.asyncio
+async def test_execution_rejects_registry_change_after_validation(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = {
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+                "H2": {"host": "client.example", "roles": ["client"]},
+            },
+        },
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        run_file={
+            "benchmarks": [{"name": "uperf", "mv-params": {}}],
+            "tags": {},
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "remotes": [
+                        {
+                            "engines": [{"role": "client"}],
+                            "config": {"host_ref": "H2"},
+                        }
+                    ],
+                }
+            ],
+        },
+        controller_ref="H1",
+        harness="crucible",
+    )
+    assert validation["status"] == "valid"
+    ticket["custom_fields"]["host_bindings"]["H2"]["host"] = "changed-client.example"
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
+
+    result = await handlers["execute_benchmark"](
+        controller_ref="H1",
+        validation_id=validation["validation_id"],
+        harness="crucible",
+    )
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "host_bindings_changed"
+    assert [name for name, _ in benchmark_mcp.calls] == ["validate_run"]
+
+
+@pytest.mark.asyncio
+async def test_execution_rechecks_registry_after_prepare_before_start(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+                "H2": {"host": "client.example", "roles": ["client"]},
+            },
+        }
+    }
+    direct_ticket = {"custom_fields": ticket["custom_fields"]}
+    monkeypatch.setattr(server, "_ticket", direct_ticket)
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        run_file={
+            "benchmarks": [{"name": "uperf", "mv-params": {}}],
+            "tags": {},
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "remotes": [
+                        {
+                            "engines": [{"role": "client"}],
+                            "config": {"host_ref": "H2"},
+                        }
+                    ],
+                }
+            ],
+        },
+        controller_ref="H1",
+        harness="crucible",
+    )
+    assert validation["status"] == "valid"
+    original_call = benchmark_mcp.call_tool
+
+    async def change_after_prepare(name, arguments):
+        result = await original_call(name, arguments)
+        if name == "prepare_run":
+            ticket["custom_fields"]["host_bindings"]["H2"]["host"] = (
+                "changed-client.example"
+            )
+        return result
+
+    monkeypatch.setattr(benchmark_mcp, "call_tool", change_after_prepare)
+    result = await handlers["execute_benchmark"](
+        controller_ref="H1",
+        validation_id=validation["validation_id"],
+        harness="crucible",
+    )
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "host_bindings_changed"
+    assert [name for name, _ in benchmark_mcp.calls] == [
+        "validate_run",
+        "prepare_run",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execution_rejects_controller_assignment_change_during_prepare(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+            },
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        controller_ref="H1",
+        run_file={"benchmarks": [{"name": "uperf", "mv-params": {}}], "tags": {}},
+        harness="crucible",
+    )
+    assert validation["status"] == "valid"
+    original_call = benchmark_mcp.call_tool
+
+    async def change_assignment_after_prepare(name, arguments):
+        result = await original_call(name, arguments)
+        if name == "prepare_run":
+            ticket["custom_fields"]["assigned_hardware_ips"]["controller"] = (
+                "changed-controller.example"
+            )
+        return result
+
+    monkeypatch.setattr(benchmark_mcp, "call_tool", change_assignment_after_prepare)
+    result = await handlers["execute_benchmark"](
+        controller_ref="H1",
+        validation_id=validation["validation_id"],
+        harness="crucible",
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "controller_assignment_changed"
+    assert [name for name, _ in benchmark_mcp.calls] == [
+        "validate_run",
+        "prepare_run",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_execution_fences_correction_after_final_check_before_start(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.store import HostBindingsChangedError
+
+    ticket = {
+        "id": "PERF-LAUNCH-FENCE-RACE",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {"harness": "crucible"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+            "host_bindings": {
+                "H1": {"host": "controller.example", "roles": ["controller"]},
+                "H2": {"host": "client.example", "roles": ["client"]},
+            },
+        },
+    }
+    monkeypatch.setattr(server, "_ticket", {"custom_fields": ticket["custom_fields"]})
+    monkeypatch.setattr(server, "_validation_records", {})
+
+    class TestOperation:
+        def __init__(self, *_args):
+            self.record = {"external_ids": {}}
+
+        async def acquire(self):
+            return self.record, "acquired"
+
+        async def peek_terminal(self):
+            return None
+
+        async def start_renewal(self, _record):
+            return None
+
+        async def transition(self, _state, _record, **kwargs):
+            self.record.update(kwargs)
+            return self.record
+
+        async def terminalize(self, _record, _outcome, _descriptor):
+            return True
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr(server, "_BenchmarkOperation", TestOperation)
+    monkeypatch.setattr(
+        server,
+        "_autoconsume_runfile_approval",
+        AsyncMock(
+            return_value={
+                "status": "ok",
+                "approval_request_id": "apr-" + "a" * 32,
+                "already_consumed": True,
+            }
+        ),
+    )
+
+    class FenceStore:
+        def __init__(self):
+            self.active_launch = None
+            self.correction_rejected = False
+
+        def claim(self, launch_id, snapshot):
+            assert host_bindings_fingerprint(
+                ticket["custom_fields"]["host_bindings"]
+            ) == host_bindings_fingerprint(snapshot["custom_fields"]["host_bindings"])
+            self.active_launch = launch_id
+            try:
+                raise HostBindingsChangedError("registry is fenced")
+            except HostBindingsChangedError:
+                self.correction_rejected = True
+
+        def release(self, launch_id):
+            assert self.active_launch == launch_id
+            self.active_launch = None
+
+    fence_store = FenceStore()
+    monkeypatch.setattr(
+        server,
+        "_claim_host_bindings_launch_fence",
+        lambda _ticket_id, _validation_id, snapshot, launch_id: _async_claim(
+            fence_store, snapshot, launch_id
+        ),
+    )
+    monkeypatch.setattr(
+        server,
+        "_release_host_bindings_launch_fence",
+        lambda _ticket_id, launch_id: _async_release(fence_store, launch_id),
+    )
+    handlers = _benchmark_handlers_with_mcp()
+    validation = await handlers["validate_benchmark"](
+        controller_ref="H1",
+        run_file={
+            "benchmarks": [{"name": "uperf", "mv-params": {}}],
+            "tags": {},
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "remotes": [
+                        {
+                            "engines": [{"role": "client"}],
+                            "config": {"host_ref": "H2"},
+                        }
+                    ],
+                }
+            ],
+        },
+        harness="crucible",
+    )
+    assert validation["status"] == "valid"
+    start = benchmark_mcp.call_tool
+
+    async def assert_fenced_at_start(name, arguments):
+        if name == "start_run":
+            assert fence_store.active_launch is not None
+            assert fence_store.correction_rejected
+        return await start(name, arguments)
+
+    monkeypatch.setattr(benchmark_mcp, "call_tool", assert_fenced_at_start)
+    # Validation above ran in direct-handler mode. Promote its record into the
+    # ticket manifest to model an already-persisted validation before the
+    # authenticated execution call below.
+    validation_record = server._validation_records[validation["validation_id"]]
+    validation_record["crucible_idempotency_key"] = (
+        f"{ticket['id']}:crucible:{validation['validation_id']}"
+    )
+    ticket["custom_fields"]["benchmark_validations"] = {
+        "version": 1,
+        "active_validation_id": validation["validation_id"],
+        "records": {validation["validation_id"]: validation_record},
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    import agents.server_utils
+
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
+    result = await handlers["execute_benchmark"](
+        controller_ref="H1",
+        validation_id=validation["validation_id"],
+        harness="crucible",
+    )
+    assert result["status"] == "completed"
+    assert fence_store.active_launch is None
+    assert [name for name, _ in benchmark_mcp.calls].count("start_run") == 1
+
+
+async def _async_claim(store, snapshot, launch_id):
+    store.claim(launch_id, snapshot)
+    return None
+
+
+async def _async_release(store, launch_id):
+    store.release(launch_id)
 
 
 @pytest.mark.asyncio
@@ -817,6 +1657,9 @@ async def test_expired_plan_handle_retry_preserves_idempotency_key(monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -951,6 +1794,9 @@ async def test_validate_benchmark_maps_inline_document_too_large(monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -984,6 +1830,9 @@ async def test_execute_maps_inline_document_too_large(monkeypatch):
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )
@@ -1047,9 +1896,10 @@ async def test_ticket_cancellation_stops_polling_without_stopping_crucible(
     assert [name for name, _ in benchmark_mcp.calls].count("get_run_logs") == 1
     record = next(iter(ReusableOperationGuard.records.values()))
     descriptor = record["result_descriptor"]
-    assert descriptor["reason_code"] == "ticket_cancelled_during_polling"
+    assert descriptor["reason_code"] == "ticket_cancelled_with_launch_outcome_unknown"
     assert descriptor["polling_stopped"] is True
     assert descriptor["crucible_stopped"] is False
+    assert descriptor["known_external_ids"]["crucible_mcp_job_id"] == "mcp-job-1"
 
 
 @pytest.mark.asyncio
@@ -1145,6 +1995,9 @@ async def test_crucible_terminal_and_readiness_states(
             "custom_fields": {
                 "directives": {"harness": "crucible"},
                 "assigned_hardware_ips": {"controller": "controller.example"},
+                "host_bindings": {
+                    "H1": {"host": "controller.example", "roles": ["controller"]}
+                },
             }
         },
     )

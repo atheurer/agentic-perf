@@ -39,6 +39,37 @@ def _check_named_host_identities(ticket: dict[str, Any]) -> tuple[bool, str]:
             binding = bindings.get(ref)
             canonical = binding.get("host") if isinstance(binding, dict) else None
             if isinstance(canonical, str) and canonical.strip():
+                provenance = binding.get("provenance")
+                if (
+                    isinstance(provenance, dict)
+                    and provenance.get("source") == "crucible_get_local_run_metadata"
+                ):
+                    roles = binding.get("roles", [])
+                    requested_roles = host.get("roles", [])
+                    if (
+                        not isinstance(roles, list)
+                        or not roles
+                        or not isinstance(requested_roles, list)
+                        or not requested_roles
+                        or any(not isinstance(role, str) for role in roles)
+                        or any(not isinstance(role, str) for role in requested_roles)
+                        or not {role.casefold() for role in requested_roles}.issubset(
+                            {role.casefold() for role in roles}
+                        )
+                        or not all(
+                            isinstance(provenance.get(key), str) and provenance.get(key)
+                            for key in ("controller", "run_id", "run_path", "digest")
+                        )
+                    ):
+                        return (
+                            False,
+                            f"host_ref {ref!r} has missing or conflicting discovered "
+                            "role provenance; expected=roles from the authorized "
+                            "Crucible run metadata",  # scope-ok: validation explains the authoritative endpoint provenance required by this handoff
+                        )
+                    # Referenced run endpoints are not allocations. The
+                    # controller remains the only resource the ticket owns.
+                    continue
                 named_hosts.append(canonical)
             else:
                 unresolved_refs.append(ref)
