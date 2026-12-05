@@ -143,7 +143,13 @@ async def sweep_orphaned_leases(
                 try:
                     r = await client.get(f"{store_url}/api/v1/tickets/{ticket_id}")
                     if r.status_code == 404:
-                        status = "closed"
+                        # Staging and production serve the same
+                        # Jumpstarter leases (one client identity, two
+                        # ticket stores) and sweep on the same host.
+                        # A lease whose ticket is unknown to this store
+                        # belongs to the other deployment; it must not be
+                        # deleted as an orphan here.
+                        continue
                     elif r.status_code == 200:
                         status = r.json().get("status", "")
                     else:
