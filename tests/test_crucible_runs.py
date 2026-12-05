@@ -633,6 +633,35 @@ def test_remote_runfile_reader_rejects_oversized_file_before_hashing(
     }
 
 
+def test_generated_runfile_reader_pages_real_file(tmp_path, monkeypatch):
+    root = tmp_path / "runs"
+    config = root / "run-1" / "config"
+    config.mkdir(parents=True)
+    text = "a" * 99 + "é" + "b" * 100
+    (config / "run-file.json").write_text(text, encoding="utf-8")
+    _set_remote_run_root_for_test(monkeypatch, str(root))
+
+    offset = 0
+    pages = []
+    while True:
+        command = crucible_runfile_read_command(
+            str(root / "run-1"), run_root=str(root), offset=offset, max_bytes=100
+        )
+        result = subprocess.run(shlex.split(command), capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        assert payload["offset"] == offset
+        assert payload["file_size"] == len(text.encode("utf-8"))
+        assert payload["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+        pages.append(payload["runfile"])
+        if payload["next_offset"] is None:
+            break
+        offset = payload["next_offset"]
+
+    assert pages[0] == "a" * 99
+    assert "".join(pages) == text
+
+
 def test_runfile_pages_preserve_utf8_and_reject_bad_offsets():
     text = "a" * 99 + "é" + "b" * 100
     first, next_offset, error = page_runfile_text(text, offset=0, max_bytes=100)

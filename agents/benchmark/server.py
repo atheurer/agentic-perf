@@ -2282,13 +2282,18 @@ async def read_harness_doc(harness: str, doc_path: str) -> str:
 
 
 def _without_legacy_crucible_pre_run(execution: dict[str, Any]) -> dict[str, Any]:
-    """Hide the stale key-setup pre-run token for Crucible only."""
+    """Hide stale key-setup requirements for Crucible only."""
     pre_run = execution.get("pre_run")
     if not isinstance(pre_run, list):
         return execution
     return {
         **execution,
-        "pre_run": [step for step in pre_run if step != "ssh_key_setup"],
+        "pre_run": [
+            step
+            for step in pre_run
+            if step != "ssh_key_setup"
+            and not (isinstance(step, dict) and step.get("name") == "ssh_key_setup")
+        ],
     }
 
 
