@@ -21,6 +21,19 @@ def _b64(value: str) -> str:
     return base64.b64encode(value.encode()).decode()
 
 
+LEASE = "dhcp_lease_time = 60 | ip_address = 192.0.2.10 | subnet_mask = 255.255.255.0"
+
+
+def address_record(
+    lifetime: str, address: str = "192.0.2.10", flags: str = "dynamic"
+) -> str:
+    return f"    inet {address}/24 scope global {flags} eno1\n       valid_lft {lifetime} preferred_lft 30sec\n"
+
+
+def addr_result(interface: str, stdout: str) -> SSHResult:
+    return SSHResult(stdout=f"2: {interface}: <UP> mtu 1500 state UP\n" + stdout)
+
+
 def dhcp_stdout(
     conn: str,
     uuid: str,
@@ -28,6 +41,7 @@ def dhcp_stdout(
     lease: str,
     life: str,
     *,
+    device: str = "eno1",
     conn_rc: int = 0,
     uuid_rc: int = 0,
     method_rc: int = 0,
@@ -40,7 +54,7 @@ def dhcp_stdout(
         f"UUID {uuid_rc} 0 {_b64(uuid)}\n"
         f"METHOD {method_rc} 0 {_b64(method)}\n"
         f"LEASE {lease_rc} 0 {_b64(lease)}\n"
-        f"LIFE {life_rc} 0 {_b64('    valid_lft ' + life)}\n"
+        f"LIFE {life_rc} 0 {_b64(addr_result(device, life).stdout)}\n"
         "DONE\n"
     )
 
@@ -215,14 +229,100 @@ class TestNmShowConnection:
 
 class TestNmVerifyInterface:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("interface", "header", "primary"),
+        [
+            ("up", "up", "up"),
+            ("down", "down", "down"),
+            ("type", "type", "type"),
+            ("eth0.100", "eth0.100@eth0", "eth0.100"),
+            ("enp5s0", "eno1@if3", "eno1"),
+        ],
+    )
+    async def test_device_selector_and_identity(
+        self, interface: str, header: str, primary: str
+    ) -> None:
+        link = f"2: {header}: <UP> mtu 1500 state UP\n"
+        if interface != primary:
+            link += f"    altname {interface}\n"
+        ssh = MockSSHExecutor(
+            results={
+                f"ip link show dev {interface} ": SSHResult(stdout=link),
+                f"ip addr show dev {primary} ": addr_result(
+                    primary, address_record("60sec")
+                ),
+                "command -v nmcli": SSHResult(
+                    stdout=dhcp_stdout(
+                        "profile",
+                        "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+                        "auto",
+                        LEASE,
+                        address_record("60sec"),
+                        device=primary,
+                    )
+                ),
+            }
+        )
+        result = await make_handlers(ssh)["nm_verify_interface"](
+            host="host", interface=interface, expected_dhcp=True
+        )
+        assert result["all_ok"] is True
+        assert f"ip -4 addr show dev {primary} " in ssh.calls[-1]["command"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("probe", "rc", "name", "check"),
+        [
+            ("link", 1, "eno1", "state"),
+            ("link", 0, "other", "state"),
+            ("addr", 1, "eno1", "ip"),
+            ("addr", 0, "other", "ip"),
+            ("life", 0, "other", "dhcp"),
+        ],
+    )
+    async def test_failed_or_wrong_device_output(
+        self, probe: str, rc: int, name: str, check: str
+    ) -> None:
+        ssh = MockSSHExecutor(
+            results={
+                "ip link show dev eno1": SSHResult(
+                    stdout=addr_result(name if probe == "link" else "eno1", "").stdout,
+                    exit_code=rc if probe == "link" else 0,
+                ),
+                "ip addr show dev eno1": SSHResult(
+                    stdout=addr_result(
+                        name if probe == "addr" else "eno1", address_record("60sec")
+                    ).stdout,
+                    exit_code=rc if probe == "addr" else 0,
+                ),
+                "command -v nmcli": SSHResult(
+                    stdout=dhcp_stdout(
+                        "profile",
+                        "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+                        "auto",
+                        LEASE,
+                        address_record("60sec"),
+                        device=name if probe == "life" else "eno1",
+                    )
+                ),
+            }
+        )
+        result = await make_handlers(ssh)["nm_verify_interface"](
+            host="host", interface="eno1", expected_dhcp=True
+        )
+        assert result["all_ok"] is False
+        assert result["checks"][check]["ok"] is False
+
+    @pytest.mark.asyncio
     async def test_correct_mtu_and_ip(self):
         ssh = MockSSHExecutor(
             results={
                 "ip link show": SSHResult(
                     stdout="4: eno16695np0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9000 qdisc fq state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout="    inet 172.16.0.1/24 brd 172.16.0.255 scope global eno16695np0\n"
+                "ip addr show": addr_result(
+                    "eno16695np0",
+                    stdout="    inet 172.16.0.1/24 brd 172.16.0.255 scope global eno16695np0\n",
                 ),
             }
         )
@@ -245,7 +345,9 @@ class TestNmVerifyInterface:
                 "ip link show": SSHResult(
                     stdout="4: eno16695np0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq state UP"
                 ),
-                "ip addr show": SSHResult(stdout="    inet 172.16.0.1/24\n"),
+                "ip addr show": addr_result(
+                    "eno16695np0", stdout="    inet 172.16.0.1/24\n"
+                ),
             }
         )
         handlers = make_handlers(ssh)
@@ -265,7 +367,9 @@ class TestNmVerifyInterface:
                 "ip link show": SSHResult(
                     stdout="4: eno16695np0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq state UP"
                 ),
-                "ip addr show": SSHResult(stdout="    inet 172.16.0.1/32\n"),
+                "ip addr show": addr_result(
+                    "eno16695np0", stdout="    inet 172.16.0.1/32\n"
+                ),
             }
         )
         handlers = make_handlers(ssh)
@@ -296,8 +400,9 @@ class TestNmVerifyInterface:
                 "ip link show": SSHResult(
                     stdout="4: tun0: <POINTOPOINT,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout="    inet 192.0.2.9 peer 192.0.2.10/24 scope global tun0\n"
+                "ip addr show": addr_result(
+                    "tun0",
+                    stdout="    inet 192.0.2.9 peer 192.0.2.10/24 scope global tun0\n",
                 ),
             }
         )
@@ -324,9 +429,10 @@ class TestNmVerifyInterface:
                 "ip link show": SSHResult(
                     stdout="4: eno16695np0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
+                "ip addr show": addr_result(
+                    "eno16695np0",
                     stdout="    inet 172.16.0.1/32 scope global eno16695np0\n"
-                    "    inet 172.16.0.1/24 scope global secondary eno16695np0\n"
+                    "    inet 172.16.0.1/24 scope global secondary eno16695np0\n",
                 ),
             }
         )
@@ -351,7 +457,9 @@ class TestNmVerifyInterface:
                 "ip link show": SSHResult(
                     stdout="4: eno16695np0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(stdout="    inet 172.16.0.1/24\n"),
+                "ip addr show": addr_result(
+                    "eno16695np0", stdout="    inet 172.16.0.1/24\n"
+                ),
             }
         )
         handlers = make_handlers(ssh)
@@ -371,7 +479,7 @@ class TestNmVerifyInterface:
                 "ip link show": SSHResult(
                     stdout="4: eno16695np0: <BROADCAST,MULTICAST> mtu 1500 qdisc fq state DOWN"
                 ),
-                "ip addr show": SSHResult(stdout=""),
+                "ip addr show": addr_result("eno16695np0", stdout=""),
             }
         )
         handlers = make_handlers(ssh)
@@ -388,7 +496,9 @@ class TestNmVerifyInterface:
                 "ip link show": SSHResult(
                     stdout="4: eno16695np0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9000 qdisc fq state UP"
                 ),
-                "ip addr show": SSHResult(stdout="    inet 172.16.0.1/24\n"),
+                "ip addr show": addr_result(
+                    "eno16695np0", stdout="    inet 172.16.0.1/24\n"
+                ),
             }
         )
         handlers = make_handlers(ssh)
@@ -411,19 +521,20 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
+                "ip addr show": addr_result(
+                    "eno1",
                     stdout=(
                         "    inet 192.0.2.10/24 brd 192.0.2.255 scope global "
                         "dynamic eno1\n       valid_lft 2334sec preferred_lft 2334sec\n"
-                    )
+                    ),
                 ),
                 "command -v nmcli": SSHResult(
                     stdout=dhcp_stdout(
                         "Wired connection 1",
                         "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
                         "auto",
-                        "option:dhcp-lease-time  60\nip_address   192.0.2.10",
-                        "2334sec",
+                        LEASE,
+                        address_record("2334sec"),
                     )
                 ),
             }
@@ -457,7 +568,7 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(stdout=""),
+                "ip addr show": addr_result("eno1", stdout=""),
                 "command -v nmcli": SSHResult(
                     stdout=dhcp_stdout(
                         "Wired connection 1",
@@ -490,16 +601,16 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout="    inet 192.0.2.10/24 scope global eno1\n"
+                "ip addr show": addr_result(
+                    "eno1", stdout="    inet 192.0.2.10/24 scope global eno1\n"
                 ),
                 "command -v nmcli": SSHResult(
                     stdout=dhcp_stdout(
                         "static-profile",
                         "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
                         "manual",
-                        "opt 60",
-                        "2334sec",
+                        LEASE,
+                        address_record("2334sec"),
                     )
                 ),
             }
@@ -524,8 +635,8 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout="    inet 192.0.2.10/24 scope global eno1\n"
+                "ip addr show": addr_result(
+                    "eno1", stdout="    inet 192.0.2.10/24 scope global eno1\n"
                 ),
                 "command -v nmcli": SSHResult(
                     stdout=dhcp_stdout(
@@ -557,8 +668,8 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout="    inet 192.0.2.10/24 scope global dynamic eno1\n"
+                "ip addr show": addr_result(
+                    "eno1", stdout="    inet 192.0.2.10/24 scope global dynamic eno1\n"
                 ),
                 "command -v nmcli": SSHResult(stdout="NMCLI_UNAVAILABLE\nDONE\n"),
             }
@@ -575,23 +686,22 @@ class TestNmVerifyInterfaceDhcp:
 
     @pytest.mark.asyncio
     async def test_nmcli_device_error_is_captured(self):
-        """N2: an nmcli device error goes into the error field with the
-        nmcli text, instead of being discarded by 2>/dev/null."""
         ssh = MockSSHExecutor(
             results={
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout="    inet 192.0.2.10/24 scope global dynamic eno1\n"
+                "ip addr show": addr_result(
+                    "eno1", stdout="    inet 192.0.2.10/24 scope global dynamic eno1\n"
                 ),
                 "command -v nmcli": SSHResult(
                     stdout=dhcp_stdout(
                         "",
-                        "Error: unknown device 'eno1'.",
                         "",
                         "",
                         "",
+                        "",
+                        uuid_rc=10,
                     )
                 ),
             }
@@ -604,7 +714,7 @@ class TestNmVerifyInterfaceDhcp:
         )
         assert result["all_ok"] is False
         error = result["checks"]["dhcp"]["error"]
-        assert error is not None and "unknown device" in error
+        assert error == "connection UUID probe failed (exit 10)"
 
     @pytest.mark.asyncio
     async def test_stale_permanent_address_fails_freshness(self):
@@ -615,19 +725,20 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
+                "ip addr show": addr_result(
+                    "eno1",
                     stdout=(
                         "    inet 192.0.2.10/24 scope global eno1\n"
                         "       valid_lft forever preferred_lft forever\n"
-                    )
+                    ),
                 ),
                 "command -v nmcli": SSHResult(
                     stdout=dhcp_stdout(
                         "Wired connection 1",
                         "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
                         "auto",
-                        "option:dhcp-lease-time  60",
-                        "forever",
+                        LEASE,
+                        address_record("forever"),
                     )
                 ),
             }
@@ -651,8 +762,8 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout="    inet6 2001:db8::1/64 scope global enn1\n"
+                "ip addr show": addr_result(
+                    "eno1", stdout="    inet6 2001:db8::1/64 scope global enn1\n"
                 ),
                 "command -v nmcli": SSHResult(
                     stdout=dhcp_stdout(
@@ -683,7 +794,7 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9000 state UP"
                 ),
-                "ip addr show": SSHResult(stdout=""),
+                "ip addr show": addr_result("eno1", stdout=""),
             }
         )
         handlers = make_handlers(ssh)
@@ -705,8 +816,8 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout="    inet 192.0.2.10/24 scope global eno1\n"
+                "ip addr show": addr_result(
+                    "eno1", stdout="    inet 192.0.2.10/24 scope global eno1\n"
                 ),
             }
         )
@@ -743,8 +854,8 @@ class TestNmVerifyInterfaceDhcpFraming:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
                 ),
-                "ip addr show": SSHResult(
-                    stdout=f"    inet {inet} scope global eno1\n"
+                "ip addr show": addr_result(
+                    "eno1", stdout=f"    inet {inet} scope global eno1\n"
                 ),
                 "command -v nmcli": SSHResult(stdout=dhcp_output, exit_code=exit_code),
             }
@@ -786,8 +897,8 @@ class TestNmVerifyInterfaceDhcpFraming:
                     "Wired connection 1",
                     uuid,
                     "auto",
-                    "option:dhcp-lease-time  60",
-                    "60sec",
+                    LEASE,
+                    address_record("60sec"),
                     **kwargs,
                 )
             )
@@ -829,6 +940,7 @@ class TestNmVerifyInterfaceDhcpFraming:
     @pytest.mark.parametrize(
         ("stdout", "rc", "error"),
         [
+            ("NMCLI_UNAVAILABLE\nDONE\n\n", 0, "nmcli is not available on the host"),
             ("NMCLI_UNAVAILABLE\n", 0, "malformed DHCP probe output"),
             ("NMCLI_UNAVAILABLE-extra\nDONE\n", 0, "malformed DHCP probe output"),
             ("NMCLI_UNAVAILABLE\nDONE\n", 1, "DHCP probe failed (exit 1)"),
@@ -860,8 +972,8 @@ class TestNmVerifyInterfaceDhcpFraming:
                 "Wired connection 1",
                 "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
                 "auto",
-                "option:dhcp-lease-time  60",
-                lifetime,
+                LEASE,
+                address_record(lifetime),
             )
         )
         result = await handlers["nm_verify_interface"](
@@ -871,21 +983,55 @@ class TestNmVerifyInterfaceDhcpFraming:
         assert result["checks"]["dhcp"]["dynamic_address"] is False
 
     @pytest.mark.asyncio
-    async def test_positive_finite_lifetime_passes(self):
+    @pytest.mark.parametrize(
+        ("lease", "records", "ok"),
+        [
+            (LEASE, address_record("60sec"), True),
+            (LEASE, address_record("60sec", "192.0.2.11"), False),
+            (
+                LEASE,
+                address_record("forever") + address_record("60sec", "192.0.2.11"),
+                False,
+            ),
+            (
+                LEASE,
+                address_record("60sec", "192.0.2.11") + address_record("60sec"),
+                True,
+            ),
+            (LEASE, address_record("60sec", flags="secondary"), False),
+            ("dhcp_lease_time = 60", address_record("60sec"), False),
+            ("ip_address = invalid", address_record("60sec"), False),
+            (
+                LEASE,
+                "    inet6 2001:db8::1/64 scope global dynamic\n       valid_lft 60sec",
+                False,
+            ),
+            (LEASE.replace("60", "infinite"), address_record("forever"), True),
+            (LEASE.replace("60", "4294967295"), address_record("forever"), True),
+            (
+                LEASE.replace("60", "infinite"),
+                address_record("forever", flags=""),
+                False,
+            ),
+        ],
+    )
+    async def test_lease_matches_live_address(
+        self, lease: str, records: str, ok: bool
+    ) -> None:
         handlers = self._handlers(
             dhcp_stdout(
-                "Wired connection 1",
+                "profile",
                 "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
                 "auto",
-                "option:dhcp-lease-time  60",
-                "60sec",
+                lease,
+                records,
             )
         )
         result = await handlers["nm_verify_interface"](
             host="10.0.0.1", interface="eno1", expected_dhcp=True
         )
-        assert result["all_ok"] is True
-        assert result["checks"]["dhcp"]["ok"] is True
+        assert result["all_ok"] is ok
+        assert result["checks"]["dhcp"]["dynamic_address"] is ok
 
     @pytest.mark.asyncio
     async def test_probe_command_uses_uuid_and_lease_fields(self):
@@ -914,6 +1060,8 @@ class TestNmVerifyInterfaceDhcpFraming:
         ("valid", None),
         ("no_lease", None),
         ("missing_nmcli", "nmcli is not available on the host"),
+        ("inactive", "no active NetworkManager connection"),
+        ("missing_base64", "base64 is not available on the host"),
         ("bad_uuid", "connection UUID probe failed (exit 5)"),
         ("bad_ip", "address lifetime probe failed"),
         ("bad_base64", "CONN base64 encoding failed (exit 6)"),
@@ -934,14 +1082,14 @@ async def test_dhcp_generated_shell(
             "nmcli",
             """
 case "$*" in
-    '-g GENERAL.CONNECTION device show eno1') echo "$PROFILE" ;;
+    '-g GENERAL.CONNECTION device show eno1') if [[ $SCENARIO != inactive ]]; then echo "$PROFILE"; fi ;;
     '-g GENERAL.CON-UUID device show eno1')
         echo 'nmcli warning' >&2
-        echo "$UUID"
+        if [[ $SCENARIO != inactive ]]; then echo "$UUID"; fi
         if [[ $SCENARIO == bad_uuid ]]; then exit 5; fi ;;
     "-g ipv4.method connection show uuid $UUID") echo auto ;;
     '-g DHCP4.OPTION device show eno1')
-        if [[ $SCENARIO != no_lease ]]; then echo 'lease_time = 60'; fi ;;
+        if [[ $SCENARIO != no_lease ]]; then echo 'dhcp_lease_time = 60 | ip_address = 192.0.2.2'; fi ;;
     *) exit 99 ;;
 esac
 """,
@@ -950,23 +1098,23 @@ esac
         "ip",
         """
 case "$*" in
-    'link show eno1') echo 'mtu 1500 state UP' ;;
-    'addr show eno1') echo '    inet 192.0.2.1/24 scope global eno1' ;;
-    '-4 addr show dev eno1')
+    'link show dev eno1') echo '2: eno1: <UP> mtu 1500 state UP' ;;
+    'addr show dev eno1'|'-4 addr show dev eno1')
+        echo '2: eno1: <UP> mtu 1500 state UP'
         echo '    inet 192.0.2.1/24 scope global eno1'
         echo '       valid_lft forever preferred_lft forever'
         echo '    inet 192.0.2.2/24 scope global dynamic eno1'
         echo '       valid_lft 60sec preferred_lft 30sec'
-        if [[ $SCENARIO == bad_ip ]]; then exit 4; fi ;;
+        if [[ $1 == -4 && $SCENARIO == bad_ip ]]; then exit 4; fi ;;
     *) exit 99 ;;
 esac
 """,
     )
-    stub(
-        "base64",
-        'if [[ $SCENARIO == bad_base64 ]]; then exit 6; fi\nexec /usr/bin/base64 "$@"',
-    )
-    (tmp_path / "grep").symlink_to("/usr/bin/grep")
+    if scenario != "missing_base64":
+        stub(
+            "base64",
+            'if [[ $SCENARIO == bad_base64 ]]; then exit 6; fi\nexec /usr/bin/base64 "$@"',
+        )
 
     async def run(host: str, command: str) -> SSHResult:
         proc = subprocess.run(
@@ -998,5 +1146,5 @@ esac
     if scenario in ("valid", "no_lease"):
         assert dhcp["connection"] == hostile
         assert dhcp["connection_uuid"] == uuid
-        assert dhcp["dynamic_address"] is True
+        assert dhcp["dynamic_address"] is (scenario == "valid")
         assert dhcp["dhcp4_lease"] is (scenario == "valid")

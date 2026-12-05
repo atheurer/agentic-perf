@@ -4414,7 +4414,7 @@ async def _verify_host_tuning_one(
     expected_mtu = exp.get("mtu")
     if expected_mtu is not None:
         r_link = await _ssh.run(
-            host, f"ip link show {shlex.quote(interface)} 2>/dev/null"
+            host, f"ip link show dev {shlex.quote(interface)} 2>/dev/null"
         )
         mtu_match = re.search(r"mtu (\d+)", r_link.stdout)
         actual_mtu = int(mtu_match.group(1)) if mtu_match else None
@@ -4434,7 +4434,7 @@ async def _verify_host_tuning_one(
     if expected_ip is not None:
         r_addr = await _ssh.run(
             host,
-            f"ip addr show {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
+            f"ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
         )
         actual_interfaces = [
             fields[1]
@@ -4845,7 +4845,7 @@ async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
     conn = await _nm_find_connection(host, interface)
     r_before = await _ssh.run(
         host,
-        f"ip link show {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
+        f"ip link show dev {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
     )
     before_mtu = r_before.stdout.strip()
 
@@ -4864,7 +4864,7 @@ async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
 
     r_after = await _ssh.run(
         host,
-        f"ip link show {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
+        f"ip link show dev {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
     )
     after_mtu = r_after.stdout.strip()
     actual = int(after_mtu.split()[-1]) if after_mtu else None
@@ -4922,7 +4922,7 @@ async def nm_set_ip(
             errors.append(r.stdout.strip())
 
     r_verify = await _ssh.run(
-        host, f"ip addr show {shlex.quote(interface)} 2>/dev/null | grep 'inet '"
+        host, f"ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '"
     )
     return json.dumps(
         {
@@ -4974,8 +4974,8 @@ async def nm_show_connection(host: str, interface: str, user: str = "root") -> s
     )
     live = await _ssh.run(
         host,
-        f"ip link show {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*';"
-        f" ip addr show {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
+        f"ip link show dev {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*';"
+        f" ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
     )
     return json.dumps(
         {
@@ -5027,10 +5027,61 @@ def _parse_dhcp_records(stdout: str) -> dict[str, tuple[int, str]]:
     return records
 
 
+def _ip_device_name(output: str, interface: str) -> str | None:
+    """Resolve a single iproute2 device header, including peer and altname forms."""
+    headers = re.findall(r"(?m)^\d+: (\S+): ", output)
+    if len(headers) != 1:
+        return None
+    primary = headers[0].split("@", 1)[0]
+    if interface == primary or interface in re.findall(
+        r"(?m)^[ \t]+altname[ \t]+(\S+)[ \t]*$", output
+    ):
+        return primary
+    return None
+
+
+def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]:
+    options: dict[str, str] = {}
+    for option in re.split(r"[|\n]", lease):
+        key, sep, value = option.partition("=")
+        key = key.strip()
+        if sep and key in {"ip_address", "dhcp_lease_time"}:
+            if key in options:
+                return False, False
+            options[key] = value.strip()
+    try:
+        leased_ip = ipaddress.IPv4Address(options.get("ip_address", ""))
+    except ValueError:
+        return False, False
+
+    infinite = options.get("dhcp_lease_time") in {"infinite", "4294967295"}
+    lines = addresses.splitlines()
+    for address, lifetime in zip(lines, lines[1:]):
+        fields = address.split()
+        if len(fields) < 3 or fields[0] != "inet":
+            continue
+        # ip prints the optional address label after the flags.
+        flags = fields[2:-1] if fields[-1] == device else fields[2:]
+        if "dynamic" not in flags:
+            continue
+        try:
+            live_ip = ipaddress.IPv4Interface(fields[1]).ip
+        except ValueError:
+            continue
+        tokens = lifetime.split()
+        if live_ip == leased_ip and tokens[:1] == ["valid_lft"] and len(tokens) >= 2:
+            if re.fullmatch(r"[1-9][0-9]*sec", tokens[1]) or (
+                infinite and tokens[1] == "forever"
+            ):
+                return True, True
+    return True, False
+
+
 def _nm_dhcp_probe(q_interface: str) -> str:
     # Encoding each value separately keeps multiline profile names and lease
     # options from being interpreted as records.
     return f"""command -v nmcli >/dev/null 2>&1 || {{ printf 'NMCLI_UNAVAILABLE\\nDONE\\n'; exit 0; }}
+command -v base64 >/dev/null 2>&1 || {{ printf 'B64_UNAVAILABLE\\nDONE\\n'; exit 0; }}
 emit() {{
     payload=$(printf '%s' "$3" | base64 -w0)
     payload_rc=$?
@@ -5050,14 +5101,16 @@ emit LIFE "$life_rc" "$life_out"
 printf 'DONE\\n'"""
 
 
-def _nm_dhcp_check(result: SSHResult) -> dict:
+def _nm_dhcp_check(result: SSHResult, interface: str) -> dict:
     conn_name = conn_uuid = method = ""
     has_lease = has_dynamic_address = False
     error = None
     if result.exit_code != 0:
         error = f"DHCP probe failed (exit {result.exit_code})"
-    elif result.stdout == "NMCLI_UNAVAILABLE\nDONE\n":
+    elif result.stdout.rstrip("\n") == "NMCLI_UNAVAILABLE\nDONE":
         error = "nmcli is not available on the host"
+    elif result.stdout.rstrip("\n") == "B64_UNAVAILABLE\nDONE":
+        error = "base64 is not available on the host"
     else:
         try:
             records = _parse_dhcp_records(result.stdout)
@@ -5071,23 +5124,28 @@ def _nm_dhcp_check(result: SSHResult) -> dict:
             life_rc, life_text = records["LIFE"]
             if uuid_rc:
                 error = f"connection UUID probe failed (exit {uuid_rc})"
+            elif conn_rc:
+                error = "connection name probe failed"
+            elif not conn_name and not conn_uuid:
+                error = "no active NetworkManager connection"
             elif not re.fullmatch(
                 r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", conn_uuid
             ):
                 error = f"connection UUID could not be resolved: {conn_uuid[:200]}"
-            elif conn_rc:
-                error = "connection name probe failed"
             elif method_rc:
                 error = "ipv4.method probe failed"
             elif lease_rc:
                 error = "DHCP4 lease probe failed"
             elif life_rc:
                 error = "address lifetime probe failed"
-            has_lease = lease_rc == 0 and bool(lease_text.strip())
-            lifetimes = re.findall(r"(?m)^[ \t]*valid_lft[ \t]+(\S+)", life_text)
-            has_dynamic_address = life_rc == 0 and any(
-                re.fullmatch(r"[1-9][0-9]*sec", lifetime) for lifetime in lifetimes
-            )
+            else:
+                device = _ip_device_name(life_text, interface)
+                if device is None:
+                    error = "address lifetime probe returned unexpected device"
+                else:
+                    has_lease, has_dynamic_address = _nm_live_lease(
+                        lease_text, life_text, device
+                    )
     return {
         "connection": conn_name,
         "connection_uuid": conn_uuid if error is None else "",
@@ -5110,7 +5168,7 @@ async def nm_verify_interface(
     user: str = "root",
     expected_dhcp: bool = False,
 ) -> str:
-    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a dynamic live address with a positive finite valid_lft, not merely any live address. When neither expected_ip nor expected_dhcp is given the ip check is reported with status="not_requested": all_ok then asserts nothing about addresses, so request the address or DHCP check you actually need."""
+    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a matching dynamic IPv4 address with positive finite valid_lft (forever is also valid for an infinite lease). When neither expected_ip nor expected_dhcp is given the ip check is reported with status="not_requested": all_ok then asserts nothing about addresses, so request the address or DHCP check you actually need."""
     await _ensure_init()
     checks: dict[str, dict] = {}
     all_ok = True
@@ -5127,8 +5185,14 @@ async def nm_verify_interface(
         )
     q_interface = shlex.quote(interface)
 
-    r_link = await _ssh.run(host, f"ip link show {q_interface} 2>/dev/null")
-    link_output = r_link.stdout
+    r_link = await _ssh.run(host, f"ip link show dev {q_interface} 2>/dev/null")
+    device = (
+        _ip_device_name(r_link.stdout, interface) if r_link.exit_code == 0 else None
+    )
+    link_output = r_link.stdout if device else ""
+    # nmcli device lookups use the primary name even when ip accepted an altname.
+    probe_interface = device or interface
+    q_interface = shlex.quote(probe_interface)
 
     m = re.search(r"mtu (\d+)", link_output)
     actual_mtu = int(m.group(1)) if m else None
@@ -5136,12 +5200,14 @@ async def nm_verify_interface(
     all_ok = all_ok and mtu_ok
     checks["mtu"] = {"actual": actual_mtu, "expected": expected_mtu, "ok": mtu_ok}
 
-    r_addr = await _ssh.run(
-        host, f"ip addr show {q_interface} 2>/dev/null | grep 'inet '"
+    r_addr = await _ssh.run(host, f"ip addr show dev {q_interface} 2>/dev/null")
+    addr_ok = (
+        r_addr.exit_code == 0
+        and _ip_device_name(r_addr.stdout, probe_interface) is not None
     )
     actual_interfaces = [
         fields[1]
-        for line in r_addr.stdout.splitlines()
+        for line in (r_addr.stdout.splitlines() if addr_ok else [])
         if (fields := line.split()) and fields[0] == "inet" and len(fields) > 1
     ]
     actual_ips = [interface.split("/", 1)[0] for interface in actual_interfaces]
@@ -5162,6 +5228,7 @@ async def nm_verify_interface(
         # mistaken for a DHCP lease (#1375).
         ip_ok = True
         ip_status = "not_requested"
+    ip_ok = ip_ok and addr_ok
     all_ok = all_ok and ip_ok
     checks["ip"] = {
         "actual": actual_ips,
@@ -5173,7 +5240,7 @@ async def nm_verify_interface(
 
     if expected_dhcp:
         result = await _ssh.run(host, _nm_dhcp_probe(q_interface))
-        checks["dhcp"] = _nm_dhcp_check(result)
+        checks["dhcp"] = _nm_dhcp_check(result, probe_interface)
         all_ok = all_ok and checks["dhcp"]["ok"]
 
     state_ok = "UP" in link_output and "state UP" in link_output

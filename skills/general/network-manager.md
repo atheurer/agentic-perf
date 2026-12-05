@@ -84,12 +84,11 @@ nm_set_dhcp(host, interface="eno16695np0")
 Then verify the lease with `nm_verify_interface(host, interface=...,
 expected_dhcp=true)`. It requires an active NetworkManager connection
 (resolved by UUID) with `ipv4.method: auto`, an acquired DHCP4 lease
-(nmcli `DHCP4.OPTION`), and a dynamic live address (finite `valid_lft`) —
-so an UP interface with no address, or a stale permanent address, can
-never pass. Supporting interface addresses must carry a positive finite
-`valid_lft`; a `valid_lft forever` address is treated as persistent client
-data (renew the lease or apply a fresh DHCP profile), and an expired (0sec)
-address is not live lease evidence. Include the verification result in the
+(nmcli `DHCP4.OPTION`), and a live IPv4 address matching the lease's
+`ip_address`. On an interface with multiple addresses, any matching address
+qualifies if it carries the `dynamic` flag and its own `valid_lft` is positive
+and finite. An infinite lease (`dhcp_lease_time = infinite` or `4294967295`)
+also permits `valid_lft forever`. Include the verification result in the
 provisioning evidence.
 
 ### Private test network pattern
