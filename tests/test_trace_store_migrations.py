@@ -98,7 +98,7 @@ def test_version_six_upgrade_indexes_the_ordered_causal_scan(
             row["detail"]
             for row in connection.execute("EXPLAIN QUERY PLAN " + scope_sql)
         )
-        assert "SEARCH" in plan and index in plan
+        assert f"SEARCH trace_events USING COVERING INDEX {index} " in plan
         assert "TEMP B-TREE" not in plan
 
 

@@ -1,6 +1,7 @@
 """Large-store regression for causal query cost and state-store responsiveness."""
 
 import asyncio
+import logging
 import sqlite3
 import threading
 import time
@@ -17,16 +18,19 @@ from state_store.main import create_app
 from tests.test_trace_store import event
 
 
-def _bulk_insert_unrelated(connection: sqlite3.Connection) -> None:
+def _bulk_insert_unrelated(
+    connection: sqlite3.Connection, count: int, in_scope: int
+) -> None:
+    template = event(trace_id="a" * 32)
     # Keep the fixture on disk. The envelopes are readable even if a regression
     # accidentally selects them, so a schema error cannot mask an unbounded read.
     connection.execute(
         """
         WITH RECURSIVE seq(n) AS (
-            VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 300001
+            VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < :count
         ), ids AS (
             SELECT n, printf('%032x', n) AS eid, printf('%016x', n) AS aid,
-                   CASE WHEN n <= 512 THEN 'PERF-1' ELSE 'PERF-background' END AS ticket
+                   CASE WHEN n <= :in_scope THEN 'PERF-1' ELSE 'PERF-background' END AS ticket
             FROM seq
         )
         INSERT INTO trace_events (
@@ -40,20 +44,30 @@ def _bulk_insert_unrelated(connection: sqlite3.Connection) -> None:
         FROM ids
         """,
         {
-            "trace": "a" * 32,
-            "at": "2026-01-01T00:00:00Z",
-            "template": event(
-                ticket_id="PERF-background",
-                trace_id="a" * 32,
-                occurred_at="2026-01-01T00:00:00Z",
-            ).model_dump_json(exclude_defaults=True),
+            "count": count,
+            "in_scope": in_scope,
+            "trace": template.trace_id,
+            "at": template.occurred_at.isoformat(),
+            "template": template.model_dump_json(exclude_defaults=True),
         },
     )
     connection.commit()
 
 
-async def test_large_store_causal_query_keeps_health_responsive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("unrelated", "in_scope", "max_seconds", "max_heap_mib"),
+    [
+        pytest.param(300_001, 512, 5, 16, id="large-store"),
+        pytest.param(49_997, 49_997, 15, 384, id="full-causal-scope"),
+    ],
+)
+async def test_causal_query_keeps_health_responsive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unrelated: int,
+    in_scope: int,
+    max_seconds: int,
+    max_heap_mib: int,
 ) -> None:
     monkeypatch.setattr("state_store.main.TRACE_DB_PATH", tmp_path / "causal.db")
     app = create_app()
@@ -64,7 +78,8 @@ async def test_large_store_causal_query_keeps_health_responsive(
         ) as client,
     ):
         store = app.state.trace_store
-        _bulk_insert_unrelated(store._open_connection())
+        connection = store._open_connection()
+        _bulk_insert_unrelated(connection, unrelated, in_scope)
         root = store.insert_event(event(trace_id="a" * 32, action_id="b" * 16))
         child = store.insert_event(
             event(
@@ -81,10 +96,16 @@ async def test_large_store_causal_query_keeps_health_responsive(
             )
         )
         assert (
-            store._open_connection()
-            .execute("SELECT COUNT(*) FROM trace_events")
-            .fetchone()[0]
-            == 300_004
+            connection.execute("SELECT COUNT(*) FROM trace_events").fetchone()[0]
+            == unrelated + 3
+        )
+
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM trace_events WHERE ticket_id = ? AND trace_id = ?",
+                (root.ticket_id, root.trace_id),
+            ).fetchone()[0]
+            == in_scope + 3
         )
 
         read = store.query_events_with_diagnostics
@@ -145,8 +166,16 @@ async def test_large_store_causal_query_keeps_health_responsive(
         ]
         assert not page["has_more"]
         assert health.status_code == 200 and health.json()["status"] == "ok"
-        assert latency < 1.5
-        assert elapsed < 5
         # Peak Python heap growth during the requests, excluding fixture creation
-        # and SQLite's native page cache. Materializing the corpus exceeds this.
-        assert peak - baseline < 16 * 1024 * 1024
+        # and SQLite's native page cache.
+        heap_mib = (peak - baseline) / (1024 * 1024)
+        logging.getLogger(__name__).info(
+            "scope=%d elapsed=%.3fs peak_heap=%.1fMiB health=%.3fs",
+            in_scope + 3,
+            elapsed,
+            heap_mib,
+            latency,
+        )
+        assert latency < 1.5
+        assert elapsed < max_seconds
+        assert heap_mib < max_heap_mib
