@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Callable
 
 Migration = Callable[[sqlite3.Connection], None]
-LATEST_SCHEMA_VERSION = 6
+LATEST_SCHEMA_VERSION = 7
 
 
 def _migration_1(connection: sqlite3.Connection) -> None:
@@ -115,6 +115,14 @@ def _migration_6(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migration_7(connection: sqlite3.Connection) -> None:
+    """Cover the ordered causal scope scan, including its byte-budget check."""
+    connection.execute(
+        "CREATE INDEX trace_events_causal_scope_idx "
+        "ON trace_events(ticket_id, trace_id, global_seq, length(CAST(event_json AS BLOB)))"
+    )
+
+
 MIGRATIONS: dict[int, Migration] = {
     1: _migration_1,
     2: _migration_2,
@@ -122,6 +130,7 @@ MIGRATIONS: dict[int, Migration] = {
     4: _migration_4,
     5: _migration_5,
     6: _migration_6,
+    7: _migration_7,
 }
 
 
