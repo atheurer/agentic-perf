@@ -158,7 +158,12 @@ async def test_get_execution_config_filters_only_legacy_crucible_pre_run(
                 "execution": {
                     "controller_required": True,
                     "endpoint_type": "remotehosts",
-                    "pre_run": ["ssh_key_setup", "verify_access"],
+                    "pre_run": [
+                        "ssh_key_setup",
+                        {"name": "ssh_key_setup", "method": "copy_controller_ssh_key"},
+                        "verify_access",
+                        {"name": "check_service", "method": "probe"},
+                    ],
                 }
             }
         }
@@ -167,7 +172,10 @@ async def test_get_execution_config_filters_only_legacy_crucible_pre_run(
 
     result = await handlers["get_execution_config"](harness_name=harness_name)
 
-    assert result["pre_run"] == ["verify_access"]
+    assert result["pre_run"] == [
+        "verify_access",
+        {"name": "check_service", "method": "probe"},
+    ]
 
 
 @pytest.mark.asyncio

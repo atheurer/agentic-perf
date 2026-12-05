@@ -531,8 +531,6 @@ while raw:
     if error.reason!="unexpected end of data" or error.start==0: raise SystemExit(24)
     raw=raw[:error.start]
 else: text=""
-after=config.stat()
-if (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns): raise SystemExit(25)
 next_offset=offset+len(raw)
 print(json.dumps({"runfile":text,"file_size":size,"sha256":digest.hexdigest(),"offset":offset,"next_offset":next_offset if next_offset<size else None}))
 """
