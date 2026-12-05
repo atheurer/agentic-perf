@@ -190,17 +190,26 @@ async def _controller_install_root(provider: Any, subject: str) -> str:
 def _without_legacy_crucible_pre_run(execution: dict[str, Any]) -> dict[str, Any]:
     """Hide obsolete key setup from every Crucible configuration view."""
     pre_run = execution.get("pre_run")
-    if not isinstance(pre_run, list):
-        return execution
-    return {
-        **execution,
-        "pre_run": [
+
+    def is_legacy(name: object) -> bool:
+        return isinstance(name, str) and name.strip().lower() == "ssh_key_setup"
+
+    if isinstance(pre_run, list):
+        pre_run = [
             step
             for step in pre_run
-            if step != "ssh_key_setup"
-            and not (isinstance(step, dict) and step.get("name") == "ssh_key_setup")
-        ],
-    }
+            if not is_legacy(step.get("name") if isinstance(step, dict) else step)
+        ]
+    elif isinstance(pre_run, dict):
+        if is_legacy(pre_run.get("name")):
+            pre_run = []
+        else:
+            pre_run = {
+                key: value for key, value in pre_run.items() if not is_legacy(key)
+            }
+    else:
+        return execution
+    return {**execution, "pre_run": pre_run}
 
 
 async def skill_config_view(

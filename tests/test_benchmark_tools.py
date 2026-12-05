@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -14,6 +14,7 @@ from agents.benchmark.server import (
 )
 from agents.mcp_client import MCPToolCallError
 from providers.skills.base import RunfileTemplate
+from providers.skills.gateway import OrganizationSkillResolver
 from tests.conftest import MockSkillProvider, MockSSHExecutor, make_benchmark_handlers
 
 
@@ -150,8 +151,8 @@ async def test_get_execution_config_crucible(handlers):
 @pytest.mark.parametrize("harness_name", ["crucible", "Crucible", " CRUCIBLE "])
 @pytest.mark.asyncio
 async def test_get_execution_config_filters_only_legacy_crucible_pre_run(
-    harness_name,
-):
+    harness_name: str,
+) -> None:
     provider = MockSkillProvider(
         private_config={
             "crucible": {
@@ -176,14 +177,64 @@ async def test_get_execution_config_filters_only_legacy_crucible_pre_run(
         "verify_access",
         {"name": "check_service", "method": "probe"},
     ]
-    # The document gateway uses this same view; it must not expose instructions
-    # removed from the benchmark's direct execution-config tool.
-    from agents.skill_gateway import skill_config_view
 
-    document_view = await skill_config_view(
-        provider, "crucible", "execution", "benchmark"
+
+@pytest.mark.parametrize(
+    ("pre_run", "expected"),
+    [
+        ({"name": " SSH_KEY_SETUP ", "method": "copy"}, []),
+        ({"name": "verify", "method": "probe"}, {"name": "verify", "method": "probe"}),
+        ({"ssh_key_setup": True}, {}),
+        ({" SSH_Key_Setup ": {"method": "copy"}, "verify": False}, {"verify": False}),
+        ([" SSH_KEY_SETUP ", {"name": "Ssh_Key_Setup"}, "verify"], ["verify"]),
+        ("unsupported", "unsupported"),
+        (42, 42),
+        (None, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_crucible_pre_run_shapes(pre_run: object, expected: object) -> None:
+    provider = MockSkillProvider(
+        private_config={"crucible": {"execution": {"pre_run": pre_run}}}
     )
-    assert document_view["pre_run"] == result["pre_run"]
+    handlers = make_benchmark_handlers(ssh=MockSSHExecutor(), skill_provider=provider)
+    result = await handlers["get_execution_config"](harness_name="crucible")
+    assert result["pre_run"] == expected
+
+
+@pytest.mark.asyncio
+async def test_get_skill_context_reads_filtered_execution_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agents.benchmark.server as server
+
+    monkeypatch.setenv("TICKET_ID", "PERF-config-view")
+    monkeypatch.setattr(
+        server, "_crucible_context", Mock(get_runfile_contract=lambda: {})
+    )
+    provider = MockSkillProvider(
+        private_config={
+            "crucible": {
+                "execution": {
+                    "pre_run": {"ssh_key_setup": True, "verify": {"method": "probe"}}
+                }
+            }
+        }
+    )
+    provider.organization_resolver = OrganizationSkillResolver.from_instance_config({})
+    get_context = make_benchmark_handlers(
+        ssh=MockSSHExecutor(), skill_provider=provider
+    )["get_skill_context"]
+    bootstrap = await get_context(subject="harness/crucible", operation="bootstrap")
+    ref = next(
+        view["ref"]
+        for view in bootstrap["configuration_views"]
+        if view["name"] == "execution"
+    )
+    result = await get_context(subject="harness/crucible", operation="read", ref=ref)
+    content = result["document"]["content"]
+    assert "ssh_key_setup" not in content
+    assert json.loads(content)["pre_run"] == {"verify": {"method": "probe"}}
 
 
 @pytest.mark.asyncio
@@ -191,6 +242,7 @@ async def test_get_execution_config_zathras(handlers):
     result = await handlers["get_execution_config"](harness_name="zathras")
     assert result["found"] is True
     assert result["harness"] == "zathras"
+    assert result["pre_run"] == ["ssh_key_setup"]
     assert result["run_command"] == "/opt/zathras/bin/burden"
     assert result["run_file_format"] == "yaml_scenario"
     assert result["userenv_discovery"] == {}

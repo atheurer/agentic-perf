@@ -419,6 +419,12 @@ delegate to the same resolver during migration; Crucible prompts eventually use
 the generic gateway views. Installation/execution services consume the full
 validated runtime configuration directly through the resolver.
 
+Both the benchmark execution-config tool and the gateway's Crucible execution
+document suppress the obsolete `ssh_key_setup` pre-run requirement. Matching
+ignores case and surrounding whitespace in step names. A single suppressed
+named step produces `"pre_run": []`, as does a list containing only that step.
+A mapping keyed by step name retains its other entries and is `{}` when empty.
+
 Read responses use the existing bounded byte paging. Organization search uses
 POSIX extended regular expressions without backreferences. Controller search
 uses Python regular expressions and treats an invalid expression literally;

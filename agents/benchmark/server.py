@@ -62,7 +62,6 @@ from agents.server_utils import (
 )
 from agents.skill_gateway import (
     SKILL_GATEWAY_TOOL_DESCRIPTION,
-    _without_legacy_crucible_pre_run,
     organization_manages_harness,
     skill_config_view,
     skill_context_gateway,
@@ -2302,8 +2301,6 @@ async def get_execution_config(harness_name: str) -> str:
                     "reason": "configuration_view_unavailable",
                 }
             )
-        if harness_name == "crucible" and isinstance(execution, dict):
-            execution = _without_legacy_crucible_pre_run(execution)
         return json.dumps(
             {"harness": harness_name, "found": bool(execution), **execution}
         )
@@ -2317,8 +2314,6 @@ async def get_execution_config(harness_name: str) -> str:
                 "message": f"No execution config found for harness '{harness_name}'",
             }
         )
-    if harness_name == "crucible":
-        execution = _without_legacy_crucible_pre_run(execution)
     result = {
         "harness": harness_name,
         "found": True,
