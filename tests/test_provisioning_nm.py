@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-import shlex
+import os
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -34,11 +36,11 @@ def dhcp_stdout(
 ) -> str:
     """Build the base64-framed DHCP probe output the tool parses."""
     return (
-        f"CONN {conn_rc} {_b64(conn)}\n"
-        f"UUID {uuid_rc} {_b64(uuid)}\n"
-        f"METHOD {method_rc} {_b64(method)}\n"
-        f"LEASE {lease_rc} {_b64(lease)}\n"
-        f"LIFE {life_rc} {_b64(life)}\n"
+        f"CONN {conn_rc} 0 {_b64(conn)}\n"
+        f"UUID {uuid_rc} 0 {_b64(uuid)}\n"
+        f"METHOD {method_rc} 0 {_b64(method)}\n"
+        f"LEASE {lease_rc} 0 {_b64(lease)}\n"
+        f"LIFE {life_rc} 0 {_b64('    valid_lft ' + life)}\n"
         "DONE\n"
     )
 
@@ -558,7 +560,7 @@ class TestNmVerifyInterfaceDhcp:
                 "ip addr show": SSHResult(
                     stdout="    inet 192.0.2.10/24 scope global dynamic eno1\n"
                 ),
-                "command -v nmcli": SSHResult(stdout="NMCLI_UNAVAILABLE\n"),
+                "command -v nmcli": SSHResult(stdout="NMCLI_UNAVAILABLE\nDONE\n"),
             }
         )
         handlers = make_handlers(ssh)
@@ -673,34 +675,6 @@ class TestNmVerifyInterfaceDhcp:
         assert result["checks"]["ip"]["ok"] is False
 
     @pytest.mark.asyncio
-    async def test_interface_quoting_reaches_dhcp_command(self):
-        """The LLM-supplied interface name must stay quoted in the DHCP
-        probe too."""
-        ssh = MockSSHExecutor()
-        ssh_run_calls = []
-
-        async def run(host, command, timeout=300, **kwargs):
-            ssh_run_calls.append(command)
-            if command.startswith("ip link show"):
-                return SSHResult(stdout="")
-            if command.startswith("ip addr show"):
-                return SSHResult(stdout="")
-            return SSHResult(stdout="")
-
-        ssh.run = run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
-        await handlers["nm_verify_interface"](
-            host="10.0.0.1",
-            interface="eth0; reboot",
-            expected_dhcp=True,
-        )
-        dhcp_commands = [c for c in ssh_run_calls if "nmcli" in c]
-        assert dhcp_commands
-        for command in dhcp_commands:
-            assert "eth0; reboot" not in command.replace("'eth0; reboot'", "")
-            assert "'eth0; reboot'" in command or '"eth0; reboot"' in command
-
-    @pytest.mark.asyncio
     async def test_ip_check_labeled_not_requested_when_unasserted(self):
         """Distinguish 'not requested' from a verified address so callers
         cannot accidentally treat an unasserted address as verified."""
@@ -746,38 +720,24 @@ class TestNmVerifyInterfaceDhcp:
         assert result["checks"]["ip"]["status"] == "checked"
 
     @pytest.mark.asyncio
-    async def test_interface_name_is_shell_quoted_in_commands(self):
-        """The interface name is LLM-supplied; hostile values must stay data."""
-        ssh = MockSSHExecutor(
-            results={
-                "ip link show": SSHResult(
-                    stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
-                ),
-                "ip addr show": SSHResult(stdout=""),
-            }
+    @pytest.mark.parametrize("interface", ["eth0; reboot", "-brief", "", "eth0\n"])
+    async def test_invalid_interface_rejected_before_ssh(self, interface: str) -> None:
+        ssh = MockSSHExecutor()
+        result = await make_handlers(ssh)["nm_verify_interface"](
+            host="10.0.0.1", interface=interface, expected_dhcp=True
         )
-        handlers = make_handlers(ssh)
-        await handlers["nm_verify_interface"](
-            host="10.0.0.1",
-            interface="eno1; reboot",
-        )
-        # The mock answers any `ip link show` with a healthy interface, so
-        # all_ok is irrelevant here; what matters is that the hostile value
-        # reached the remote shell only as quoted data.
-        ran = [c for c in ssh.calls if c["method"] == "run"]
-        assert ran
-        for call in ran:
-            # After shell parsing, the hostile name must survive as a single
-            # intact token, never as shell syntax (unquoted, shlex.split
-            # would yield "eno1;" and "reboot" as separate tokens).
-            assert "eno1; reboot" in shlex.split(call["command"])
+        assert result["all_ok"] is False
+        assert "invalid interface name" in result["error"]
+        assert ssh.calls == []
 
 
 class TestNmVerifyInterfaceDhcpFraming:
     """The DHCP probe output must not be forgeable by device/profile text."""
 
     @staticmethod
-    def _handlers(dhcp_output: str, *, inet: str = "192.0.2.10/24 dynamic"):
+    def _handlers(
+        dhcp_output: str, *, exit_code: int = 0, inet: str = "192.0.2.10/24 dynamic"
+    ):
         ssh = MockSSHExecutor(
             results={
                 "ip link show": SSHResult(
@@ -786,7 +746,7 @@ class TestNmVerifyInterfaceDhcpFraming:
                 "ip addr show": SSHResult(
                     stdout=f"    inet {inet} scope global eno1\n"
                 ),
-                "command -v nmcli": SSHResult(stdout=dhcp_output),
+                "command -v nmcli": SSHResult(stdout=dhcp_output, exit_code=exit_code),
             }
         )
         return make_handlers(ssh)
@@ -836,6 +796,52 @@ class TestNmVerifyInterfaceDhcpFraming:
             )
             assert result["all_ok"] is False
             assert result["checks"]["dhcp"]["error"] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("old", "new", "exit_code", "error"),
+        [
+            ("DONE\n", "", 0, "malformed DHCP probe output"),
+            ("DONE\n", "DONE\nDONE\n", 0, "malformed DHCP probe output"),
+            ("CONN ", "DONE\nCONN ", 0, "malformed DHCP probe output"),
+            ("DONE\n", "DONE\nCONN 0 0 \n", 0, "malformed DHCP probe output"),
+            ("UUID 0", "UUID --1", 0, "malformed DHCP probe output"),
+            ("UUID 0", "UUID ０", 0, "malformed DHCP probe output"),
+            ("UUID 0 0", "UUID 0 ٢", 0, "malformed DHCP probe output"),
+            ("UUID 0 0", "UUID 0 2", 0, "UUID base64 encoding failed (exit 2)"),
+            ("DONE", "DONE", 1, "DHCP probe failed (exit 1)"),
+        ],
+    )
+    async def test_invalid_probe(
+        self, old: str, new: str, exit_code: int, error: str
+    ) -> None:
+        frame = dhcp_stdout(
+            "profile", "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d", "auto", "lease", "60sec"
+        )
+        handlers = self._handlers(frame.replace(old, new), exit_code=exit_code)
+        result = await handlers["nm_verify_interface"](
+            host="10.0.0.1", interface="eno1", expected_dhcp=True
+        )
+        assert result["all_ok"] is False
+        assert result["checks"]["dhcp"]["error"] == error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stdout", "rc", "error"),
+        [
+            ("NMCLI_UNAVAILABLE\n", 0, "malformed DHCP probe output"),
+            ("NMCLI_UNAVAILABLE-extra\nDONE\n", 0, "malformed DHCP probe output"),
+            ("NMCLI_UNAVAILABLE\nDONE\n", 1, "DHCP probe failed (exit 1)"),
+        ],
+    )
+    async def test_unavailable_requires_exact_response(
+        self, stdout: str, rc: int, error: str
+    ) -> None:
+        handlers = self._handlers(stdout, exit_code=rc)
+        result = await handlers["nm_verify_interface"](
+            host="10.0.0.1", interface="eno1", expected_dhcp=True
+        )
+        assert result["checks"]["dhcp"]["error"] == error
 
     @pytest.mark.asyncio
     async def test_malformed_framing_is_an_explicit_error(self):
@@ -899,3 +905,98 @@ class TestNmVerifyInterfaceDhcpFraming:
         assert "GENERAL.CON-UUID" in probe
         assert "DHCP4.OPTION" in probe
         assert "base64" in probe
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "error"),
+    [
+        ("valid", None),
+        ("no_lease", None),
+        ("missing_nmcli", "nmcli is not available on the host"),
+        ("bad_uuid", "connection UUID probe failed (exit 5)"),
+        ("bad_ip", "address lifetime probe failed"),
+        ("bad_base64", "CONN base64 encoding failed (exit 6)"),
+    ],
+)
+async def test_dhcp_generated_shell(
+    tmp_path: Path, scenario: str, error: str | None
+) -> None:
+    def stub(name: str, body: str) -> None:
+        path = tmp_path / name
+        path.write_text("#!/bin/bash\n" + body)
+        path.chmod(0o755)
+
+    uuid = "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d"
+    hostile = "profile\nLEASE 0 0 Zm9yZ2Vk\nDONE"
+    if scenario != "missing_nmcli":
+        stub(
+            "nmcli",
+            """
+case "$*" in
+    '-g GENERAL.CONNECTION device show eno1') echo "$PROFILE" ;;
+    '-g GENERAL.CON-UUID device show eno1')
+        echo 'nmcli warning' >&2
+        echo "$UUID"
+        if [[ $SCENARIO == bad_uuid ]]; then exit 5; fi ;;
+    "-g ipv4.method connection show uuid $UUID") echo auto ;;
+    '-g DHCP4.OPTION device show eno1')
+        if [[ $SCENARIO != no_lease ]]; then echo 'lease_time = 60'; fi ;;
+    *) exit 99 ;;
+esac
+""",
+        )
+    stub(
+        "ip",
+        """
+case "$*" in
+    'link show eno1') echo 'mtu 1500 state UP' ;;
+    'addr show eno1') echo '    inet 192.0.2.1/24 scope global eno1' ;;
+    '-4 addr show dev eno1')
+        echo '    inet 192.0.2.1/24 scope global eno1'
+        echo '       valid_lft forever preferred_lft forever'
+        echo '    inet 192.0.2.2/24 scope global dynamic eno1'
+        echo '       valid_lft 60sec preferred_lft 30sec'
+        if [[ $SCENARIO == bad_ip ]]; then exit 4; fi ;;
+    *) exit 99 ;;
+esac
+""",
+    )
+    stub(
+        "base64",
+        'if [[ $SCENARIO == bad_base64 ]]; then exit 6; fi\nexec /usr/bin/base64 "$@"',
+    )
+    (tmp_path / "grep").symlink_to("/usr/bin/grep")
+
+    async def run(host: str, command: str) -> SSHResult:
+        proc = subprocess.run(
+            ["/bin/bash", "-c", command],
+            env={
+                **os.environ,
+                "PATH": str(tmp_path),
+                "PROFILE": hostile,
+                "UUID": uuid,
+                "SCENARIO": scenario,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SSHResult(
+            stdout=proc.stdout, stderr=proc.stderr, exit_code=proc.returncode
+        )
+
+    ssh = MockSSHExecutor()
+    ssh.run = run  # type: ignore[method-assign]
+    result = await make_handlers(ssh)["nm_verify_interface"](
+        host="10.0.0.1", interface="eno1", expected_dhcp=True
+    )
+    dhcp = result["checks"]["dhcp"]
+    assert result["all_ok"] is (scenario == "valid")
+    assert dhcp["ok"] is (scenario == "valid")
+    assert dhcp["error"] == error
+    if scenario in ("valid", "no_lease"):
+        assert dhcp["connection"] == hostile
+        assert dhcp["connection_uuid"] == uuid
+        assert dhcp["dynamic_address"] is True
+        assert dhcp["dhcp4_lease"] is (scenario == "valid")
