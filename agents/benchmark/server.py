@@ -62,6 +62,7 @@ from agents.server_utils import (
 )
 from agents.skill_gateway import (
     SKILL_GATEWAY_TOOL_DESCRIPTION,
+    _without_legacy_crucible_pre_run,
     organization_manages_harness,
     skill_config_view,
     skill_context_gateway,
@@ -2279,22 +2280,6 @@ async def read_harness_doc(harness: str, doc_path: str) -> str:
 # ---------------------------------------------------------------------------
 # Config tools (no SSH)
 # ---------------------------------------------------------------------------
-
-
-def _without_legacy_crucible_pre_run(execution: dict[str, Any]) -> dict[str, Any]:
-    """Hide stale key-setup requirements for Crucible only."""
-    pre_run = execution.get("pre_run")
-    if not isinstance(pre_run, list):
-        return execution
-    return {
-        **execution,
-        "pre_run": [
-            step
-            for step in pre_run
-            if step != "ssh_key_setup"
-            and not (isinstance(step, dict) and step.get("name") == "ssh_key_setup")
-        ],
-    }
 
 
 @mcp.tool()

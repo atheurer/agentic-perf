@@ -187,6 +187,22 @@ async def _controller_install_root(provider: Any, subject: str) -> str:
     return root.strip() if isinstance(root, str) else ""
 
 
+def _without_legacy_crucible_pre_run(execution: dict[str, Any]) -> dict[str, Any]:
+    """Hide obsolete key setup from every Crucible configuration view."""
+    pre_run = execution.get("pre_run")
+    if not isinstance(pre_run, list):
+        return execution
+    return {
+        **execution,
+        "pre_run": [
+            step
+            for step in pre_run
+            if step != "ssh_key_setup"
+            and not (isinstance(step, dict) and step.get("name") == "ssh_key_setup")
+        ],
+    }
+
+
 async def skill_config_view(
     provider: Any,
     harness: str,
@@ -203,6 +219,8 @@ async def skill_config_view(
     if not isinstance(section, dict):
         return {}
     result = {k: v for k, v in section.items() if k in _VIEW_FIELDS[view]}
+    if view == "execution":
+        result = _without_legacy_crucible_pre_run(result)
     if view == "provisioning":
         options = section.get("options_on_existing", [])
         if isinstance(options, list):

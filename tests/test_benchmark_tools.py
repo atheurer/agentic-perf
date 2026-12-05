@@ -176,6 +176,14 @@ async def test_get_execution_config_filters_only_legacy_crucible_pre_run(
         "verify_access",
         {"name": "check_service", "method": "probe"},
     ]
+    # The document gateway uses this same view; it must not expose instructions
+    # removed from the benchmark's direct execution-config tool.
+    from agents.skill_gateway import skill_config_view
+
+    document_view = await skill_config_view(
+        provider, "crucible", "execution", "benchmark"
+    )
+    assert document_view["pre_run"] == result["pre_run"]
 
 
 @pytest.mark.asyncio
