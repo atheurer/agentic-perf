@@ -86,7 +86,11 @@ expected_dhcp=true)`. It requires an active NetworkManager connection
 (resolved by UUID) with `ipv4.method: auto`, an acquired DHCP4 lease
 (nmcli `DHCP4.OPTION`), and a dynamic live address (finite `valid_lft`) —
 so an UP interface with no address, or a stale permanent address, can
-never pass. Include the verification result in the provisioning evidence.
+never pass. Supporting interface addresses must carry a positive finite
+`valid_lft`; a `valid_lft forever` address is treated as persistent client
+data (renew the lease or apply a fresh DHCP profile), and an expired (0sec)
+address is not live lease evidence. Include the verification result in the
+provisioning evidence.
 
 ### Private test network pattern
 

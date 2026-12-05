@@ -43,7 +43,7 @@ Network configuration tools (`nm_show_connection`, `nm_set_mtu`,
 `nm_set_ip`, `nm_set_dhcp`, `nm_verify_interface`) take a single host per
 call. Use `nm_show_connection` to audit the active profile, the `nm_set_*`
 tools for persistent changes, and `nm_verify_interface` to verify live MTU,
-IP, and link state. Call them once per affected host.
+IP, DHCP-lease, and link state. Call them once per affected host.
 
 Network tuning tools (tune_nic, tune_tcp, pin_irq, verify_host_tuning)
 also take a single host per call — call them once per host that needs tuning.

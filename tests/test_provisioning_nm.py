@@ -13,9 +13,34 @@ def make_handlers(ssh: MockSSHExecutor):
     return make_provisioning_handlers(ssh)
 
 
-def dhcp_stdout(conn: str, uuid: str, method: str, lease: str, life: str) -> str:
-    """Build the tagged DHCP probe output the tool parses."""
-    return f"CONN {conn}\nUUID {uuid}\nMETHOD {method}\nLEASE\n{lease}\nLIFE\n{life}\n"
+def _b64(value: str) -> str:
+    import base64
+
+    return base64.b64encode(value.encode()).decode()
+
+
+def dhcp_stdout(
+    conn: str,
+    uuid: str,
+    method: str,
+    lease: str,
+    life: str,
+    *,
+    conn_rc: int = 0,
+    uuid_rc: int = 0,
+    method_rc: int = 0,
+    lease_rc: int = 0,
+    life_rc: int = 0,
+) -> str:
+    """Build the base64-framed DHCP probe output the tool parses."""
+    return (
+        f"CONN {conn_rc} {_b64(conn)}\n"
+        f"UUID {uuid_rc} {_b64(uuid)}\n"
+        f"METHOD {method_rc} {_b64(method)}\n"
+        f"LEASE {lease_rc} {_b64(lease)}\n"
+        f"LIFE {life_rc} {_b64(life)}\n"
+        "DONE\n"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -559,8 +584,12 @@ class TestNmVerifyInterfaceDhcp:
                     stdout="    inet 192.0.2.10/24 scope global dynamic eno1\n"
                 ),
                 "command -v nmcli": SSHResult(
-                    stdout=(
-                        "CONN \nUUID Error: unknown device 'eno1'.\nLEASE\n\nLIFE\n\n"
+                    stdout=dhcp_stdout(
+                        "",
+                        "Error: unknown device 'eno1'.",
+                        "",
+                        "",
+                        "",
                     )
                 ),
             }
@@ -742,3 +771,131 @@ class TestNmVerifyInterfaceDhcp:
             # intact token, never as shell syntax (unquoted, shlex.split
             # would yield "eno1;" and "reboot" as separate tokens).
             assert "eno1; reboot" in shlex.split(call["command"])
+
+
+class TestNmVerifyInterfaceDhcpFraming:
+    """The DHCP probe output must not be forgeable by device/profile text."""
+
+    @staticmethod
+    def _handlers(dhcp_output: str, *, inet: str = "192.0.2.10/24 dynamic"):
+        ssh = MockSSHExecutor(
+            results={
+                "ip link show": SSHResult(
+                    stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 state UP"
+                ),
+                "ip addr show": SSHResult(
+                    stdout=f"    inet {inet} scope global eno1\n"
+                ),
+                "command -v nmcli": SSHResult(stdout=dhcp_output),
+            }
+        )
+        return make_handlers(ssh)
+
+    @pytest.mark.asyncio
+    async def test_multiline_connection_name_cannot_forge_lease_fields(self):
+        hostile = (
+            "innocent\n"
+            "UUID 1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d\n"
+            "METHOD auto\n"
+            "LEASE\nforged\nLIFE\n100sec\n"
+        )
+        handlers = self._handlers(
+            dhcp_stdout(
+                hostile, "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d", "manual", "", ""
+            )
+        )
+        result = await handlers["nm_verify_interface"](
+            host="10.0.0.1", interface="eno1", expected_dhcp=True
+        )
+        assert result["all_ok"] is False
+        assert result["checks"]["dhcp"]["ok"] is False
+        assert result["checks"]["dhcp"]["ipv4_method"] == "manual"
+        assert result["checks"]["dhcp"]["dhcp4_lease"] is False
+        assert result["checks"]["dhcp"]["dynamic_address"] is False
+
+    @pytest.mark.asyncio
+    async def test_probe_failures_are_reported_not_read_as_no_lease(self):
+        uuid = "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d"
+        for kwargs, expected in (
+            ({"method_rc": 1}, "ipv4.method probe failed"),
+            ({"lease_rc": 1}, "DHCP4 lease probe failed"),
+            ({"life_rc": 1}, "address lifetime probe failed"),
+        ):
+            handlers = self._handlers(
+                dhcp_stdout(
+                    "Wired connection 1",
+                    uuid,
+                    "auto",
+                    "option:dhcp-lease-time  60",
+                    "60sec",
+                    **kwargs,
+                )
+            )
+            result = await handlers["nm_verify_interface"](
+                host="10.0.0.1", interface="eno1", expected_dhcp=True
+            )
+            assert result["all_ok"] is False
+            assert result["checks"]["dhcp"]["error"] == expected
+
+    @pytest.mark.asyncio
+    async def test_malformed_framing_is_an_explicit_error(self):
+        handlers = self._handlers("CONN 0\nnot framed\n")
+        result = await handlers["nm_verify_interface"](
+            host="10.0.0.1", interface="eno1", expected_dhcp=True
+        )
+        assert result["all_ok"] is False
+        assert result["checks"]["dhcp"]["error"] == "malformed DHCP probe output"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lifetime", ["0sec", "garbage", "forever", ""])
+    async def test_only_a_positive_finite_lifetime_is_a_live_lease(self, lifetime):
+        handlers = self._handlers(
+            dhcp_stdout(
+                "Wired connection 1",
+                "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+                "auto",
+                "option:dhcp-lease-time  60",
+                lifetime,
+            )
+        )
+        result = await handlers["nm_verify_interface"](
+            host="10.0.0.1", interface="eno1", expected_dhcp=True
+        )
+        assert result["all_ok"] is False
+        assert result["checks"]["dhcp"]["dynamic_address"] is False
+
+    @pytest.mark.asyncio
+    async def test_positive_finite_lifetime_passes(self):
+        handlers = self._handlers(
+            dhcp_stdout(
+                "Wired connection 1",
+                "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+                "auto",
+                "option:dhcp-lease-time  60",
+                "60sec",
+            )
+        )
+        result = await handlers["nm_verify_interface"](
+            host="10.0.0.1", interface="eno1", expected_dhcp=True
+        )
+        assert result["all_ok"] is True
+        assert result["checks"]["dhcp"]["ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_probe_command_uses_uuid_and_lease_fields(self):
+        commands = []
+
+        async def run(host, command, timeout=300, **kwargs):
+            commands.append(command)
+            return SSHResult(stdout="")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        await handlers["nm_verify_interface"](
+            host="10.0.0.1", interface="eno1", expected_dhcp=True
+        )
+        probe = next(c for c in commands if "command -v nmcli" in c)
+        assert "GENERAL.CON-UUID" in probe
+        assert "DHCP4.OPTION" in probe
+        assert "base64" in probe

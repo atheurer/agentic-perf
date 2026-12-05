@@ -4998,7 +4998,7 @@ async def nm_verify_interface(
     user: str = "root",
     expected_dhcp: bool = False,
 ) -> str:
-    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a dynamic live address (finite valid_lft), not merely any live address."""
+    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a dynamic live address with a positive finite valid_lft, not merely any live address. When neither expected_ip nor expected_dhcp is given the ip check is reported with status="not_requested": all_ok then asserts nothing about addresses, so request the address or DHCP check you actually need."""
     await _ensure_init()
     checks: dict[str, dict] = {}
     all_ok = True
@@ -5067,56 +5067,102 @@ async def nm_verify_interface(
             '|| { printf "NMCLI_UNAVAILABLE\\n"; exit 0; }; '
             f"conn=$(nmcli -g GENERAL.CONNECTION device show {q_interface} "
             f"2>/dev/null); "
+            "conn_rc=$?; "
             f"uuid=$(nmcli -g GENERAL.CON-UUID device show {q_interface} "
             f"2>&1); "
+            "uuid_rc=$?; "
             f'method=$(nmcli -g ipv4.method connection show uuid "$uuid" '
             f"2>/dev/null); "
+            "method_rc=$?; "
             f"lease=$(nmcli -g DHCP4.OPTION device show {q_interface} "
             f"2>/dev/null); "
+            "lease_rc=$?; "
             f"life=$(ip -4 addr show dev {q_interface} 2>/dev/null "
             f"| sed -n 's/.*valid_lft \\([^ ]*\\).*/\\1/p'); "
-            "printf 'CONN %s\\nUUID %s\\nMETHOD %s\\nLEASE\\n%s\\n"
-            'LIFE\\n%s\\n\' "$conn" "$uuid" "$method" '
-            '"$lease" "$life"'
+            "life_rc=$?; "
+            'b64() { printf %s "$1" | base64 -w0; }; '
+            'printf \'CONN %s %s\\n\' "$conn_rc" "$(b64 "$conn")"; '
+            'printf \'UUID %s %s\\n\' "$uuid_rc" "$(b64 "$uuid")"; '
+            "printf 'METHOD %s %s\\n' \"$method_rc\" "
+            '"$(b64 "$method")"; '
+            'printf \'LEASE %s %s\\n\' "$lease_rc" "$(b64 "$lease")"; '
+            'printf \'LIFE %s %s\\n\' "$life_rc" "$(b64 "$life")"; '
+            "printf 'DONE\\n'"
         )
         r_dhcp = await _ssh.run(host, dhcp_cmd)
-        sections: dict[str, list[str]] = {}
-        current: list[str] | None = None
-        for line in (r_dhcp.stdout or "").splitlines():
-            if line.startswith(("CONN ", "UUID ", "METHOD ")):
-                tag, _, value = line.partition(" ")
-                sections.setdefault(tag, []).append(value)
-                current = None
-            elif line == "LEASE":
-                current = sections.setdefault("LEASE", [])
-            elif line == "LIFE":
-                current = sections.setdefault("LIFE", [])
-            elif current is not None:
-                current.append(line)
-
-        def first(tag: str) -> str:
-            values = sections.get(tag)
-            return values[0].strip() if values else ""
-
-        conn_name = first("CONN")
-        conn_uuid = first("UUID")
-        method = first("METHOD")
-        lease_lines = [line for line in sections.get("LEASE", []) if line.strip()]
-        lifetimes = [line.strip() for line in sections.get("LIFE", []) if line.strip()]
+        # Every captured value is base64-framed: a connection name (or any
+        # nmcli output) that contains newlines or tag-looking text cannot
+        # forge another field.
+        conn_name = conn_uuid = method = ""
+        lease_lines: list[str] = []
+        lifetimes: list[str] = []
         dhcp_error: str | None = None
-        if (r_dhcp.stdout or "").startswith("NMCLI_UNAVAILABLE"):
+        out = r_dhcp.stdout or ""
+        if out.startswith("NMCLI_UNAVAILABLE"):
             dhcp_error = "nmcli is not available on the host"
-        elif not re.fullmatch(
-            r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", conn_uuid
-        ):
-            # nmcli wrote its error into the UUID capture (stderr was kept
-            # for exactly this diagnosis instead of being discarded).
-            dhcp_error = f"connection UUID could not be resolved: {conn_uuid[:200]}"
-        # A dynamic (DHCP) address has a finite valid_lft; "forever"
-        # marks a permanent address that client data can persist long
-        # after the lease that created it is gone.
+        else:
+            parsed: dict[str, tuple[int, str]] = {}
+            well_formed = True
+            for line in out.splitlines():
+                if line == "DONE":
+                    continue
+                tag, _, rest = line.partition(" ")
+                if tag not in ("CONN", "UUID", "METHOD", "LEASE", "LIFE"):
+                    well_formed = False
+                    break
+                rc_text, _, payload = rest.partition(" ")
+                if not rc_text.lstrip("-").isdigit() or tag in parsed:
+                    well_formed = False
+                    break
+                try:
+                    value = base64.b64decode(payload, validate=True).decode(
+                        "utf-8", "replace"
+                    )
+                except Exception:
+                    well_formed = False
+                    break
+                parsed[tag] = (int(rc_text), value)
+            if not well_formed or set(parsed) != {
+                "CONN",
+                "UUID",
+                "METHOD",
+                "LEASE",
+                "LIFE",
+            }:
+                dhcp_error = "malformed DHCP probe output"
+            else:
+                _, conn_name = parsed["CONN"]
+                uuid_rc, conn_uuid = parsed["UUID"]
+                method_rc, method = parsed["METHOD"]
+                lease_rc, lease_text = parsed["LEASE"]
+                life_rc, life_text = parsed["LIFE"]
+                if uuid_rc != 0:
+                    dhcp_error = (
+                        f"connection UUID could not be resolved: {conn_uuid[:200]}"
+                    )
+                elif not re.fullmatch(
+                    r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                    conn_uuid,
+                ):
+                    dhcp_error = (
+                        f"connection UUID could not be resolved: {conn_uuid[:200]}"
+                    )
+                elif method_rc != 0:
+                    dhcp_error = "ipv4.method probe failed"
+                elif lease_rc != 0:
+                    dhcp_error = "DHCP4 lease probe failed"
+                elif life_rc != 0:
+                    dhcp_error = "address lifetime probe failed"
+                lease_lines = [line for line in lease_text.splitlines() if line.strip()]
+                lifetimes = [
+                    line.strip() for line in life_text.splitlines() if line.strip()
+                ]
+        # A dynamic (DHCP) address has a positive finite valid_lft;
+        # "forever" marks a permanent address that client data can persist
+        # long after the lease that created it is gone, and an expired
+        # (0sec) or malformed lifetime is not evidence of a live lease.
         has_dynamic_address = any(
-            lifetime not in ("", "forever") for lifetime in lifetimes
+            re.fullmatch(r"[1-9][0-9]*sec", lifetime) for lifetime in lifetimes
         )
         dhcp_ok = (
             dhcp_error is None
@@ -5124,6 +5170,16 @@ async def nm_verify_interface(
             and bool(lease_lines)
             and has_dynamic_address
         )
+        all_ok = all_ok and dhcp_ok
+        checks["dhcp"] = {
+            "connection": conn_name,
+            "connection_uuid": conn_uuid if dhcp_error is None else "",
+            "ipv4_method": method,
+            "dhcp4_lease": bool(lease_lines),
+            "dynamic_address": has_dynamic_address,
+            "error": dhcp_error,
+            "expected": "auto method with acquired DHCP4 lease and dynamic address",
+        }
         all_ok = all_ok and dhcp_ok
         checks["dhcp"] = {
             "connection": conn_name,
