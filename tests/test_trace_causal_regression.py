@@ -120,6 +120,17 @@ async def test_causal_query_keeps_health_responsive(
                 == in_scope + 3
             )
 
+        query_rows = store._query_rows
+        materialized_counts: list[int] = []
+
+        def observed_query_rows(
+            *args: object, **kwargs: object
+        ) -> tuple[list[TraceEventV1], int, int]:
+            result = query_rows(*args, **kwargs)
+            materialized_counts.append(len(result[0]))
+            return result
+
+        monkeypatch.setattr(store, "_query_rows", observed_query_rows)
         read = store.query_events_with_diagnostics
         loop = asyncio.get_running_loop()
         started = loop.create_future()
@@ -182,12 +193,17 @@ async def test_causal_query_keeps_health_responsive(
         # and SQLite's native page cache.
         heap_mib = (peak - baseline) / (1024 * 1024)
         logging.getLogger(__name__).info(
-            "scope=%d elapsed=%.3fs peak_heap=%.1fMiB health=%.3fs",
+            "scope=%d elapsed=%.3fs peak_heap=%.1fMiB health=%.3fs materialized=%s",
             in_scope + 3,
             elapsed,
             heap_mib,
             latency,
+            materialized_counts,
         )
+        # The direct lookup matches only the child. Expansion may read its trace.
+        direct_count, *scope_counts = materialized_counts
+        assert direct_count == 1
+        assert scope_counts and max(scope_counts) <= in_scope + 3
         assert latency < 1.5
         assert elapsed < max_seconds
         assert heap_mib < max_heap_mib
