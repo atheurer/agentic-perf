@@ -2281,17 +2281,6 @@ async def read_harness_doc(harness: str, doc_path: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _without_legacy_crucible_pre_run(execution: dict[str, Any]) -> dict[str, Any]:
-    """Hide the stale key-setup pre-run token for Crucible only."""
-    pre_run = execution.get("pre_run")
-    if not isinstance(pre_run, list):
-        return execution
-    return {
-        **execution,
-        "pre_run": [step for step in pre_run if step != "ssh_key_setup"],
-    }
-
-
 @mcp.tool()
 async def get_execution_config(harness_name: str) -> str:
     """Get execution settings for the harness that owns the benchmark. Crucible returns approved controller, endpoint, and default fields; deterministic action tools consume service-only commands. Read applicable guidance through get_skill_context. Other organization subjects require an approved view schema; unconfigured harnesses retain their legacy response."""
@@ -2312,8 +2301,6 @@ async def get_execution_config(harness_name: str) -> str:
                     "reason": "configuration_view_unavailable",
                 }
             )
-        if harness_name == "crucible" and isinstance(execution, dict):
-            execution = _without_legacy_crucible_pre_run(execution)
         return json.dumps(
             {"harness": harness_name, "found": bool(execution), **execution}
         )
@@ -2327,8 +2314,6 @@ async def get_execution_config(harness_name: str) -> str:
                 "message": f"No execution config found for harness '{harness_name}'",
             }
         )
-    if harness_name == "crucible":
-        execution = _without_legacy_crucible_pre_run(execution)
     result = {
         "harness": harness_name,
         "found": True,

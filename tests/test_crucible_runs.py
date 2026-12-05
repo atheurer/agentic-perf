@@ -5,6 +5,7 @@ import json
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -631,6 +632,62 @@ def test_remote_runfile_reader_rejects_oversized_file_before_hashing(
         "file_size": MAX_CRUCIBLE_RUNFILE_BYTES + 1,
         "limit_bytes": MAX_CRUCIBLE_RUNFILE_BYTES,
     }
+
+
+@pytest.mark.asyncio
+async def test_generated_runfile_reader_pages_real_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "runs"
+    run = root / "run-1"
+    config = run / "config"
+    config.mkdir(parents=True)
+    page_size = crucible_run_provider.CRUCIBLE_RUNFILE_READ_PAGE_BYTES
+    runfile = {
+        "benchmarks": [{"name": "fio", "mv-params": {}}],
+        "endpoints": [
+            {
+                "type": "remotehosts",
+                "remotes": [
+                    {
+                        "engines": [{"role": "client", "ids": [1]}],
+                        "config": {"host": "client.example.test"},
+                    }
+                ],
+            }
+        ],
+        "tags": {"label": "café"},
+    }
+    raw = json.dumps(runfile, ensure_ascii=False).encode("utf-8")
+    # Leading JSON whitespace places the first byte of é at the end of page one.
+    raw = b" " * (page_size - 1 - raw.index("é".encode())) + raw
+    (config / "run-file.json").write_bytes(raw)
+    _set_remote_run_root_for_test(monkeypatch, str(root))
+    offsets = []
+
+    class LocalSSH:
+        async def run(
+            self, host: str, command: str, *, timeout: int, mutating: bool
+        ) -> SimpleNamespace:
+            assert not mutating
+            args = shlex.split(command)
+            result = subprocess.run(
+                args, capture_output=True, text=True, timeout=timeout, check=True
+            )
+            payload = json.loads(result.stdout)
+            if "offset" in payload:
+                offsets.append((payload["offset"], payload["next_offset"]))
+                assert len(offsets) <= 2
+            return SimpleNamespace(exit_code=result.returncode, stdout=result.stdout)
+
+    result, error = await read_crucible_runfile(LocalSSH(), "controller", str(run))
+    assert error is None
+    assert result == {
+        "text": raw.decode("utf-8"),
+        "size_bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    assert offsets == [(0, page_size - 1), (page_size - 1, None)]
 
 
 def test_runfile_pages_preserve_utf8_and_reject_bad_offsets():
