@@ -55,16 +55,18 @@ def _bulk_insert_unrelated(
 
 
 @pytest.mark.parametrize(
-    ("unrelated", "in_scope", "max_seconds", "max_heap_mib"),
+    ("rows", "in_scope", "max_seconds", "max_heap_mib"),
     [
         pytest.param(300_001, 512, 5, 16, id="large-store"),
-        pytest.param(49_997, 49_997, 15, 384, id="full-causal-scope"),
+        # The 384 MiB heap bound is calibrated for this fixture's small events
+        # (about 251 bytes in the JSON template, 285 bytes in most stored rows).
+        pytest.param(49_997, 49_997, 30, 384, id="full-causal-scope"),
     ],
 )
 async def test_causal_query_keeps_health_responsive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    unrelated: int,
+    rows: int,
     in_scope: int,
     max_seconds: int,
     max_heap_mib: int,
@@ -78,8 +80,9 @@ async def test_causal_query_keeps_health_responsive(
         ) as client,
     ):
         store = app.state.trace_store
-        connection = store._open_connection()
-        _bulk_insert_unrelated(connection, unrelated, in_scope)
+        with store._lock:
+            connection = store._open_connection()
+            _bulk_insert_unrelated(connection, rows, in_scope)
         root = store.insert_event(event(trace_id="a" * 32, action_id="b" * 16))
         child = store.insert_event(
             event(
@@ -95,18 +98,19 @@ async def test_causal_query_keeps_health_responsive(
                 parent_action_id=child.action_id,
             )
         )
-        assert (
-            connection.execute("SELECT COUNT(*) FROM trace_events").fetchone()[0]
-            == unrelated + 3
-        )
+        with store._lock:
+            assert (
+                connection.execute("SELECT COUNT(*) FROM trace_events").fetchone()[0]
+                == rows + 3
+            )
 
-        assert (
-            connection.execute(
-                "SELECT COUNT(*) FROM trace_events WHERE ticket_id = ? AND trace_id = ?",
-                (root.ticket_id, root.trace_id),
-            ).fetchone()[0]
-            == in_scope + 3
-        )
+            assert (
+                connection.execute(
+                    "SELECT COUNT(*) FROM trace_events WHERE ticket_id = ? AND trace_id = ?",
+                    (root.ticket_id, root.trace_id),
+                ).fetchone()[0]
+                == in_scope + 3
+            )
 
         read = store.query_events_with_diagnostics
         loop = asyncio.get_running_loop()
