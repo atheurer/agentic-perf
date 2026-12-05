@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from state_store import trace_store
+from providers.tracing.query import TraceQuery
+from state_store import trace_migrations, trace_store
 from state_store.trace_migrations import LATEST_SCHEMA_VERSION
 from state_store.trace_store import TraceStore, TraceStoreMigrationError
+from tests.test_trace_store import event
 
 
 def test_empty_database_is_migrated(tmp_path: Path) -> None:
@@ -49,6 +51,55 @@ def test_preceding_version_zero_is_migrated(tmp_path: Path) -> None:
             )
         finally:
             connection.close()
+
+
+def test_version_six_upgrade_indexes_the_ordered_causal_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "upgrade.db"
+    index = "trace_events_causal_scope_idx"
+    with monkeypatch.context() as before_upgrade:
+        before_upgrade.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", 6)
+        with TraceStore(path) as store:
+            root = store.insert_event(event())
+            connection = store._open_connection()
+            assert (
+                connection.execute(
+                    "SELECT MAX(version) FROM schema_migrations"
+                ).fetchone()[0]
+                == 6
+            )
+            assert not connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = ?", (index,)
+            ).fetchone()
+
+    with TraceStore(path) as store:
+        connection = store._open_connection()
+        statements: list[str] = []
+        connection.set_trace_callback(statements.append)
+        try:
+            selected = store.query_events(
+                TraceQuery(
+                    ticket_id=root.ticket_id, action_id=root.action_id, causal=True
+                )
+            )
+        finally:
+            connection.set_trace_callback(None)
+        assert [item.event_id for item in selected] == [root.event_id]
+        assert connection.execute(
+            "SELECT 1 FROM schema_migrations WHERE version = 7"
+        ).fetchone()
+        (scope_sql,) = (
+            sql
+            for sql in statements
+            if sql.startswith("SELECT global_seq") and "trace_id =" in sql
+        )
+        plan = " ".join(
+            row["detail"]
+            for row in connection.execute("EXPLAIN QUERY PLAN " + scope_sql)
+        )
+        assert "SEARCH" in plan and index in plan
+        assert "TEMP B-TREE" not in plan
 
 
 def test_failed_migration_is_wrapped(
