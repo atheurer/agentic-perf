@@ -18,7 +18,7 @@ from state_store.main import create_app
 from tests.test_trace_store import event
 
 
-def _bulk_insert_unrelated(
+def _bulk_insert_events(
     connection: sqlite3.Connection, count: int, in_scope: int
 ) -> None:
     template = event(trace_id="a" * 32)
@@ -30,22 +30,23 @@ def _bulk_insert_unrelated(
             VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < :count
         ), ids AS (
             SELECT n, printf('%032x', n) AS eid, printf('%016x', n) AS aid,
-                   CASE WHEN n <= :in_scope THEN 'PERF-1' ELSE 'PERF-background' END AS ticket
+                   CASE WHEN n <= :in_scope THEN :trace ELSE printf('%032x', n) END AS trace
             FROM seq
         )
         INSERT INTO trace_events (
             event_id, content_hash, global_seq, ticket_id, ticket_seq, trace_id,
             action_id, action_type, lifecycle_state, occurred_at, event_json
         )
-        SELECT eid, '', n, ticket, n, :trace, aid, 'state', 'started',
+        SELECT eid, '', n, :ticket, n, trace, aid, 'state', 'started',
                :at, json_set(:template, '$.event_id', eid, '$.action_id', aid,
-                             '$.ticket_id', ticket,
+                             '$.trace_id', trace,
                              '$.global_seq', n, '$.ticket_seq', n)
         FROM ids
         """,
         {
             "count": count,
             "in_scope": in_scope,
+            "ticket": template.ticket_id,
             "trace": template.trace_id,
             "at": template.occurred_at.isoformat(),
             "template": template.model_dump_json(exclude_defaults=True),
@@ -82,7 +83,7 @@ async def test_causal_query_keeps_health_responsive(
         store = app.state.trace_store
         with store._lock:
             connection = store._open_connection()
-            _bulk_insert_unrelated(connection, rows, in_scope)
+            _bulk_insert_events(connection, rows, in_scope)
         root = store.insert_event(event(trace_id="a" * 32, action_id="b" * 16))
         child = store.insert_event(
             event(
@@ -101,6 +102,13 @@ async def test_causal_query_keeps_health_responsive(
         with store._lock:
             assert (
                 connection.execute("SELECT COUNT(*) FROM trace_events").fetchone()[0]
+                == rows + 3
+            )
+            assert (
+                connection.execute(
+                    "SELECT COUNT(*) FROM trace_events WHERE ticket_id = ?",
+                    (root.ticket_id,),
+                ).fetchone()[0]
                 == rows + 3
             )
 

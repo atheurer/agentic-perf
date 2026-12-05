@@ -19,8 +19,12 @@ trace_id)` pair in global sequence order. Within those scopes it follows
 parent and child links to select the causal result. The following limits apply before pagination:
 
 - At most 50,000 direct matches and at most 50,000 events across all scopes
-  combined, including events unrelated to the selected actions. Each limit is
-  checked with a bounded scan that rejects on the 50,001st matching event.
+  combined, including events unrelated to the selected actions. Each lookup
+  can fetch up to 50,001 matching rows from each SQLite store (active and
+  history) before the merged, deduplicated result is checked against the
+  global cap. With both stores, a lookup can therefore read up to 100,002
+  rows. Later scope lookups reduce the per-store limit by the number of
+  scope events already counted.
 - At most 100 distinct ticket/trace pairs among the direct matches.
 - At most 64 MiB (67,108,864 bytes) of serialized event JSON read across the
   direct lookup and the scope reads together. A direct match read again during
