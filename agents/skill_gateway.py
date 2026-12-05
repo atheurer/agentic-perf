@@ -194,22 +194,27 @@ def _without_legacy_crucible_pre_run(execution: dict[str, Any]) -> dict[str, Any
     def is_legacy(name: object) -> bool:
         return isinstance(name, str) and name.strip().lower() == "ssh_key_setup"
 
-    if isinstance(pre_run, list):
-        pre_run = [
-            step
-            for step in pre_run
-            if not is_legacy(step.get("name") if isinstance(step, dict) else step)
-        ]
-    elif isinstance(pre_run, dict):
-        if is_legacy(pre_run.get("name")):
-            pre_run = []
-        else:
-            pre_run = {
-                key: value for key, value in pre_run.items() if not is_legacy(key)
+    def is_legacy_step(value: object) -> bool:
+        return is_legacy(value.get("name") if isinstance(value, dict) else value)
+
+    def filter_nested(value: Any) -> Any:
+        if isinstance(value, list):
+            return [filter_nested(item) for item in value if not is_legacy_step(item)]
+        if isinstance(value, dict):
+            return {
+                key: filter_nested(item)
+                for key, item in value.items()
+                if not is_legacy(key)
+                and not (isinstance(item, dict) and is_legacy_step(item))
             }
-    else:
+        return value
+
+    if "pre_run" not in execution:
         return execution
-    return {**execution, "pre_run": pre_run}
+    return {
+        **execution,
+        "pre_run": [] if is_legacy_step(pre_run) else filter_nested(pre_run),
+    }
 
 
 async def skill_config_view(

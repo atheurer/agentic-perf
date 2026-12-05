@@ -187,6 +187,36 @@ async def test_get_execution_config_filters_only_legacy_crucible_pre_run(
         ({"ssh_key_setup": True}, {}),
         ({" SSH_Key_Setup ": {"method": "copy"}, "verify": False}, {"verify": False}),
         ([" SSH_KEY_SETUP ", {"name": "Ssh_Key_Setup"}, "verify"], ["verify"]),
+        ("ssh_key_setup", []),
+        ({"steps": [" SSH_KEY_SETUP "]}, {"steps": []}),
+        (
+            {
+                "groups": [
+                    {
+                        "steps": [
+                            ["verify", {"name": " Ssh_Key_Setup "}],
+                            {" SSH_KEY_SETUP ": True},
+                        ],
+                        "options": {
+                            "prepare": {"name": "ssh_key_setup", "method": "copy"},
+                            "check": {"name": "probe", "label": " SSH_KEY_SETUP "},
+                            "enabled": False,
+                        },
+                    }
+                ]
+            },
+            {
+                "groups": [
+                    {
+                        "steps": [["verify"], {}],
+                        "options": {
+                            "check": {"name": "probe", "label": " SSH_KEY_SETUP "},
+                            "enabled": False,
+                        },
+                    }
+                ]
+            },
+        ),
         ("unsupported", "unsupported"),
         (42, 42),
         (None, None),
