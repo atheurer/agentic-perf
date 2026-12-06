@@ -914,11 +914,15 @@ async def test_crucible_execution_uses_prepare_start_and_distinct_ids(benchmark_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ticket_id", ["", "PERF-STORED-INTENT"], ids=["ticketless", "approved"]
+)
 async def test_reference_runfile_is_validated_approved_and_launched_resolved(
-    benchmark_mcp, monkeypatch
-):
+    benchmark_mcp: BenchmarkMCP, monkeypatch: pytest.MonkeyPatch, ticket_id: str
+) -> None:
     import agents.benchmark.server as server
     import agents.server_utils
+    from providers.execution import AuditedAsyncHTTPClient
 
     ticket = {
         "status": "executing_benchmark",
@@ -927,7 +931,7 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
         "custom_fields": {
             "directives": {
                 "harness": "crucible",
-                "user_pre_run_approval": False,
+                "user_pre_run_approval": bool(ticket_id),
             },
             "assigned_hardware_ips": {"controller": "controller.example"},
             "host_bindings": {
@@ -948,46 +952,14 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
         AsyncMock(return_value=ticket),
     )
 
-    class TestOperation:
-        def __init__(self, *_args):
-            self.record = {"external_ids": {}}
-
-        async def acquire(self):
-            return self.record, "acquired"
-
-        async def peek_terminal(self):
-            return None
-
-        async def start_renewal(self, _record):
-            return None
-
-        async def transition(self, _state, _record, **kwargs):
-            self.record.update(kwargs)
-            return self.record
-
-        async def terminalize(self, _record, _outcome, _descriptor):
-            return True
-
-        async def close(self):
-            return None
-
-    monkeypatch.setattr(server, "_BenchmarkOperation", TestOperation)
+    monkeypatch.setattr(ReusableOperationGuard, "records", {})
+    operation = Mock(wraps=ReusableOperationGuard)
+    monkeypatch.setattr(server, "_BenchmarkOperation", operation)
     claim_launch_fence = AsyncMock(return_value=None)
     release_launch_fence = AsyncMock(return_value=None)
     monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim_launch_fence)
     monkeypatch.setattr(
         server, "_release_host_bindings_launch_fence", release_launch_fence
-    )
-    monkeypatch.setattr(
-        server,
-        "_autoconsume_runfile_approval",
-        AsyncMock(
-            return_value={
-                "status": "ok",
-                "approval_request_id": "apr-" + "a" * 32,
-                "already_consumed": True,
-            }
-        ),
     )
     monkeypatch.setattr(
         server.asyncio,
@@ -1031,26 +1003,55 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
     )
     assert "host_ref" not in validated_document["endpoints"][0]["remotes"][0]["config"]
 
-    validation_record = server._validation_records[validation["validation_id"]]
-    validation_record["crucible_idempotency_key"] = (
-        f"external:crucible:{validation['validation_id']}"
-    )
-    ticket["custom_fields"]["benchmark_validations"] = {
+    validation_id = validation["validation_id"]
+    record = server._validation_records[validation_id]
+    fields = ticket["custom_fields"]
+    fields["benchmark_validations"] = {
         "version": 1,
-        "active_validation_id": validation["validation_id"],
-        "records": {validation["validation_id"]: validation_record},
+        "active_validation_id": validation_id,
+        "records": {validation_id: record},
     }
-    result = await handlers["execute_benchmark"](
-        controller_ref="H1",
-        validation_id=validation["validation_id"],
-        harness="crucible",
-    )
+    launch = {"controller_ref": "H1", "validation_id": validation_id}
+    if ticket_id:
+        ticket["id"] = ticket_id
+        monkeypatch.setenv("TICKET_ID", ticket_id)
+        record["crucible_idempotency_key"] = f"{ticket_id}:crucible:{validation_id}"
+        approval_id = "apr-" + "a" * 32
+        fields["approval_requests"] = {
+            approval_id: {
+                "approval_request_id": approval_id,
+                "validation_id": validation_id,
+                "status": "approved",
+            },
+        }
+        launch["approval_request_id"] = approval_id
+        post = AsyncMock(return_value=Mock(status_code=200))
+        monkeypatch.setattr(AuditedAsyncHTTPClient, "post", post)
+
+        rejected = await handlers["execute_benchmark"](
+            **launch, run_command="crucible run"
+        )
+        assert rejected["status"] == "rejected"
+        assert rejected["reason_code"] == "execution_intent_mismatch"
+        assert "omit run_command" in rejected["message"]
+        assert "same validation_id and approval_request_id" in rejected["message"]
+        assert "fresh validation and authorization" in rejected["message"]
+        operation.assert_not_called()
+        post.assert_not_awaited()
+        assert [name for name, _ in benchmark_mcp.calls] == ["validate_run"]
+
+    result = await handlers["execute_benchmark"](**launch)
     assert result["status"] == "completed", result
-    # This direct-handler integration is truly ticketless, so ticket-store
-    # launch fencing is not attempted. Authenticated fence behavior is covered
-    # by the ticket-scoped idempotency tests.
-    claim_launch_fence.assert_not_awaited()
-    release_launch_fence.assert_not_awaited()
+    assert benchmark_mcp.start_count == 1
+    if ticket_id:
+        post.assert_awaited_once()
+        assert post.await_args.args[0].endswith(f"/approvals/{approval_id}/consume")
+        assert post.await_args.kwargs["json"]["validation_id"] == validation_id
+        claim_launch_fence.assert_awaited_once()
+        release_launch_fence.assert_awaited_once()
+    else:
+        claim_launch_fence.assert_not_awaited()
+        release_launch_fence.assert_not_awaited()
     prepare_document = next(
         arguments["document"]
         for name, arguments in benchmark_mcp.calls

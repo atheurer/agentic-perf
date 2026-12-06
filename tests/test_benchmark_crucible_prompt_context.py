@@ -69,7 +69,12 @@ def test_historical_endpoint_discovery_is_conditional_and_tools_use_keywords() -
     assert "do not copy host values into ticket state" in prompt
     assert 'validate_benchmark(controller_ref="H1", run_file=run_file,' in prompt
     assert 'execute_benchmark(controller_ref="H1",' in prompt
-    assert "validation_id=validation_id" in prompt
+    assert (
+        "validation_id=validation_id, approval_request_id=approval_request_id)"
+        in prompt
+    )
+    assert "run_command=" not in prompt
+    assert "Omit `run_command` to launch the stored execution intent" in prompt
 
 
 def test_crucible_system_prompt_includes_mcp_context_guidance() -> None:
