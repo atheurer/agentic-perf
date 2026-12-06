@@ -16,6 +16,9 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import Annotated
+
+from pydantic import Field
 
 _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
@@ -27,6 +30,9 @@ from providers.workspace.manager import WorkspaceManager
 logger = logging.getLogger(__name__)
 
 mcp = create_ticket_mcp("workspace")
+
+# Publish the bound here and let the manager return the shared workspace error.
+_LineArgument = Annotated[int, Field(json_schema_extra={"minimum": 1})]
 
 _manager: WorkspaceManager | None = None
 
@@ -109,14 +115,15 @@ async def read_file_from_workspace(
     file_ref: str,
     offset_bytes: int = 0,
     max_bytes: int = 4096,
-    start_line: int | None = None,
-    max_lines: int | None = None,
+    start_line: _LineArgument | None = None,
+    max_lines: _LineArgument | None = None,
     include_alternates: bool = False,
 ) -> str:
     """Read a slice/chunk of a workspace file by lines or bytes.
 
     ``file_ref`` may also be a logical ref from the context inventory. Byte
     reads are capped at 16 KiB and return ``next_offset_bytes`` for continuation.
+    Omit ``max_lines`` for byte pagination. Both line arguments start at 1.
     With ``max_lines``, continue the same line range by byte offset until that
     offset is null, then use ``next_start_line`` with ``offset_bytes=0`` (or
     omit the offset) for the following range.

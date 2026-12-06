@@ -81,7 +81,7 @@ WORKSPACE_TOOLS = [
     ),
     ToolDefinition(
         name="read_file_from_workspace",
-        description="Read a bounded slice of a workspace text file or indexed context document by bytes, or by line range when max_lines is set. max_bytes is capped at 16384. Continue byte reads with next_offset_bytes. With max_lines, keep the same line range while next_offset_bytes is non-null; after that range is complete, use next_start_line with offset_bytes=0 (or omit offset_bytes) for the following range.",
+        description="Read a bounded slice of a workspace text file or indexed context document by bytes, or by a 1-based line range when max_lines is positive. max_bytes is capped at 16384. Continue byte reads with next_offset_bytes. With max_lines, keep the same line range while next_offset_bytes is non-null; after that range is complete, use next_start_line with offset_bytes=0 (or omit offset_bytes) for the following range.",
         input_schema={
             "type": "object",
             "properties": {
@@ -101,11 +101,13 @@ WORKSPACE_TOOLS = [
                 },
                 "start_line": {
                     "type": "integer",
+                    "minimum": 1,
                     "description": "Optional 1-based line number to start reading from. Set to previous result's 'next_start_line' for the next chunk.",
                 },
                 "max_lines": {
                     "type": "integer",
-                    "description": "Optional maximum number of lines to read",
+                    "minimum": 1,
+                    "description": "Maximum number of lines to read. Omit for byte pagination.",
                 },
                 "include_alternates": {
                     "type": "boolean",
