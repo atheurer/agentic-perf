@@ -508,6 +508,46 @@ def _submit_call(required_hosts: list[dict]) -> object:
 
 
 class TestHostCandidateTable:
+    def test_explicit_ssh_aliases_register_as_role_bound_references(self):
+        from agents.triage.agent import _resolve_triage_host_bindings
+        from providers.host_identity import resolve_app_host_reference
+
+        ticket = _triage_ticket(
+            description=(
+                "Use controller `ci-controller`, client `ci-sut1`, "
+                "and server `ci-sut2`."
+            )
+        )
+        candidates = collect_host_candidates(ticket)
+        assert [(c["ref"], c["host"]) for c in candidates] == [
+            ("H1", "ci-controller"),
+            ("H2", "ci-sut1"),
+            ("H3", "ci-sut2"),
+        ]
+        required = [
+            {"roles": ["controller"], "host_ref": "H1"},
+            {"roles": ["client"], "host_ref": "H2"},
+            {"roles": ["server"], "host_ref": "H3"},
+        ]
+        error, _note, bindings = _resolve_triage_host_bindings(required, {}, ticket)
+        assert error is None
+        for ref, role, host in (
+            ("H1", "controller", "ci-controller"),
+            ("H2", "client", "ci-sut1"),
+            ("H3", "server", "ci-sut2"),
+        ):
+            assert bindings[ref]["roles"] == [role]
+            assert resolve_app_host_reference(ref, bindings, role=role) == (host, None)
+        assert resolve_app_host_reference("ci-sut", bindings)[0] is None
+
+    def test_unquoted_or_machine_supplied_short_names_are_not_candidates(self):
+        ticket = _triage_ticket(
+            description="Use server h14; use `ordinary-text` for planning.",
+            comments=[{"author": "resource-agent", "body": "server `bad-alias`"}],
+        )
+        assert collect_host_candidates(ticket) == []
+        assert collect_host_candidates(_triage_ticket(description="server `H2`")) == []
+
     def test_candidates_are_ordered_and_have_provenance(self):
         candidates = collect_host_candidates(_triage_ticket())
         assert candidates[0]["ref"] == "H1"

@@ -13,7 +13,8 @@ the single place that resolves it back to the canonical string.
 
 The legacy transcription helpers remain deliberately conservative:
 
-- Extraction recognizes FQDN-shaped tokens and IP literals. It never
+- Extraction recognizes FQDN-shaped tokens, IP literals, and explicitly
+  quoted SSH aliases in human-authored host-role declarations. It never
   invents hostnames.
 - Recovery accepts only an exact case-insensitive match, or a unique
   candidate that differs from the submitted string by EXACTLY ONE omitted
@@ -46,6 +47,16 @@ _HOST_TOKEN = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?![A-Za-z0-9-])"
+)
+
+# Single-label SSH aliases are authoritative only when explicitly quoted in a
+# host-role declaration. Ordinary prose and agent-generated values must not
+# become guessed host identities.
+_DECLARED_SSH_ALIAS = re.compile(
+    r"\b(?:controller|client|server|sut|host|hostname|target)"
+    r"\s+(?:ssh\s+)?(?:alias\s*)?(?:[:=]\s*)?"
+    r"`(?P<alias>[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)`",
+    re.IGNORECASE,
 )
 
 # IPv4 and IPv6 literals, surrounded by non-address characters.
@@ -914,6 +925,11 @@ def extract_ordered_host_identities(text: str) -> list[str]:
                 or (not is_ip_literal(token) and any(c.isalpha() for c in token))
             ):
                 matches.append((match.start(), match.end(), token))
+
+    for match in _DECLARED_SSH_ALIAS.finditer(text):
+        alias = match.group("alias")
+        if not is_host_ref(alias) and any(c.isalpha() for c in alias):
+            matches.append((match.start("alias"), match.end("alias"), alias))
 
     found: list[str] = []
     seen: set[str] = set()
