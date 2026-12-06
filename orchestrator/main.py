@@ -28,6 +28,7 @@ from providers.benchmark_identity import (
     benchmark_intent_identity,
     comparison_fingerprint,
     comparison_step_requested,
+    valid_attempt_approval,
 )
 from providers.events import EventBus
 from providers.execution import (
@@ -744,26 +745,28 @@ def _comparison_attempts(
     ticket_id: str, fields: dict, legacy_identity: tuple[str, str, dict]
 ) -> Iterator[tuple[str, str, dict]]:
     """Check consumed approvals newest first, including pre-upgrade executions."""
-    legacy_key, _, record = legacy_identity
-    approvals = sorted(
-        (
-            item
-            for item in (fields.get("approval_requests") or {}).values()
-            if isinstance(item, dict)
-            and item.get("validation_id") == record["validation_id"]
-            and item.get("kind") == "benchmark_run_file"
-            and item.get("consumed_at")
-            and item.get("execution_intent_id")
-        ),
-        key=lambda item: item.get("attempt_no") or 0,
-        reverse=True,
-    )
-    for approval in approvals:
+    _, _, record = legacy_identity
+    approvals = [
+        item
+        for item in (fields.get("approval_requests") or {}).values()
+        if isinstance(item, dict)
+        and item.get("validation_id") == record["validation_id"]
+        and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
+        and item.get("consumed_at")
+    ]
+    if not all(valid_attempt_approval(item) for item in approvals):
+        raise ValueError("malformed_approval")
+    seen = set()
+    for approval in sorted(
+        approvals, key=lambda item: item.get("attempt_no") or 0, reverse=True
+    ):
         execution = attempt_record(record, approval)
         identity = _validated_operation_identity(ticket_id, execution)
-        if identity[0] != legacy_key:
+        if identity[0] not in seen:
+            seen.add(identity[0])
             yield identity
-    yield legacy_identity
+    if legacy_identity[0] not in seen:
+        yield legacy_identity
 
 
 def _comparison_receipt(
@@ -1172,34 +1175,48 @@ async def _advance_plan(
                 if workload_group
                 else None
             )
+            blocker = "No matching successful durable execution receipt for this step and run."
             if identity is not None:
-                for key, request_hash, validation in _comparison_attempts(
-                    ticket_id, cf, identity
-                ):
-                    try:
+                try:
+                    for key, request_hash, validation in _comparison_attempts(
+                        ticket_id, cf, identity
+                    ):
                         op_response = await client.get(
                             f"{store_url}/api/v1/traces/operations",
                             params={"operation_key": key},
                         )
-                        if op_response.status_code == 200:
-                            operation = op_response.json().get("operation") or {}
+                        if op_response.status_code == 404:
+                            continue
+                        if op_response.status_code != 200:
+                            blocker = f"Lookup of {key} returned HTTP {op_response.status_code}."
+                            break
+                        payload = op_response.json()
+                        operation = (
+                            payload.get("operation")
+                            if isinstance(payload, dict)
+                            else None
+                        )
+                        if isinstance(operation, dict):
                             comparison_receipt = _comparison_receipt(
                                 validation, cf, key, request_hash, operation
                             )
-                            if comparison_receipt:
-                                break
-                    except (httpx.HTTPError, ValueError, TypeError):
-                        logger.warning(
-                            "Could not verify benchmark operation for %s", ticket_id
+                        blocker = (
+                            f"Operation {key} has no matching successful completion."
                         )
+                        break
+                except httpx.HTTPError as exc:
+                    blocker = (
+                        f"Benchmark operation lookup failed ({type(exc).__name__})."
+                    )
+                except (TypeError, ValueError) as exc:
+                    blocker = f"Invalid benchmark attempt evidence ({exc})."
             if comparison_receipt is None:
                 response = await client.post(
                     f"{store_url}/api/v1/tickets/{ticket_id}/transition",
                     json={
                         "status": "awaiting_customer_guidance",
                         "comment": (
-                            "The comparison benchmark has no matching successful "
-                            "durable execution receipt for this step and run. "
+                            f"{blocker} "
                             "Reconcile the run before resuming the comparison."
                         ),
                     },

@@ -77,6 +77,7 @@ from providers.benchmark_identity import (
     comparison_fingerprint,
     comparison_step_requested,
     legacy_automatic_approval,
+    valid_attempt_approval,
 )
 from providers.benchmark_identity import (
     benchmark_intent_identity as _benchmark_intent_identity,
@@ -1754,6 +1755,8 @@ async def _lookup_attempt_operation(
         )
 
     owner = os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname())
+    if not valid_attempt_approval(approval):
+        return reject("", "malformed_approval")
     key, digest = identity(attempt_record(validation, approval))
     guard = _BenchmarkOperation(key, digest, owner)
     legacy = approval.get("legacy_execution_intent_id")
@@ -4692,6 +4695,8 @@ async def execute_benchmark(
         and item.get("validation_id") == validation_id
         and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
     }
+    if not all(valid_attempt_approval(item) for item in approvals.values()):
+        return json.dumps({"status": "rejected", "reason_code": "malformed_approval"})
     automatic = (fields.get("directives") or {}).get("user_pre_run_approval") is False
     automatic_attempt_no = 1
     if approval_request_id:
@@ -5136,6 +5141,10 @@ async def execute_benchmark(
                 }
             )
         approval = minted["approval"]
+        if not valid_attempt_approval(approval):
+            return json.dumps(
+                {"status": "rejected", "reason_code": "malformed_approval"}
+            )
         execution = attempt_record(record, approval)
     predecessor_id = approval.get("previous_execution_intent_id")
     if predecessor_id:

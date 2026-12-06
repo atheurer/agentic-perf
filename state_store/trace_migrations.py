@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Callable
 
 Migration = Callable[[sqlite3.Connection], None]
-LATEST_SCHEMA_VERSION = 8
+LATEST_SCHEMA_VERSION = 9
 
 
 def _migration_1(connection: sqlite3.Connection) -> None:
@@ -123,6 +123,17 @@ def _migration_7(connection: sqlite3.Connection) -> None:
     )
 
 
+def benchmark_validation_key(key: str) -> str:
+    """Legacy intents are opaque. Only minted suffixes also identify a validation."""
+    namespace, ticket, intent = key.split(":", 2)
+    validation, _, suffix = intent.rpartition(":")
+    if validation and suffix.startswith("apr-"):
+        return f"{namespace}:{ticket}:{validation}"
+    if suffix.isdecimal() and validation.endswith(":automatic"):
+        return f"{namespace}:{ticket}:{validation.removesuffix(':automatic')}"
+    return key
+
+
 def _migration_8(connection: sqlite3.Connection) -> None:
     """Bind outstanding benchmark operations to their pre-upgrade validation keys."""
     connection.execute(
@@ -141,7 +152,35 @@ def _migration_8(connection: sqlite3.Connection) -> None:
     # A validation with a distinct legacy intent is also looked up by its legacy key.
     connection.executemany(
         "INSERT INTO benchmark_operation_scopes VALUES (?, ?)",
-        ((key, ":".join(key.split(":", 3)[:3])) for (key,) in active),
+        ((key, benchmark_validation_key(key)) for (key,) in active),
+    )
+
+
+def _migration_9(connection: sqlite3.Connection) -> None:
+    """Keep existing validation bindings and reserve the full pre-upgrade intent."""
+    connection.execute(
+        "ALTER TABLE benchmark_operation_scopes RENAME TO benchmark_scopes_v8"
+    )
+    connection.execute(
+        "CREATE TABLE benchmark_operation_scopes ("
+        "operation_key TEXT NOT NULL REFERENCES operations(operation_key) ON DELETE CASCADE, "
+        "validation_key TEXT NOT NULL, PRIMARY KEY(operation_key, validation_key))"
+    )
+    connection.execute(
+        "INSERT INTO benchmark_operation_scopes SELECT operation_key, validation_key FROM benchmark_scopes_v8"
+    )
+    keys = connection.execute("SELECT operation_key FROM benchmark_scopes_v8")
+    connection.executemany(
+        "INSERT INTO benchmark_operation_scopes VALUES (?, ?) ON CONFLICT DO NOTHING",
+        (
+            (key, alias)
+            for (key,) in keys
+            for alias in {key, benchmark_validation_key(key)}
+        ),
+    )
+    connection.execute("DROP TABLE benchmark_scopes_v8")
+    connection.execute(
+        "CREATE INDEX benchmark_validation_key_idx ON benchmark_operation_scopes(validation_key)"
     )
 
 
@@ -154,6 +193,7 @@ MIGRATIONS: dict[int, Migration] = {
     6: _migration_6,
     7: _migration_7,
     8: _migration_8,
+    9: _migration_9,
 }
 
 

@@ -43,7 +43,8 @@ same approval return `conflicting_terminal_operations` and require reconciliatio
 A no-argument reconnect that selects an unused migrated approval replays the
 completed legacy operation. An explicit approval ID on a legacy terminal replay
 must match the ID in the operation's external IDs. Unbound terminal records
-reject explicit IDs.
+reject explicit IDs. Incomplete or incorrectly typed attempt fields return
+`malformed_approval` before operation lookup.
 
 A successor checks its predecessor in the operation registry before claiming an
 operation or a launch fence. An absent operation permits a new authorization.
@@ -53,6 +54,12 @@ released the launch fence. A released pre-launch predecessor also returns
 `attempt_in_progress`. Resume it with the approval that owns it.
 
 The operation registry reserves one execution per ticket and validation.
+Trace schema 9 stores one indexed row per operation and alias. The registry
+reserves both the validation ID and the full legacy execution intent supplied
+by the validation, including embedded colons. Upgrades preserve existing
+bindings and backfill the full operation key. When several pre-upgrade rows
+occupy a scope, launch takes precedence over preparation, lease acquisition
+and release, with the operation key breaking ties.
 Lease acquisition, preparation and launch all occupy the reservation, including
 after lease expiry or pre-launch release. A competing approval receives
 `attempt_in_progress` and the occupying operation ID. A same-key HTTP 409
@@ -73,6 +80,11 @@ Crucible job reports partial or unavailable results. A terminal success rejects
 a retry. An indeterminate or missing terminal outcome blocks both paths with `attempt_indeterminate`
 until the operator reconciles the launch. Registry transport failures return
 a retryable `attempt_state_unavailable` response.
+
+Comparison receipt selection reads consumed attempts newest first. A registry
+404 permits lookup of the next candidate. A failed lookup or an operation
+without a matching successful completion pauses the comparison for guidance
+and records the blocker on the ticket.
 
 The ticket commit records a pending approval audit. The store clears the
 marker after emission. If an event write fails, the next ticket lookup

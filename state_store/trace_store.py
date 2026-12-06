@@ -32,7 +32,7 @@ from providers.tracing.query import (
     expand_causal_events,
 )
 
-from .trace_migrations import migrate
+from .trace_migrations import benchmark_validation_key, migrate
 
 logger = logging.getLogger(__name__)
 
@@ -1569,39 +1569,40 @@ class TraceStore:
                 raise OperationLeaseError("operation lease is held by another owner")
             if current.fencing_generation >= 2**63 - 1:
                 raise OperationTransitionError("fencing generation exhausted")
-            validation_key = None
+            scopes = set()
             if operation_key.startswith("benchmark-execution:"):
-                # Minted intents are validation[:approval] (or validation:automatic:N).
-                # Older validations can also name a distinct, unscoped intent.
-                namespace, ticket, intent = operation_key.split(":", 2)
-                validation = legacy = intent.partition(":")[0]
+                namespace, ticket, _ = operation_key.split(":", 2)
                 if benchmark_aliases is not None:
-                    validation, legacy = benchmark_aliases
-                validation_key = f"{namespace}:{ticket}:{validation}"
-                legacy_key = f"{namespace}:{ticket}:{legacy}"
+                    scopes = {
+                        f"{namespace}:{ticket}:{alias}" for alias in benchmark_aliases
+                    }
                 if found is not None:
-                    bound = connection.execute(
-                        "SELECT validation_key FROM benchmark_operation_scopes WHERE operation_key=?",
-                        (operation_key,),
-                    ).fetchone()
-                    if bound is not None:
-                        if benchmark_aliases is None:
-                            validation_key = bound[0]
-                        elif bound[0] not in {validation_key, legacy_key}:
-                            self._audit(
-                                connection,
-                                current,
-                                "rejected:validation_scope_conflict",
-                            )
-                            connection.commit()
-                            raise OperationConflictError(
-                                "operation is bound to a different validation"
-                            )
+                    bound = {
+                        row[0]
+                        for row in connection.execute(
+                            "SELECT validation_key FROM benchmark_operation_scopes WHERE operation_key=?",
+                            (operation_key,),
+                        )
+                    }
+                    if bound and scopes and bound.isdisjoint(scopes):
+                        self._audit(
+                            connection, current, "rejected:validation_scope_conflict"
+                        )
+                        connection.commit()
+                        raise OperationConflictError(
+                            "operation is bound to a different validation"
+                        )
+                    scopes.update(bound)
+                if not scopes:
+                    scopes = {operation_key, benchmark_validation_key(operation_key)}
+                placeholders = ",".join("?" for _ in scopes)
                 blocker = connection.execute(
                     "SELECT operations.* FROM benchmark_operation_scopes JOIN operations USING (operation_key) "
-                    "WHERE validation_key IN (?, ?) AND operation_key != ? "
-                    "AND state IN ('lease_acquired','prepared','side_effect_started','released') LIMIT 1",
-                    (validation_key, legacy_key, operation_key),
+                    f"WHERE validation_key IN ({placeholders}) AND operation_key != ? "
+                    "AND state IN ('lease_acquired','prepared','side_effect_started','released') "
+                    "ORDER BY CASE state WHEN 'side_effect_started' THEN 0 WHEN 'prepared' THEN 1 "
+                    "WHEN 'lease_acquired' THEN 2 ELSE 3 END, operation_key LIMIT 1",
+                    (*scopes, operation_key),
                 ).fetchone()
                 if blocker is not None:
                     active = self._from_operation_row(blocker)
@@ -1615,11 +1616,11 @@ class TraceStore:
                     return active, "attempt_in_progress"
             if found is None:
                 self._insert_registered_tx(connection, current)
-            if validation_key is not None:
-                connection.execute(
+            if scopes:
+                connection.executemany(
                     "INSERT INTO benchmark_operation_scopes(operation_key, validation_key) VALUES (?, ?) "
-                    "ON CONFLICT(operation_key) DO UPDATE SET validation_key=excluded.validation_key",
-                    (operation_key, validation_key),
+                    "ON CONFLICT(operation_key, validation_key) DO NOTHING",
+                    ((operation_key, scope) for scope in scopes),
                 )
             updated = OperationRecord(
                 operation_key,

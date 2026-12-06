@@ -2260,3 +2260,42 @@ async def test_old_numbered_prelaunch_failure_retry(
     assert replay["approval_request_id"] == retry["approval_request_id"]
     assert len(case.store.list_approval_requests(ticket.id)) == 3
     assert len(case.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {"attempt_no": None, "attempt_id": None},
+        {"attempt_no": True},
+        {"automatic_attempt_no": "2"},
+        {"attempt_id": 42},
+        {"execution_intent_id": ""},
+    ],
+)
+async def test_malformed_persisted_approval_rejected_before_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_fields: dict
+) -> None:
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    minted = await benchmark_server._autoconsume_runfile_approval(
+        await case.active(), "val-788", automatic_attempt_no=1, mint_only=True
+    )
+    ticket = case.store.get_ticket(case.ticket.id)
+    approval_id = minted["approval"]["approval_request_id"]
+    approval = ticket.custom_fields["approval_requests"][approval_id]
+    for field, value in invalid_fields.items():
+        if value is None:
+            del approval[field]
+        else:
+            approval[field] = value
+    case.store._persist_ticket(ticket)
+    stored = case.store.get_ticket(ticket.id).custom_fields["approval_requests"][
+        approval_id
+    ]
+    assert stored == approval
+    _, operation, rejection = await benchmark_server._lookup_attempt_operation(
+        case.record, stored, "controller", "crucible", replay=True
+    )
+    assert operation is None
+    assert json.loads(rejection)["reason_code"] == "malformed_approval"
+    assert (await case.execute())["reason_code"] == "malformed_approval"
+    assert not case.calls

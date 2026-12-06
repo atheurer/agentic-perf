@@ -260,3 +260,76 @@ def test_upgrade_reserves_released_attempt_until_original_key_resumes(
             successor, "hash", "worker", 60, ("val", "legacy")
         )
         assert (acquired.operation_key, status) == (successor, "acquired")
+
+
+@pytest.mark.parametrize("version", [7, 8])
+def test_upgrade_reserves_full_legacy_intent_and_both_supplied_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int
+) -> None:
+    path = tmp_path / "aliases.db"
+    prefix = "benchmark-execution:T:"
+    key = prefix + "legacy:foo"
+    aliases = ("val", "legacy:foo")
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", version)
+        with TraceStore(path, trace_retention_days=0) as old:
+            old._connection.execute(
+                "INSERT INTO operations(operation_key,request_hash,state) VALUES (?, 'hash', 'released')",
+                (key,),
+            )
+            if version == 8:
+                old._connection.execute(
+                    "INSERT INTO benchmark_operation_scopes VALUES (?, ?)",
+                    (key, prefix + "legacy"),
+                )
+    for _ in range(2):
+        with TraceStore(path, trace_retention_days=0) as registry:
+            occupant, status = registry.acquire_operation_result(
+                prefix + "successor", "hash", "worker", 60, aliases
+            )
+            assert (occupant.operation_key, status) == (key, "attempt_in_progress")
+    with TraceStore(path, trace_retention_days=0) as registry:
+        original, status = registry.acquire_operation_result(
+            key, "hash", "worker", 60, aliases
+        )
+        assert status == "acquired"
+        registry.fail(key, "worker", original.fencing_generation, {})
+        successor, status = registry.acquire_operation_result(
+            prefix + "successor", "hash", "worker", 60, aliases
+        )
+        assert status == "acquired"
+    with TraceStore(path, trace_retention_days=0) as registry:
+        for alias in aliases:
+            occupant, status = registry.acquire_operation_result(
+                prefix + "third", "hash", "worker", 60, (alias, alias)
+            )
+            assert (occupant.operation_key, status) == (
+                successor.operation_key,
+                "attempt_in_progress",
+            )
+
+
+def test_scope_blocker_prefers_advanced_state_then_operation_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "occupants.db"
+    prefix = "benchmark-execution:T:val:"
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", 7)
+        with TraceStore(path, trace_retention_days=0) as old:
+            old._connection.executemany(
+                "INSERT INTO operations(operation_key,request_hash,state) VALUES (?, 'hash', ?)",
+                [
+                    (prefix + "apr-a", "released"),
+                    (prefix + "apr-c", "prepared"),
+                    (prefix + "apr-b", "prepared"),
+                ],
+            )
+    with TraceStore(path, trace_retention_days=0) as registry:
+        occupant, status = registry.acquire_operation_result(
+            prefix + "apr-new", "hash", "worker", 60, ("val", "val")
+        )
+        assert (occupant.operation_key, status) == (
+            prefix + "apr-b",
+            "attempt_in_progress",
+        )

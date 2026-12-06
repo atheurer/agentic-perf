@@ -997,3 +997,75 @@ async def test_arcaflow_workflow_comparison_rejected_before_engine_call(monkeypa
     monkeypatch.setattr(agent, "_get_ticket", get_ticket)
     result = json.loads(await agent._execute_arcaflow_workflow("workflow", {}))
     assert result["reason_code"] == "workload_group_harness_unsupported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        (500, "HTTP 500"),
+        (401, "HTTP 401"),
+        (409, "HTTP 409"),
+        ("transport", "ConnectError"),
+        ("failure", "no matching successful completion"),
+        ("malformed", "malformed_approval"),
+        (404, None),
+    ],
+)
+async def test_comparison_only_searches_older_receipts_after_404(
+    monkeypatch: pytest.MonkeyPatch, fault: int | str, reason: str | None
+) -> None:
+    cf, record, older = _example()
+    approval = {
+        "validation_id": record["validation_id"],
+        "consumed_at": "today",
+        "attempt_no": 2,
+        "attempt_id": "second",
+        "execution_intent_id": "second",
+    }
+    cf["approval_requests"] = {"apr-second": approval}
+    if fault == "malformed":
+        del approval["attempt_id"]
+    get = _Client.get
+    keys = []
+
+    async def lookup(self: _Client, url: str, **kwargs) -> _Response:
+        if url.endswith("/traces/operations"):
+            key = kwargs["params"]["operation_key"]
+            keys.append(key)
+            if key.endswith(":second"):
+                if fault == "transport":
+                    raise httpx.ConnectError("unreachable")
+                if fault == "failure":
+                    _, digest, _ = benchmark_intent_identity(
+                        "PERF-TEST",
+                        record["validation_id"],
+                        {**record, **approval},
+                        record["controller"],
+                        record["harness"],
+                        record["run_command"],
+                    )
+                    return _Response(
+                        {
+                            "operation": {
+                                **older,
+                                "operation_key": key,
+                                "request_hash": digest,
+                                "terminal_outcome": "failure",
+                            }
+                        }
+                    )
+                return _Response({}, fault)
+        return await get(self, url, **kwargs)
+
+    monkeypatch.setattr(_Client, "get", lookup)
+    client = await _advance(monkeypatch, cf, older)
+    if reason is None:
+        assert keys[-1] == older["operation_key"]
+        assert client.patches
+    else:
+        assert older["operation_key"] not in keys
+        assert not client.patch_attempts
+        pause = client.posts[0][1]["json"]
+        assert pause["status"] == "awaiting_customer_guidance"
+        assert reason in pause["comment"]

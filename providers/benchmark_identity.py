@@ -34,6 +34,36 @@ def legacy_automatic_approval(approval: dict) -> bool:
     )
 
 
+def valid_attempt_approval(approval: dict) -> bool:
+    """Unnumbered legacy approvals inherit validation identity as a unit."""
+    numbers = ("attempt_no", "automatic_attempt_no")
+    ids = (
+        "attempt_id",
+        "execution_intent_id",
+        "legacy_execution_intent_id",
+        "previous_execution_intent_id",
+    )
+    if all(approval.get(key) is None for key in (*numbers, *ids)):
+        return True
+    return (
+        type(approval.get("attempt_no")) is int
+        and approval["attempt_no"] > 0
+        and (
+            approval.get("automatic_attempt_no") is None
+            or (
+                type(approval["automatic_attempt_no"]) is int
+                and approval["automatic_attempt_no"] > 0
+            )
+        )
+        and all(
+            isinstance(approval.get(key), str) and approval[key].strip()
+            for key in ids
+            if key in ("attempt_id", "execution_intent_id")
+            or approval.get(key) is not None
+        )
+    )
+
+
 def attempt_record(record: dict, approval: dict) -> dict:
     """Scope only the identity fields; execution inputs stay validation-owned."""
     if not approval.get("execution_intent_id"):
