@@ -15,7 +15,7 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
-from providers.skills.refs import workspace_gateway_redirect
+from providers.skills.refs import SUBJECT_PATTERN, workspace_gateway_redirect
 from providers.workspace.charts.models import ChartValidationError, validate_chart_spec
 
 logger = logging.getLogger(__name__)
@@ -239,16 +239,24 @@ class WorkspaceManager:
         provenance: dict[str, Any],
         files: dict[str, str],
         benchmark: str | None = None,
+        *,
+        subject: str | None = None,
     ) -> dict[str, Any]:
         """Persist an alternate source snapshot without selecting its authority."""
         if source not in {"github", "controller", "local"}:
             raise ValueError(f"unsupported context source: {source}")
-        root = f"context/sources/{source}"
+        context_root = "context"
+        if subject is not None:
+            if not SUBJECT_PATTERN.fullmatch(subject):
+                raise ValueError("invalid snapshot subject")
+            context_root += f"/subjects/{subject}"
+        root = f"{context_root}/sources/{source}"
         if benchmark:
             root += f"/benchmarks/{benchmark.replace('/', '_')}"
+        files_root = f"{root}/files" if subject is not None else root
         refs: dict[str, str] = {}
         for filename, content in files.items():
-            ref, _ = self.save_file(f"{root}/{filename.lstrip('/')}", content)
+            ref, _ = self.save_file(f"{files_root}/{filename.lstrip('/')}", content)
             refs[filename] = ref
             self._stamp(
                 str(self.resolve_path(ref).relative_to(self.workspace_dir)),
@@ -372,7 +380,7 @@ class WorkspaceManager:
         """Upsert logical context documents backed by workspace snapshots."""
         index = self._load_context_index()
         existing = {
-            (item.get("ref"), item.get("source")): item
+            (item.get("ref"), item.get("source"), item.get("subject")): item
             for item in index.get("documents", [])
             if isinstance(item, dict)
         }
@@ -394,7 +402,7 @@ class WorkspaceManager:
                     self._stamp(relative, source="workspace", authority="effective")
                 except (OSError, ValueError, WorkspaceSecurityError):
                     continue
-            existing[(ref, item.get("source"))] = item
+            existing[(ref, item.get("source"), item.get("subject"))] = item
         payload = {
             "schema_version": 1,
             "phase": self.phase,
@@ -419,12 +427,14 @@ class WorkspaceManager:
         return value
 
     def _context_document(
-        self, ref: str, *, include_alternates: bool = False
+        self, ref: str, *, include_alternates: bool = False, subject: str | None = None
     ) -> dict[str, Any] | None:
         requested = self._normalize_document_ref(ref)
         candidates = []
         for item in self._load_context_index().get("documents", []):
             if not isinstance(item, dict):
+                continue
+            if subject is not None and item.get("subject") != subject:
                 continue
             aliases = {
                 self._normalize_document_ref(str(item.get(key, "")))
@@ -543,12 +553,18 @@ class WorkspaceManager:
         self,
         ref: str,
         *,
+        subject: str | None = None,
         include_alternates: bool = False,
         max_bytes: int = MAX_RESULT_BYTES,
         offset_bytes: int = 0,
     ) -> dict[str, Any]:
         """Read an indexed logical document from the ticket workspace."""
-        item = self._context_document(ref, include_alternates=include_alternates)
+        item = self._context_document(
+            ref, include_alternates=include_alternates, subject=subject
+        )
+        if item is None and subject is not None:
+            # A direct workspace file has no indexed subject to verify.
+            return {"status": "error", "error": "document_not_found", "ref": ref}
         if item is None:
             redirect = workspace_gateway_redirect(ref)
             if redirect is not None:

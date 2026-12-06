@@ -1471,6 +1471,7 @@ async def controller_context_gateway(
     agent_name: str,
     phase: str,
     benchmark: str = "",
+    subject: str | None = None,
     operation: str = "read",
     path: str = "",
     from_ref: str = "",
@@ -1484,6 +1485,26 @@ async def controller_context_gateway(
     from providers.workspace.manager import WorkspaceManager
 
     manager = WorkspaceManager(ticket_id=ticket_id, agent_name=agent_name, phase=phase)
+
+    def snapshot_fields(
+        file_path: str, content: str, provenance: dict[str, Any]
+    ) -> dict[str, Any]:
+        fields = {}
+        if subject is not None:
+            fields["subject"] = subject
+            provenance = {
+                "subject": subject,
+                "controller": controller_host,
+                "path": provenance["path"],
+            }
+        saved = manager.save_source_snapshot(
+            "controller", provenance, {file_path: content}, subject=subject
+        )
+        return {
+            **fields,
+            "provenance": provenance,
+            "workspace_ref": saved["files"][file_path],
+        }
 
     def finish(payload: dict[str, Any]) -> str:
         reason = payload.get("reason")
@@ -1608,6 +1629,7 @@ async def controller_context_gateway(
     if operation == "read" and not from_ref:
         cached = manager.read_document(
             path,
+            subject=subject,
             include_alternates=include_alternates,
             max_bytes=max_bytes,
             offset_bytes=offset_bytes,
@@ -1782,9 +1804,6 @@ async def controller_context_gateway(
                     requested_ref=relative,
                     path_type="metadata",
                 )
-            saved = manager.save_source_snapshot(
-                "controller", provenance, {snapshot_path: metadata["content"]}
-            )
             document = {
                 "namespace": "controller",
                 "path": relative,
@@ -1793,7 +1812,6 @@ async def controller_context_gateway(
                 "source_path": relative,
                 "source": "controller",
                 "authority": "effective",
-                "provenance": provenance,
                 "entrypoint": False,
                 "type": "metadata",
                 "role": "software-metadata",
@@ -1801,13 +1819,14 @@ async def controller_context_gateway(
                 "captured_at": metadata["captured_at"],
                 "content": metadata["content"],
                 "size_bytes": len(metadata["content"].encode("utf-8")),
-                "workspace_ref": saved.get("files", {}).get(snapshot_path),
+                **snapshot_fields(snapshot_path, metadata["content"], provenance),
             }
             if relative.startswith("benchmark/"):
                 document["benchmark"] = relative.removeprefix("benchmark/")
             manager.index_context_documents([document])
             page = manager.read_document(
                 relative,
+                subject=subject,
                 include_alternates=include_alternates,
                 max_bytes=max_bytes,
                 offset_bytes=offset_bytes,
@@ -1977,9 +1996,6 @@ async def controller_context_gateway(
             "path": relative,
             "resolved_path": resolved_relative,
         }
-        saved = manager.save_source_snapshot(
-            "controller", provenance, {relative: content}
-        )
         document = {
             "namespace": "controller",
             "path": relative,
@@ -1988,12 +2004,11 @@ async def controller_context_gateway(
             "source_path": relative,
             "source": "controller",
             "authority": "effective",
-            "provenance": provenance,
             "entrypoint": relative == BOOTSTRAP_LOGICAL_REF,
             "type": "file",
             "content": content,
             "size_bytes": len(content.encode("utf-8")),
-            "workspace_ref": saved.get("files", {}).get(relative),
+            **snapshot_fields(relative, content, provenance),
         }
         manager.index_context_documents([document])
         manager.save_effective_context(
@@ -2047,6 +2062,7 @@ async def controller_context_gateway(
             document_result["metadata_selectors"] = _controller_metadata_selectors(True)
         page = manager.read_document(
             relative,
+            subject=subject,
             include_alternates=include_alternates,
             max_bytes=max_bytes,
             offset_bytes=offset_bytes,

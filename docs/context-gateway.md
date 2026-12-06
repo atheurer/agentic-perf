@@ -117,6 +117,10 @@ Keep the originating subject even when the ref omits it. Continue a bounded
 read with the same arguments and `offset_bytes=document.next_offset_bytes`
 until the offset is null. When a document also has a `workspace_read_action`,
 its arguments identify a visible indexed snapshot in the current ticket.
+Controller snapshots are scoped to the selected subject. Two harnesses can
+advertise the same controller-relative path and each action still reads its
+own harness's copy. A subject-scoped gateway read refreshes a legacy unscoped
+snapshot from the controller once, then uses the indexed copy for that subject.
 Workspace reads return content and continuation fields at the top level.
 
 If you pass a configuration, local, upstream, or organization skill ref to
