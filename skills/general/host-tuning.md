@@ -60,8 +60,10 @@ how many parents the current hierarchy must contain.
 
 An existing nonzero mq handle can be used directly. The tool records the
 ingress and clsact hooks before mutation and checks them after root recreation
-and after grafting. A changed hook set fails verification. The result reports
-`before_hooks` and the last observed `hooks`.
+and after grafting. The result reports the original and observed hook kinds
+in `before_hooks` and `hooks`, and the corresponding `[kind, handle, parent]`
+records in `before_hook_records` and `hook_records`. A changed record or a
+duplicate hook line fails verification.
 
 A root recreation with an ambiguous SSH outcome reports
 `root_recreation_state="unknown"` and attempts one read-only snapshot for
@@ -263,11 +265,12 @@ root), the declared coalescing keys (`n/a` fields are reported as
 otherwise make the benchmark hang). Its IRQ check reports each vector's `name`
 next to its number so results can be re-identified across boots.
 
-When `tune_tcp` preserves an `mq` root, save the successful `tc_qdisc`
-readback. For subsequent verification, `expected["mq_root"]` requires its
-`root_handle` and full `leaf_count`. Include its `hooks` list to detect added
-or removed ingress or clsact hooks, including when the applied list is empty.
-For example, `{"qdisc": "fq", "mq_root": {"root_handle": "8001:", "leaf_count": 4, "hooks": []}}`
+After `tune_tcp`, copy `hook_records` from the successful `tc_qdisc` readback
+into `expected["hook_records"]`, including when the list is empty. This checks
+hook identity for every root, including a deliberately flattened mq.
+For a preserved mq, `expected` must also include `qdisc` and `mq_root`.
+The `mq_root` object requires `root_handle`, the full `leaf_count`, and `hooks`.
+For example, `{"qdisc": "fq", "hook_records": [], "mq_root": {"root_handle": "8001:", "leaf_count": 4, "hooks": []}}`
 requires four live TX queues with `fq` at parents `8001:1` through `8001:4`
 and an empty hook list. `tune_hosts` builds this expectation automatically.
 

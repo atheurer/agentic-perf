@@ -626,7 +626,7 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
 
 
 _QDISC_LINE = re.compile(
-    r"^qdisc\s+(?P<kind>\S+)\s+(?P<handle>[0-9a-fA-F]+:)\s+"
+    r"^qdisc\s+(?P<kind>\S+)\s+(?P<handle>[0-9a-fA-F]+:[0-9a-fA-F]*)\s+"
     r"(root\b|parent\s+(?P<parent>\S+))",
     re.IGNORECASE,
 )
@@ -642,32 +642,50 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
     root: str | None = None
     root_handle: str | None = None
     handles: set[str] = set()
-    hooks: set[str] = set()
+    hook_records: set[tuple[str, str, str]] = set()
     leaves: list[dict[str, str]] = []
     for raw in output.splitlines():
         line = raw.strip()
         match = _QDISC_LINE.match(line)
-        if not match:
+        if not match or (
+            match["kind"] not in {"clsact", "ingress"}
+            and not match["handle"].endswith(":")
+        ):
             if strict and line:
                 raise ValueError(f"unrecognized tc qdisc line: {line}")
             continue
         if strict:
             handles.add(match["handle"])
         kind = match["kind"]
-        if match["parent"] is None:
+        if kind in {"clsact", "ingress"}:
+            if strict:
+                parent = match["parent"]
+                if not parent or not re.fullmatch(r"[0-9a-fA-F]+:[0-9a-fA-F]+", parent):
+                    raise ValueError(f"invalid hook parent: {line}")
+                record = (kind, match["handle"].lower(), parent.lower())
+                if record in hook_records:
+                    raise ValueError(f"duplicate hook: {line}")
+                hook_records.add(record)
+        elif match["parent"] is None:
             if strict and root is not None:
                 raise ValueError("multiple root qdiscs")
             root = kind
             root_handle = match["handle"]
-        elif kind in {"clsact", "ingress"}:
-            hooks.add(kind)
         else:
             leaves.append({"kind": kind, "parent": match["parent"]})
     kinds = sorted({leaf["kind"] for leaf in leaves})
     return {
         "root": root,
         "root_handle": root_handle,
-        **({"handles": sorted(handles), "hooks": sorted(hooks)} if strict else {}),
+        **(
+            {
+                "handles": sorted(handles),
+                "hooks": sorted({kind for kind, _, _ in hook_records}),
+                "hook_records": [list(record) for record in sorted(hook_records)],
+            }
+            if strict
+            else {}
+        ),
         "leaves": leaves,
         "leaf_kinds": kinds,
         "uniform_leaf": kinds[0] if len(kinds) == 1 else None,

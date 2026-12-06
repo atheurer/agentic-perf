@@ -3592,7 +3592,7 @@ class _IncompleteQdiscError(ValueError):
 
 
 def _free_mq_handle(handles: list[str]) -> str:
-    used = {int(handle[:-1], 16) for handle in handles}
+    used = {int(handle.partition(":")[0], 16) for handle in handles}
     for candidates in (range(0x8001, 0xFFFF), range(1, 0x8001)):
         for major in candidates:
             if major not in used:
@@ -3744,12 +3744,15 @@ def _check_unknown_qdisc_classes(
             )
 
 
+def _verify_hook_records(expected: list, observed: list) -> None:
+    if observed != expected:
+        raise ValueError(f"expected hooks {expected}, saw {observed}")
+
+
 def _check_qdisc_hooks(result: dict, snapshot: dict) -> None:
     result["hooks"] = snapshot["hooks"]
-    if result["hooks"] != result["before_hooks"]:
-        raise ValueError(
-            f"expected hooks {result['before_hooks']}, saw {result['hooks']}"
-        )
+    result["hook_records"] = snapshot["hook_records"]
+    _verify_hook_records(result["before_hook_records"], snapshot["hook_records"])
 
 
 _QDISC_LIST_LIMIT = 64
@@ -3773,6 +3776,8 @@ def _qdisc_result(parsed: dict) -> dict:
         "root_handle": _qdisc_diagnostic(parsed["root_handle"])
         if parsed["root_handle"]
         else None,
+        "hooks": parsed["hooks"],
+        "hook_records": parsed["hook_records"],
         "leaves": _qdisc_result_leaves(parsed),
         "leaf_count": parsed["leaf_count"],
         "effective": effective,
@@ -3870,6 +3875,7 @@ async def _apply_interface_qdisc(
             require_mq=require_mq,
         )
         result["before_hooks"] = before["hooks"]
+        result["before_hook_records"] = before["hook_records"]
         if targets != ["root"]:
             result["before_leaf_count"] = before["leaf_count"]
             result["before_leaves"] = _qdisc_result_leaves(before)
@@ -5170,10 +5176,12 @@ async def _verify_host_tuning_one(
         if r_tc.exit_code:
             raise ValueError(f"tc qdisc show failed: {_qdisc_command_error(r_tc)}")
         qdisc_parsed = parse_tc_qdisc(tc_output, strict=True)
+        if "hook_records" in exp:
+            _verify_hook_records(exp["hook_records"], qdisc_parsed["hook_records"])
         if mq_root is not None:
             if not isinstance(mq_root, dict):
                 raise ValueError(
-                    "expected mq_root to contain the applied root_handle and leaf_count"
+                    "expected mq_root to contain the applied root_handle, leaf_count and hooks"
                 )
             expected_tx_queues = mq_root.get("leaf_count")
             if type(expected_tx_queues) is not int or expected_tx_queues < 1:
@@ -5187,7 +5195,11 @@ async def _verify_host_tuning_one(
                 raise ValueError(
                     f"expected mq {handle}, saw mq {qdisc_parsed['root_handle']}"
                 )
-            if "hooks" in mq_root and qdisc_parsed["hooks"] != mq_root["hooks"]:
+            if expected_qdisc is None:
+                raise ValueError("expected qdisc alongside mq_root")
+            if "hooks" not in mq_root:
+                raise ValueError("expected mq_root.hooks from the apply readback")
+            if qdisc_parsed["hooks"] != mq_root["hooks"]:
                 raise ValueError(
                     f"expected hooks {mq_root['hooks']}, saw {qdisc_parsed['hooks']}"
                 )
@@ -5212,7 +5224,6 @@ async def _verify_host_tuning_one(
         **summary,
         "interface": interface,
         "actual": actual_qdisc,
-        "hooks": qdisc_parsed["hooks"],
         "expected_tx_queues": expected_tx_queues,
         "expected": expected_qdisc,
         "ok": qdisc_ok,
@@ -5593,8 +5604,9 @@ async def verify_host_tuning(
     fail.
 
     To verify a preserved mq root, pass `expected["mq_root"]` with the applied
-    root_handle and leaf_count, alongside the requested qdisc. Include the
-    readback hooks list to check for added or missing ingress or clsact hooks.
+    root_handle, leaf_count and hooks list, alongside the requested qdisc.
+    For any root, pass the apply readback's hook_records in expected to verify
+    each ingress or clsact hook's kind, handle and parent.
 
     Also supported: `expected["coalesce"]` (snake_case key -> value; fields the
     driver reports as n/a are listed as not_applicable, not failed),
@@ -5703,6 +5715,7 @@ async def tune_hosts(targets: list[dict]) -> str:
             if qdisc is not None:
                 expected["qdisc"] = qdisc
                 tc = r["tc_qdisc"]
+                expected["hook_records"] = tc["hook_records"]
                 if tc["root"] == "mq":
                     expected["mq_root"] = {
                         "root_handle": tc["root_handle"],

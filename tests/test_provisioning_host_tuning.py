@@ -372,11 +372,15 @@ class TestTuneTcp:
         live_count: int | None,
         exit_code: int,
         applied_hook: str = "",
+        *,
+        initial_root: str = TC_MQ_HANDLES,
+        applied_root: str = TC_MQ_FQ,
+        preserve_multiqueue: bool = True,
     ) -> dict:
         reads = iter(
             [
-                SSHResult(stdout=TC_MQ_HANDLES + applied_hook),
-                SSHResult(stdout=TC_MQ_FQ + applied_hook),
+                SSHResult(stdout=initial_root + applied_hook),
+                SSHResult(stdout=applied_root + applied_hook),
                 SSHResult(stdout=snapshot, exit_code=exit_code),
             ]
         )
@@ -392,7 +396,14 @@ class TestTuneTcp:
         ssh = MockSSHExecutor()
         ssh.run = run
         result = await make_handlers(ssh)["tune_hosts"](
-            targets=[{"host": "sut", "interface": "eth0", "qdisc": "fq"}]
+            targets=[
+                {
+                    "host": "sut",
+                    "interface": "eth0",
+                    "qdisc": "fq",
+                    "preserve_multiqueue": preserve_multiqueue,
+                }
+            ]
         )
         return result["results"]["sut"]
 
@@ -417,6 +428,88 @@ class TestTuneTcp:
         assert check["hooks"] == ([observed] if observed else [])
         assert not check["ok"] and "expected hooks" in check["error"]
         assert host["status"] == "error"
+
+    @pytest.mark.parametrize(
+        ("initial_root", "preserve", "applied", "observed"),
+        [
+            pytest.param(
+                "qdisc fq_codel 0: root\n", True, "clsact ffff:", "", id="plain-dropped"
+            ),
+            pytest.param(
+                "qdisc fq_codel 0: root\n", True, "", "ingress ffff:", id="plain-added"
+            ),
+            pytest.param(
+                TC_MQ_HANDLES, False, "clsact ffff:", "", id="flattened-dropped"
+            ),
+            pytest.param(
+                TC_MQ_HANDLES,
+                False,
+                "clsact ffff:",
+                "clsact 8002:",
+                id="flattened-changed-handle",
+            ),
+        ],
+    )
+    async def test_final_hook_identity_on_plain_and_flattened_roots(
+        self, initial_root: str, preserve: bool, applied: str, observed: str
+    ) -> None:
+        def hook_line(hook: str) -> str:
+            return f"qdisc {hook} parent ffff:fff1" if hook else ""
+
+        plain = "qdisc fq 8001: root\n"
+        host = await self._tune_hosts_with_final_snapshot(
+            plain + hook_line(observed),
+            2,
+            0,
+            hook_line(applied),
+            initial_root=initial_root,
+            applied_root=plain,
+            preserve_multiqueue=preserve,
+        )
+        tc = host["steps"][0]["tune_tcp"]["tc_qdisc"]
+        assert tc["ok"]
+        verify = host["steps"][1]["verify"]
+        check = verify["checks"]["qdisc"]
+        expected = [[*applied.split(), "ffff:fff1"]] if applied else []
+        actual = [[*observed.split(), "ffff:fff1"]] if observed else []
+        assert tc["hook_records"] == expected
+        assert check["hook_records"] == actual
+        assert check["error"] == f"expected hooks {expected}, saw {actual}"
+        assert not check["ok"] and not verify["all_ok"] and host["status"] == "error"
+
+    @pytest.mark.parametrize(
+        ("hook_lines", "error"),
+        [
+            ("qdisc clsact ffff: parent ffff", "invalid hook parent"),
+            ("qdisc ingress bad!: parent ffff:fff1", "unrecognized tc qdisc line"),
+            ("qdisc clsact ffff: parent ffff:fff1\n" * 2, "duplicate hook"),
+            ("qdisc clsact ffff: parent ffff:fff2", "ffff:fff2"),
+        ],
+    )
+    async def test_apply_readback_validates_hook_identity(
+        self, hook_lines: str, error: str
+    ) -> None:
+        reads = iter(
+            [
+                TC_MQ_HANDLES + "qdisc clsact ffff: parent ffff:fff1",
+                TC_MQ_FQ + hook_lines,
+            ]
+        )
+
+        async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if command.startswith("tc qdisc show"):
+                return SSHResult(stdout=next(reads))
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="2")
+            return SSHResult(stdout="fq")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        assert result["status"] == "error" and not result["tc_qdisc"]["ok"]
+        assert error in result["tc_qdisc"]["error"]
 
     def test_free_mq_handle_collisions_and_exhaustion(self) -> None:
         assert _free_mq_handle(["8001:", "8002:"]) == "8003:"
@@ -3613,7 +3706,9 @@ class TestGetNicState:
             results={
                 "ethtool -l": SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE),
                 "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
-                "tc qdisc show": SSHResult(stdout=TC_MQ_LEAVES),
+                "tc qdisc show": SSHResult(
+                    stdout=TC_MQ_LEAVES + "qdisc clsact FFFF: parent FFFF:FFF1"
+                ),
                 "set -- /sys/class/net/": SSHResult(stdout="3"),
                 "for d in": SSHResult(stdout=_xps_readback({0: [192]})),
                 "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
@@ -3637,6 +3732,8 @@ class TestGetNicState:
         assert result["coalescing"]["values"]["rx_usecs"] == 8
         assert result["qdisc"]["root"] == "mq"
         assert result["qdisc"]["leaf_kinds"] == ["fq_codel", "pfifo_fast"]
+        assert result["qdisc"]["hooks"] == ["clsact"]
+        assert result["qdisc"]["hook_records"] == [["clsact", "ffff:", "ffff:fff1"]]
         assert result["xps"][0]["cpus"] == [192]
         assert result["mtu"] == 9000
         assert result["driver"] == "mlx5_core"
@@ -3712,7 +3809,7 @@ class TestVerifyExtended:
     ) -> None:
         expected = {"qdisc": "fq"}
         if require_mq:
-            expected["mq_root"] = {"root_handle": "8001:", "leaf_count": 2}
+            expected["mq_root"] = {"root_handle": "8001:", "leaf_count": 2, "hooks": []}
         result = await make_handlers(self._base())["verify_host_tuning"](
             host="sut", interface="eth0", expected=expected
         )
@@ -3720,20 +3817,34 @@ class TestVerifyExtended:
         if require_mq:
             assert "expected mq root, saw fq" in result["checks"]["qdisc"]["error"]
 
-    async def test_mq_expectation_requires_root_handle(self) -> None:
+    @pytest.mark.parametrize(
+        ("missing", "error"),
+        [
+            ("root_handle", "expected mq_root.root_handle"),
+            ("hooks", "expected mq_root.hooks"),
+            ("qdisc", "expected qdisc alongside mq_root"),
+        ],
+    )
+    async def test_mq_expectation_requires_apply_fields(
+        self, missing: str, error: str
+    ) -> None:
         ssh = self._base(
             {
                 "tc qdisc show": SSHResult(stdout=TC_MQ_FQ),
                 "queues/tx-*": SSHResult(stdout="2"),
             }
         )
+        mq = {"leaf_count": 2, "hooks": [], "root_handle": "8001:"}
+        expected = {"qdisc": "fq", "mq_root": mq}
+        if missing == "qdisc":
+            del expected[missing]
+        else:
+            del mq[missing]
         result = await make_handlers(ssh)["verify_host_tuning"](
-            host="sut",
-            interface="eth0",
-            expected={"qdisc": "fq", "mq_root": {"leaf_count": 2}},
+            host="sut", interface="eth0", expected=expected
         )
         assert not result["all_ok"]
-        assert "expected mq_root.root_handle" in result["checks"]["qdisc"]["error"]
+        assert error in result["checks"]["qdisc"]["error"]
 
     def _base(self, extra=None):
         results = {
