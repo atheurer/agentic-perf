@@ -2665,6 +2665,47 @@ async def test_selector_recovery_rejects_out_of_scope_refs(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "tools/key",
+        "tools/mykey",
+        "tools/KEY",
+        "tools/MyKey",
+        "tools/ApiKey",
+        "tools/api_key",
+        "tools/API_KEY",
+        "tools/apikey",
+        "tools/api-key",
+        "tools/Api-Key",
+        "benchmark/key",
+        "tools/secret",
+        "benchmark/secret",
+        "benchmark/Secret",
+        "tools/prod.env",
+        "tools/Prod.ENV",
+        "tools/.env",
+        "tools/secrets.env",
+        "tools/env",
+        "tools/Env",
+    ],
+)
+async def test_secret_selector_is_rejected_before_discovery(
+    installed_gateway: dict, ref: str
+) -> None:
+    from agents.skill_gateway import skill_context_gateway
+
+    result = json.loads(
+        await skill_context_gateway(
+            **installed_gateway, subject="harness/crucible", operation="read", ref=ref
+        )
+    )
+    assert result["reason"] == "invalid_ref"
+    assert "next_action" not in result
+    assert installed_gateway["mcp_adapter"].calls == []
+
+
+@pytest.mark.asyncio
 async def test_selector_recovery_budget_and_unavailable_metadata(
     installed_gateway: dict,
 ) -> None:

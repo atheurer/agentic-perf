@@ -134,9 +134,20 @@ document with that selector in `path` and follow its `read_action`. Discovery
 adds at most one named metadata ref. The subsequent read retrieves the
 installed metadata and reports any lookup failure.
 
-A direct read of a selector with a path component containing `password`
-(case-insensitive) returns `invalid_ref` without a `next_action` or a
-controller metadata call.
+A direct read of a bare selector with an excluded component returns
+`invalid_ref` without a `next_action` or a controller metadata call.
+The controller path filter checks each component case-insensitively and excludes
+
+- exact names `key`, `mykey`, `apikey`, `api_key`, `api-key`, `env`, `secret`,
+  `secrets`, `credential`, `credentials`, `.ssh`, `authorized_keys`, `id_rsa`,
+  `id_ed25519`, `known_hosts`, and `private_key`
+- components starting with `.git` or ending in `.key`, `.pem`, or `.env`
+  (including `.env` itself)
+- components containing `password` or `token` anywhere
+
+The same filter applies to controller document paths. For example,
+`docs/how-run-files-work.md` can be read using its returned document ref.
+`password-policy.md` is excluded because its name contains `password`.
 
 Controller snapshot provenance records the effective source, subject, controller,
 and requested path. Host document snapshots also record the resolved path.

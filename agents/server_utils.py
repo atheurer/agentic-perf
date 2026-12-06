@@ -789,7 +789,13 @@ def _controller_relative_path(path: str) -> str | None:
         or part.lower()
         in {
             ".ssh",
-            ".env",
+            "env",
+            "key",
+            "mykey",
+            "apikey",
+            "api_key",
+            "api-key",
+            "secret",
             "secrets",
             "credential",
             "credentials",
@@ -800,7 +806,7 @@ def _controller_relative_path(path: str) -> str | None:
             "private_key",
         }
         or part.lower().startswith(".git")
-        or part.lower().endswith((".pem", ".key"))
+        or part.lower().endswith((".pem", ".key", ".env"))
         or "token" in part.lower()
         or "password" in part.lower()
         for part in candidate.parts
