@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import traceback
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,17 @@ _POOL_KEY = "pool"
 _NAME_SELECTOR_KEY = "name"
 # Legacy selector key — auto-translated to name=.
 _DEVICE_SELECTOR_KEY = "device"
+
+
+def _call_site(depth: int = 6) -> str:
+    """Render the calling frames that led to a lease deletion.
+
+    A lease release is destructive and easy to trigger from an unexpected
+    caller, so the audit line carries the stack instead of only the lease
+    name.
+    """
+    frames = traceback.extract_stack()[:-2][-depth:]
+    return " <- ".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in frames)
 
 
 def _lease_already_released(exc: BaseException) -> bool:
@@ -219,6 +231,22 @@ def strip_board_selector_hosts(
             entry.pop("host", None)
             entry.pop("host_ref", None)
             entry.pop("host_provenance", None)
+
+
+def existing_lease_is_reusable(existing: Any, target_exporter: str) -> bool:
+    """Whether a lease found on a name collision can be kept.
+
+    The lease name is derived from the ticket id, so a collision usually means
+    this ticket already holds a lease from another dispatch. Reuse it when it
+    has not ended and is bound to the requested exporter (or not yet bound);
+    an ended lease, or one bound to a different exporter, is stale.
+    """
+    if existing is None or getattr(existing, "ended", False):
+        return False
+    bound = getattr(existing, "exporter_name", "") or ""
+    if target_exporter and bound and bound != target_exporter:
+        return False
+    return True
 
 
 class JumpstarterResourceProvider(ResourceProvider):
@@ -785,6 +813,40 @@ class JumpstarterResourceProvider(ResourceProvider):
                     break
                 except Exception as exc:
                     if "already exists" in str(exc):
+                        # The lease name is derived from the ticket id, so a
+                        # collision means this ticket already has a lease —
+                        # typically a second dispatch of the same ticket (or a
+                        # retry) rather than a stale reservation. Deleting it
+                        # would cancel an allocation another dispatch may
+                        # already be provisioning against, and the controller
+                        # would report it as released.
+                        #
+                        # Reuse the existing lease when it still satisfies the
+                        # request; only a lease that has ended, or that is
+                        # bound to a different exporter, is treated as stale.
+                        try:
+                            existing = await self._service.GetLease(name=lease_id)
+                        except Exception:
+                            existing = None
+                        if existing_lease_is_reusable(existing, target_exporter):
+                            logger.warning(
+                                "[jumpstarter] Reusing existing lease %s "
+                                "(exporter=%s) instead of deleting it",
+                                lease_id,
+                                getattr(existing, "exporter_name", "") or "pending",
+                            )
+                            lease = existing
+                            break
+                        if existing is not None:
+                            logger.warning(
+                                "[jumpstarter] Existing lease %s is stale "
+                                "(ended=%s, exporter=%s, requested=%s); "
+                                "replacing it",
+                                lease_id,
+                                getattr(existing, "ended", False),
+                                getattr(existing, "exporter_name", ""),
+                                target_exporter,
+                            )
                         # Release the stale lease before
                         # creating a new one. This is the
                         # natural cleanup point — we have
@@ -938,6 +1000,14 @@ class JumpstarterResourceProvider(ResourceProvider):
         assert self._service is not None
 
         try:
+            # Deleting a lease ends the board allocation and cannot be undone.
+            # Log it at WARNING with the calling frames so a release that no
+            # agent reports intent for can be traced back to its caller.
+            logger.warning(
+                "[lease-audit] delete lease=%s caller=%s",
+                reservation_id,
+                _call_site(),
+            )
             await self._service.DeleteLease(name=reservation_id)
             self._active_leases.pop(reservation_id, None)
             logger.info(f"[jumpstarter] Lease deleted: {reservation_id}")
