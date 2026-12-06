@@ -992,6 +992,11 @@ _LOCAL_TOOLS = [
                         "mentioned."
                     ),
                     "properties": {
+                        "ssh_key_management": {
+                            "type": "string",
+                            "enum": ["no_changes"],
+                            "description": "Extract restrictions on generating, copying, replacing, or authorizing SSH keys. They cover both agent and harness actions.",
+                        },
                         "package_mutation": {
                             "type": "object",
                             "description": "Record explicit restrictions on software installation and updates by role. Preserve SUT restrictions even when controller setup is authorized.",

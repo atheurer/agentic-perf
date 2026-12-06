@@ -1005,11 +1005,14 @@ class BenchmarkAgent(AgentBase):
         import uuid
 
         from providers.benchmark_identity import comparison_step_requested
+        from providers.directives import restricts_ssh_keys, ssh_key_rejection
 
         run_uuid = uuid.uuid4().hex[:8]
         ticket_id = getattr(self, "_ticket_id", None)
         if ticket_id:
             ticket = await self._get_ticket(ticket_id)
+            if restricts_ssh_keys((ticket or {}).get("custom_fields", {})):
+                return json.dumps(ssh_key_rejection("arcaflow-workflows"))
             if comparison_step_requested(ticket):
                 return json.dumps(
                     {

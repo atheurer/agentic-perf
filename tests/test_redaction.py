@@ -483,3 +483,10 @@ class TestDepthNodeCaps:
         assert isinstance(result, dict)
         serialized = json.dumps(result)
         assert SECRET not in serialized
+
+
+def test_unregistered_run_public_key_is_redacted():
+    from providers.redaction import Redactor
+
+    text = "ssh-ed25519 AAAAfixturematerial local-run"
+    assert "AAAAfixturematerial" not in Redactor().redact_string("ticket", text)

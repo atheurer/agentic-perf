@@ -140,6 +140,12 @@ DEFAULT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
     (
+        "ssh_public_key",
+        re.compile(
+            r"\b(?:ssh-[\w@.-]+|ecdsa-sha2-[\w@.-]+|sk-[\w@.-]+)[ \t]+AAAA[A-Za-z0-9+/=]+"
+        ),
+    ),
+    (
         "pem_block",
         re.compile(r"-----BEGIN [A-Z ]+-----[\s\S]+?-----END [A-Z ]+-----"),
     ),

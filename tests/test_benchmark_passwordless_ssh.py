@@ -463,3 +463,19 @@ class MockSkillProviderWithDefault:
 
     def __init__(self, default_harness: str) -> None:
         self.default_harness = default_harness
+
+
+@pytest.mark.asyncio
+async def test_no_changes_blocks_non_crucible_key_copy_before_ssh(monkeypatch):
+    import agents.benchmark.server as server
+
+    ssh = SequenceSSH()
+    handlers = _handlers(monkeypatch, ssh)
+    monkeypatch.setattr(
+        server, "_ticket", _ticket("zathras", {"ssh_key_management": "no_changes"})
+    )
+    result = await handlers["setup_passwordless_ssh"](
+        source="controller", targets=["endpoint"]
+    )
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert not ssh.calls

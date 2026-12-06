@@ -58,6 +58,7 @@ _CORE_DIRECTIVES: set[str] = {
     "system_config",
     "update_harness",
     "user_pre_run_approval",
+    "ssh_key_management",
     "ssh_host_key_policy",
     "package_mutation",
     "on_existing_install",
@@ -74,6 +75,7 @@ _CORE_DIRECTIVES: set[str] = {
 _CORE_ALIASES: dict[str, str] = {
     "exclude_host": "exclude_hosts",
     "kernel-comparison": "kernel_comparison",
+    "ssh-key-management": "ssh_key_management",
 }
 
 _CORE_DESCRIPTIONS: dict[str, str] = {
@@ -102,6 +104,7 @@ _CORE_DESCRIPTIONS: dict[str, str] = {
     "update_harness": "Update harness packages on target before benchmark (bool)",
     "jumpstarter_serial": "Enable Jumpstarter serial capture mode (bool)",
     "user_pre_run_approval": "Require user approval before executing the benchmark (bool, default true)",
+    "ssh_key_management": "Extract no_changes when the user prohibits generating, replacing, copying or authorizing SSH keys, including changes made by the harness.",
     "ssh_host_key_policy": "Changed SSH host keys: 'ask' (default) or 'replace' when explicitly authorized",
     "package_mutation": "Role-specific installation policy: map controller and/or target to read_only or allow. Extract explicit no-update or no-package-change restrictions as read_only. Target installation requires operator-supplied structured authorization.",
     "on_existing_install": "Policy for pre-existing installations: 'reinstall', 'update', 'skip', or 'ask_user'",
@@ -188,6 +191,26 @@ def get_recognized_directives() -> set[str]:
     except ImportError:
         pass
     return _CORE_DIRECTIVES | _contributed_directives
+
+
+def restricts_ssh_keys(fields: dict[str, Any]) -> bool:
+    directives = fields.get("directives", {})
+    return isinstance(directives, dict) and any(
+        key in directives and directives[key] != "allow"
+        for key in ("ssh_key_management", "ssh-key-management")
+    )
+
+
+def ssh_key_rejection(harness: str, behavior: str = "") -> dict[str, str]:
+    behavior = (
+        behavior or f"{harness} does not guarantee a launch without SSH key changes."
+    )
+    return {
+        "status": "rejected",
+        "reason_code": "ssh_key_management_restricted",
+        "harness": harness,
+        "message": f"{behavior} Ask the ticket owner to select or upgrade to a harness with an enforced no-key mode, or explicitly relax ssh_key_management to allow.",
+    }
 
 
 def reserve_without_os_requested(directives: Any) -> bool:
@@ -362,6 +385,14 @@ def normalize_directives(
                 elif isinstance(value, bool) and not value:
                     applied.append(f"'{key}'=false skipped (no reboot method to infer)")
                     continue
+            if canonical == "ssh_key_management" and value not in (
+                "allow",
+                "no_changes",
+            ):
+                unrecognized.append(
+                    "Invalid ssh_key_management value. Enforcing no_changes."
+                )
+                value = "no_changes"
             if canonical == "sample_count":
                 original_value = value
                 converted = _coerce_sample_count(value)
@@ -377,6 +408,12 @@ def normalize_directives(
                         conversion_note = "'sample_count' value converted to an integer"
 
             if canonical in normalized:
+                if canonical == "ssh_key_management" and value == "no_changes":
+                    normalized[canonical] = value
+                    applied.append(
+                        "Retained no_changes for duplicate ssh_key_management directives."
+                    )
+                    continue
                 logger.warning(
                     "[directives] Duplicate key after normalization: "
                     "'%s' -> '%s' (already set, ignoring)",

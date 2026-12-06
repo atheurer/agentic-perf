@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -2509,3 +2510,146 @@ async def test_execute_uses_typed_approval_rejection(
     error = ValueError("unrelated validation failure")
     with pytest.raises(ValueError, match="unrelated validation failure"):
         await case.execute()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capability", [None, "no_changes", ["generate"]])
+async def test_restricted_launch_stops_before_approval_and_controller_effects(
+    tmp_path, monkeypatch, capability
+):
+    _, calls = _crucible_fixture(tmp_path, monkeypatch)
+    server = benchmark_server
+    server._ticket["custom_fields"]["directives"] = {"ssh_key_management": "no_changes"}
+    adapter = server._crucible_mcp
+    monkeypatch.setattr(adapter, "health_check", AsyncMock(), raising=False)
+    monkeypatch.setattr(
+        adapter, "contract_info", {"ssh_key_management_modes": capability}
+    )
+    monkeypatch.setattr(server, "_crucible_identity_preflight", AsyncMock())
+    monkeypatch.setattr(server._BenchmarkOperation, "acquire", AsyncMock())
+    for _ in range(2):
+        result = await _execute()
+        assert result["reason_code"] == "ssh_key_management_restricted"
+        assert "authorized_keys" in result["message"] and "upgrade" in result["message"]
+    assert adapter.calls == calls == []
+    server._BenchmarkOperation.acquire.assert_not_awaited()
+    server._crucible_identity_preflight.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restricted_launch_binds_mode_on_both_starts(tmp_path, monkeypatch):
+    _crucible_fixture(tmp_path, monkeypatch, expire_first_start=True)
+    benchmark_server._ticket["custom_fields"]["directives"] = {
+        "ssh_key_management": "no_changes"
+    }
+    adapter = benchmark_server._crucible_mcp
+    monkeypatch.setattr(adapter, "health_check", AsyncMock(), raising=False)
+    monkeypatch.setattr(
+        adapter, "contract_info", {"ssh_key_management_modes": ["no_changes"]}
+    )
+    assert (await _execute())["status"] == "completed"
+    assert [
+        args["ssh_key_management"]
+        for name, args in adapter.calls
+        if name == "start_run"
+    ] == ["no_changes"] * 2
+
+
+@pytest.mark.asyncio
+async def test_expired_plan_observes_new_key_restriction_before_reprepare(
+    tmp_path, monkeypatch
+):
+    async def restrict():
+        benchmark_server._ticket["custom_fields"]["directives"] = {
+            "ssh_key_management": "no_changes"
+        }
+
+    _crucible_fixture(tmp_path, monkeypatch, expire_first_start=True, launch=restrict)
+    assert (await _execute())["reason_code"] == "ssh_key_management_restricted"
+    adapter = benchmark_server._crucible_mcp
+    assert adapter.start_count == adapter.prepare_count == 1
+
+
+@pytest.mark.asyncio
+async def test_allowed_launch_records_key_files_and_confirmed_cleanup(
+    tmp_path, monkeypatch
+):
+    _crucible_fixture(
+        tmp_path,
+        monkeypatch,
+        statuses=[
+            {"state": "running", "run_directory": "/runs/fixture"},
+            {"state": "failed", "exit_code": 1},
+        ],
+    )
+    benchmark_server._ticket["custom_fields"]["directives"] = {
+        "ssh_key_management": "allow"
+    }
+    monkeypatch.setattr(
+        benchmark_server,
+        "observe_crucible_run_keys",
+        AsyncMock(side_effect=[("present", "present"), ("present", "absent")]),
+    )
+    note = AsyncMock()
+    monkeypatch.setattr(benchmark_server, "_add_execution_note", note)
+    result = await _execute()
+    assert result["status"] == "failed"
+    evidence = result["harness_ssh_key_lifecycle"]
+    assert evidence == {
+        "run_key_generation": "observed",
+        "run_key_files": "present",
+        "controller_authorized_keys_entry": "absent",
+        "authorization_added": "observed",
+        "authorization_cleanup": "removed",
+    }
+    assert json.dumps(evidence) in note.await_args.args[1]
+    assert (await _execute())["harness_ssh_key_lifecycle"] == evidence
+    note.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_no_key_rejection_has_one_terminal_audit_event(tmp_path, monkeypatch):
+    from agents.mcp_audit import MCPAuditMiddleware
+    from providers.tracing import LifecycleState
+    from tests.test_mcp_audit import _request
+
+    _crucible_fixture(tmp_path, monkeypatch)
+    benchmark_server._ticket["custom_fields"]["directives"] = {
+        "ssh_key_management": "no_changes"
+    }
+    events = []
+    middleware = MCPAuditMiddleware(
+        "benchmark-agent", ticket_id="T-788", agent_id="benchmark", record=events.append
+    )
+    middleware._client = SimpleNamespace(
+        operation_acquire=lambda *_: {
+            "status": "acquired",
+            "operation": {"fencing_generation": 1},
+        },
+        operation_transition=lambda *args, **kwargs: None,
+    )
+    request = _request("restricted", ticket="T-788")
+    request.message.meta.model_extra["agentic-perf"].update(
+        {"idempotency_key": "restricted", "idempotency_request_hash": "hash"}
+    )
+    tool = await benchmark_server.mcp.get_tool("execute_benchmark")
+    result = await middleware.on_call_tool(
+        request.copy(
+            message=request.message.model_copy(update={"name": "execute_benchmark"})
+        ),
+        lambda _: tool.run(
+            {
+                "controller": "controller",
+                "validation_id": "val-788",
+                "approval_request_id": "approval-1",
+            }
+        ),
+    )
+    assert (
+        json.loads(result.content[0].text)["reason_code"]
+        == "ssh_key_management_restricted"
+    )
+    assert [event.lifecycle.state for event in events] == [
+        LifecycleState.REQUEST_RECEIVED,
+        LifecycleState.RESPONSE_SENT,
+    ]

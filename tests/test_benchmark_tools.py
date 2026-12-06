@@ -901,6 +901,7 @@ async def test_crucible_execution_uses_prepare_start_and_distinct_ids(benchmark_
         "prepare_run",
         "start_run",
         "get_run_status",
+        "get_run_logs",
         "get_run_summary",
     ]
     prepare = benchmark_mcp.calls[1]
@@ -1044,9 +1045,11 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
     assert result["status"] == "completed", result
     assert benchmark_mcp.start_count == 1
     if ticket_id:
-        post.assert_awaited_once()
-        assert post.await_args.args[0].endswith(f"/approvals/{approval_id}/consume")
-        assert post.await_args.kwargs["json"]["validation_id"] == validation_id
+        consume, lifecycle = post.await_args_list
+        assert consume.args[0].endswith(f"/approvals/{approval_id}/consume")
+        assert consume.kwargs["json"]["validation_id"] == validation_id
+        assert lifecycle.args[0].endswith(f"/tickets/{ticket_id}/comments")
+        assert "Crucible SSH key lifecycle" in lifecycle.kwargs["json"]["body"]
         claim_launch_fence.assert_awaited_once()
         release_launch_fence.assert_awaited_once()
     else:
@@ -2298,3 +2301,26 @@ def test_every_requirement_class_has_a_capability():
         if entry["verifies"] in REQUIREMENT_CLASSES
     )
     assert REQUIREMENT_CLASSES <= covered
+
+
+@pytest.mark.asyncio
+async def test_validate_refuses_legacy_key_lifecycle_before_controller_validation(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible", "ssh_key_management": "no_changes"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(benchmark_mcp, "health_check", AsyncMock(), raising=False)
+    handlers = _benchmark_handlers_with_mcp()
+    result = await handlers["validate_benchmark"](
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        controller="controller.example",
+    )
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert not result["valid"] and not benchmark_mcp.calls

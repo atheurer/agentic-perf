@@ -861,3 +861,25 @@ class TestSuiteAutoCorrection:
 
         assert ticket["status"] == "awaiting_hardware"
         assert updated_fields["directives"]["power_off_delay"] == 10
+
+
+@pytest.mark.asyncio
+async def test_no_key_changes_extracted_and_preserved():
+    from agents.triage.agent import _LOCAL_TOOLS
+
+    submit = next(t for t in _LOCAL_TOOLS if t.name == "submit_triage_result")
+    schema = submit.input_schema["properties"]["directives"]["properties"][
+        "ssh_key_management"
+    ]
+    assert schema["enum"] == ["no_changes"]
+    assert "copying" in schema["description"]
+    _, _, fields = await _complete_triage_result(
+        {
+            "benchmark_suite": "uperf",
+            "required_hosts": [{"roles": ["client"]}],
+            "directives": {"ssh_key_management": "no_changes"},
+        },
+        _make_provider(),
+        description="Do not generate, replace, or copy SSH keys.",
+    )
+    assert fields["directives"]["ssh_key_management"] == "no_changes"

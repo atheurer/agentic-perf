@@ -763,3 +763,37 @@ def test_runfile_redaction_covers_nested_credential_names_and_arg_values():
     assert '"ordinary_value":"preserve-this-ordinary-value"' in redacted
     assert '"password_policy":"preserve-password-policy"' in redacted
     assert '"tokenizer":"preserve-tokenizer-config"' in redacted
+
+
+@pytest.mark.asyncio
+async def test_key_evidence_reader_returns_only_run_specific_metadata(
+    tmp_path, monkeypatch
+):
+    _set_remote_run_root_for_test(monkeypatch, str(tmp_path))
+    session = RUN_PATH.rsplit("--", 1)[1]
+    run = tmp_path / Path(RUN_PATH).name
+    keys = run / "config" / "ssh"
+    keys.mkdir(parents=True)
+    (keys / session).touch()
+    (keys / (session + ".pub")).touch()
+    authorization = tmp_path / "authorization-fixture"
+    authorization.write_text(f"fixture crucible-run-{session}@host\n")
+
+    async def execute(host, command, timeout, mutating):
+        assert host == "controller" and mutating is False
+        args = shlex.split(command)
+        args[2] = args[2].replace("/root/.ssh/authorized_keys", str(authorization))
+        result = subprocess.run(args, capture_output=True, text=True)
+        return SimpleNamespace(exit_code=result.returncode, stdout=result.stdout)
+
+    ssh = SimpleNamespace(run=execute)
+    probe = crucible_run_provider.observe_crucible_run_keys
+    assert await probe(ssh, "controller", str(run)) == ("present", "present")
+    authorization.write_text("fixture crucible-run-unrelated@host\n")
+    assert await probe(ssh, "controller", str(run)) == ("present", "absent")
+    authorization.unlink()
+    assert await probe(ssh, "controller", str(run)) == ("present", "unknown")
+    assert await probe(ssh, "controller", str(tmp_path.parent / run.name)) == (
+        "unknown",
+        "unknown",
+    )

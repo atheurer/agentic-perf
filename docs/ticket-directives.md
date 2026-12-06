@@ -288,10 +288,27 @@ To target a specific board instance:
 |---|---|---|
 | `on_existing_install` | How to handle existing harness | `reinstall`, `update`, `skip`, `ask_user` (default is provider/agent choice) |
 | `user_pre_run_approval` | Require approval before benchmark | `true`, `false` |
+| `ssh_key_management` | User and harness SSH credential changes during benchmark launches | `no_changes`, `allow` (default) |
 | `ssh_host_key_policy` | Non-Crucible handling of changed controller-to-endpoint host keys | `ask` (default), `replace` |
 | `host_cleanup` | Host cleanup policy | `required` (default), `skip` |
 | `firewall_policy` | Firewall handling | `flush` |
 | `skip_teardown` | Keep hosts after run | `true` |
+
+Triage extracts `ssh_key_management: no_changes` from prohibitions on generating,
+replacing, copying, or authorizing SSH keys. Unknown values enforce the restriction.
+With this directive, execution requires the connected harness to enforce a
+key-free launch. For Crucible, the live `crucible_info` response must advertise
+`"ssh_key_management_modes": ["no_changes"]`. This opts the controller into a
+contract to enforce `ssh_key_management: "no_changes"` on `start_run` before
+making any key changes, including on failure. Stock controllers that generate
+run keys cannot pass this check. An endpoint SSH profile does not establish
+this capability. Other benchmark adapters currently lack this contract.
+
+For a Crucible launch the ticket comment and execution result report observed
+run key files and the run-specific controller authorization entry. Cleanup is
+confirmed when an observed entry disappears. Log markers describe attempts.
+Missing run identity or inaccessible evidence yields an unknown outcome.
+Agentic-perf leaves retained run files and recovery decisions to the operator.
 
 `ssh_host_key_policy` applies only to non-Crucible harnesses.
 `ssh_host_key_policy: replace` authorizes the benchmark agent to replace a

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shlex
 import sys
@@ -23,8 +24,10 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from agents.mcp_audit import create_ticket_mcp
+from agents.server_utils import fetch_ticket
 from agents.tool_ownership import ownership_metadata, require_ticket_harness
 from providers.benchmark_identity import comparison_step_requested
+from providers.directives import restricts_ssh_keys, ssh_key_rejection
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +247,9 @@ async def execute_arcaflow_plugin(
             if not specified.
     """
     await _require_tool_owner(_ARCAFLOW_PLUGIN_OWNER)
+    ticket = await fetch_ticket() if os.environ.get("TICKET_ID") else _ticket
+    if restricts_ssh_keys((ticket or {}).get("custom_fields", {})):
+        return json.dumps(ssh_key_rejection("arcaflow-plugins"))
     if comparison_step_requested(_ticket or {}):
         return json.dumps(
             {

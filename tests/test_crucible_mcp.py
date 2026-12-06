@@ -506,3 +506,26 @@ async def test_call_tool_http_status_precedence_is_order_independent():
             await instance.call_tool("crucible_info", {})
 
     assert exc_info.value.retry_classification == "ambiguous_after_send"
+
+
+@pytest.mark.asyncio
+async def test_reconnect_must_still_support_restricted_start(monkeypatch):
+    instance, client, _ = adapter()
+    legacy_info = client.info
+    client.info = json.dumps(
+        {**json.loads(legacy_info), "ssh_key_management_modes": ["no_changes"]}
+    )
+    original = client.call_tool
+    attempts = []
+
+    async def lose_connection(name, arguments, **kwargs):
+        if name == "start_run":
+            attempts.append(arguments)
+            client.info = legacy_info
+            raise MCPToolCallError("offline", "transport_before_send")
+        return await original(name, arguments)
+
+    monkeypatch.setattr(client, "call_tool", lose_connection)
+    with pytest.raises(MCPToolCallError, match="cannot enforce"):
+        await instance.call_tool("start_run", {"ssh_key_management": "no_changes"})
+    assert attempts == [{"ssh_key_management": "no_changes"}]

@@ -314,3 +314,28 @@ class TestFormatReport:
         )
         assert "normalization" in report.lower()
         assert "Unrecognized" in report
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("allow", "allow"),
+        ("no_changes", "no_changes"),
+        (None, "no_changes"),
+        ({"unexpected": "value"}, "no_changes"),
+    ],
+)
+def test_ssh_key_management_fails_closed(value, expected):
+    normalized, _, warnings = normalize_directives({"ssh_key_management": value})
+    assert normalized == {"ssh_key_management": expected}
+    assert bool(warnings) == (value != expected)
+
+
+def test_ssh_key_alias_cannot_shadow_restriction():
+    for directives in (
+        {"ssh-key-management": "allow", "ssh_key_management": "no_changes"},
+        {"ssh_key_management": "no_changes", "ssh-key-management": "allow"},
+    ):
+        assert normalize_directives(directives)[0] == {
+            "ssh_key_management": "no_changes"
+        }

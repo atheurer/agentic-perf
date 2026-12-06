@@ -16,6 +16,16 @@ from providers.execution import AmbiguousHTTPReplayError, AuditedSubprocessRunne
 from providers.tracing import bind_trace_context, new_trace_context, reset_trace_context
 
 
+@pytest.fixture(autouse=True)
+def _current_boot_ticket(monkeypatch):
+    from agents.benchmark import server
+
+    async def fetch():
+        return server._ticket
+
+    monkeypatch.setattr(server, "fetch_ticket", fetch)
+
+
 def _make_mock_stream(data: bytes = b"") -> MagicMock:
     """Create a mock async stream reader that yields data then EOF."""
     returns = [data[i : i + 65536] for i in range(0, len(data), 65536)] + [b""]
