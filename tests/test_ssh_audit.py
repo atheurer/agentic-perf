@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -388,17 +389,37 @@ async def test_ssh_run_is_detached_from_callers_terminal(
     assert captured["input"] is None
 
 
-async def test_explicit_ticket_read_only_records_resolved_classification(
+async def test_qdisc_preflight_records_ticket_read_only_and_redacts_transport_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agents.provisioning import server
+    from providers.redaction import Redactor
+
+    secret = "secret-for-preflight-test"
+    redactor = Redactor()
+    redactor.register("PERF-SSH", "ssh.password", secret)
+    monkeypatch.setattr(server, "get_shared_redactor", lambda: redactor)
+    ticket = {
+        "id": "PERF-SSH",
+        "custom_fields": {"host_bindings": {"H1": {"ssh_host": "host"}}},
+    }
+
+    async def active_ticket(ticket_id: str) -> dict:
+        return ticket
+
+    monkeypatch.setattr(server, "assert_ticket_active", active_ticket)
+    monkeypatch.setattr(server, "_ticket", ticket)
     events: list[object] = []
 
     class Process:
         pid = 23
-        returncode = 0
+        returncode = 255
 
         async def communicate(self, input=None):
-            return b"ok", b""
+            return (
+                b"remote output",
+                f"Connection lost {secret} {'x' * 800}tail".encode(),
+            )
 
     async def spawn(*_args: object, **_kwargs: object) -> Process:
         return Process()
@@ -410,7 +431,20 @@ async def test_explicit_ticket_read_only_records_resolved_classification(
             "Recorder", (), {"record_critical": lambda _, event: events.append(event)}
         )(),
     )
-    await executor.run("host", "echo ok", mutating=False)
+    monkeypatch.setattr(server, "_initialized", True)
+    monkeypatch.setattr(server, "_ssh", executor)
+    result = json.loads(
+        await server.tune_hosts(
+            targets=[
+                {"host": "host", "interface": "eth0", "channels": 2, "qdisc": "fq"}
+            ]
+        )
+    )["results"]["host"]
+    assert result["steps"] == [] and result["status"] == "error"
+    (message,) = result["errors"]
+    assert "remote output" in message and "Connection lost" in message
+    assert secret not in message and "tail" not in message
+    assert len(message) < 600
     assert events[0].attributes["resolved_mutating"] is False
 
 

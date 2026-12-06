@@ -641,6 +641,7 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
     """
     root: str | None = None
     root_handle: str | None = None
+    handles: set[str] = set()
     leaves: list[dict[str, str]] = []
     for raw in output.splitlines():
         line = raw.strip()
@@ -649,6 +650,8 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
             if strict and line:
                 raise ValueError(f"unrecognized tc qdisc line: {line}")
             continue
+        if strict:
+            handles.add(match["handle"])
         kind = match["kind"]
         if match["parent"] is None:
             if strict and root is not None:
@@ -662,6 +665,7 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
     return {
         "root": root,
         "root_handle": root_handle,
+        **({"handles": sorted(handles)} if strict else {}),
         "leaves": leaves,
         "leaf_kinds": kinds,
         "uniform_leaf": kinds[0] if len(kinds) == 1 else None,

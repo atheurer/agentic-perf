@@ -272,12 +272,19 @@ class TestTuneNic:
 # ---------------------------------------------------------------------------
 
 
+TC_MQ_HANDLES = """\
+qdisc mq 8001: root
+qdisc fq_codel 0: parent 8001:1
+qdisc fq_codel 0: parent 8001:2
+"""
+
+
 class TestTuneTcp:
     @pytest.mark.asyncio
     async def test_sets_bbr_and_fq_with_tc(self):
         commands_run = []
 
-        async def smart_run(host, command, timeout=300):
+        async def smart_run(host, command, timeout=300, **kwargs):
             commands_run.append(command)
             if "sysctl -n net.ipv4.tcp_congestion_control" in command:
                 return SSHResult(stdout="bbr")
@@ -320,16 +327,18 @@ class TestTuneTcp:
     async def test_direct_preserve_multiqueue(
         self, value: object, preserve: bool
     ) -> None:
-        before = "qdisc mq 0: root\nqdisc pfifo_fast 0: parent :1"
+        before = "qdisc mq 8001: root\nqdisc pfifo_fast 0: parent 8001:1"
         after = (
-            "qdisc mq 0: root\nqdisc fq 8001: parent :1"
+            "qdisc mq 8001: root\nqdisc fq 8001: parent 8001:1"
             if preserve
             else "qdisc fq 8001: root"
         )
         reads = iter([before, after])
         commands = []
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
             commands.append(command)
             return SSHResult(
                 stdout=next(reads) if command.startswith("tc qdisc show") else "fq"
@@ -341,7 +350,7 @@ class TestTuneTcp:
             host="sut", interface="eth0", qdisc="fq", preserve_multiqueue=value
         )
         assert result["status"] == "ok", result["errors"]
-        target = "parent :1" if preserve else "root"
+        target = "parent 8001:1" if preserve else "root"
         assert f"tc qdisc replace dev eth0 {target} fq 2>&1" in commands
 
     @pytest.mark.parametrize(
@@ -455,6 +464,7 @@ class TestTuneTcp:
         preserve: bool,
     ) -> None:
         root = "mq"
+        original_handle = root_handle
         queues = {
             parent: "fq_codel" if i % 2 else "pfifo_fast"
             for i, parent in enumerate(parents)
@@ -462,8 +472,10 @@ class TestTuneTcp:
         tc_calls = []
         ssh = MockSSHExecutor()
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
-            nonlocal root
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
+            nonlocal root, root_handle
             if command.startswith("tc qdisc "):
                 tc_calls.append(command)
                 if command.startswith("tc qdisc show"):
@@ -478,8 +490,17 @@ class TestTuneTcp:
                     return SSHResult(stdout="\n".join(lines))
                 words = command.split()
                 if words[5] == "root":
-                    root = words[6]
-                    queues.clear()
+                    if words[6] == "handle":
+                        root_handle = words[7]
+                        reset = {
+                            root_handle + p.split(":")[1]: "fq_codel"
+                            for p in reversed(queues)
+                        }
+                        queues.clear()
+                        queues.update(reset)
+                    else:
+                        root = words[6]
+                        queues.clear()
                 else:
                     queues[words[6]] = words[7]
             return SSHResult(stdout="fq")
@@ -495,9 +516,14 @@ class TestTuneTcp:
         assert verify["root"] == ("mq" if preserve else "fq")
         assert verify["leaf_kinds"] == (["fq"] if preserve else [])
         show = "tc qdisc show dev eth0 2>&1"
+        setup = []
+        if preserve and original_handle == "0:":
+            setup = ["tc qdisc replace dev eth0 root handle 8001: mq 2>&1", show]
+            parents = ["8001" + parent for parent in reversed(parents)]
         targets = [f"parent {parent}" for parent in parents] if preserve else ["root"]
         assert tc_calls == [
             show,
+            *setup,
             *(f"tc qdisc replace dev eth0 {target} fq 2>&1" for target in targets),
             show,
             show,
@@ -612,7 +638,9 @@ class TestTuneTcp:
         reads = iter(["qdisc tbf 1: root\nqdisc fq 2: parent 1:1", "qdisc fq 3: root"])
         commands = []
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
             commands.append(command)
             return SSHResult(stdout=next(reads) if command == show else "fq")
 
@@ -624,6 +652,131 @@ class TestTuneTcp:
         assert result["status"] == "ok", result["errors"]
         assert result["tc_qdisc"]["leaves"] == []
         assert commands[:3] == [show, "tc qdisc replace dev eth0 root fq 2>&1", show]
+
+    @pytest.mark.parametrize("transport_error", [False, True])
+    async def test_mq_recreation_failure_has_no_grafts(
+        self, transport_error: bool
+    ) -> None:
+        commands = []
+        recreate = "tc qdisc replace dev eth0 root handle 8002: mq"
+
+        async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            commands.append(command)
+            if command.startswith("tc qdisc show"):
+                return SSHResult(stdout="qdisc mq 0: root\nqdisc fq 8001: parent :a")
+            if transport_error:
+                raise ConnectionError("connection lost")
+            return SSHResult(exit_code=2, stderr="device busy")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        tc = result["tc_qdisc"]
+        assert commands == ["tc qdisc show dev eth0 2>&1", recreate + " 2>&1"]
+        assert not tc["ok"] and recreate in tc["error"]
+        assert ("connection lost" if transport_error else "device busy") in tc["error"]
+        assert tc["attempted_parents"] == tc["changed_parents"] == []
+
+    @pytest.mark.parametrize(
+        ("snapshot", "error"),
+        [
+            ("qdisc fq 8001: root", "expected mq 8001:"),
+            ("qdisc mq 8002: root\nqdisc fq 0: parent 8002:1", "expected mq 8001:"),
+            ("qdisc mq 8001: root\nqdisc htb 10: parent 8001:1", "classful htb"),
+        ],
+    )
+    async def test_recreated_mq_reinspected_before_grafting(
+        self, snapshot: str, error: str
+    ) -> None:
+        show = "tc qdisc show dev eth0 2>&1"
+        reads = iter([TC_MQ_LEAVES, snapshot])
+        commands = []
+
+        async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            commands.append(command)
+            return SSHResult(stdout=next(reads) if command == show else "")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        assert commands == [
+            show,
+            "tc qdisc replace dev eth0 root handle 8001: mq 2>&1",
+            show,
+        ]
+        tc = result["tc_qdisc"]
+        assert not tc["ok"] and error in tc["error"]
+        assert tc["recreated_root_handle"] == "8001:" and tc["attempted_parents"] == []
+
+    @pytest.mark.parametrize(
+        ("post_nic", "attempts", "error"),
+        [
+            (["qdisc mq 8001: root", TC_MQ_HANDLES], 2, None),
+            (
+                ["qdisc mq 8001: root\nqdisc fq 0: parent 8001:2"] * 3,
+                3,
+                "expected at least 2 mq leaves",
+            ),
+            (["qdisc mq 8001: root"] * 3, 3, "could not identify any mq queue leaves"),
+            ([TC_MQ_HANDLES.replace("fq_codel", "htb", 1)], 1, "classful htb"),
+            (["qdisc htb 10: parent 8001:1"], 1, "protected leaf"),
+        ],
+    )
+    async def test_post_nic_inspection_before_any_replacement(
+        self,
+        post_nic: list[str],
+        attempts: int,
+        error: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        delay = AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", delay)
+        show = "tc qdisc show dev eth0 2>&1"
+        reads = iter([TC_MQ_HANDLES, *post_nic])
+        final = TC_MQ_HANDLES.replace("fq_codel", "fq")
+        calls = []
+
+        async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            calls.append(command)
+            if command == show:
+                return SSHResult(stdout=next(reads, final))
+            if command.startswith("ethtool -l"):
+                return SSHResult(
+                    stdout=ETHTOOL_L_ONE_QUEUE.replace(
+                        "Combined:    1\n", "Combined:    2\n"
+                    )
+                    if calls.count(command) > 1
+                    else ETHTOOL_L_ONE_QUEUE
+                )
+            return SSHResult(stdout="fq")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        target = {"host": "sut", "interface": "eth0", "channels": 2, "qdisc": "fq"}
+        result = (await make_handlers(ssh)["tune_hosts"](targets=[target]))["results"][
+            "sut"
+        ]
+        assert calls[: 3 + attempts] == [
+            show,
+            "ethtool -l eth0 2>&1",
+            "ethtool -L eth0 combined 2 2>&1",
+            *([show] * attempts),
+        ]
+        assert delay.await_count == attempts - 1
+        if error:
+            assert result["status"] == "error" and error in result["errors"][0]
+            assert len(calls) == 3 + attempts
+        else:
+            assert result["status"] == "ok", result["errors"]
+            assert calls[3 + attempts].startswith(
+                "tc qdisc replace dev eth0 parent 8001:1"
+            )
 
     async def test_tune_hosts_requires_interface_for_qdisc_before_mutation(
         self,
@@ -655,14 +808,16 @@ class TestTuneTcp:
         show = "tc qdisc show dev eth0 2>&1"
         channels = "ethtool -l eth0 2>&1"
         resize = "ethtool -L eth0 combined 4 2>&1"
-        queues = {":1": "fq_codel"}
+        queues = {"8001:1": "fq_codel"}
         commands = []
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
             if command.startswith(("tc qdisc ", "ethtool -l ", "ethtool -L ")):
                 commands.append(command)
             if command == show:
-                lines = ["qdisc mq 0: root"]
+                lines = ["qdisc mq 8001: root"]
                 lines.extend(
                     f"qdisc {kind} 0: parent {p}" for p, kind in queues.items()
                 )
@@ -673,7 +828,7 @@ class TestTuneTcp:
                 )
                 return SSHResult(stdout=output)
             if command == resize:
-                queues.update({f":{i}": "fq_codel" for i in range(2, 5)})
+                queues.update({f"8001:{i}": "fq_codel" for i in range(2, 5)})
             if command.startswith("tc qdisc replace"):
                 parent, kind = command.split()[6:8]
                 queues[parent] = kind
@@ -691,7 +846,10 @@ class TestTuneTcp:
             channels,
             resize,
             show,
-            *(f"tc qdisc replace dev eth0 parent :{i} fq 2>&1" for i in range(1, 5)),
+            *(
+                f"tc qdisc replace dev eth0 parent 8001:{i} fq 2>&1"
+                for i in range(1, 5)
+            ),
             show,  # tune_tcp readback
             show,
             channels,  # final host verification
@@ -781,23 +939,27 @@ class TestTuneTcp:
         ("output", "exit_code", "error"),
         [
             (
-                "qdisc mq 0: root\nqdisc fq 0: parent :1\nqdisc fq 0: parent :2",
+                "qdisc mq 8001: root\nqdisc fq 0: parent 8001:1\nqdisc fq 0: parent 8001:2",
                 2,
                 "exit 2",
             ),
             ("garbage", 0, "unrecognized"),
-            ("qdisc fq 0: root", 0, "expected mq 0:"),
-            ("qdisc mq 8001: root", 0, "expected mq 0:"),
-            ("qdisc mq 0: root\nqdisc fq 0: parent :2", 0, "missing parents [':1']"),
+            ("qdisc fq 0: root", 0, "expected mq 8001:"),
+            ("qdisc mq 8002: root", 0, "expected mq 8001:"),
             (
-                "qdisc mq 0: root\nqdisc fq 0: parent :2\nqdisc fq 0: parent :1\nqdisc fq 0: parent :3",
+                "qdisc mq 8001: root\nqdisc fq 0: parent 8001:2",
                 0,
-                "unexpected parents [':3']",
+                "missing parents ['8001:1']",
             ),
             (
-                "qdisc mq 0: root\nqdisc fq 0: parent :1\nqdisc fq_codel 0: parent :2",
+                "qdisc mq 8001: root\nqdisc fq 0: parent 8001:2\nqdisc fq 0: parent 8001:1\nqdisc fq 0: parent 8001:3",
                 0,
-                "parent :2: expected fq",
+                "unexpected parents ['8001:3']",
+            ),
+            (
+                "qdisc mq 8001: root\nqdisc fq 0: parent 8001:1\nqdisc fq_codel 0: parent 8001:2",
+                0,
+                "parent 8001:2: expected fq",
             ),
         ],
     )
@@ -807,13 +969,15 @@ class TestTuneTcp:
         reads = iter(
             [
                 SSHResult(
-                    stdout="qdisc mq 0: root\nqdisc fq_codel 0: parent :1\nqdisc fq_codel 0: parent :2"
+                    stdout="qdisc mq 8001: root\nqdisc fq_codel 0: parent 8001:1\nqdisc fq_codel 0: parent 8001:2"
                 ),
                 SSHResult(stdout=output, exit_code=exit_code),
             ]
         )
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
             return (
                 next(reads)
                 if command.startswith("tc qdisc show")
@@ -830,17 +994,19 @@ class TestTuneTcp:
         assert error in result["errors"][0]
 
     async def test_partial_mq_replacement_reports_current_state(self) -> None:
-        before = TC_MQ_LEAVES
+        before = TC_MQ_EXPLICIT
         after = before.replace("fq_codel", "fq", 1)
         reads = iter([before, after])
         commands = []
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
             if command.startswith("tc qdisc show"):
                 return SSHResult(stdout=next(reads))
             if command.startswith("tc qdisc replace"):
                 commands.append(command)
-                if "parent :2 " in command:
+                if "parent 8001:2 " in command:
                     return SSHResult(stdout="busy", exit_code=2)
             return SSHResult(stdout="fq")
 
@@ -850,17 +1016,17 @@ class TestTuneTcp:
             host="sut", interface="eth0", qdisc="fq"
         )
         assert commands == [
-            f"tc qdisc replace dev eth0 parent :{i} fq 2>&1" for i in (1, 2)
+            f"tc qdisc replace dev eth0 parent 8001:{i} fq 2>&1" for i in (1, 2)
         ]
         tc = result["tc_qdisc"]
         assert result["status"] == "error" and not tc["ok"]
-        assert "parent :2: busy" in result["errors"][0]
-        assert tc["changed_parents"] == [":1"]
-        assert (tc["root"], tc["root_handle"]) == ("mq", "0:")
+        assert "parent 8001:2: busy" in result["errors"][0]
+        assert tc["changed_parents"] == ["8001:1"]
+        assert (tc["root"], tc["root_handle"]) == ("mq", "8001:")
         assert tc["leaves"] == [
-            {"kind": "fq", "parent": ":1"},
-            {"kind": "fq_codel", "parent": ":2"},
-            {"kind": "pfifo_fast", "parent": ":3"},
+            {"kind": "fq", "parent": "8001:1"},
+            {"kind": "fq_codel", "parent": "8001:2"},
+            {"kind": "pfifo_fast", "parent": "8001:3"},
         ]
 
     @pytest.mark.parametrize("readback_fails", [False, True])
@@ -870,17 +1036,19 @@ class TestTuneTcp:
         show_count = 0
         commands = []
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
             nonlocal show_count
             commands.append(command)
             if command.startswith("tc qdisc show"):
                 show_count += 1
                 if show_count == 1:
-                    return SSHResult(stdout=TC_MQ_LEAVES)
+                    return SSHResult(stdout=TC_MQ_EXPLICIT)
                 if readback_fails:
                     raise TimeoutError()
-                return SSHResult(stdout=TC_MQ_LEAVES.replace("fq_codel", "fq", 1))
-            if "parent :2 " in command:
+                return SSHResult(stdout=TC_MQ_EXPLICIT.replace("fq_codel", "fq", 1))
+            if "parent 8001:2 " in command:
                 raise ConnectionError("connection lost")
             return SSHResult(stdout="")
 
@@ -893,22 +1061,22 @@ class TestTuneTcp:
         assert result["sysctls"] == {}
         assert commands == [
             "tc qdisc show dev eth0 2>&1",
-            "tc qdisc replace dev eth0 parent :1 fq 2>&1",
-            "tc qdisc replace dev eth0 parent :2 fq 2>&1",
+            "tc qdisc replace dev eth0 parent 8001:1 fq 2>&1",
+            "tc qdisc replace dev eth0 parent 8001:2 fq 2>&1",
             "tc qdisc show dev eth0 2>&1",
         ]
         tc = result["tc_qdisc"]
         assert not tc["ok"]
-        assert "parent :2: connection lost" in tc["error"]
-        assert tc["attempted_parents"] == [":1", ":2"]
-        assert tc["changed_parents"] == [":1"]
-        assert tc["before_leaves"][0] == {"kind": "fq_codel", "parent": ":1"}
+        assert "parent 8001:2: connection lost" in tc["error"]
+        assert tc["attempted_parents"] == ["8001:1", "8001:2"]
+        assert tc["changed_parents"] == ["8001:1"]
+        assert tc["before_leaves"][0] == {"kind": "fq_codel", "parent": "8001:1"}
         if readback_fails:
             assert tc["leaves"] is None
             assert "readback eth0: TimeoutError" in tc["error"]
         else:
             assert tc["leaves"] == [
-                {"kind": "fq", "parent": ":1"},
+                {"kind": "fq", "parent": "8001:1"},
                 *tc["before_leaves"][1:],
             ]
 
@@ -917,10 +1085,12 @@ class TestTuneTcp:
     async def test_mq_cancellation_propagates(self, entry: str, cancel_at: str) -> None:
         commands = []
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
             commands.append(command)
             if len(commands) == 1:
-                return SSHResult(stdout=TC_MQ_LEAVES)
+                return SSHResult(stdout=TC_MQ_EXPLICIT)
             if cancel_at == "replace" or command.startswith("tc qdisc show"):
                 raise asyncio.CancelledError()
             return SSHResult(stdout="")
@@ -991,7 +1161,9 @@ class TestTuneTcp:
         )
         commands = []
 
-        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+        async def run(
+            host: str, command: str, timeout: int = 300, **kwargs: object
+        ) -> SSHResult:
             commands.append(command)
             if command.startswith(f"sysctl -n {key} "):
                 return next(reads)
@@ -2391,11 +2563,9 @@ qdisc fq_codel 0: parent :2 limit 10240p flows 1024 quantum 1514 target 5ms inte
 qdisc pfifo_fast 0: parent :3 bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1
 """
 
-TC_MQ_HANDLES = """\
-qdisc mq 8001: root
-qdisc fq_codel 0: parent 8001:1
-qdisc fq_codel 0: parent 8001:2
-"""
+TC_MQ_EXPLICIT = TC_MQ_LEAVES.replace("mq 0:", "mq 8001:").replace(
+    "parent :", "parent 8001:"
+)
 
 
 class TestGetIrqAffinity:

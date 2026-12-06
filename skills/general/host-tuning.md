@@ -44,7 +44,12 @@ Without an interface, the qdisc setting only changes
 `net.core.default_qdisc`, which applies to newly created queues. To tune a live NIC,
 pass `interface` to `tune_tcp`. It inspects `tc qdisc show dev <interface>`
 first. For an `mq` root, the tool preserves the root and replaces the qdisc
-on each direct TX queue parent. It leaves ingress and clsact alone. It refuses
+on each direct TX queue parent. For an `mq 0:` root, the kernel's
+`qdisc_lookup(0)` returns NULL before it can resolve a queue class ID.
+The tool recreates the root as `mq` with a free explicit handle, preserving
+the multiqueue layout. Recreation resets the leaves to their defaults.
+The tool reads the new parents before applying the requested qdisc to each.
+An existing nonzero mq handle can be used directly. It leaves ingress and clsact alone. It refuses
 visible nested hierarchies and queue qdiscs of protected kinds.
 
 With preservation enabled, any visible child qdisc prevents replacement of
