@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
@@ -20,10 +21,27 @@ from .prompts import PROVISIONING_BASE_PROMPT
 logger = logging.getLogger(__name__)
 
 
+def _host_snapshot(
+    call: ToolCall, resolved: list[str], fields: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "tool_call_id": call.id,
+        "step": (fields.get("execution_plan") or {}).get("current_step"),
+        "hosts": [
+            list(pair)
+            for pair in zip(call.input["hosts_provisioned"], resolved, strict=True)
+        ],
+    }
+
+
 def _resolve_provisioned_hosts(
     hosts: list[str], custom_fields: dict[str, Any]
 ) -> tuple[list[str], list[str]]:
     """Resolve submitted handles at the boundary, then require allocation membership."""
+    if not isinstance(hosts, list) or not all(
+        isinstance(h, str) and h.strip() for h in hosts
+    ):
+        return [], ["hosts_provisioned must be a list of non-empty host strings"]
     allocation = custom_fields.get("assigned_hardware_ips", {})
     assigned: set[str] = set()
     if isinstance(allocation, dict):
@@ -35,6 +53,7 @@ def _resolve_provisioned_hosts(
             assigned.update(t for t in targets if isinstance(t, str) and t.strip())
     if not assigned:
         return [], [
+            f"Cannot verify {', '.join(hosts)}: "
             "the ticket has no assigned_hardware_ips host identities; "
             "request a resource or platform allocation before completing"
         ]
@@ -47,18 +66,23 @@ def _resolve_provisioned_hosts(
                 ref, custom_fields.get("host_bindings")
             )
             if error or identity is None:
-                rejected.append(host)
+                rejected.append(f"{host}: {error or 'no bound identity'}")
                 continue
+        elif host.strip().lower().startswith("host_ref:"):
+            rejected.append(
+                f"{host}: malformed host reference (expected host_ref:H<n>)"
+            )
+            continue
         else:
             identity = host
         if identity not in assigned:
-            rejected.append(host)
+            rejected.append(f"{host}: not allocated to this ticket")
         else:
             resolved.append(identity)
     if rejected:
         return [], [
-            "hosts_provisioned contains hosts not allocated to this ticket: "
-            + ", ".join(sorted(set(rejected)))
+            "hosts_provisioned: "
+            + "; ".join(sorted(set(rejected)))
             + ". Use only assigned host identities or registered host references"
         ]
     return resolved, []
@@ -1241,11 +1265,11 @@ class ProvisioningAgent(AgentBase):
                 text="",
                 tool_calls=[
                     ToolCall(
-                        id="kernel-step",
+                        id=f"kernel-step-{uuid4()}",
                         name="submit_provisioning_result",
                         input={
                             "provisioning_complete": True,
-                            "hosts_provisioned": hosts,
+                            "hosts_provisioned": [host_labels[host] for host in hosts],
                             "harness_name": harness,
                             "harness_version": "unchanged by kernel transition",
                             "configuration_applied": {
@@ -1266,7 +1290,17 @@ class ProvisioningAgent(AgentBase):
                     )
                 ],
             )
-            self._live_checked_submit = completion.tool_calls[0]
+            call = completion.tool_calls[0]
+            # These are the exact assigned target names used to select the kernel hosts.
+            await self._update_fields(
+                ticket_id,
+                {
+                    "provisioning_host_snapshot": _host_snapshot(
+                        call, call.input["hosts_provisioned"], cf
+                    )
+                },
+            )
+            self._live_checked_submit = call
             await self._handle_completion(ticket_id, completion)
 
         from agents.provisioning.host_state import blocking, gate_for_ticket
@@ -1782,9 +1816,6 @@ class ProvisioningAgent(AgentBase):
         self, ticket_id: str, submit_call: ToolCall
     ) -> str | None:
         """Reject malformed provisioning results while the agent can still retry."""
-        # This call object survives through completion. Keep validation evidence
-        # outside its model-supplied input and scoped to this submission.
-        submit_call._validated_host_snapshot = None
         host_snapshot = None
         payload = submit_call.input
         errors: list[str] = []
@@ -1872,6 +1903,7 @@ class ProvisioningAgent(AgentBase):
                     "an incomplete result must include actionable, non-empty notes"
                 )
 
+        host_errors: list[str] = []
         if valid_hosts and hosts and not errors:
             try:
                 ticket = await self._get_ticket(ticket_id)
@@ -1890,8 +1922,12 @@ class ProvisioningAgent(AgentBase):
                 resolved_hosts, host_errors = _resolve_provisioned_hosts(
                     hosts, custom_fields
                 )
-                if not host_errors and any(parse_host_ref_argument(h) for h in hosts):
-                    host_snapshot = tuple(zip(hosts, resolved_hosts, strict=True))
+                if not isinstance(submit_call.id, str) or not submit_call.id.strip():
+                    errors.append("a host submission requires a tool-call ID")
+                elif not host_errors:
+                    host_snapshot = _host_snapshot(
+                        submit_call, resolved_hosts, custom_fields
+                    )
                 errors.extend(host_errors)
 
         if not errors and complete is True:
@@ -1921,7 +1957,9 @@ class ProvisioningAgent(AgentBase):
                     )
 
         if not errors:
-            submit_call._validated_host_snapshot = host_snapshot
+            await self._update_fields(
+                ticket_id, {"provisioning_host_snapshot": host_snapshot}
+            )
             return None
 
         # Invalidate stale provisioning output before returning the error to the
@@ -1931,9 +1969,11 @@ class ProvisioningAgent(AgentBase):
             ticket_id,
             {
                 "provisioning_complete": False,
+                "provisioning_host_snapshot": None,
                 "provisioning_verification": {
                     "status": "not_verified",
-                    "details": "The latest provisioning submission was rejected.",
+                    "details": "; ".join(host_errors)
+                    or "The latest provisioning submission was rejected.",
                 },
                 "harness_version": "unknown",
                 "k3s_installed": False,
@@ -2621,35 +2661,64 @@ class ProvisioningAgent(AgentBase):
                     ticket_id,
                 )
                 prov_complete = False
-        # Resolve handles again against current ticket state before persisting
+        # Recheck every submitted identity against current ticket state before persisting
         # allocation identities or projecting resource-owned SSH endpoints.
         reported_hosts = result.get("hosts_provisioned")
-        if reported_hosts and any(parse_host_ref_argument(h) for h in reported_hosts):
-            custom_fields = (ticket_cache or {}).get("custom_fields", {})
+        host_errors: list[str] = []
+        custom_fields = (ticket_cache or {}).get("custom_fields", {})
+        if reported_hosts or prov_complete:
             resolved_hosts, host_errors = _resolve_provisioned_hosts(
                 reported_hosts, custom_fields
             )
             if not host_errors:
                 submit = next(
-                    (tc for tc in response.tool_calls if tc.name.startswith("submit_")),
+                    (
+                        tc
+                        for tc in response.tool_calls
+                        if tc.name == "submit_provisioning_result"
+                    ),
                     None,
                 )
-                snapshot = getattr(submit, "_validated_host_snapshot", None)
-                if snapshot != tuple(zip(reported_hosts, resolved_hosts, strict=True)):
+                snapshot = custom_fields.get("provisioning_host_snapshot")
+                if not resolved_hosts:
                     host_errors.append(
-                        "The current host reference bindings for "
-                        + ", ".join(
-                            h for h in reported_hosts if parse_host_ref_argument(h)
-                        )
-                        + " do not match a validated submission. Verify the current hosts "
-                        "and resubmit the provisioning result."
+                        "Completion requires at least one validated host."
                     )
+                elif (
+                    not submit
+                    or not isinstance(submit.id, str)
+                    or not submit.id.strip()
+                    or not isinstance(snapshot, dict)
+                    or snapshot.get("tool_call_id") != submit.id
+                    or snapshot.get("step")
+                    != (custom_fields.get("execution_plan") or {}).get("current_step")
+                ):
+                    host_errors.append(
+                        f"No matching host validation for this tool call and plan step: {', '.join(reported_hosts)}."
+                    )
+                else:
+                    current = _host_snapshot(submit, resolved_hosts, custom_fields)
+                    if snapshot != current:
+                        previous = snapshot.get("hosts")
+                        changed = [
+                            h
+                            for h, identity in current["hosts"]
+                            if isinstance(previous, list)
+                            and [h, identity] not in previous
+                        ]
+                        host_errors.append(
+                            "The current host identities for "
+                            + ", ".join(changed or reported_hosts)
+                            + " do not match the validated submission."
+                        )
             if host_errors:
-                result = {**result, "hosts_provisioned": []}
+                if is_kernel_step and not kernel_verified:
+                    host_errors.append(kernel_verification["details"])
                 prov_complete = False
                 verification = {
                     "status": "not_verified",
-                    "details": "; ".join(host_errors),
+                    "details": "; ".join(host_errors).rstrip(".")
+                    + ". Re-verify / correct the host binding and resubmit the provisioning result.",
                 }
             else:
                 result = {**result, "hosts_provisioned": resolved_hosts}
@@ -2694,7 +2763,7 @@ class ProvisioningAgent(AgentBase):
         }
         # hosts_provisioned can be owned by the resource or platform agent.
         # Keep its existing allocation when an incomplete report has no hosts.
-        if result.get("hosts_provisioned"):
+        if not host_errors and result.get("hosts_provisioned"):
             fields["hosts_provisioned"] = result["hosts_provisioned"]
         if result.get("k3s_installed"):
             fields["k3s_version"] = result.get("k3s_version", "unknown")
@@ -2702,70 +2771,27 @@ class ProvisioningAgent(AgentBase):
         # Project the resource-owned SSH endpoints onto the
         # assigned host roles reported as provisioned. Submitted
         # host identities never replace the SSH addresses.
-        ssh_ips = None
         if fields.get("hosts_provisioned"):
-            allocation_loaded = False
-            try:
-                ticket = (
-                    ticket_cache
-                    if ticket_cache is not None
-                    else await self._get_ticket(ticket_id)
-                )
-                custom_fields = ticket.get("custom_fields", {})
-                assigned = custom_fields.get("assigned_hardware_ips", {})
-                ssh_assigned = custom_fields.get("ssh_hardware_ips", {})
-                allocation_loaded = True
-            except Exception:
-                assigned = {}
+            host_set = set(fields["hosts_provisioned"])
+            assigned = custom_fields["assigned_hardware_ips"]
+            ssh_assigned = custom_fields.get("ssh_hardware_ips")
+            if not isinstance(ssh_assigned, dict):
                 ssh_assigned = {}
-            hosts = [str(h) for h in fields["hosts_provisioned"]]
-            host_set = set(hosts)
-            if not allocation_loaded:
-                # Preserve the existing SSH identity when the ticket lookup
-                # fails; submitted hosts may be private allocation addresses.
-                ssh_ips = None
-            elif assigned:
-                ssh_ips = {"targets": []}
-                controller = assigned.get("controller")
-                if controller in host_set:
-                    ssh_ips["controller"] = (
-                        (ssh_assigned.get("controller") or controller)
-                        if isinstance(ssh_assigned, dict)
-                        else controller
-                    )
-                assigned_targets = assigned.get("targets", [])
-                if not isinstance(assigned_targets, list):
-                    assigned_targets = []
-                ssh_targets = (
-                    ssh_assigned.get("targets", [])
-                    if isinstance(ssh_assigned, dict)
-                    else []
-                )
-                if not isinstance(ssh_targets, list):
-                    ssh_targets = []
-                for index, target in enumerate(assigned_targets):
-                    if target in host_set:
-                        ssh_target = (
+            ssh_ips = {"targets": []}
+            controller = assigned.get("controller")
+            if isinstance(controller, str) and controller in host_set:
+                ssh_ips["controller"] = ssh_assigned.get("controller") or controller
+            targets = assigned.get("targets", [])
+            ssh_targets = ssh_assigned.get("targets", [])
+            if not isinstance(ssh_targets, list):
+                ssh_targets = []
+            if isinstance(targets, list):
+                for index, target in enumerate(targets):
+                    if isinstance(target, str) and target in host_set:
+                        endpoint = (
                             ssh_targets[index] if index < len(ssh_targets) else None
                         )
-                        ssh_ips["targets"].append(ssh_target or target)
-                if not ssh_ips.get("controller") and not ssh_ips["targets"]:
-                    ssh_ips = None
-            elif isinstance(ssh_assigned, dict) and ssh_assigned:
-                # Without private role identities, do not replace a separate
-                # resource-owned SSH map with submitted host strings.
-                ssh_ips = None
-            else:
-                # No role map available — fall back to first
-                # provisioned host as controller (role-blind
-                # but self-consistent; better than stale data).
-                first_ip = hosts[0] if hosts else ""
-                if first_ip:
-                    ssh_ips = {
-                        "controller": first_ip,
-                        "targets": [first_ip],
-                    }
-        if ssh_ips:
+                        ssh_ips["targets"].append(endpoint or target)
             fields["ssh_hardware_ips"] = ssh_ips
 
         # Never write assigned_hardware_ips — that field is
@@ -2782,18 +2808,21 @@ class ProvisioningAgent(AgentBase):
             )
         await self._update_fields(ticket_id, fields)
 
+        # On a binding failure, display the ticket's recorded hosts without
+        # writing a stale copy back over the resource agent's fields.
+        display_hosts_from = custom_fields if host_errors else fields
         try:
             from providers.workspace.manager import WorkspaceManager
 
             ws_mgr = WorkspaceManager(ticket_id=ticket_id)
             summary_payload = {
                 "provisioning_complete": prov_complete,
-                "hosts_provisioned": fields.get("hosts_provisioned", []),
+                "hosts_provisioned": display_hosts_from.get("hosts_provisioned", []),
                 "harness_name": harness,
                 "harness_version": fields.get("harness_version", "unknown"),
                 "configuration_applied": fields.get("configuration_applied", {}),
                 "verification": fields["provisioning_verification"],
-                "ssh_hardware_ips": fields.get("ssh_hardware_ips", {}),
+                "ssh_hardware_ips": display_hosts_from.get("ssh_hardware_ips", {}),
                 "notes": result.get("notes", ""),
             }
             ws_mgr.save_file(
@@ -2808,7 +2837,7 @@ class ProvisioningAgent(AgentBase):
 
         hosts = [
             str(h) if not isinstance(h, dict) else h.get("host", h.get("ip", str(h)))
-            for h in fields.get("hosts_provisioned", [])
+            for h in display_hosts_from.get("hosts_provisioned", [])
         ]
         if prov_complete:
             summary = (
@@ -2824,6 +2853,8 @@ class ProvisioningAgent(AgentBase):
                 f"- **Hosts:** {', '.join(hosts) if hosts else 'none reported'}\n"
                 f"- **Harness:** {fields['harness_name']}\n"
             )
+            if host_errors:
+                summary += f"- **Verification:** {verification['details']}\n"
         config = fields["configuration_applied"]
         if config:
             summary += "- **Configuration:**\n"
@@ -2840,7 +2871,9 @@ class ProvisioningAgent(AgentBase):
             await self._transition_ticket(
                 ticket_id,
                 "awaiting_customer_guidance",
-                comment="Provisioning is incomplete. Review the notes and decide how to proceed.",
+                comment=verification["details"]
+                if host_errors
+                else "Provisioning is incomplete. Review the notes and decide how to proceed.",
             )
             return
         if await self._plan_controls_next_transition(ticket_id):

@@ -55,6 +55,7 @@ def _response(payload, status_code=200):
 
 def _submit_call(payload: dict) -> MagicMock:
     tc = MagicMock()
+    tc.id = "test-submit"
     tc.name = "submit_provisioning_result"
     tc.input = payload
     return tc
@@ -69,6 +70,11 @@ def _llm_response(payload: dict) -> MagicMock:
 
 def _ticket_with_intent(transition_state: str | None = None) -> tuple[dict, dict]:
     ticket = kernel_step_ticket()
+    ticket["custom_fields"]["provisioning_host_snapshot"] = {
+        "tool_call_id": "test-submit",
+        "step": ticket["custom_fields"]["execution_plan"]["current_step"],
+        "hosts": [[host, host] for host in HOSTS],
+    }
     intent = new_intent("PERF-TEST", 2, HOSTS, KernelSpec(KERNEL_B), ["reboot"], {})
     ticket["custom_fields"]["kernel_change_intents"] = {
         "records": {intent["intent_id"]: intent}
@@ -620,6 +626,9 @@ class TestTuningGate:
         self._with_tuning(ticket, verify_hosts=() if handoff else tuple(HOSTS))
         agent._get_ticket = AsyncMock(return_value=ticket)
         agent._plan_controls_next_transition = AsyncMock(return_value=True)
+        agent._update_fields.side_effect = lambda _, fields: ticket[
+            "custom_fields"
+        ].update(fields)
         warning = "eno2: explicitly removed verified interface"
 
         if handoff:

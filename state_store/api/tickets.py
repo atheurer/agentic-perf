@@ -400,6 +400,14 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
         raise HTTPException(
             status_code=403, detail="Foreman checkpoints require service authentication"
         )
+    if (
+        "provisioning_host_snapshot" in fields
+        and _get_principal(request).kind != "service"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Provisioning host snapshots require service authentication",
+        )
     normalization_report: str | None = None
     if "directives" in fields:
         try:
