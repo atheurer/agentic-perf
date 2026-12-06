@@ -65,6 +65,8 @@ from .models import (
     Ticket,
     TicketStatus,
     TransitionRequest,
+    apply_tuning_updates,
+    has_tuning_fields,
     imported_fixture_reserved_field,
 )
 
@@ -660,17 +662,26 @@ class TicketStore:
         session_id: uuid.UUID | None = None,
         epoch: int | None = None,
         claim_id: str | None = None,
+        leader_only: bool = False,
         actor: str = "",
     ) -> dict:
         """Fenced, durable compare-and-swap for provisioning-owned evidence."""
         with self._lock:
             ticket = self._resolve(ticket_id)
-            if session_id is None or epoch is None or not claim_id:
+            if (
+                session_id is None
+                or epoch is None
+                or (not leader_only and not claim_id)
+            ):
                 raise ValueError("kernel control requires an active provisioning claim")
             self._validate_mutation_fence(
-                ticket_id, session_id, epoch, claim_id, leader_only=False
+                ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
-            if kind not in ("intent", "transition"):
+            if leader_only != (kind == "dispatch_boots") or kind not in (
+                "intent",
+                "transition",
+                "dispatch_boots",
+            ):
                 raise ValueError("unknown kernel control record kind")
             cleanup_update_in_guidance = (
                 ticket.status.value == "awaiting_customer_guidance"
@@ -679,6 +690,7 @@ class TicketStore:
             )
             if (
                 ticket.status.value != "awaiting_provision"
+                and kind != "dispatch_boots"
                 and not cleanup_update_in_guidance
             ):
                 raise ValueError("kernel control requires awaiting_provision")
@@ -691,7 +703,29 @@ class TicketStore:
             if int(previous.get("record_version", 0)) != expected_version:
                 raise ValueError("kernel record version conflict")
             candidate = deepcopy(record)
-            if kind == "intent":
+            if kind == "dispatch_boots":
+                from agents.provisioning.host_state import valid_boot_id
+                from providers.kernel_plan import preceding_kernel_step
+
+                plan = ticket.custom_fields.get("execution_plan") or {}
+                step = preceding_kernel_step(plan, plan.get("current_step", 0))
+                if (
+                    ticket.status.value != "executing_benchmark"
+                    or not step
+                    or str(step["id"]) != record_id
+                    or not record
+                ):
+                    raise ValueError(
+                        "dispatch probe requires the preceding benchmark kernel step"
+                    )
+                candidate = deepcopy(previous)
+                for host, boot in record.items():
+                    if host not in candidate.get("hosts", {}) or (
+                        boot is not None and not valid_boot_id(boot)
+                    ):
+                        raise ValueError("invalid dispatch host or boot identity")
+                    candidate["hosts"][host]["dispatch_boot_id"] = boot
+            elif kind == "intent":
                 if candidate.get("intent_id") != record_id:
                     raise ValueError("kernel intent identity mismatch")
                 self._validate_kernel_binding(ticket, candidate)
@@ -801,15 +835,46 @@ class TicketStore:
                     candidate["previous_transitions"] = deepcopy(
                         previous.get("previous_transitions", [])
                     )
+                if previous.get("tuning_required"):
+                    candidate["tuning_required"] = True
                 for host, old in previous.get("hosts", {}).items():
                     if host_reboot_pending(old) and not changed_binding:
                         new = candidate.get("hosts", {}).get(host, {})
                         if new.get("pre_boot_id") != old.get("pre_boot_id"):
                             raise ValueError("issued reboot boot identity is immutable")
-                        if not host_reboot_pending(new) and not (
-                            old.get("pre_boot_id")
-                            and new.get("post_boot_id")
-                            and old["pre_boot_id"] != new["post_boot_id"]
+                        if new.get("reboot_attempt_id") != old.get("reboot_attempt_id"):
+                            raise ValueError(
+                                "issued reboot attempt identity is immutable"
+                            )
+                        # The pre-send checkpoint is provisional. Only the same
+                        # attempt can retract it after SSH proves non-delivery.
+                        attempt_id = (
+                            old.get("reboot_attempt_id")
+                            or f"{host}:{previous.get('approval_request_id')}"
+                        )
+                        non_delivery = (
+                            old.get("state") == "rebooting"
+                            and not old.get("rebooted")
+                            and new.get("state") == "indeterminate"
+                            and new.get("reboot_command_failed") is True
+                            and new.get("reboot_issued") is False
+                            and any(
+                                i.get("id") == attempt_id and "issued" not in i
+                                for i in previous.get("reboot_intents", [])
+                            )
+                            and any(
+                                i.get("id") == attempt_id and i.get("issued") is False
+                                for i in candidate.get("reboot_intents", [])
+                            )
+                        )
+                        if (
+                            not host_reboot_pending(new)
+                            and not non_delivery
+                            and not (
+                                old.get("pre_boot_id")
+                                and new.get("post_boot_id")
+                                and old["pre_boot_id"] != new["post_boot_id"]
+                            )
                         ):
                             raise ValueError("issued reboot remains unresolved")
                 for evidence in candidate.get("hosts", {}).values():
@@ -863,7 +928,9 @@ class TicketStore:
                 raise ValueError("host_bindings is an application-owned registry")
             if "foreman_reinstall_state" in custom_fields:
                 raise ValueError("Foreman reinstall checkpoints are server-owned")
-            if self._contains_kernel_reserved(custom_fields):
+            if has_tuning_fields(custom_fields) or self._contains_kernel_reserved(
+                custom_fields
+            ):
                 raise ValueError("kernel control and approval fields are server-owned")
             if ITERATION_BUDGET_FIELD in custom_fields:
                 raise ValueError("iteration budget records are reserved")
@@ -1315,6 +1382,37 @@ class TicketStore:
                             attributes={"cleared_fields": cleared_stale_fields},
                         )
 
+            if (
+                current == TicketStatus.EXECUTING_BENCHMARK
+                and new_status == TicketStatus.AWAITING_PROVISION
+            ):
+                from agents.provisioning.host_state import blocking, gate_for_ticket
+                from providers.kernel_plan import preceding_kernel_step
+
+                plan = ticket.custom_fields.get("execution_plan") or {}
+                cursor = plan.get("current_step", 0)
+                step = preceding_kernel_step(plan, cursor)
+                transition = (
+                    (ticket.custom_fields.get("kernel_transitions") or {}).get(
+                        str(step["id"]), {}
+                    )
+                    if step
+                    else {}
+                )
+                dispatch_blocked = any(
+                    "dispatch_boot_id" in record
+                    and record["dispatch_boot_id"] != record.get("post_boot_id")
+                    for record in transition.get("hosts", {}).values()
+                )
+                if step and (
+                    dispatch_blocked
+                    or blocking(gate_for_ticket(ticket.custom_fields, step["id"]))
+                ):
+                    plan["steps"][cursor]["status"] = "pending"
+                    plan["current_step"] = step["id"]
+                    step["status"] = "in_progress"
+                    ticket.custom_fields["provisioning_complete"] = False
+
             old_status = current.value
             ticket.status = new_status
             ticket.status_trail.append(new_status.value)
@@ -1644,6 +1742,8 @@ class TicketStore:
         require_unsuperseded_validation_id: str | None = None,
         expected_execution_plan: dict | None = None,
         expected_comparison_evidence: dict | None = None,
+        expected_contract_versions: dict | None = None,
+        append_evidence: dict | None = None,
     ) -> Ticket:
         with self._lock:
             ticket = self._resolve(ticket_id)
@@ -1705,7 +1805,9 @@ class TicketStore:
                         "comparison execution evidence changed after its durable "
                         "receipt was read"
                     )
-            if self._contains_kernel_reserved(fields):
+            if self._contains_kernel_reserved(fields) or self._contains_kernel_reserved(
+                append_evidence
+            ):
                 raise ValueError("kernel control and approval fields are server-owned")
             if "foreman_reinstall_state" in fields:
                 claim = ticket.custom_fields.get("claim")
@@ -1721,12 +1823,30 @@ class TicketStore:
                     raise ValueError(
                         "Foreman checkpoint requires an active platform claim"
                     )
+            evidence_write = has_tuning_fields(fields) or bool(append_evidence)
+            if evidence_write and (
+                not claim_id
+                or session_id is None
+                or epoch is None
+                or leader_only
+                or ticket.status != TicketStatus.AWAITING_PROVISION
+            ):
+                raise ValueError(
+                    "tuning evidence requires an active provisioning claim"
+                )
+            if evidence_write or expected_contract_versions:
+                fields = apply_tuning_updates(
+                    ticket.custom_fields,
+                    fields,
+                    expected_contract_versions or {},
+                    append_evidence or {},
+                )
             durable_grant = fields.get("max_iterations_override") is not None
             if durable_grant and "global_max_iterations_override" in fields:
                 raise ValueError(
                     "iteration grant and global override must be separate operations"
                 )
-            if durable_grant:
+            if durable_grant or evidence_write:
                 ticket = ticket.model_copy(deep=True)
             if ITERATION_BUDGET_FIELD in fields:
                 raise ValueError(
@@ -1794,15 +1914,19 @@ class TicketStore:
                     ticket.custom_fields = working
             ticket.custom_fields.update(fields)
             ticket.updated_at = datetime.now(timezone.utc)
-            if durable_grant:
+            if durable_grant or evidence_write:
                 self._persist_iteration_ticket(ticket)
             else:
                 self._persist_ticket(ticket)
-            self._audit_log(
-                "update_fields",
-                ticket_id,
-                {"field_names": updated_field_names},
-            )
+            audit_details = {"field_names": updated_field_names}
+            narrowed = {
+                key: fields[key]["warnings"]
+                for key in expected_contract_versions or {}
+                if fields[key].get("warnings")
+            }
+            if narrowed:
+                audit_details["tuning_warnings"] = narrowed
+            self._audit_log("update_fields", ticket_id, audit_details)
             self._trace_mutation(ticket_id, "update_fields")
             return ticket.model_copy()
 

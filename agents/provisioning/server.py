@@ -25,22 +25,26 @@ import re
 import shlex
 import sys
 import textwrap
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict
+from fastmcp.tools.base import ToolResult
+from pydantic import BaseModel, ConfigDict, with_config
+from typing_extensions import Required, TypedDict
 
 _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
+
 from agents.ethtool import (
+    compare_flow_rules,
     decode_cpu_mask,
     effective_qdisc_kinds,
     encode_cpu_mask,
     flow_rule_is_verifiable,
-    flow_rule_matches_config,
     parse_ethtool_channels,
     parse_ethtool_coalesce,
     parse_ethtool_flow_rules,
@@ -48,9 +52,52 @@ from agents.ethtool import (
     parse_tc_qdisc,
     same_parsed_flow_rule,
 )
+from agents.infra.topology import format_cpu_list
 from agents.mcp_audit import create_ticket_mcp
+from agents.provisioning.host_state import (
+    COALESCE_ARGS as _COALESCE_ARGS,
+)
+from agents.provisioning.host_state import (
+    HOST_GLOBAL_KEYS,
+    UNVERIFIED_SETTINGS,
+    canonical_host,
+    canonical_value,
+    contract_elements,
+    contract_field,
+    contract_hash,
+    contract_records_by_host,
+    contracts_by_host,
+    dynamic_ip,
+    evidence_field,
+    gate_for_transition,
+    make_reboot_intent,
+    make_tuning_verification,
+    normalize_coalesce_key,
+    resolve_preserve_tuning,
+    retained_interfaces,
+    target_boot_evidence,
+    ticket_requires_tuning,
+    tuning_instructions,
+    utc_timestamp,
+    valid_boot_id,
+    validate_contract_interfaces,
+    validate_host_global_settings,
+)
+from agents.provisioning.host_state import (
+    blocking as tuning_blocking,
+)
+from agents.provisioning.host_state import (
+    coalesce_argument as _coalesce_argument,
+)
+from agents.provisioning.host_state import (
+    normalize_cpu_contract as _normalize_cpu_contract,
+)
+from agents.provisioning.host_state import (
+    parse_cpu_range as _parse_cpu_range,
+)
 from agents.requirement_catalog import REQUIREMENT_CLASSES, capability_catalog
 from agents.server_utils import (
+    AuditedAsyncHTTPClient,
     assert_ticket_active,
     build_secrets_provider,
     build_skill_provider_async,
@@ -58,6 +105,7 @@ from agents.server_utils import (
     fetch_ticket,
     read_skill_documents,
     ticket_controller_host,
+    ticket_state_headers,
 )
 from agents.skill_gateway import (
     SKILL_GATEWAY_TOOL_DESCRIPTION,
@@ -75,6 +123,10 @@ from providers.ssh import SSHExecutor, SSHResult, annotate_host_key_error
 
 logger = logging.getLogger(__name__)
 
+# /proc/sys/kernel/random/boot_id is a UUID; reject anything else so a
+# shell error string can never be mistaken for a boot identity.
+
+
 mcp = create_ticket_mcp("provisioning-agent")
 
 
@@ -85,6 +137,39 @@ class FlowSteeringTarget(BaseModel):
 
     host: str
     interface: str
+
+
+@with_config(ConfigDict(extra="forbid", strict=True))
+class TuneHostTarget(TypedDict, total=False):
+    """Bulk target. Settings with multiple contract forms are validated by canonical_value."""
+
+    host: Required[str]
+    interface: Required[str]
+    channels: int | str | None
+    coalesce: dict | None
+    congestion_control: str | None
+    disable_firewall: bool
+    expected_ip: str | None
+    flow_steering_rules: list[dict] | None
+    flow_steering_clear_existing: bool
+    ip: str | None
+    irq_cpus: int | str | list | None
+    irq_name_pattern: str
+    irq_numa_node: int | None
+    irq_pci: str
+    irqbalance_mode: str
+    mtu: int | str | None
+    offloads: dict | None
+    pin_irq: bool
+    preserve_multiqueue: bool | int | str | None
+    qdisc: str | None
+    require_address: bool | str | None
+    ring_rx: int | None
+    ring_tx: int | None
+    rmem_max: int | str | None
+    wmem_max: int | str | None
+    xps: dict | list | None
+    xps_workload_cpus: list | None
 
 
 _SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
@@ -289,7 +374,7 @@ def _resolve_host_references(tool: Any) -> Any:
     """Expose the same ticket-owned handles to provisioning SSH tools."""
 
     @functools.wraps(tool)
-    async def wrapped(*args: Any, **kwargs: Any) -> str:
+    async def wrapped(*args: Any, **kwargs: Any) -> str | ToolResult:
         (
             resolved_args,
             resolved_kwargs,
@@ -307,13 +392,28 @@ def _resolve_host_references(tool: Any) -> Any:
         result = await tool(*resolved_args, **resolved_kwargs)
         if not isinstance(result, str):
             return result
-        if not resolved_to_ref:
+        if not resolved_to_ref and tool.__name__ not in {
+            "verify_host_tuning",
+            "declare_tuning_contract",
+            "tune_hosts",
+        }:
             return result
         try:
             payload = json.loads(result)
         except (TypeError, ValueError):
             return _redact_resolved_host_refs(result, resolved_to_ref)
-        return json.dumps(_redact_resolved_host_refs(payload, resolved_to_ref))
+        content = json.dumps(_redact_resolved_host_refs(payload, resolved_to_ref))
+        if (
+            isinstance(payload, dict)
+            and payload.get("evidence_recorded") is False
+            and (
+                tool.__name__ != "verify_host_tuning"
+                or "error" in payload
+                or "evidence_recorded" in payload.get("checks", {})
+            )
+        ):
+            return ToolResult(content=content, is_error=True)
+        return content
 
     return wrapped
 
@@ -360,23 +460,23 @@ def _summarize(results: dict[str, dict]) -> dict:
     }
 
 
-def _ipv4_interface_matches(expected: object, actual: object) -> bool:
-    """Match a live IPv4 interface against an exact CIDR or address expectation."""
+def _ip_interface_matches(expected: object, actual: object) -> bool:
+    """Match a live interface against an exact CIDR or address expectation."""
     expected_text = str(expected).strip()
     actual_text = str(actual).strip()
     try:
         if "/" in expected_text:
-            expected_interface = ipaddress.IPv4Interface(expected_text)
+            expected_interface = ipaddress.ip_interface(expected_text)
             if "/" not in actual_text:
                 return False
-            actual_interface = ipaddress.IPv4Interface(actual_text)
+            actual_interface = ipaddress.ip_interface(actual_text)
             return (
                 actual_interface.ip == expected_interface.ip
                 and actual_interface.network.prefixlen
                 == expected_interface.network.prefixlen
             )
-        actual_address = ipaddress.IPv4Address(actual_text.split("/", 1)[0])
-        return actual_address == ipaddress.IPv4Address(expected_text)
+        actual_address = ipaddress.ip_address(actual_text.split("/", 1)[0])
+        return actual_address == ipaddress.ip_address(expected_text)
     except ValueError:
         return False
 
@@ -387,7 +487,7 @@ async def _gather_for_hosts(
     *args,
     **kwargs,
 ) -> dict[str, dict]:
-    """Run coro_fn(host, *args, **kwargs) for each host concurrently."""
+    """Run coro_fn concurrently for each host and collect its result by host."""
     coros = [coro_fn(h, *args, **kwargs) for h in hosts]
     raw = await asyncio.gather(*coros, return_exceptions=True)
     results: dict[str, dict] = {}
@@ -2406,62 +2506,6 @@ async def open_firewall_port(
     )
 
 
-_COALESCE_ARGS = {
-    "adaptive_rx": "adaptive-rx",
-    "adaptive_tx": "adaptive-tx",
-    "rx_usecs": "rx-usecs",
-    "rx_frames": "rx-frames",
-    "tx_usecs": "tx-usecs",
-    "tx_frames": "tx-frames",
-    "rx_usecs_irq": "rx-usecs-irq",
-    "rx_frames_irq": "rx-frames-irq",
-    "tx_usecs_irq": "tx-usecs-irq",
-    "tx_frames_irq": "tx-frames-irq",
-    "cqe_mode_rx": "cqe-mode-rx",
-    "cqe_mode_tx": "cqe-mode-tx",
-    "stats_block_usecs": "stats-block-usecs",
-    "sample_interval": "sample-interval",
-    "pkt_rate_low": "pkt-rate-low",
-    "pkt_rate_high": "pkt-rate-high",
-    "rx_usecs_low": "rx-usecs-low",
-    "rx_frame_low": "rx-frame-low",
-    "tx_usecs_low": "tx-usecs-low",
-    "tx_frame_low": "tx-frame-low",
-    "rx_usecs_high": "rx-usecs-high",
-    "rx_frame_high": "rx-frame-high",
-    "tx_usecs_high": "tx-usecs-high",
-    "tx_frame_high": "tx-frame-high",
-}
-
-
-_COALESCE_TOGGLE_KEYS = {"adaptive_rx", "adaptive_tx", "cqe_mode_rx", "cqe_mode_tx"}
-
-
-def _coalesce_argument(key: str, value: Any) -> str:
-    """Normalize a coalesce value to a safe ethtool token, or raise."""
-    if key in _COALESCE_TOGGLE_KEYS:
-        if isinstance(value, bool):
-            return "on" if value else "off"
-        if isinstance(value, str) and value.strip().lower() in ("on", "off"):
-            return value.strip().lower()
-        raise ValueError(f"{key} must be 'on'/'off' or a boolean, got {value!r}")
-    if isinstance(value, bool):
-        raise ValueError(f"{key} must be an integer, got {value!r}")
-    if isinstance(value, int):
-        if value < 0:
-            raise ValueError(f"{key} must be non-negative, got {value}")
-        return str(value)
-    if isinstance(value, str):
-        try:
-            number = int(value.strip())
-        except ValueError:
-            raise ValueError(f"{key} must be an integer, got {value!r}") from None
-        if number < 0:
-            raise ValueError(f"{key} must be non-negative, got {number}")
-        return str(number)
-    raise ValueError(f"{key} must be an integer, got {value!r}")
-
-
 async def _tune_nic_one(
     host: str,
     interface: str,
@@ -2508,6 +2552,7 @@ async def _tune_nic_one(
     if coalesce:
         parts: list[str] = []
         for key, value in coalesce.items():
+            key = normalize_coalesce_key(key)
             if key not in _COALESCE_ARGS:
                 errors.append(f"ethtool -C unsupported key: {key}")
                 continue
@@ -2615,19 +2660,21 @@ async def tune_nic(
     )
 
 
-async def _possible_cpu_count(host: str) -> int | None:
-    """Return the host's configured CPU count (the width of XPS bitmaps)."""
-    r = await _ssh.run(
-        host, "cat /sys/devices/system/cpu/possible 2>/dev/null", mutating=False
-    )
-    text = r.stdout.strip()
-    if text:
-        try:
-            cpus = _parse_cpu_range(text)
-        except ValueError:
-            cpus = []
-        if cpus:
-            return max(cpus) + 1
+async def _possible_cpu_set(host: str) -> set[int]:
+    try:
+        return await _read_irq_cpu_set(host, "possible")
+    except ValueError:
+        return set()
+
+
+async def _possible_cpu_count(
+    host: str, possible: set[int] | None = None
+) -> int | None:
+    """Return the bitmap width for callers reporting host CPU capacity."""
+    if possible is None:
+        possible = await _possible_cpu_set(host)
+    if possible:
+        return max(possible) + 1
     r = await _ssh.run(host, "nproc --all 2>/dev/null", mutating=False)
     try:
         return int(r.stdout.strip())
@@ -2635,19 +2682,33 @@ async def _possible_cpu_count(host: str) -> int | None:
         return None
 
 
+async def _tx_queues(host: str, interface: str) -> list[int]:
+    rq = await _ssh.run(
+        host,
+        f"ls /sys/class/net/{shlex.quote(interface)}/queues/ 2>/dev/null",
+        mutating=False,
+    )
+    if rq.exit_code:
+        return []
+    return sorted(
+        int(match.group(1))
+        for name in rq.stdout.split()
+        if (match := re.match(r"tx-(\d+)$", name))
+    )
+
+
 async def _read_xps(
-    host: str, interface: str, possible: int | None
-) -> tuple[list[dict], int, int]:
-    """Read XPS masks, returning (queues, malformed_lines, nonempty_lines)."""
+    host: str, interface: str, possible: set[int]
+) -> tuple[list[dict], int, int, int]:
+    """Read XPS masks, including parse counts and command status."""
     quoted = shlex.quote(interface)
     r = await _ssh.run(
         host,
         f"for d in /sys/class/net/{quoted}/queues/tx-*; do "
         '[ -e "$d" ] || continue; '
         'n=${d##*tx-}; case "$n" in ""|*[!0-9]*) continue ;; esac; '
-        'printf \'{"queue":%s,"cpus":"%s"}\\n\' '
-        '"$n" "$(cat "$d"/xps_cpus '
-        '2>/dev/null)"; done',
+        'mask=$(cat "$d"/xps_cpus) || exit 1; '
+        'printf \'{"queue":%s,"cpus":"%s"}\\n\' "$n" "$mask"; done',
         mutating=False,
     )
     queues = []
@@ -2655,6 +2716,7 @@ async def _read_xps(
     nonempty_lines = 0
     for line in r.stdout.splitlines():
         if not line.strip():
+            malformed_lines += 1
             continue
         nonempty_lines += 1
         try:
@@ -2665,25 +2727,28 @@ async def _read_xps(
         if not isinstance(item, dict):
             malformed_lines += 1
             continue
-        try:
-            queue = int(item.get("queue"))
-        except (TypeError, ValueError):
-            malformed_lines += 1
-            continue
+        queue = item.get("queue")
         raw_mask = item.get("cpus")
-        if not isinstance(raw_mask, str):
+        if type(queue) is not int or queue < 0 or not isinstance(raw_mask, str):
             malformed_lines += 1
             continue
         mask = raw_mask.strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{1,8}(?:,[0-9a-fA-F]{8})*", mask):
+            malformed_lines += 1
+            continue
+        cpus = decode_cpu_mask(mask)
+        if set(cpus) - possible:
+            malformed_lines += 1
+            continue
         queues.append(
             {
                 "queue": queue,
                 "mask": mask,
-                "cpus": decode_cpu_mask(mask, possible),
+                "cpus": cpus,
             }
         )
     queues.sort(key=lambda item: item["queue"])
-    return queues, malformed_lines, nonempty_lines
+    return queues, malformed_lines, nonempty_lines, r.exit_code
 
 
 @mcp.tool()
@@ -2706,8 +2771,8 @@ async def configure_xps(
     `mapping` is required and is a list of `{"queue": N, "cpus": [int, ...]}`.
     Queues not listed are cleared (mask "0"), so pass the complete mapping;
     pass `mapping=[]` to clear all steering. An invalid request never writes
-    (it is rejected before the first sysfs write). CPUs >= the host's possible
-    CPU count are rejected.
+    (it is rejected before the first sysfs write). Every CPU must belong to
+    the host's possible CPU set.
     Masks that target CPUs outside the device's NUMA node are warned about, and
     when `workload_cpus` is supplied, a mapping where no queue mask covers any
     workload CPU (XPS configured but inert) is warned about.
@@ -2748,9 +2813,9 @@ async def _configure_xps_one(
             "malformed_lines": malformed_lines,
         }
 
-    possible = await _possible_cpu_count(host)
+    possible = await _possible_cpu_set(host)
     if not possible:
-        errors.append("could not determine host possible CPU count")
+        errors.append("could not determine host possible CPU set")
 
     entries: list[tuple[int, str, list[int]]] = []
     for item in mapping:
@@ -2777,14 +2842,7 @@ async def _configure_xps_one(
             mask = ""
         entries.append((queue, mask, sorted(set(cpus))))
 
-    rq = await _ssh.run(
-        host, f"ls /sys/class/net/{shlex.quote(interface)}/queues/ 2>/dev/null"
-    )
-    tx_queues = sorted(
-        int(match.group(1))
-        for name in rq.stdout.split()
-        if (match := re.match(r"tx-(\d+)$", name))
-    )
+    tx_queues = await _tx_queues(host, interface)
     if not tx_queues:
         errors.append(f"no tx queues found for {interface}")
         return {
@@ -2835,7 +2893,7 @@ async def _configure_xps_one(
         return {
             "host": host,
             "interface": interface,
-            "possible_cpus": possible,
+            "possible_cpus": max(possible) + 1 if possible else None,
             "device_numa_node": device_node,
             "status": "error",
             "errors": errors,
@@ -2856,10 +2914,12 @@ async def _configure_xps_one(
         if rw.exit_code != 0:
             errors.append(f"xps write failed for queue {queue}: {rw.stdout.strip()}")
 
-    readback, malformed_lines, nonempty_lines = await _read_xps(
+    readback, malformed_lines, nonempty_lines, read_rc = await _read_xps(
         host, interface, possible
     )
-    if nonempty_lines and not readback:
+    if read_rc:
+        errors.append(f"XPS queue mask read failed (exit status {read_rc})")
+    elif nonempty_lines and not readback:
         errors.append(
             "xps readback contained no parseable queue entries "
             f"({malformed_lines} malformed line(s))"
@@ -2889,7 +2949,7 @@ async def _configure_xps_one(
     return {
         "host": host,
         "interface": interface,
-        "possible_cpus": possible,
+        "possible_cpus": max(possible) + 1 if possible else None,
         "device_numa_node": device_node,
         "queues": readback,
         "malformed_lines": malformed_lines,
@@ -2959,14 +3019,18 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     if qdisc["root"] == "mq":
         result["qdisc"]["expected_tx_queues"] = live
 
-    possible = await _possible_cpu_count(host)
-    result["possible_cpus"] = possible
-    if possible is None:
-        errors.append("could not determine host possible CPU count")
-    xps, malformed_lines, nonempty_lines = await _read_xps(host, interface, possible)
+    possible = await _possible_cpu_set(host)
+    result["possible_cpus"] = await _possible_cpu_count(host, possible)
+    if not possible:
+        errors.append("could not determine host possible CPU set")
+    xps, malformed_lines, nonempty_lines, read_rc = await _read_xps(
+        host, interface, possible
+    )
     result["xps"] = xps
     result["malformed_lines"] = malformed_lines
-    if nonempty_lines and not xps:
+    if read_rc:
+        errors.append(f"XPS queue mask read failed (exit status {read_rc})")
+    elif nonempty_lines and not xps:
         errors.append(
             "xps readback contained no parseable queue entries "
             f"({malformed_lines} malformed line(s))"
@@ -3163,7 +3227,9 @@ async def _read_flow_steering_rules_one(host: str, interface: str) -> dict:
     """Read the active RX ntuple rules and return parsed entries plus evidence."""
     quoted_interface = shlex.quote(interface)
     try:
-        result = await _ssh.run(host, f"ethtool -u {quoted_interface} 2>&1", timeout=30)
+        result = await _ssh.run(
+            host, f"ethtool -u {quoted_interface} 2>&1", timeout=30, mutating=False
+        )
     except Exception as exc:
         return {
             "host": host,
@@ -3331,23 +3397,10 @@ async def _configure_flow_steering_one(
                 missing.append(f"pre-existing rule {old_rule['id']} was not preserved")
             else:
                 remaining.pop(old_index)
-        for index, rule in enumerate(rules):
-            matching_index = next(
-                (
-                    candidate_index
-                    for candidate_index, actual_rule in enumerate(remaining)
-                    if flow_rule_matches_config(actual_rule, rule)
-                ),
-                None,
-            )
-            if matching_index is None:
-                missing.append(
-                    f"requested rule[{index}] is missing or mismatched "
-                    f"(flow_type={rule['flow_type']}, "
-                    f"dst_port={rule.get('dst_port', '*')}, queue={rule['queue']})"
-                )
-            else:
-                remaining.pop(matching_index)
+        unmatched, remaining = compare_flow_rules(remaining, rules)
+        missing.extend(
+            f"requested rule is missing or mismatched: {rule}" for rule in unmatched
+        )
         if missing:
             errors.extend(missing)
         if remaining:
@@ -3999,6 +4052,8 @@ async def _tune_tcp_one(
         if extra_sysctls and "net.core.default_qdisc" in extra_sysctls:
             _validate_tcp_qdisc(extra_sysctls["net.core.default_qdisc"])
         if qdisc is not None:
+            if isinstance(qdisc, str):
+                qdisc = qdisc.strip().casefold()
             _validate_tcp_qdisc(qdisc)
             preserve = _parse_preserve_multiqueue(preserve_multiqueue)
             if interface:
@@ -4026,6 +4081,7 @@ async def _tune_tcp_one(
 
     sysctls: dict[str, str] = {}
     if congestion_control:
+        congestion_control = congestion_control.strip().casefold()
         sysctls["net.ipv4.tcp_congestion_control"] = congestion_control
     if qdisc:
         # net.core.default_qdisc only affects newly-created interfaces;
@@ -4144,21 +4200,6 @@ def _device_path(interface: str, pci: str) -> str:
     return ""
 
 
-def _parse_cpu_range(text: str) -> list[int]:
-    """Parse a Linux cpulist range string (e.g. "0-3,8,32-35") into ints."""
-    cpus: list[int] = []
-    for part in text.strip().split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            lo, hi = part.split("-", 1)
-            cpus.extend(range(int(lo), int(hi) + 1))
-        else:
-            cpus.append(int(part))
-    return cpus
-
-
 def _parse_affinity_list(text: str) -> list[int]:
     """Parse a live smp_affinity_list value into the CPUs it permits."""
     try:
@@ -4221,33 +4262,6 @@ def _validate_name_pattern(pattern: str) -> str | None:
     except re.error as exc:
         return f"Invalid name_pattern {pattern!r}: {exc}"
     return None
-
-
-def _normalize_cpu_contract(value: object) -> list[int]:
-    """Normalize a declared CPU contract to a sorted CPU list.
-
-    Accepts a cpulist string ("192-207"), a list of ints, or a list mixing
-    ints and range strings. Raising on a malformed contract is deliberate:
-    silently ignoring it would turn verification into a no-op.
-    """
-    if isinstance(value, str):
-        items: list[object] = [value]
-    elif isinstance(value, (list, tuple, set)):
-        items = list(value)
-    else:
-        raise ValueError(f"unsupported irq_cpus value: {value!r}")
-
-    cpus: set[int] = set()
-    for item in items:
-        if isinstance(item, bool):
-            raise ValueError(f"unsupported irq_cpus value: {item!r}")
-        if isinstance(item, int):
-            cpus.add(item)
-        elif isinstance(item, str):
-            cpus.update(_parse_cpu_range(item))
-        else:
-            raise ValueError(f"unsupported irq_cpus value: {item!r}")
-    return sorted(cpus)
 
 
 async def _discover_irqs(
@@ -4435,7 +4449,9 @@ async def _resolve_target_cpus(
             return [], "", [str(exc)]
         if not device_path:
             return [], "", ["Cannot auto-detect NUMA node without interface or pci"]
-        rn = await _ssh.run(host, f"cat {shlex.quote(device_path + '/numa_node')} 2>&1")
+        rn = await _ssh.run(
+            host, f"cat {shlex.quote(device_path + '/numa_node')} 2>&1", mutating=False
+        )
         try:
             node = int(rn.stdout.strip())
         except ValueError:
@@ -4447,7 +4463,9 @@ async def _resolve_target_cpus(
         mode = f"numa_node:{node} (auto-detected local node)"
 
     rc = await _ssh.run(
-        host, f"cat /sys/devices/system/node/node{int(node)}/cpulist 2>&1"
+        host,
+        f"cat /sys/devices/system/node/node{int(node)}/cpulist 2>&1",
+        mutating=False,
     )
     try:
         cpu_list = _parse_cpu_range(rc.stdout)
@@ -4456,6 +4474,487 @@ async def _resolve_target_cpus(
     if not cpu_list:
         return [], mode, [f"No CPUs found for NUMA node {node}"]
     return cpu_list, mode, []
+
+
+async def _set_irqbalance_service(host: str, mode: str) -> dict:
+    if mode == "disable":
+        command = "systemctl mask irqbalance && systemctl stop irqbalance"
+        status = "masked"
+    else:
+        command = "systemctl unmask irqbalance && systemctl enable --now irqbalance"
+        status = "started"
+    result = await _ssh.run(host, f"{command} 2>&1")
+    if result.exit_code:
+        detail = _irqbalance_diagnostic(result.stderr or result.stdout)
+        return {
+            "mode": mode,
+            "status": "error",
+            "errors": [f"irqbalance {mode} failed: {detail}"],
+        }
+    return {"mode": mode, "status": status}
+
+
+_FLOCK_WARNING = "flock unavailable; updating irqbalance without a lock"
+
+
+def _irqbalance_diagnostic(output: str) -> str:
+    # SSH and shell errors can quote the entire encoded Python invocation.
+    lines = output.strip().splitlines()
+    if any("Traceback (most recent call last)" in line for line in lines):
+        lines = lines[-1:]
+    detail = re.sub(r"[A-Za-z0-9+/=]{64,}", "[encoded data omitted]", " ".join(lines))
+    return detail[:500]
+
+
+def _irqbalance_command(script: str, *, lock: bool) -> str:
+    encoded = base64.b64encode(script.encode()).decode()
+    runner = (
+        "import base64, subprocess\ntry:\n"
+        f'    exec(base64.b64decode("{encoded}").decode())\n'
+        "except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:\n"
+        "    detail = str(exc)[:320]\n"
+        "    if 'snapshot' in globals() and snapshot.exists():\n"
+        f"        detail += '. IRQ ban restoration pending; {_PENDING_IRQ_RECOVERY}'\n"
+        "    raise SystemExit(detail)"
+    )
+    command = "python3 -c " + shlex.quote(runner)
+    if not lock:
+        return command
+    return (
+        f"set -- {command}; "
+        "if command -v flock >/dev/null 2>&1; then "
+        "install -d -m 700 /run/agentic-perf || exit 1; "
+        'flock -E 75 -w 360 /run/agentic-perf/irqbalance.lock "$@"; rc=$?; '
+        'if [ "$rc" = 75 ]; then echo "Timed out waiting 360s for the irqbalance lock; '
+        'check for a running host-tuning operation and retry" >&2; fi; exit "$rc"; fi; '
+        f'echo {shlex.quote(_FLOCK_WARNING)} >&2; exec "$@"'
+    )
+
+
+_IRQBALANCE_COMMAND_LIMIT = 500
+_IRQBALANCE_SNAPSHOT = "/run/agentic-perf/irqbalance-pending-irqs"
+
+_PENDING_IRQ_RECOVERY = (
+    "retry the ban_cpu apply to restore the saved IRQ bans, or use "
+    "reset_irq_pinning without cpus to release all bans"
+)
+
+_IRQBALANCE_RPC = f"""
+import os, socket, struct, subprocess
+
+def daemon_socket():
+    result = subprocess.run(["pgrep", "-x", "irqbalance"], capture_output=True, text=True)
+    if result.returncode == 1 and not result.stdout.strip():
+        return None
+    result.check_returncode()
+    pids = result.stdout.split()
+    if len(pids) != 1 or not pids[0].isascii() or not pids[0].isdecimal():
+        raise ValueError("expected exactly one irqbalance daemon PID, got " + repr(pids))
+    path = "/run/irqbalance/irqbalance" + pids[0] + ".sock"
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"irqbalance socket {{path}} is missing; check HAVE_IRQBALANCEUI support")
+    return path
+
+def rpc(path, msg):
+    # irqbalance 1.9.x reads each command with one 500-byte recvmsg.
+    if len(msg) > {_IRQBALANCE_COMMAND_LIMIT}:
+        raise ValueError("irqbalance socket command exceeds 500 bytes")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(10)
+        sock.connect(path)
+        creds = struct.pack("iii", os.getpid(), os.getuid(), os.getgid())
+        if sock.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, creds)]) != len(msg):
+            raise IOError("short write to irqbalance socket")
+        with sock.makefile("rb") as response:
+            return response.read().decode()
+"""
+
+
+def _irq_settings_message(irqs: list[str], *, restoring: bool) -> bytes:
+    message = ("settings ban irqs " + " ".join(irqs)).encode()
+    if len(message) > _IRQBALANCE_COMMAND_LIMIT:
+        operation = "restore IRQ bans" if restoring else "pin requested IRQs"
+        remedy = (
+            "Reduce the set (for example, reset pins) and retry."
+            if restoring
+            else "Select fewer vectors or reduce the existing IRQ ban set."
+        )
+        raise ValueError(
+            f"cannot {operation}: {len(irqs)} IRQs need {len(message)} bytes, "
+            f"which exceeds 500 bytes. {remedy}"
+        )
+    return message
+
+
+def _irqbalance_socket_command(
+    irqs: list[int] | None = None, *, setup: bool = False
+) -> str:
+    """Read the daemon's setup, optionally merging a new set of IRQ bans."""
+    script = "from __future__ import annotations\n" + _IRQBALANCE_RPC
+    script += f"_IRQBALANCE_COMMAND_LIMIT = {_IRQBALANCE_COMMAND_LIMIT}\n"
+    script += inspect.getsource(_irq_settings_message)
+    script += _cpu_mask_helpers()
+    script += textwrap.dedent(f"""\
+        import re
+        from pathlib import Path
+        if Path("{_IRQBALANCE_SNAPSHOT}").exists():
+            raise SystemExit("IRQ ban restoration pending; {_PENDING_IRQ_RECOVERY}")
+        sock = daemon_socket()
+        if sock is None:
+            print("IRQBALANCE_INACTIVE")
+            raise SystemExit(0)
+        new_irqs = {irqs!r}
+        setup = rpc(sock, b"setup")
+        if {setup!r}:
+            _effective_cpu_mask(setup, possible_cpu_set())
+            print(setup)
+            raise SystemExit(0)
+        _, live_irqs, _ = _parse_irqbalance_setup(setup)
+        existing = {{int(irq) for irq in live_irqs}}
+        merged = sorted(existing if new_irqs is None else existing.union(new_irqs))
+        if new_irqs is not None:
+            rpc(sock, _irq_settings_message([str(i) for i in merged], restoring=False))
+        print(" ".join(str(i) for i in merged))
+    """)
+    return _irqbalance_command(script, lock=irqs is not None)
+
+
+def _format_cpu_bitmap(mask: int) -> str:
+    highest_word = max(0, (mask.bit_length() - 1) // 32)
+    return ",".join(
+        f"{(mask >> (32 * word)) & 0xFFFFFFFF:08x}"
+        for word in range(highest_word, -1, -1)
+    )
+
+
+def _parse_cpu_bitmap(value: str) -> int:
+    if re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", value):
+        return int(value, 16)
+    if re.fullmatch(r"[0-9a-fA-F]{1,8}(?:,[0-9a-fA-F]{8})+", value):
+        return int("".join(value.split(",")), 16)
+    raise ValueError("invalid irqbalance CPU bitmap")
+
+
+def _validate_cpu_mask(mask: int, possible: set[int]) -> None:
+    possible_mask = sum(1 << cpu for cpu in possible)
+    if mask & ~possible_mask:
+        raise ValueError("CPU mask sets bits outside host possible CPU set")
+
+
+def _parse_irqbalance_setup(
+    setup: str, possible: set[int] | None = None
+) -> tuple[int, set[str], int]:
+    record = None
+    for line in setup.splitlines():
+        match = re.fullmatch(
+            r"SLEEP\s+([0-9]+)"
+            r"((?:\s+IRQ\s+[0-9]+(?:\s+LOAD\s+[0-9]+"
+            r"\s+DIFF\s+[0-9]+\s+CLASS\s+[0-9]+)?)*)"
+            r"\s+BANNED\s+([0-9A-F,]+)",
+            line.strip().upper(),
+        )
+        if match is None:
+            continue
+        try:
+            mask = _parse_cpu_bitmap(match[3])
+        except ValueError:
+            continue
+        irqs = set(re.findall(r"IRQ\s+([0-9]+)", match[2]))
+        current = (int(match[1]), irqs, mask)
+        if record is not None and current != record:
+            raise ValueError("conflicting SLEEP records in irqbalance setup")
+        record = current
+    if record is None:
+        raise ValueError("no valid SLEEP ... BANNED record in irqbalance setup")
+    if possible is not None:
+        _validate_cpu_mask(record[2], possible)
+    return record
+
+
+def _effective_cpu_mask(setup: str, possible: set[int] | None = None) -> int:
+    return _parse_irqbalance_setup(setup, possible)[2]
+
+
+def _cpu_mask_helpers() -> str:
+    return "\n".join(
+        (
+            "from pathlib import Path\nimport re",
+            inspect.getsource(_parse_cpu_range),
+            inspect.getsource(_parse_cpu_bitmap),
+            inspect.getsource(_validate_cpu_mask),
+            inspect.getsource(_parse_irqbalance_setup),
+            inspect.getsource(_effective_cpu_mask),
+            textwrap.dedent("""\
+                def possible_cpu_set() -> set[int]:
+                    possible = Path("/sys/devices/system/cpu/possible").read_text()
+                    return set(parse_cpu_range(possible))
+                """),
+        )
+    )
+
+
+def _config_value(config: str, key: str) -> str | None:
+    value = None
+    for line in config.splitlines():
+        name, sep, raw = line.partition("=")
+        if name.strip() == key and sep:
+            value = raw.split("#", 1)[0].strip()
+            if (
+                len(value) >= 2
+                and value.startswith(('"', "'"))
+                and value.endswith(value[0])
+            ):
+                value = value[1:-1]
+    return value
+
+
+def _banned_cpu_mask(config: str) -> int | None:
+    value = _config_value(config, "IRQBALANCE_BANNED_CPUS")
+    if value is None:
+        return None
+    return _parse_cpu_bitmap(value) if value else 0
+
+
+def _mask_cpus(mask: int) -> set[int]:
+    return {cpu for cpu in range(mask.bit_length()) if mask & (1 << cpu)}
+
+
+def _config_cpus(config: str) -> set[int]:
+    value = _config_value(config, "IRQBALANCE_BANNED_CPULIST")
+    try:
+        return set(_parse_cpu_range(value)) if value else set()
+    except ValueError as exc:
+        raise ValueError(
+            "invalid IRQBALANCE_BANNED_CPULIST in /etc/sysconfig/irqbalance"
+        ) from exc
+
+
+def _validate_ban_cpus(cpus: set[int], possible: set[int]) -> None:
+    if any(type(cpu) is not int or cpu not in possible for cpu in cpus):
+        raise ValueError("irqbalance CPUs outside host possible CPU set")
+
+
+def _cpu_settings_message(cpulist: str) -> bytes:
+    # An absent argument crashes irqbalance 1.9.4 in strtok's caller.
+    return ("settings cpus " + (cpulist.strip() or "NULL")).encode()
+
+
+def _rescan_budget(interval: int) -> int:
+    return min(180, max(24, 2 * interval + 5))
+
+
+def _wait_for_bans(
+    read_setup: Callable[[], str],
+    possible: set[int],
+    desired: set[int],
+    removed: set[int],
+    irq_bans: list[str] | None,
+    budget: int,
+) -> None:
+    import time
+
+    saved_irqs = set(irq_bans) if irq_bans is not None else None
+    deadline = time.monotonic() + budget
+    while True:
+        _, live_irqs, mask = _parse_irqbalance_setup(read_setup(), possible)
+        effective = _mask_cpus(mask)
+        irqs_restored = saved_irqs is None or live_irqs == saved_irqs
+        if (
+            irqs_restored
+            and desired <= effective
+            and not removed.intersection(effective)
+        ):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if not irqs_restored:
+                raise RuntimeError(
+                    "irqbalance did not restore IRQ bans after restart: "
+                    f"missing {sorted(saved_irqs - live_irqs, key=int)[:10]}, "
+                    f"unexpected {sorted(live_irqs - saved_irqs, key=int)[:10]}"
+                )
+            raise RuntimeError(
+                f"irqbalance BANNED differs after {budget} seconds; "
+                f"expected bans missing {sorted(desired - effective)[:10]} "
+                f"and outstanding removals {sorted(removed & effective)[:10]}. "
+                "Check the daemon's SLEEP interval and HAVE_IRQBALANCEUI support."
+            )
+        time.sleep(min(3, remaining))
+
+
+def _wait_for_irqbalance_socket(discover: Callable[[], str | None]) -> str:
+    import time
+
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            sock = discover()
+            if sock:
+                return sock
+            reason = "daemon is inactive"
+        except (FileNotFoundError, ValueError) as exc:
+            reason = str(exc)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(
+                f"irqbalance socket unavailable after 15 seconds: {reason}"
+            )
+        time.sleep(min(0.5, remaining))
+
+
+def _irqbalance_cpu_command(cpus: list[int], *, clear: bool = False) -> str:
+    """Apply CPU bans, preserving runtime IRQ bans across a partial reset or apply restart.
+
+    Restart clears runtime IRQ bans. The socket replaces the whole set in one
+    command, so an oversized restore has to fail before changing sysconfig.
+    """
+    # Ship the same config and protocol parsers used for verification.
+    helpers = "\n".join(
+        inspect.getsource(fn)
+        for fn in (
+            _config_value,
+            _banned_cpu_mask,
+            _mask_cpus,
+            _config_cpus,
+            _validate_ban_cpus,
+            format_cpu_list,
+            _format_cpu_bitmap,
+            _cpu_settings_message,
+            _rescan_budget,
+            _wait_for_bans,
+            _wait_for_irqbalance_socket,
+            _irq_settings_message,
+        )
+    )
+    script = (
+        "from __future__ import annotations\nimport json, os, shutil, tempfile\n"
+        f"_IRQBALANCE_COMMAND_LIMIT = {_IRQBALANCE_COMMAND_LIMIT}\n"
+        + _IRQBALANCE_RPC
+        + _cpu_mask_helpers()
+        + helpers
+    )
+    script += textwrap.dedent(f"""\
+        _parse_cpu_range = parse_cpu_range
+        path = Path("/etc/sysconfig/irqbalance")
+        try:
+            config = path.read_text()
+        except FileNotFoundError:
+            config = ""
+        requested = set({cpus!r})
+        clear = {clear!r}
+        snapshot = Path("{_IRQBALANCE_SNAPSHOT}")
+        recovering = snapshot.exists()
+        if clear and not requested:
+            if path.exists():
+                subprocess.run(["sed", "-E", "-i", "/^[[:space:]]*IRQBALANCE_(BANNED_(CPUS|CPULIST|INTERRUPTS)|ARGS)[[:space:]]*=/d", str(path)], check=True)
+            subprocess.run(["systemctl", "unmask", "irqbalance"], check=True, timeout=45)
+            subprocess.run(["systemctl", "restart", "irqbalance"], check=True, timeout=45)
+            _wait_for_irqbalance_socket(daemon_socket)
+            if recovering:
+                snapshot.unlink()
+            raise SystemExit(0)
+        if recovering and clear:
+            raise SystemExit("IRQ ban restoration pending; {_PENDING_IRQ_RECOVERY}")
+        if recovering:
+            try:
+                saved_irqs = json.loads(snapshot.read_text())
+                if not isinstance(saved_irqs, list) or not all(
+                    isinstance(irq, str) and re.fullmatch(r"[0-9]{{1,10}}", irq) for irq in saved_irqs
+                ):
+                    raise ValueError("expected a list of decimal IRQ strings")
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"Cannot restore IRQ snapshot {{snapshot}}: {{exc}}. "
+                                 "Use reset_irq_pinning without cpus to release all bans.")
+        configured = _config_cpus(config)
+        possible = possible_cpu_set()
+        legacy_mask = _banned_cpu_mask(config) or 0
+        _validate_cpu_mask(legacy_mask, possible)
+        configured.update(_mask_cpus(legacy_mask))
+        _validate_ban_cpus(requested | configured, possible)
+        try:
+            sock = daemon_socket()
+        except FileNotFoundError:
+            if not recovering:
+                raise
+            sock = _wait_for_irqbalance_socket(daemon_socket)
+        if sock:
+            interval, live_irqs, mask = _parse_irqbalance_setup(rpc(sock, b"setup"), possible)
+            configured.update(_mask_cpus(mask))
+            budget = _rescan_budget(interval)
+        desired = configured - requested if clear else configured | requested
+        cpulist = format_cpu_list(desired)
+        message = _cpu_settings_message(cpulist)
+        overflow = len(message) > {_IRQBALANCE_COMMAND_LIMIT}
+        irq_bans = None
+        preserve_irqs = recovering or (sock and (overflow or clear))
+        if preserve_irqs:
+            if not shutil.which("flock"):
+                raise RuntimeError("install flock before restarting irqbalance to preserve IRQ bans")
+            irq_bans = saved_irqs if recovering else sorted(live_irqs, key=int)
+            irq_message = _irq_settings_message(irq_bans, restoring=True)
+            snapshot.parent.mkdir(mode=0o700, exist_ok=True)
+            # Publish a complete mode-0600 snapshot before the first mutation.
+            with tempfile.NamedTemporaryFile(mode="w", dir=snapshot.parent, delete=False) as pending:
+                json.dump(irq_bans, pending)
+            os.replace(pending.name, snapshot)
+        assignment = 'IRQBALANCE_BANNED_CPULIST="' + cpulist + '"'
+        if config:
+            # A single sed replacement preserves unrelated sysconfig entries and
+            # publishes the migrated file atomically, including on a retry.
+            edits = ["-e", "$a " + assignment] if desired else []
+            edits += ["-e", "/^[[:space:]]*IRQBALANCE_BANNED_CPU(LIST|S)[[:space:]]*=/d"]
+            subprocess.run(["sed", "-E", "-i", *edits, str(path)], check=True)
+        elif desired:
+            path.write_text(assignment + "\\n")
+        mechanism = None
+        if sock and not overflow and not recovering:
+            mechanism = "runtime_override"
+            rpc(sock, message)
+
+        if clear:
+            subprocess.run(["systemctl", "unmask", "irqbalance"], check=True, timeout=45)
+        if clear or preserve_irqs:
+            subprocess.run(["systemctl", "restart", "irqbalance"], check=True, timeout=45)
+            sock = _wait_for_irqbalance_socket(daemon_socket)
+            mechanism = "config_restart"
+            if preserve_irqs and irq_bans:
+                try:
+                    rpc(sock, irq_message)
+                except OSError as exc:
+                    raise RuntimeError(f"failed to restore IRQ bans after restart: {{exc}}") from exc
+            interval, _, _ = _parse_irqbalance_setup(rpc(sock, b"setup"), possible)
+            budget = _rescan_budget(interval)
+        if sock:
+            _wait_for_bans(lambda: rpc(sock, b"setup"), possible, desired,
+                           requested if clear else set(), irq_bans, budget)
+
+        if preserve_irqs:
+            snapshot.unlink()
+        mask = sum(1 << cpu for cpu in desired)
+        print(json.dumps(dict(banned_cpus_mask=_format_cpu_bitmap(mask),
+                              mechanism=mechanism, recovered_irq_snapshot=recovering, status="banned" if sock else "not_running")))
+    """)
+    return _irqbalance_command(script, lock=True)
+
+
+async def _read_irq_cpu_set(host: str, kind: str) -> set[int]:
+    result = await _ssh.run(host, f"cat /sys/devices/system/cpu/{kind}", mutating=False)
+    if result.exit_code:
+        raise ValueError(f"could not read host {kind} CPUs")
+    try:
+        return set(_parse_cpu_range(result.stdout))
+    except ValueError as exc:
+        raise ValueError(f"invalid host {kind} CPUs: {exc}") from exc
+
+
+async def _validate_irq_cpu_availability(host: str, cpus: list[int]) -> set[int]:
+    possible = await _read_irq_cpu_set(host, "possible")
+    online = await _read_irq_cpu_set(host, "online")
+    for kind, available in (("possible", possible), ("online", online)):
+        unavailable = sorted(set(cpus) - available)
+        if unavailable:
+            raise ValueError(f"Target CPUs {unavailable} are not {kind}")
+    return possible
 
 
 async def _pin_irq_one(
@@ -4472,6 +4971,15 @@ async def _pin_irq_one(
     warnings: list[str] = []
     applied: list[str] = []
 
+    if irqbalance_mode == "enable":
+        return {
+            "host": host,
+            "status": "error",
+            "warnings": warnings,
+            "errors": [
+                "irqbalance_mode=enable cannot be combined with IRQ pinning; use ban_irq, ban_cpu, or disable"
+            ],
+        }
     if not interface and not pci and not irqs and not name_pattern:
         return {
             "host": host,
@@ -4516,6 +5024,17 @@ async def _pin_irq_one(
     cpu_list, target_mode, cpu_errors = await _resolve_target_cpus(
         host, interface, pci, cpus, numa_node
     )
+    requested_cpus = sorted(set(cpus)) if cpus else None
+    if requested_cpus and len(requested_cpus) > len(irq_numbers):
+        cpu_errors.append(
+            f"Device exposes {len(irq_numbers)} IRQ(s) for {len(requested_cpus)} "
+            f"explicitly requested CPU(s) {requested_cpus}"
+        )
+    if not cpu_errors:
+        try:
+            await _validate_irq_cpu_availability(host, cpu_list)
+        except ValueError as exc:
+            cpu_errors.append(str(exc))
     if cpu_errors:
         return {
             "host": host,
@@ -4523,6 +5042,8 @@ async def _pin_irq_one(
             "pci": resolved_pci,
             "irq_numbers": irq_numbers,
             "status": "error",
+            "requested_cpus": requested_cpus,
+            "applied_cpus": [],
             "errors": cpu_errors,
             "warnings": warnings,
         }
@@ -4531,7 +5052,6 @@ async def _pin_irq_one(
     # NUMA/auto modes resolve a range from host topology, and a device may
     # expose fewer IRQs than the range has CPUs, so requiring full coverage
     # there would reject legitimate pins.
-    requested_cpus = sorted(set(cpus)) if cpus else None
     allowed_cpus = set(requested_cpus) if requested_cpus is not None else None
 
     # Apply irqbalance ban/disable BEFORE writing affinities. On a busy host
@@ -4539,16 +5059,10 @@ async def _pin_irq_one(
     # ~25 seconds of sequential SSH ops, so irqbalance races against the writes
     # and overrides early assignments before the ban lands. Stopping/banning
     # first ensures the writes are never overridden during the loop.
-    # ban_cpu is the exception — it needs used_cpus from assignments, so it
-    # runs after the write loop (below).
     ib_result = {"mode": irqbalance_mode}
     if irqbalance_mode == "disable":
-        r3 = await _ssh.run(
-            host, "systemctl mask irqbalance && systemctl stop irqbalance 2>&1"
-        )
-        ib_result["status"] = "masked" if r3.exit_code == 0 else "error"
-        if r3.exit_code != 0:
-            errors.append(f"irqbalance disable failed: {r3.stdout.strip()}")
+        ib_result = await _set_irqbalance_service(host, irqbalance_mode)
+        errors.extend(ib_result.get("errors", []))
 
     elif irqbalance_mode == "ban_irq":
         # Use the irqbalance socket API to ban IRQs at runtime without
@@ -4558,40 +5072,13 @@ async def _pin_irq_one(
         # Runtime bans are cleared automatically when irqbalance restarts,
         # so reset_irq_pinning just needs to restart the daemon — no config
         # file cleanup required for bans set this way.
-        irq_set_literal = "{" + ", ".join(str(i) for i in irq_numbers) + "}"
-        script = textwrap.dedent(f"""\
-            import socket, struct, os, re, subprocess
-            pid = subprocess.run(
-                ["pgrep", "irqbalance"], capture_output=True, text=True
-            ).stdout.strip()
-            if not pid:
-                # irqbalance being inactive is not a failure: there is nothing
-                # that can override the pin. Report it distinctly so callers
-                # do not treat a no-op as an error.
-                print("IRQBALANCE_INACTIVE")
-                raise SystemExit(0)
-            sock = "/run/irqbalance/irqbalance" + pid + ".sock"
-            new_irqs = {irq_set_literal}
-            def rpc(msg):
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.connect(sock)
-                creds = struct.pack("iii", os.getpid(), os.getuid(), os.getgid())
-                s.sendmsg([msg], [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS, creds)])
-                data = s.recv(65536).decode()
-                s.close()
-                return data
-            existing = {{int(m) for m in re.findall(r"IRQ (\\d+)", rpc(b"setup"))}}
-            merged = sorted(existing | new_irqs)
-            rpc(("settings ban irqs " + " ".join(str(i) for i in merged)).encode())
-            print(" ".join(str(i) for i in merged))
-        """)
-        encoded = base64.b64encode(script.encode()).decode()
-        r4 = await _ssh.run(
-            host,
-            f"python3 -c 'import base64; exec(base64.b64decode(\"{encoded}\").decode())'",
-        )
+        r4 = await _ssh.run(host, _irqbalance_socket_command(irq_numbers), timeout=420)
+        if _FLOCK_WARNING in r4.stderr:
+            warnings.append(_FLOCK_WARNING)
         if r4.exit_code != 0:
-            errors.append(f"irqbalance ban_irq failed: {r4.stdout.strip()}")
+            errors.append(
+                f"irqbalance ban_irq failed: {_irqbalance_diagnostic(r4.stderr or r4.stdout)}"
+            )
             ib_result["status"] = "error"
         elif r4.stdout.strip() == "IRQBALANCE_INACTIVE":
             ib_result["status"] = "not_running"
@@ -4600,8 +5087,23 @@ async def _pin_irq_one(
             ib_result["banned_interrupts"] = r4.stdout.strip()
             ib_result["status"] = "banned"
 
+    elif irqbalance_mode == "ban_cpu":
+        response = await _ssh.run(host, _irqbalance_cpu_command(cpu_list), timeout=720)
+        if _FLOCK_WARNING in response.stderr:
+            warnings.append(_FLOCK_WARNING)
+        try:
+            if response.exit_code:
+                raise ValueError(
+                    _irqbalance_diagnostic(response.stderr or response.stdout)
+                    or f"exit {response.exit_code}"
+                )
+            ib_result.update(json.loads(response.stdout))
+        except (TypeError, ValueError) as exc:
+            ib_result["status"] = "error"
+            errors.append(f"irqbalance ban_cpu failed: {exc}")
+
     assignments: list[dict] = []
-    for i, irq in enumerate(irq_numbers):
+    for i, irq in enumerate(irq_numbers if not errors else []):
         cpu = cpu_list[i % len(cpu_list)]
         # Use smp_affinity_list (plain CPU number) rather than smp_affinity
         # (hex bitmask). The bitmask format requires comma-grouped 32-bit words
@@ -4678,37 +5180,6 @@ async def _pin_irq_one(
                 f"; device exposes {len(irq_numbers)} IRQ(s) for"
                 f" {len(requested_cpus)} CPU(s))"
             )
-
-    used_cpus = applied_cpus
-
-    if irqbalance_mode == "ban_cpu":
-        # Bans the union of all CPUs actually used for this device's IRQs
-        # (round-robin pinning can spread IRQs across several CPUs, not
-        # just one).
-        rb = await _ssh.run(
-            host, "grep -s IRQBALANCE_BANNED_CPUS /etc/sysconfig/irqbalance || echo ''"
-        )
-        existing = ""
-        for line in rb.stdout.splitlines():
-            if "IRQBALANCE_BANNED_CPUS" in line:
-                existing = line.split("=", 1)[-1].strip().strip('"')
-        try:
-            merged_mask = int(existing, 16) if existing else 0
-        except ValueError:
-            merged_mask = 0
-        for c in used_cpus:
-            merged_mask |= 1 << c
-        merged = hex(merged_mask)
-        r5 = await _ssh.run(
-            host,
-            f"sed -i '/IRQBALANCE_BANNED_CPUS/d' /etc/sysconfig/irqbalance 2>/dev/null; "
-            f"echo 'IRQBALANCE_BANNED_CPUS=\"{merged}\"' >> /etc/sysconfig/irqbalance; "
-            f"systemctl restart irqbalance 2>&1",
-        )
-        ib_result["banned_cpus_mask"] = merged
-        ib_result["status"] = "restarted" if r5.exit_code == 0 else "error"
-        if r5.exit_code != 0:
-            errors.append(f"irqbalance ban_cpu failed: {r5.stdout.strip()}")
 
     return {
         "host": host,
@@ -4938,7 +5409,8 @@ async def pin_irq(
     irqbalance_mode: 'ban_irq' (default) adds the pinned IRQs to
     IRQBALANCE_BANNED_INTERRUPTS so irqbalance keeps running for other IRQs
     but won't touch these; 'ban_cpu' adds all CPUs used by this pin to
-    IRQBALANCE_BANNED_CPUS; 'disable' masks and stops irqbalance entirely.
+    IRQBALANCE_BANNED_CPULIST and the active daemon via settings cpus; 'disable' masks and stops irqbalance entirely.
+    Standalone tune_hosts mode 'enable' starts irqbalance and enables it at boot.
     Use reset_irq_pinning to undo a previous pin."""
     await _ensure_init()
     return json.dumps(
@@ -4965,8 +5437,17 @@ async def _reset_irq_pinning_one(
 ) -> dict:
     """Restore default affinity and report both post-reset mask readbacks."""
     errors: list[str] = []
+    warnings: list[str] = []
     applied: list[str] = []
     readback: list[dict] = []
+
+    if cpus == []:
+        return {
+            "host": host,
+            "status": "error",
+            "errors": ["pass CPUs for a partial reset or omit cpus for a full reset"],
+            "readback": [],
+        }
 
     if not interface and not pci and not irqs and not name_pattern:
         return {
@@ -4994,9 +5475,35 @@ async def _reset_irq_pinning_one(
             "readback": readback,
         }
 
+    response = await _ssh.run(
+        host, _irqbalance_cpu_command(cpus or [], clear=True), timeout=720
+    )
+    if _FLOCK_WARNING in response.stderr:
+        warnings.append(_FLOCK_WARNING)
+    irqbalance = {}
+    if response.exit_code:
+        errors.append(
+            f"irqbalance reset failed: {_irqbalance_diagnostic(response.stderr or response.stdout)}"
+        )
+    else:
+        applied.append("irqbalance unmasked and restarted")
+        if cpus is None:
+            applied.extend(
+                [
+                    "irqbalance IRQ-ban config and arguments cleared",
+                    "All irqbalance CPU bans cleared",
+                ]
+            )
+        if cpus:
+            try:
+                irqbalance.update(json.loads(response.stdout))
+                applied.append(f"IRQBALANCE_BANNED_CPULIST cleared for CPUs {cpus}")
+            except (TypeError, ValueError) as exc:
+                errors.append(f"invalid irqbalance reset response: {exc}")
+
     rd = await _ssh.run(host, "cat /proc/irq/default_smp_affinity 2>&1")
     default_mask = rd.stdout.strip() or "ffffffff"
-    for irq in irq_numbers:
+    for irq in irq_numbers if not errors else []:
         r2 = await _ssh.run(
             host,
             f"echo {shlex.quote(default_mask)} > /proc/irq/{int(irq)}/smp_affinity 2>&1",
@@ -5050,67 +5557,16 @@ async def _reset_irq_pinning_one(
                 f"restore smp_affinity failed for IRQ {irq}: {r2.stdout.strip()}"
             )
 
-    # Socket-based bans (set by the current ban_irq implementation) are runtime-
-    # only and cleared automatically when irqbalance restarts below. Just scrub
-    # any stale config-file entries left by older runs of this code.
-    r3 = await _ssh.run(
-        host,
-        "sed -i '/IRQBALANCE_BANNED_INTERRUPTS/d;/IRQBALANCE_ARGS=/d' "
-        "/etc/sysconfig/irqbalance 2>/dev/null; true",
-    )
-    if r3.exit_code != 0:
-        errors.append(f"clearing irqbalance config entries failed: {r3.stdout.strip()}")
-    else:
-        applied.append("irqbalance stale ban config cleared")
-
-    if cpus:
-        rbc = await _ssh.run(
-            host, "grep -s IRQBALANCE_BANNED_CPUS /etc/sysconfig/irqbalance || echo ''"
-        )
-        existing_cpus_mask = ""
-        for line in rbc.stdout.splitlines():
-            if "IRQBALANCE_BANNED_CPUS" in line:
-                existing_cpus_mask = line.split("=", 1)[-1].strip().strip('"')
-        try:
-            mask_val = int(existing_cpus_mask, 16) if existing_cpus_mask else 0
-        except ValueError:
-            mask_val = 0
-        for c in cpus:
-            mask_val &= ~(1 << c)
-        new_cpu_mask = hex(mask_val)
-        r4 = await _ssh.run(
-            host,
-            "sed -i '/IRQBALANCE_BANNED_CPUS/d' /etc/sysconfig/irqbalance 2>/dev/null; "
-            + (
-                f"echo 'IRQBALANCE_BANNED_CPUS=\"{new_cpu_mask}\"' >> /etc/sysconfig/irqbalance; "
-                if mask_val
-                else ""
-            )
-            + "true",
-        )
-        if r4.exit_code != 0:
-            errors.append(
-                f"clearing IRQBALANCE_BANNED_CPUS failed: {r4.stdout.strip()}"
-            )
-        else:
-            applied.append(f"IRQBALANCE_BANNED_CPUS cleared for CPUs {cpus}")
-
-    r5 = await _ssh.run(
-        host, "systemctl unmask irqbalance 2>&1 && systemctl restart irqbalance 2>&1"
-    )
-    if r5.exit_code == 0:
-        applied.append("irqbalance unmasked and restarted")
-    else:
-        errors.append(f"irqbalance restart failed: {r5.stdout.strip()}")
-
     return {
         "host": host,
         "interface": interface,
         "pci": resolved_pci,
         "irq_numbers": irq_numbers,
+        "irqbalance": irqbalance,
         "status": "error" if errors else "ok",
         "applied": applied,
         "readback": readback,
+        "warnings": warnings,
         "errors": errors,
     }
 
@@ -5127,7 +5583,14 @@ async def reset_irq_pinning(
     user: str = "root",
     ssh_key_path: str = "",
 ) -> str:
-    """Undo a previous pin_irq call: restores default smp_affinity for the device's IRQs, removes them from IRQBALANCE_BANNED_INTERRUPTS, and unmasks+restarts irqbalance. Pass `cpus` (the CPU list previously used) to also clear IRQBALANCE_BANNED_CPUS entries for a prior ban_cpu pin. Each `readback` entry reports `smp_affinity` (hex mask) and `effective_affinity_list` (decimal CPU list); the latter is None/unknown when the kernel does not expose it. Safe to call unconditionally regardless of which irqbalance_mode was previously used — use this before re-tuning a host that may carry a stale pin from a previous ticket."""
+    """Restore default affinity for the selected IRQs and restart irqbalance.
+
+    Pass a nonempty CPU list for a partial reset. It removes those CPU bans
+    and restores active runtime IRQ bans after restart. Omit cpus for a full
+    reset that releases host-wide CPU and IRQ bans and any pending snapshot.
+    If device discovery fails, pass known current IRQ numbers explicitly,
+    e.g. reset_irq_pinning(host=host, irqs=[42]). Each readback includes the
+    smp_affinity mask and effective_affinity_list when available."""
     await _ensure_init()
     return json.dumps(
         await _reset_irq_pinning_one(
@@ -5136,15 +5599,81 @@ async def reset_irq_pinning(
     )
 
 
+def _validate_irq_expectations(exp: dict) -> None:
+    if "irq_name_pattern" in exp and not isinstance(exp["irq_name_pattern"], str):
+        raise ValueError("irq_name_pattern must be a string")
+    for name in ("expected_assignments", "irq_assignments"):
+        if name in exp and not (
+            isinstance(exp[name], list)
+            and all(
+                isinstance(a, dict)
+                and type(a.get("irq")) is int
+                and type(a.get("cpu")) is int
+                for a in exp[name]
+            )
+        ):
+            raise ValueError(
+                f"{name} must be a list of objects with integer irq and cpu"
+            )
+
+
 async def _verify_host_tuning_one(
     host: str,
     interface: str,
     expected: dict | None = None,
 ) -> dict:
-    exp = expected or {}
+    exp = dict(expected or {})
+    _validate_irq_expectations(exp)
+    if "expected_assignments" in exp:
+        exp.setdefault("irq_assignments", exp.pop("expected_assignments"))
+    if dynamic_ip(exp.get("ip")):
+        del exp["ip"]
+        exp["require_address"] = True
     checks: dict[str, dict] = {}
     warnings: list[str] = []
-    all_ok = True
+    for key in (
+        "qdisc",
+        "congestion_control",
+        "channels",
+        "mtu",
+        "coalesce",
+        "xps",
+        "require_address",
+        "rmem_max",
+        "wmem_max",
+        "irqbalance_mode",
+        "flow_steering_rules",
+    ):
+        if key not in exp:
+            continue
+        try:
+            exp[key] = canonical_value(key, exp[key], diagnostic=True)
+            if key == "require_address" and isinstance(exp[key], str):
+                exp["ip"] = exp.pop(key)
+        except (TypeError, ValueError) as exc:
+            checks[f"invalid:{key}"] = {"ok": False, "error": str(exc)}
+            del exp[key]
+    all_ok = not checks
+
+    # Bind every check below to one boot (issue #1447 review).
+    async def read_boot_id() -> str | None:
+        try:
+            result = await _ssh.run(
+                host, "cat /proc/sys/kernel/random/boot_id 2>&1", mutating=False
+            )
+        except Exception as exc:
+            warnings.append(f"boot id read failed: {exc}")
+            return None
+        value = result.stdout.strip().lower()
+        return value if result.exit_code == 0 and valid_boot_id(value) else None
+
+    boot_before_id = await read_boot_id()
+    if not await _interface_exists(host, interface):
+        checks["interface"] = {
+            "ok": False,
+            "error": f"missing or inaccessible interface {interface}",
+        }
+        all_ok = False
 
     # TCP congestion control (sysctl)
     r = await _ssh.run(
@@ -5152,13 +5681,38 @@ async def _verify_host_tuning_one(
     )
     actual_cc = r.stdout.strip()
     expected_cc = exp.get("congestion_control")
-    cc_ok = (expected_cc is None) or (actual_cc == expected_cc)
+    cc_ok = (expected_cc is None) or (actual_cc.casefold() == expected_cc)
     all_ok = all_ok and cc_ok
     checks["net.ipv4.tcp_congestion_control"] = {
         "actual": _qdisc_diagnostic(actual_cc),
         "expected": expected_cc,
         "ok": cc_ok,
     }
+
+    for key in ("rmem_max", "wmem_max"):
+        if key in exp:
+            readback = await _ssh.run(
+                host, f"sysctl -n net.core.{key} 2>&1", mutating=False
+            )
+            actual = readback.stdout.strip()
+            ok = readback.exit_code == 0 and actual == str(exp[key])
+            checks[key] = {"actual": actual, "expected": exp[key], "ok": ok}
+            all_ok = all_ok and ok
+
+    if "flow_steering_rules" in exp:
+        expected_rules = exp["flow_steering_rules"]
+        additive = isinstance(expected_rules, dict)
+        rules = expected_rules["includes"] if additive else expected_rules
+        table = await _read_flow_steering_rules_one(host, interface)
+        missing, remaining = compare_flow_rules(table.get("rules", []), rules)
+        ok = table["status"] == "ok" and not missing and (additive or not remaining)
+        checks["flow_steering_rules"] = {
+            "actual": table,
+            "expected": expected_rules,
+            "missing": missing,
+            "ok": ok,
+        }
+        all_ok = all_ok and ok
 
     # Qdisc: check via tc on the interface (authoritative) not sysctl
     # (sysctl net.core.default_qdisc only affects new interfaces)
@@ -5178,6 +5732,10 @@ async def _verify_host_tuning_one(
         qdisc_parsed = parse_tc_qdisc(tc_output, strict=True)
         if "hook_records" in exp:
             _verify_hook_records(exp["hook_records"], qdisc_parsed["hook_records"])
+        if "hooks" in exp and qdisc_parsed["hooks"] != exp["hooks"]:
+            raise ValueError(
+                f"expected hooks {exp['hooks']}, saw {qdisc_parsed['hooks']}"
+            )
         if mq_root is not None:
             if not isinstance(mq_root, dict):
                 raise ValueError(
@@ -5232,7 +5790,7 @@ async def _verify_host_tuning_one(
     }
 
     # Interrupt coalescing: only compare keys the ticket declared. Drivers
-    # legally report a field as n/a; that is "not applicable", not a failure.
+    # can report n/a, which cannot prove a requested numeric value.
     expected_coalesce = exp.get("coalesce")
     if expected_coalesce is not None:
         r_c = await _ssh.run(
@@ -5258,7 +5816,8 @@ async def _verify_host_tuning_one(
                 )
                 if have == "n/a":
                     not_applicable.append(key)
-                    continue
+                    if want == "n/a":
+                        continue
                 want_value = (
                     ("on" if want else "off") if isinstance(want, bool) else want
                 )
@@ -5278,36 +5837,37 @@ async def _verify_host_tuning_one(
 
     # TX packet steering (XPS): compare decoded CPU lists per queue.
     expected_xps = exp.get("xps")
+    possible = set()
+    if expected_xps is not None or "irq_cpus" in exp:
+        possible = await _possible_cpu_set(host)
     if expected_xps is not None:
-        possible = await _possible_cpu_count(host)
-        xps_actual, xps_malformed_lines, xps_nonempty_lines = await _read_xps(
+        exposed = set(await _tx_queues(host, interface))
+        xps_actual, xps_malformed_lines, _, read_rc = await _read_xps(
             host, interface, possible
         )
         xps_readback_error = None
-        if xps_nonempty_lines and not xps_actual:
+        if not possible:
+            xps_readback_error = "could not determine host possible CPU set"
+        elif read_rc:
+            xps_readback_error = f"XPS queue mask read failed (exit status {read_rc})"
+        elif xps_malformed_lines or not xps_actual:
             xps_readback_error = (
-                "xps readback contained no parseable queue entries "
+                "incomplete xps queue readback "
                 f"({xps_malformed_lines} malformed line(s))"
             )
         if xps_malformed_lines:
             warnings.append(
                 f"{xps_malformed_lines} malformed xps readback line(s) skipped"
             )
-        if isinstance(expected_xps, dict):
-            wanted = [
-                {"queue": int(q), "cpus": list(cpus)}
-                for q, cpus in expected_xps.items()
-            ]
-        else:
-            wanted = expected_xps
-        wanted_by_queue = {
-            int(item.get("queue")): sorted(set(int(c) for c in item.get("cpus", [])))
-            for item in wanted
-        }
+        wanted_by_queue = {int(queue): cpus for queue, cpus in expected_xps.items()}
         xps_mismatches = []
         seen_queues = set()
         for item in xps_actual:
             queue = item["queue"]
+            if queue in seen_queues:
+                xps_readback_error = (
+                    xps_readback_error or f"duplicate queue {queue} in xps readback"
+                )
             seen_queues.add(queue)
             expected_cpus = wanted_by_queue.get(queue, [])
             if item["cpus"] != expected_cpus:
@@ -5318,15 +5878,25 @@ async def _verify_host_tuning_one(
                         "actual": item["cpus"],
                     }
                 )
+        if not exposed:
+            xps_readback_error = xps_readback_error or "could not enumerate TX queues"
+        elif exposed != seen_queues:
+            xps_readback_error = (
+                xps_readback_error
+                or f"TX queue inventory {sorted(exposed)} differs from readback {sorted(seen_queues)}"
+            )
         for queue, expected_cpus in wanted_by_queue.items():
             if queue not in seen_queues:
+                xps_readback_error = (
+                    xps_readback_error or f"queue {queue} missing from xps readback"
+                )
                 xps_mismatches.append(
                     {"queue": queue, "expected": expected_cpus, "actual": None}
                 )
         xps_ok = not xps_mismatches and xps_readback_error is None
         all_ok = all_ok and xps_ok
         checks["xps"] = {
-            "expected": wanted,
+            "expected": expected_xps,
             "actual": xps_actual,
             "mismatches": xps_mismatches,
             "malformed_lines": xps_malformed_lines,
@@ -5383,17 +5953,19 @@ async def _verify_host_tuning_one(
     if expected_ip is not None:
         r_addr = await _ssh.run(
             host,
-            f"ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
+            f"ip addr show dev {shlex.quote(interface)} 2>/dev/null",
             mutating=False,
         )
         actual_interfaces = [
             fields[1]
             for line in r_addr.stdout.splitlines()
-            if (fields := line.split()) and fields[0] == "inet" and len(fields) > 1
+            if (fields := line.split())
+            and fields[0] in ("inet", "inet6")
+            and len(fields) > 1
         ]
         actual_ips = [interface.split("/", 1)[0] for interface in actual_interfaces]
         ip_ok = any(
-            _ipv4_interface_matches(expected_ip, interface)
+            _ip_interface_matches(expected_ip, interface)
             for interface in actual_interfaces
         )
         all_ok = all_ok and ip_ok
@@ -5428,6 +6000,7 @@ async def _verify_host_tuning_one(
             "interface": interface,
             "actual": live_addresses,
             "require_address": True,
+            "expected": True,
             "ok": address_ok,
         }
 
@@ -5489,6 +6062,10 @@ async def _verify_host_tuning_one(
     if declared_cpus_raw is not None:
         try:
             declared_cpus = _normalize_cpu_contract(declared_cpus_raw)
+            if not possible or set(declared_cpus) - possible:
+                raise ValueError(
+                    "cannot prove declared IRQ CPUs belong to host possible CPU set"
+                )
         except ValueError as exc:
             irq_check["contract_error"] = str(exc)
             irq_ok = False
@@ -5549,7 +6126,16 @@ async def _verify_host_tuning_one(
         ]
         irq_ok = False
 
-    if declared_cpus_raw is not None or expected_assignments:
+    if irq_name_pattern:
+        irq_ok = irq_ok and bool(irq_numbers)
+    if declared_cpus_raw is not None or expected_assignments or irq_name_pattern:
+        irq_check["expected"] = {}
+        if declared_cpus_raw is not None:
+            irq_check["expected"]["irq_cpus"] = declared_cpus_raw
+        if irq_name_pattern:
+            irq_check["expected"]["irq_name_pattern"] = irq_name_pattern
+        if expected_assignments:
+            irq_check["expected"]["irq_assignments"] = expected_assignments
         irq_check["ok"] = irq_ok
         all_ok = all_ok and irq_ok
     checks["irq"] = irq_check
@@ -5559,19 +6145,431 @@ async def _verify_host_tuning_one(
     ib_active = rib.stdout.strip() == "active"
     expected_ib_mode = exp.get("irqbalance_mode")
     ib_check: dict = {"active": ib_active}
-    if expected_ib_mode == "disable":
-        ib_ok = not ib_active
+    if expected_ib_mode is not None:
+        inactive = rib.stdout.strip() == "inactive" and rib.exit_code in (0, 3)
+        ib_ok = (expected_ib_mode != "enable" and inactive) or (
+            expected_ib_mode != "disable" and ib_active and rib.exit_code == 0
+        )
+        if expected_ib_mode in ("enable", "disable") and ib_ok:
+            try:
+                enabled = await _ssh.run(
+                    host, "systemctl is-enabled irqbalance 2>&1", mutating=False
+                )
+                ib_check["enabled_state"] = enabled.stdout.strip()
+                if expected_ib_mode == "disable":
+                    ib_ok = enabled.exit_code in (0, 1) and ib_check[
+                        "enabled_state"
+                    ] in ("masked", "disabled")
+                else:
+                    ib_ok = enabled.exit_code == 0 and ib_check["enabled_state"] in (
+                        "enabled",
+                        "enabled-runtime",
+                    )
+                if not ib_ok:
+                    ib_check["error"] = (
+                        f"unit state {enabled.stdout.strip()!r} does not satisfy {expected_ib_mode}"
+                    )
+            except Exception as exc:
+                ib_ok = False
+                ib_check["error"] = f"could not read irqbalance enablement: {exc}"
+
+        if expected_ib_mode in ("ban_irq", "ban_cpu"):
+            ib_check["ban_proven"] = False
+            try:
+                pending = await _ssh.run(
+                    host, f"test ! -e {_IRQBALANCE_SNAPSHOT}", mutating=False
+                )
+                if pending.exit_code:
+                    raise ValueError(
+                        f"could not confirm IRQ ban restoration; {_PENDING_IRQ_RECOVERY}"
+                    )
+                if expected_ib_mode == "ban_cpu":
+                    if not declared_cpus:
+                        raise ValueError("no IRQ CPU contract to verify")
+                    config = await _ssh.run(
+                        host, "cat /etc/sysconfig/irqbalance", mutating=False
+                    )
+                    if config.exit_code:
+                        raise ValueError(
+                            f"could not read irqbalance config: {_irqbalance_diagnostic(config.stderr) or config.exit_code}"
+                        )
+                    if not possible:
+                        raise ValueError("could not determine host possible CPU set")
+                    ib_check["possible_cpus"] = format_cpu_list(possible)
+                    _validate_cpu_mask(_banned_cpu_mask(config.stdout) or 0, possible)
+                    configured = _config_cpus(config.stdout)
+                    _validate_ban_cpus(configured, possible)
+                    ib_check["config_cpus"] = sorted(configured)
+                    missing = set(declared_cpus) - configured
+                    if missing:
+                        raise ValueError(
+                            f"irqbalance config does not cover CPUs {sorted(missing)}"
+                        )
+                    if inactive:
+                        ib_check["ban_proven"] = True
+                if ib_active and rib.exit_code == 0:
+                    if expected_ib_mode == "ban_irq":
+                        readback = await _ssh.run(
+                            host, _irqbalance_socket_command(), mutating=False
+                        )
+                        if readback.exit_code or not all(
+                            token.isascii() and token.isdecimal()
+                            for token in readback.stdout.split()
+                        ):
+                            raise ValueError(
+                                f"could not read banned IRQs from irqbalance socket: {_irqbalance_diagnostic(readback.stderr or readback.stdout)}"
+                            )
+                        banned = sorted(
+                            {int(token) for token in readback.stdout.split()}
+                        )
+                        ib_check["banned_irqs"] = banned
+                        required = irq_numbers
+                    else:
+                        readback = await _ssh.run(
+                            host, _irqbalance_socket_command(setup=True), mutating=False
+                        )
+                        if readback.exit_code:
+                            raise ValueError(
+                                f"could not read BANNED mask from irqbalance socket: {_irqbalance_diagnostic(readback.stderr or readback.stdout)}"
+                            )
+                        mask = _effective_cpu_mask(readback.stdout, possible)
+                        ib_check["effective_mask"] = mask
+                        banned = sorted(_mask_cpus(mask))
+                        if configured != set(banned):
+                            warnings.append(
+                                f"irqbalance config CPUs {sorted(configured)} differ from effective CPUs {banned}"
+                            )
+                        ib_check["banned_cpus"] = banned
+                        required = declared_cpus
+                    if not required:
+                        raise ValueError("no IRQ pin target to verify")
+                    missing = set(required).difference(banned)
+                    if missing:
+                        raise ValueError(
+                            f"{expected_ib_mode} does not cover {sorted(missing)}"
+                        )
+                    ib_check["ban_proven"] = True
+            except Exception as exc:
+                ib_check["error"] = (
+                    f"could not prove {expected_ib_mode}: {_irqbalance_diagnostic(str(exc))}"
+                )
+                ib_ok = False
+        ib_check["actual"] = rib.stdout.strip()
+        ib_check["expected"] = expected_ib_mode
         ib_check["ok"] = ib_ok
         all_ok = all_ok and ib_ok
     checks["irqbalance"] = ib_check
 
+    element_values = {}
+    aliases = {
+        "net.ipv4.tcp_congestion_control": "congestion_control",
+        "address": "require_address",
+        "irqbalance": "irqbalance_mode",
+    }
+    for name, check in checks.items():
+        if check.get("expected") is None:
+            continue
+        if name == "irqbalance" and not check["ok"]:
+            continue
+        if name == "irq":
+            element_values.update(check["expected"])
+        else:
+            # An exact address assertion is stronger than address presence.
+            element_values.setdefault(aliases.get(name, name), check["expected"])
+    supported = set(element_values) | {
+        "hooks",
+        "hook_records",
+        "mq_root",
+        "require_address",
+        "ip",
+        "irq_assignments",
+        "irqbalance_mode",
+    }
+    for key in sorted(exp.keys() - supported):
+        warnings.append(f"unsupported tuning expectation: {key}")
+        checks[f"unsupported:{key}"] = {"error": warnings[-1], "ok": False}
+        all_ok = False
+
+    if possible:
+        element_values["possible_cpus"] = format_cpu_list(possible)
+    if ib_check.get("ok") and expected_ib_mode in ("ban_irq", "ban_cpu"):
+        element_values["irqbalance_state"] = ib_check["actual"]
+        if expected_ib_mode == "ban_cpu":
+            element_values["config_cpus"] = ib_check["config_cpus"]
+        elif inactive:
+            element_values["ban_proof"] = "not_applicable_inactive"
+        if ib_active and ib_check["ban_proven"]:
+            field = "banned_irqs" if expected_ib_mode == "ban_irq" else "banned_cpus"
+            element_values[field] = ib_check[field]
+    elif ib_check.get("ok") and expected_ib_mode in ("enable", "disable"):
+        element_values["irqbalance_enabled_state"] = ib_check["enabled_state"]
+
+    boot_id = await read_boot_id()
+    if not boot_id or not boot_before_id or boot_id != boot_before_id:
+        checks["boot_id"] = {
+            "before": boot_before_id,
+            "after": boot_id,
+            "ok": False,
+            "error": "could not confirm one boot across tuning verification",
+        }
+        all_ok = False
+        boot_id = None
+
     return {
+        "verified_elements": sorted(element_values),
+        "element_values": element_values,
         "host": host,
         "interface": interface,
         "all_ok": all_ok,
         "checks": checks,
         "warnings": warnings,
+        "boot_id": boot_id or None,
     }
+
+
+async def _patch_tuning_fields(
+    ticket_id: str, fields: dict[str, Any], **operations: Any
+) -> dict:
+    store_url = os.environ.get("STATE_STORE_URL", "http://localhost:8090")
+    async with AuditedAsyncHTTPClient(
+        timeout=10.0, headers=ticket_state_headers()
+    ) as client:
+        response = await client.patch(
+            f"{store_url}/api/v1/tickets/{ticket_id}/fields",
+            json={"fields": fields, **operations},
+        )
+        if response.status_code == 422:
+            raise ValueError(response.json().get("detail", "invalid tuning update"))
+        if response.status_code == 409:
+            detail = response.json().get("detail")
+            if (
+                isinstance(detail, dict)
+                and detail.get("field") in fields
+                and "current" in detail
+            ):
+                return detail
+        response.raise_for_status()
+        return response.json()
+
+
+async def _interface_exists(host: str, interface: str) -> bool:
+    result = await _ssh.run(
+        host, f"ip link show dev {shlex.quote(interface)}", timeout=5, mutating=False
+    )
+    return result.exit_code == 0
+
+
+async def _declare_tuning_interfaces(
+    targets: dict[str, dict[str, dict]],
+    *,
+    source: str,
+    reason: str,
+    replace: bool,
+    remove_interfaces: list[str] | None = None,
+    warnings_by_host: dict[str, list[str]] | None = None,
+    fields: dict | None = None,
+) -> dict:
+    ticket_id = os.environ.get("TICKET_ID", "").strip()
+    try:
+        if fields is None:
+            fields = (
+                (await fetch_ticket(ticket_id))["custom_fields"] if ticket_id else {}
+            )
+        declarations: dict[str, dict] = {}
+        at = utc_timestamp()
+        notes: dict[str, list[str]] = {}
+        if not targets:
+            raise ValueError(
+                "declare at least one host and interface with verifiable settings"
+            )
+        for host, requested in targets.items():
+            if not requested:
+                raise ValueError(
+                    f"{host}: declare at least one interface with verifiable settings"
+                )
+            key = canonical_host(host, fields)
+            interfaces = declarations.setdefault(key, {})
+            for iface, expected in requested.items():
+                if iface in interfaces:
+                    raise ValueError(f"{key}: duplicate interface {iface}")
+                elements = dict(expected)
+                notes.setdefault(key, []).extend(
+                    f"{iface}: {k} has no readback (#1519)"
+                    for k in UNVERIFIED_SETTINGS
+                    if elements.pop(k, None) is not None
+                )
+                if dynamic_ip(elements.get("ip")):
+                    del elements["ip"]
+                    elements["require_address"] = True
+                interfaces[iface] = {
+                    "declared_at": at,
+                    "source": source,
+                    "elements": elements,
+                }
+            notes[key].extend((warnings_by_host or {}).get(host, []))
+        previous = contract_records_by_host(fields)
+        for host, interfaces in declarations.items():
+            inherited = retained_interfaces(
+                previous.get(host, {}).get("interfaces", {}),
+                interfaces,
+                replace=replace,
+                remove=remove_interfaces or [],
+                evidence=target_boot_evidence(fields, host),
+            )
+            validate_contract_interfaces({**inherited, **interfaces})
+        for host, requested in targets.items():
+            for iface in requested:
+                if not await _interface_exists(host, iface):
+                    raise ValueError(
+                        f"{host}: interface {iface} missing or inaccessible (ip link show dev failed)"
+                    )
+        if ticket_id:
+            updates = {
+                contract_field(host): {
+                    "version": 2,
+                    "host": host,
+                    "interfaces": interfaces,
+                    "remove_interfaces": remove_interfaces or [],
+                    "warnings": sorted(set(notes[host])),
+                    "updated_at": at,
+                    "updated_by": os.environ.get("AGENT_NAME")
+                    or os.environ.get("AGENTIC_PERF_AGENT_NAME")
+                    or "provisioning-agent",
+                    "complete": True,
+                    "reason": reason,
+                    "replace": replace,
+                }
+                for host, interfaces in declarations.items()
+            }
+            versions = {
+                contract_field(h): previous.get(h, {}).get("revision", 0)
+                for h in declarations
+            }
+            for _ in range(len(updates) + 4):
+                response = await _patch_tuning_fields(
+                    ticket_id, updates, expected_contract_versions=versions
+                )
+                if "field" not in response:
+                    saved = response["custom_fields"]
+                    notes = {
+                        host: saved[contract_field(host)].get("warnings", [])
+                        for host in declarations
+                    }
+                    break
+                key = response["field"]
+                versions[key] = (response["current"] or {}).get("revision", 0)
+                # A concurrent declaration added targets outside our snapshot.
+                updates[key]["replace"] = False
+            else:
+                raise ValueError("concurrent tuning declarations: retry")
+    except Exception as exc:
+        logger.warning("Could not record tuning contract for %s: %s", ticket_id, exc)
+        return {"all_ok": False, "evidence_recorded": False, "error": str(exc)}
+    warnings = [f"{h}: {w}" for h, messages in notes.items() for w in messages]
+    return {"status": "ok", "warnings": warnings}
+
+
+@mcp.tool()
+@_resolve_host_references
+async def declare_tuning_contract(
+    host: str,
+    interfaces: list[str] | dict[str, dict],
+    reason: str,
+    expected: dict[str, dict] | None = None,
+    replace: bool = True,
+    remove_interfaces: list[str] | None = None,
+) -> str:
+    """Declare every interface for a host in one audited update. Supply an interface-to-settings map or names with expected settings keyed by name. List renamed or retired NICs in remove_interfaces to drop even interfaces with passing target-boot evidence."""
+    await _ensure_init()
+    if not os.environ.get("TICKET_ID") or not reason.strip():
+        raise ValueError("a ticket and reason are required")
+    if isinstance(interfaces, list):
+        if set(interfaces) != (expected or {}).keys():
+            raise ValueError("expected must provide settings for every named interface")
+        settings = expected or {}
+    else:
+        if expected is not None:
+            raise ValueError("provide settings inside the interface map")
+        settings = interfaces
+    result = await _declare_tuning_interfaces(
+        {host: settings},
+        source="declare_tuning_contract",
+        reason=reason,
+        replace=replace,
+        remove_interfaces=remove_interfaces,
+    )
+    return json.dumps(result)
+
+
+async def _record_tuning_verification(
+    result: dict[str, Any], expected: dict[str, Any] | None
+) -> bool:
+    """Append ticket evidence and, when present, the active kernel step's audit."""
+    from agents.provisioning.kernel import (
+        current_kernel_step,
+        read_transition,
+        write_transition,
+    )
+
+    ticket_id = os.environ.get("TICKET_ID", "").strip()
+    if not ticket_id or not expected:
+        return True
+    host, interface = result["host"], result["interface"]
+    try:
+        ticket = await fetch_ticket(ticket_id)
+        phase = ticket["status"]
+        if phase != "awaiting_provision":
+            result["evidence_recorded"] = False
+            result["warnings"].append(
+                f"Live verification only in {phase}; evidence is recorded during provisioning."
+            )
+            return True
+        host = canonical_host(host, ticket["custom_fields"])
+        record = make_tuning_verification(
+            host,
+            interface=interface,
+            expected=expected,
+            ok=result["all_ok"],
+            verified_elements=result["verified_elements"],
+            element_values=result["element_values"],
+            failed=[
+                name
+                for name, check in result["checks"].items()
+                if check.get("ok") is False
+            ],
+            boot_id=result["boot_id"],
+        )
+        key = evidence_field(host, interface)
+        cf = ticket["custom_fields"]
+        await _patch_tuning_fields(ticket_id, {}, append_evidence={key: record})
+    except Exception as exc:
+        logger.warning("Could not record tuning verification for %s: %s", host, exc)
+        result.update(all_ok=False, evidence_recorded=False)
+        result["checks"]["evidence_recorded"] = {
+            "ok": False,
+            "error": "Evidence write failed; retry verification.",
+        }
+        return False
+    result["evidence_recorded"] = True
+    try:
+        step = current_kernel_step(ticket)
+        if step and (transition := read_transition(cf, step[0])):
+            transition.setdefault("tuning_verifications", []).append(record)
+            await write_transition(
+                ticket_id,
+                step[0],
+                transition,
+                authoritative_hosts=False,
+                appended_verification=record,
+            )
+            result["transition_recorded"] = True
+    except Exception as exc:
+        logger.warning("Could not append transition verification for %s: %s", host, exc)
+        result["transition_recorded"] = False
+        result["warnings"].append(
+            "Ticket evidence recorded, but the transition audit append failed."
+        )
+    return True
 
 
 @mcp.tool()
@@ -5584,6 +6582,8 @@ async def verify_host_tuning(
     ssh_key_path: str = "",
 ) -> str:
     """Verify that host tuning and interface settings match expected values. Re-reads sysctl, live MTU/IP, ethtool channel count, IRQ CPU affinity, and irqbalance status. Returns pass/fail per parameter with actual values. Pass mtu and ip in expected when the ticket requires them. Call after tuning to confirm settings applied, and after benchmarks to detect drift (e.g. irqbalance overriding a pin mid-run).
+
+    Declare the complete interface set with declare_tuning_contract before verification.
 
     Pass `expected["irq_cpus"]` with the CPU set/range the ticket declared
     (e.g. "192-207" or [192, ..., 207]). Every discovered IRQ's live affinity
@@ -5610,7 +6610,7 @@ async def verify_host_tuning(
     omitted, mq_root.hooks checks only the kinds, so handle or parent drift can pass.
 
     Also supported: `expected["coalesce"]` (snake_case key -> value; fields the
-    driver reports as n/a are listed as not_applicable, not failed),
+    driver reports as n/a are listed as not_applicable and cannot prove a requested numeric value),
     `expected["xps"]` ([{"queue": N, "cpus": [...]}] or {queue: cpus}),
     `expected["require_address"]` (true fails when the interface has no live
     address, e.g. after a reboot), and per-element channel/qdisc checks. The
@@ -5618,13 +6618,22 @@ async def verify_host_tuning(
     re-identified by name across boots, and per-queue qdisc leaves are checked
     on multiqueue devices instead of only the `mq` root."""
     await _ensure_init()
-    return json.dumps(await _verify_host_tuning_one(host, interface, expected))
+    try:
+        result = await _verify_host_tuning_one(host, interface, expected)
+    except ValueError as exc:
+        return json.dumps({"evidence_recorded": False, "error": str(exc)})
+    await _record_tuning_verification(result, expected)
+    return json.dumps(result)
 
 
 @mcp.tool()
 @_resolve_host_references
-async def tune_hosts(targets: list[dict]) -> str:
-    """Apply tuning to multiple hosts in one call. Processes targets concurrently and verifies each target after its requested tuning steps. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, preserve_multiqueue, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address.
+async def tune_hosts(
+    targets: list[TuneHostTarget],
+    replace_contract: bool = True,
+    remove_interfaces: list[str] | None = None,
+) -> str:
+    """Apply tuning to multiple hosts in one call. Runs tune_nic → tune_tcp → pin_irq → configure_xps (if requested) → disable_firewall (if requested) → verify_host_tuning for each interface. Hosts run concurrently. Interfaces within one host run sequentially so host-wide irqbalance state is applied and verified deterministically. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Declare the complete interface set for each host. Set replace_contract=false to merge only the supplied interfaces. Use standalone irqbalance_mode=enable to start the service and enable it at boot. Always read general/host-tuning.md before calling this. Supply only fields in the target schema.
 
     preserve_multiqueue is a boolean that defaults to true, including when null.
     Qdisc requests require an interface. Invalid requests and unsafe layouts
@@ -5640,6 +6649,206 @@ async def tune_hosts(targets: list[dict]) -> str:
     """
     await _ensure_init()
 
+    # CPU discovery and interface existence checks use SSH. Check the whole
+    # batch first so a later conflict cannot partially execute a request.
+    try:
+        global_targets: dict[str, dict[str, dict]] = {}
+        ticket_id = os.environ.get("TICKET_ID", "").strip()
+        fields = (await fetch_ticket(ticket_id))["custom_fields"] if ticket_id else {}
+        stored = contracts_by_host(fields)
+        for target in targets:
+            if target.get("qdisc") is not None:
+                if not target.get("interface"):
+                    raise ValueError(
+                        "host-level qdisc verification requires an interface"
+                    )
+                _validate_tcp_qdisc(canonical_value("qdisc", target["qdisc"]))
+                _parse_preserve_multiqueue(target.get("preserve_multiqueue"))
+            pin_requested = target.get("pin_irq") or any(
+                target.get(k) is not None
+                for k in ("irq_cpus", "irq_numa_node", "irq_name_pattern")
+            )
+            if pin_requested and target.get("irqbalance_mode") == "enable":
+                raise ValueError(
+                    "irqbalance_mode=enable cannot be combined with IRQ pinning; use ban_irq, ban_cpu, or disable"
+                )
+            if not target.get("interface") or not target.get("host"):
+                continue
+            host = canonical_host(target["host"], fields)
+            requested = global_targets.setdefault(host, {})
+            if target["interface"] in requested:
+                raise ValueError(f"{host}: duplicate interface {target['interface']}")
+            requested[target["interface"]] = {
+                key: target[key]
+                for key in HOST_GLOBAL_KEYS
+                if target.get(key) is not None
+            }
+            if pin_requested:
+                requested[target["interface"]].setdefault("irqbalance_mode", "ban_irq")
+        for host, requested in global_targets.items():
+            inherited = retained_interfaces(
+                stored.get(host, {}),
+                requested,
+                replace=replace_contract,
+                remove=remove_interfaces or [],
+                evidence=target_boot_evidence(fields, host),
+            )
+            validate_host_global_settings(
+                {
+                    **{nic: item["elements"] for nic, item in inherited.items()},
+                    **requested,
+                }
+            )
+    except Exception as exc:
+        return json.dumps(
+            {"evidence_recorded": False, "error": _qdisc_diagnostic(str(exc))}
+        )
+
+    declarations: dict[str, dict[str, dict]] = {}
+    warnings_by_host: dict[str, list[str]] = {}
+    for t in targets:
+        unknown = t.keys() - TuneHostTarget.__annotations__.keys()
+        if unknown:
+            return json.dumps(
+                {
+                    "evidence_recorded": False,
+                    "error": f"unknown tune_hosts target keys: {', '.join(sorted(unknown))}",
+                }
+            )
+        host, iface = t.get("host"), t.get("interface")
+        if not host or not iface:
+            return json.dumps(
+                {
+                    "evidence_recorded": False,
+                    "error": "tuning targets require a host and interface",
+                }
+            )
+        if iface in declarations.setdefault(host, {}):
+            return json.dumps(
+                {
+                    "evidence_recorded": False,
+                    "error": f"{host}: duplicate interface {iface}",
+                }
+            )
+        try:
+            _validate_irq_expectations(t)
+        except ValueError as exc:
+            return json.dumps({"evidence_recorded": False, "error": str(exc)})
+        expected = contract_elements(t)
+        if "flow_steering_rules" in expected and not t.get(
+            "flow_steering_clear_existing", True
+        ):
+            expected["flow_steering_rules"] = {
+                "includes": expected["flow_steering_rules"]
+            }
+        if t.get("expected_ip") is not None:
+            try:
+                expected["ip"] = canonical_value("ip", t["expected_ip"])
+            except ValueError:
+                name = t["expected_ip"]
+                if not isinstance(name, str) or not re.fullmatch(
+                    r"(?=[\w.-]*[a-zA-Z])[\w-]+(?:\.[\w-]+)*\.?", name
+                ):
+                    return json.dumps(
+                        {
+                            "evidence_recorded": False,
+                            "error": "expected_ip requires an IP address or hostname",
+                        }
+                    )
+                expected.pop("ip", None)
+                expected["require_address"] = True
+        if "irq_cpus" not in expected and (
+            t.get("pin_irq")
+            or t.get("irq_numa_node") is not None
+            or t.get("irq_name_pattern")
+        ):
+            cpus, _, errors = await _resolve_target_cpus(
+                t["host"],
+                t["interface"],
+                t.get("irq_pci", ""),
+                None,
+                t.get("irq_numa_node"),
+            )
+            if errors:
+                return json.dumps(
+                    {"evidence_recorded": False, "error": ", ".join(errors)}
+                )
+            expected["irq_cpus"] = cpus
+        try:
+            possible = None
+            if "irq_cpus" in expected:
+                possible = await _validate_irq_cpu_availability(
+                    host, _normalize_cpu_contract(expected["irq_cpus"])
+                )
+                expected.setdefault("irqbalance_mode", "ban_irq")
+            if "xps" in expected:
+                xps = canonical_value("xps", expected["xps"])
+                if possible is None:
+                    possible = await _read_irq_cpu_set(host, "possible")
+                for queue, cpus in xps.items():
+                    unavailable = sorted(set(cpus) - possible)
+                    if unavailable:
+                        raise ValueError(
+                            f"XPS queue {queue} CPUs {unavailable} are not possible"
+                        )
+                expected["xps"] = xps
+        except ValueError as exc:
+            return json.dumps(
+                {"evidence_recorded": False, "error": f"{host}/{iface}: {exc}"}
+            )
+        if (
+            t.get("irqbalance_mode") in ("ban_irq", "ban_cpu")
+            and "irq_cpus" not in expected
+        ):
+            return json.dumps(
+                {
+                    "evidence_recorded": False,
+                    "error": f"{t['irqbalance_mode']} requires IRQ pinning; set pin_irq=true or supply irq_cpus.",
+                }
+            )
+        notes = [
+            f"{iface}: {k} has no readback (#1519)"
+            for k in UNVERIFIED_SETTINGS
+            if t.get(k) is not None
+        ]
+        if not expected and not notes and not t.get("disable_firewall"):
+            return json.dumps(
+                {
+                    "evidence_recorded": False,
+                    "error": f"{host}/{iface}: no tuning settings",
+                }
+            )
+        warnings_by_host.setdefault(host, []).extend(notes)
+        declarations[host][iface] = expected
+
+    verifiable = {}
+    for host, interfaces in declarations.items():
+        for iface, expected in interfaces.items():
+            if expected:
+                verifiable.setdefault(host, {})[iface] = expected
+            elif not await _interface_exists(host, iface):
+                return json.dumps(
+                    {
+                        "evidence_recorded": False,
+                        "error": f"{host}: interface {iface} missing or inaccessible",
+                    }
+                )
+
+    declaration_warnings = []
+    if verifiable or not targets or remove_interfaces:
+        declaration = await _declare_tuning_interfaces(
+            verifiable,
+            source="tune_hosts",
+            reason="apply requested host tuning",
+            replace=replace_contract,
+            remove_interfaces=remove_interfaces,
+            warnings_by_host=warnings_by_host,
+            fields=fields,
+        )
+        if declaration.get("error"):
+            return json.dumps(declaration)
+        declaration_warnings = declaration["warnings"]
+
     async def _tune_one(t: dict) -> dict:
         h = t.get("host", "")
         iface = t.get("interface", "")
@@ -5650,16 +6859,10 @@ async def tune_hosts(targets: list[dict]) -> str:
             for key in ("channels", "ring_rx", "ring_tx", "offloads", "coalesce")
         )
         try:
-            if qdisc is not None:
-                _validate_tcp_qdisc(qdisc)
+            if qdisc is not None and tune_nic_requested:
                 preserve = _parse_preserve_multiqueue(t.get("preserve_multiqueue"))
-                if not iface:
-                    raise ValueError(
-                        "host-level qdisc verification requires an interface"
-                    )
-                if tune_nic_requested:
-                    before, _, _ = await _inspect_qdisc_targets(h, iface, preserve)
-                    require_mq = before["root"] == "mq"
+                before, _, _ = await _inspect_qdisc_targets(h, iface, preserve)
+                require_mq = before["root"] == "mq"
         except Exception as exc:
             error = _qdisc_diagnostic(str(exc) or type(exc).__name__)
             if isinstance(exc, _ProtectedQueueError) and t.get("channels") is not None:
@@ -5673,7 +6876,7 @@ async def tune_hosts(targets: list[dict]) -> str:
                 "steps": [],
                 "errors": [error],
             }
-        expected = {}
+        expected = dict(declarations[h][iface])
         steps = []
         errors = []
 
@@ -5691,7 +6894,10 @@ async def tune_hosts(targets: list[dict]) -> str:
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
-        if t.get("congestion_control") or qdisc is not None:
+        if any(
+            t.get(k) is not None
+            for k in ("congestion_control", "qdisc", "rmem_max", "wmem_max")
+        ):
             r = await _tune_tcp_one(
                 host=h,
                 interface=iface,
@@ -5716,6 +6922,7 @@ async def tune_hosts(targets: list[dict]) -> str:
             if qdisc is not None:
                 expected["qdisc"] = qdisc
                 tc = r["tc_qdisc"]
+                expected["hooks"] = tc["hooks"]
                 expected["hook_records"] = tc["hook_records"]
                 if tc["root"] == "mq":
                     expected["mq_root"] = {
@@ -5725,7 +6932,7 @@ async def tune_hosts(targets: list[dict]) -> str:
                     }
 
         # Flow steering — must run after tune_nic, before pin_irq
-        if t.get("flow_steering_rules"):
+        if t.get("flow_steering_rules") is not None:
             r = await _configure_flow_steering_one(
                 host=h,
                 interface=iface,
@@ -5737,25 +6944,24 @@ async def tune_hosts(targets: list[dict]) -> str:
                 errors.extend(r.get("errors", []))
 
         pin_irq_result = None
-        wants_pin = (
-            t.get("pin_irq")
-            or t.get("irq_cpus") is not None
-            or t.get("irq_numa_node") is not None
-            or t.get("irq_name_pattern")
-        )
-        if wants_pin:
+        if "irq_cpus" in declarations[h][iface]:
             pin_irq_result = await _pin_irq_one(
                 host=h,
                 interface=iface,
                 pci=t.get("irq_pci", ""),
                 cpus=t.get("irq_cpus"),
                 numa_node=t.get("irq_numa_node"),
-                irqbalance_mode=t.get("irqbalance_mode", "ban_irq"),
+                irqbalance_mode=declarations[h][iface]["irqbalance_mode"],
                 name_pattern=t.get("irq_name_pattern", ""),
             )
             steps.append({"pin_irq": pin_irq_result})
             if pin_irq_result.get("status") == "error":
                 errors.extend(pin_irq_result.get("errors", []))
+
+        elif t.get("irqbalance_mode") is not None:
+            r = await _set_irqbalance_service(h, t["irqbalance_mode"])
+            steps.append({"irqbalance": r})
+            errors.extend(r.get("errors", []))
 
         # XPS depends on the queue count (set by tune_nic) and is wiped by a
         # channel change, so it is applied after the pin and before traffic.
@@ -5763,7 +6969,10 @@ async def tune_hosts(targets: list[dict]) -> str:
             r = await _configure_xps_one(
                 host=h,
                 interface=iface,
-                mapping=t.get("xps"),
+                mapping=[
+                    {"queue": int(queue), "cpus": cpus}
+                    for queue, cpus in declarations[h][iface]["xps"].items()
+                ],
                 workload_cpus=t.get("xps_workload_cpus"),
             )
             steps.append({"configure_xps": r})
@@ -5783,39 +6992,25 @@ async def tune_hosts(targets: list[dict]) -> str:
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
-        if t.get("congestion_control"):
-            expected["congestion_control"] = t["congestion_control"]
-        if t.get("channels") is not None:
-            expected["channels"] = t["channels"]
-        if t.get("coalesce") is not None:
-            expected["coalesce"] = t["coalesce"]
-        if t.get("xps") is not None:
-            expected["xps"] = t["xps"]
-        if t.get("require_address"):
-            expected["require_address"] = True
-        if t.get("mtu") is not None:
-            expected["mtu"] = t["mtu"]
-        if t.get("expected_ip") is not None:
-            expected["ip"] = t["expected_ip"]
-        # Verify against the declared CPU contract, not only against what
-        # pin_irq says it did. `irq_result["assignments"]` alone is
-        # self-validating and cannot catch a pin that landed outside the
-        # requested range.
-        if t.get("irq_cpus") is not None:
-            expected["irq_cpus"] = t["irq_cpus"]
-        elif pin_irq_result and pin_irq_result.get("cpus"):
-            expected["irq_cpus"] = pin_irq_result["cpus"]
+        warnings = [
+            f"{key} has no readback (#1519)"
+            for key in UNVERIFIED_SETTINGS
+            if t.get(key) is not None
+        ]
         if pin_irq_result and pin_irq_result.get("assignments"):
             expected["irq_assignments"] = pin_irq_result["assignments"]
-        if t.get("irq_name_pattern"):
-            # Scope irq_cpus/assignments verification to the named vectors;
-            # other device vectors were intentionally left alone.
-            expected["irq_name_pattern"] = t["irq_name_pattern"]
         if expected:
             r = await _verify_host_tuning_one(
                 host=h, interface=iface, expected=expected
             )
+            if pin_irq_result and pin_irq_result.get("status") == "error":
+                r["all_ok"] = False
+                r.setdefault("checks", {})["pin_irq"] = {
+                    "ok": False,
+                    "errors": pin_irq_result.get("errors") or ["IRQ pin failed"],
+                }
             steps.append({"verify": r})
+            await _record_tuning_verification(r, declarations[h][iface])
             if not r.get("all_ok"):
                 errors.append(f"Verification failed: {r.get('checks', {})}")
 
@@ -5823,23 +7018,72 @@ async def tune_hosts(targets: list[dict]) -> str:
             "host": h,
             "status": "error" if errors else "ok",
             "steps": steps,
+            "warnings": warnings,
             "errors": errors,
         }
 
-    hosts = [t.get("host", "") for t in targets]
-    raw = await asyncio.gather(*[_tune_one(t) for t in targets], return_exceptions=True)
+    # Socket and sysconfig ban updates read, merge, and write host-wide state.
+    # Keep their apply + verification ordered on each canonical host.
+    groups: dict[str, list[int]] = {}
+    for index, target in enumerate(targets):
+        groups.setdefault(canonical_host(target["host"], fields), []).append(index)
+
+    async def tune_group(indices: list[int]) -> list[tuple[int, dict | Exception]]:
+        completed = []
+        for index in indices:
+            try:
+                result = await _tune_one(targets[index])
+            except Exception as exc:
+                completed.append((index, exc))
+            else:
+                completed.append((index, result))
+        return completed
+
+    batches = await asyncio.gather(
+        *(tune_group(indices) for indices in groups.values())
+    )
+    raw = [result for _, result in sorted(pair for batch in batches for pair in batch)]
     results: dict[str, dict] = {}
-    for host, result in zip(hosts, raw):
-        if isinstance(result, asyncio.CancelledError):
-            raise result
+    for target, result in zip(targets, raw):
+        host = target["host"]
         if isinstance(result, Exception):
-            results[host] = {"status": "error", "errors": [str(result)]}
-        else:
-            results[host] = result
+            result = {
+                "status": "error",
+                "steps": [],
+                "warnings": [],
+                "errors": [str(result)],
+            }
+        summary = results.setdefault(
+            host,
+            {
+                "host": host,
+                "status": "ok",
+                "steps": [],
+                "warnings": [],
+                "errors": [],
+                "interfaces": {},
+            },
+        )
+        summary["interfaces"][target["interface"]] = result["status"]
+        if result["status"] == "error":
+            summary["status"] = "error"
+        for field in ("steps", "errors", "warnings"):
+            summary[field].extend(result.get(field, []))
 
     success = sum(1 for r in results.values() if r.get("status") == "ok")
     return json.dumps(
         {
+            **(
+                {"evidence_recorded": False}
+                if any(
+                    step.get("verify", {}).get("evidence_recorded") is False
+                    for target in raw
+                    if isinstance(target, dict)
+                    for step in target["steps"]
+                )
+                else {}
+            ),
+            "warnings": declaration_warnings,
             "results": results,
             "summary": (
                 f"{len(results)} host(s): {success} ok, {len(results) - success} failed"
@@ -6324,7 +7568,7 @@ async def nm_verify_interface(
     actual_ips = [interface.split("/", 1)[0] for interface in actual_interfaces]
     if expected_ip is not None:
         ip_ok = any(
-            _ipv4_interface_matches(expected_ip, interface)
+            _ip_interface_matches(expected_ip, interface)
             for interface in actual_interfaces
         )
         ip_status = "checked"
@@ -7468,7 +8712,9 @@ async def _probe_host(
     from providers.rhel_kernel import build_probe_command, parse_probe
 
     try:
-        result = await _ssh.run(address or host, build_probe_command(), timeout=timeout)
+        result = await _ssh.run(
+            address or host, build_probe_command(), timeout=timeout, mutating=False
+        )
     except Exception:
         return False, None
     if result.exit_code in (255, -1):
@@ -7683,17 +8929,29 @@ async def _reboot_and_verify_one(
         reboot_result = await _ssh.run(
             address or host, build_reboot_command(), timeout=15, mutating=True
         )
-        # 0 = accepted, 255 = the session died first, -1 = the SSH session
-        # timed out but the nohup'd reboot may well be queued: all three mean
-        # "sent".  Anything else is an unexplained failure.
-        if reboot_result.exit_code not in (0, 255, -1):
-            record["error"] = "reboot command failed"
+        # A transport timeout or disconnect can follow a successful send.
+        # Only a pre-session SSH diagnostic proves non-delivery.
+        rc = reboot_result.exit_code
+        if rc in (-1, 255) and re.search(
+            r"connection refused|could not resolve hostname|permission denied|no route to host|host key verification failed",
+            reboot_result.stderr,
+            re.IGNORECASE,
+        ):
+            record.update(
+                reboot_pending=False, reboot_issued=False, reboot_command_failed=True
+            )
+            record["error"] = "SSH could not deliver the reboot command"
             rec = _finish(record, "indeterminate")
-            await checkpoint(host, rec, f"{host}: reboot command failed")
+            await checkpoint(host, rec, f"{host}: reboot command not delivered")
             return rec
-        if reboot_result.exit_code == -1:
-            record["note"] = "reboot command timed out; treating it as sent"
+        if rc:
+            record["note"] = (
+                f"ambiguous reboot command outcome (rc={rc}): {reboot_result.stderr}; treating it as issued"
+            )
         record["rebooted"] = True
+        await checkpoint(
+            host, record, f"{host}: {record.get('note', 'reboot command issued')}"
+        )
         state = await _poll_until_rebooted(
             host,
             record,
@@ -7729,8 +8987,18 @@ async def reboot_hosts_and_verify(
     reconnect_timeout_seconds: int = 900,
     poll_interval_seconds: int = 10,
     reboot_policy: str = "always",
+    reason: str = "",
+    preserve_tuning: str = "auto",
 ) -> str:
     """Reboot this ticket's benchmark hosts one at a time and verify each comes back on the expected kernel.
+
+    Every reboot records a per-host intent (``reason``, ``preserve_tuning``) on
+    the transition record.  A reboot invalidates the verification of the host's
+    tuning, not the declaration of it.  ``preserve_tuning="auto"`` (the
+    default) never preserves the declaration implicitly: it resolves to "not
+    preserved" in the intent audit. Verify the declared values on the new boot. Pass
+    ``preserve_tuning="true"`` only when the declared contract still describes
+    the intended target.  ``reason`` is required and audited.
 
     Long-lived, protected operation. Every invocation probes each host first and
     applies the recovery rules: a reboot that already happened in this plan step
@@ -7742,11 +9010,10 @@ async def reboot_hosts_and_verify(
     reboot_policy: "always" (default) reboots even when a host already runs the
     expected kernel (fresh boot for A/B parity); "if_needed" skips those hosts.
 
-    A reboot reverts mutable NIC state (channels, XPS, IRQ affinity, qdisc) and
-    changes IRQ numbers. Before the benchmark may proceed, re-apply and verify
-    the tuning contract: get_irq_affinity (identify vectors by name) →
-    tune_nic → pin_irq (by name_pattern) → configure_xps → tune_tcp(qdisc) →
-    MTU/IP → verify_host_tuning with expected["require_address"]=true.
+    Resolve each tuning_gate hold. Declare the complete interface set with
+    declare_tuning_contract or tune_hosts when the host contract needs updating.
+    Rediscover IRQ vectors by name, use nm_set_ip for declared static addresses,
+    and run verify_host_tuning with the full expected contract before benchmarking.
     """
     await _ensure_init()
     from agents.provisioning.kernel import (
@@ -7775,6 +9042,28 @@ async def reboot_hosts_and_verify(
                 "error": "reboot_policy must be 'always' or 'if_needed'",
             }
         )
+    reboot_reason = (reason or "").strip()
+    if not reboot_reason:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "reboot_reason_required",
+                "error": (
+                    "reason is required: the reboot's effect on the tuning "
+                    "contract must be auditable"
+                ),
+            }
+        )
+    try:
+        resolve_preserve_tuning(reboot_reason, preserve_tuning)
+    except ValueError as exc:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "invalid_preserve_tuning",
+                "error": str(exc),
+            }
+        )
 
     ctx, rejection = await _kernel_tool_context(
         expected_kernel, hosts, require_coverage=True
@@ -7797,6 +9086,7 @@ async def reboot_hosts_and_verify(
             {"status": "rejected", "reason_code": "invalid_reboot_policy"}
         )
     old_version = int(transition.get("record_version", 0))
+    tuning_required = transition.get("tuning_required") or ticket_requires_tuning(cf)
     changed_binding = transition and (
         transition.get("kernel_spec") != spec.to_dict()
         or transition.get("reboot_policy") != policy
@@ -7824,6 +9114,9 @@ async def reboot_hosts_and_verify(
     transition["addresses"] = dict(ctx["addresses"])
     transition["requested_hosts"] = sorted(allowed)
     transition["strategy"] = strategy
+    if tuning_required:
+        # Keep the requirement even when the next ticket snapshot only carries kernel metadata.
+        transition["tuning_required"] = True
 
     if reboot_policy != policy:
         return json.dumps(
@@ -7835,7 +9128,7 @@ async def reboot_hosts_and_verify(
     if approval_request_id:
         from agents.provisioning.kernel import authorize_action
 
-        ok, reason, detail = await authorize_action(
+        ok, refusal, detail = await authorize_action(
             ticket_id,
             approval_request_id,
             "reboot",
@@ -7845,7 +9138,7 @@ async def reboot_hosts_and_verify(
             check_only=True,
         )
         if not ok:
-            return json.dumps({"status": "rejected", "reason_code": reason, **detail})
+            return json.dumps({"status": "rejected", "reason_code": refusal, **detail})
     elif not transition.get("hosts"):
         return json.dumps({"status": "rejected", "reason_code": "approval_required"})
 
@@ -7875,7 +9168,55 @@ async def reboot_hosts_and_verify(
         transition["intent_id"] = intent["intent_id"]
         transition["approval_request_id"] = approval_request_id
 
+    def _record_reboot_intent(host: str, record: dict[str, Any]) -> None:
+        """Append this host's reboot intent before the reboot command leaves.
+
+        Persist the attempt identity with the pre-send host checkpoint so later
+        checkpoints can update this intent even without an approval ID.
+        """
+        at = str(record.get("started_at") or "") or utc_timestamp()
+        contracts = {
+            iface: contract_hash(entry["elements"])
+            for iface, entry in contracts_by_host(cf).get(host, {}).items()
+            if isinstance(entry, dict) and isinstance(entry.get("elements"), dict)
+        }
+        attempt = make_reboot_intent(
+            host,
+            reason=reboot_reason,
+            preserve_tuning=preserve_tuning,
+            by=os.environ.get("AGENT_NAME")
+            or os.environ.get("AGENTIC_PERF_AGENT_NAME")
+            or "provisioning-agent",
+            at=at,
+            reboot_at=utc_timestamp(),
+            boot_id_before=record.get("pre_boot_id"),
+            contract_hash=contract_hash(contracts),
+            approval_intent_id=approval_request_id or None,
+        )
+        record["reboot_attempt_id"] = attempt["id"]
+        intents = transition.setdefault("reboot_intents", [])
+        if not any(
+            isinstance(item, dict) and item.get("id") == attempt["id"]
+            for item in intents
+        ):
+            intents.append({**attempt, "interface_contracts": contracts})
+
     async def _checkpoint(host: str, record: dict[str, Any], message: str) -> None:
+        if record.get("reboot_command_failed") or record.get("rebooted"):
+            for item in transition.get("reboot_intents", []):
+                if (
+                    isinstance(item, dict)
+                    and item.get("id")
+                    and item["id"] == record.get("reboot_attempt_id")
+                ):
+                    item["issued"] = not record.get("reboot_command_failed", False)
+        if (
+            record.get("state") == "rebooting"
+            and record.get("reboot_issued")
+            and not record.get("reboot_attempt_id")
+            and not record.get("rebooted")
+        ):
+            _record_reboot_intent(host, record)
         if decisions[host][0] == "normal" and record.get("state") in (
             "pending",
             "rebooting",
@@ -7959,6 +9300,10 @@ async def reboot_hosts_and_verify(
 
     if intent is not None:
         await complete_action(ticket_id, intent["intent_id"], "reboot")
+    tuning_gate: dict[str, Any] = {}
+    if transition.get("tuning_required"):
+        tuning_gate = gate_for_transition(transition, allowed, cf)
+    blocked = tuning_blocking(tuning_gate)
     return json.dumps(
         {
             "status": transition.get("state", "verified"),
@@ -7967,15 +9312,10 @@ async def reboot_hosts_and_verify(
             "reboot_policy": reboot_policy,
             "requested_as": ctx.get("requested_as", {}),
             "hosts": results,
-            "tuning_reapplication_required": True,
-            "instruction": (
-                "A reboot reverts channels, XPS, IRQ affinity, and qdisc, and "
-                "changes IRQ numbers. Before the benchmark may proceed, call "
-                "get_irq_affinity to re-identify vectors by name, re-apply the "
-                "tuning contract (tune_nic -> pin_irq by name_pattern -> "
-                "configure_xps -> tune_tcp(qdisc) -> MTU/IP), and run "
-                "verify_host_tuning with expected.require_address=true."
-            ),
+            "tuning_gate": tuning_gate,
+            "tuning_gate_blocked": bool(blocked),
+            "instruction": tuning_instructions(blocked)
+            or "Kernel verification complete.",
         }
     )
 
@@ -8113,6 +9453,7 @@ async def verify_kernel_state(
             {"status": "rejected", "reason_code": "invalid_reboot_policy"}
         )
     old_version = int(transition.get("record_version", 0))
+    tuning_required = transition.get("tuning_required") or ticket_requires_tuning(cf)
     changed_binding = transition and (
         transition.get("kernel_spec") != spec.to_dict()
         or transition.get("reboot_policy") != policy
@@ -8143,6 +9484,8 @@ async def verify_kernel_state(
         )
         transition["record_version"] = old_version
 
+    if tuning_required:
+        transition["tuning_required"] = True
     transition["requested_hosts"] = sorted(allowed)
     transition["addresses"] = dict(ctx["addresses"])
     # Invalidate the whole required set before any await on a probe: failure,
@@ -8164,6 +9507,8 @@ async def verify_kernel_state(
     for host in allowed:
         reachable, probe = await _probe_host(host, address=ctx["addresses"].get(host))
         prior = dict(prior_hosts.get(host, {}))
+        if "dispatch_boot_id" in prior:
+            prior["dispatch_boot_id"] = probe.boot_id if reachable and probe else None
         prior["reboot_pending"] = host_reboot_pending(prior_hosts.get(host))
         if not reachable or probe is None:
             record = dict(_fresh_host_record(host), **prior)

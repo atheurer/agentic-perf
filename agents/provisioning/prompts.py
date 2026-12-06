@@ -154,7 +154,9 @@ installs the harness when it is missing, then verifies it, in one batched call.
       operator for values a getter can read.
    d. Apply host tuning with tune_nic (including `coalesce`), tune_tcp,
       pin_irq, configure_xps, or tune_hosts as needed. Use one call per
-      host for the per-host tuning tools.
+      host for the per-host tuning tools. Declare the complete interface set
+      once per host with `tune_hosts`, or use `declare_tuning_contract`
+      before verifying settings applied by low-level tools.
 
    e. For every interface with an MTU or static-address requirement,
       call `nm_verify_interface` with `expected_mtu` and/or
@@ -216,10 +218,19 @@ installs the harness when it is missing, then verifies it, in one batched call.
     indeterminate transition requires reconciliation or a user decision;
     never submit provisioning complete without verified evidence.
     A reboot reverts channels, XPS, IRQ affinity, and qdisc, and changes
-    IRQ numbers. After `reboot_hosts_and_verify`, re-apply the same tuning
-    contract (get_irq_affinity → tune_nic → pin_irq by name_pattern →
-    configure_xps → tune_tcp(qdisc) → MTU/IP) and run verify_host_tuning
-    with `require_address: true` before the benchmark step may proceed.
+    IRQ numbers. Pass `reason` (why the reboot happens) and
+    `preserve_tuning` to reboot_hosts_and_verify: `"true"` only when the
+    declared tuning contract still describes the intended target, `"false"`
+    or `"auto"` when the cause may change NIC capabilities. Each issued
+    reboot records a per-host intent; provisioning completion and the
+    benchmark step are refused until every host re-verifies its tuning after
+    the reboot. `reboot_hosts_and_verify` reports a per-host `tuning_gate`
+    action. Declare the complete interface set once per host with tune_hosts,
+    or use declare_tuning_contract for low-level tools and verify-only flows.
+    Interpret parsed specs and directives to declare every required setting.
+    For a rename, declare the new NIC and list the old NIC in remove_interfaces.
+    Run verify_host_tuning on each declared interface with its full expected
+    settings, including irq_name_pattern and require_address when requested.
 
 Important:
 - Installation can take several minutes — be patient.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.handoff import check_handoff
+from tests.fake_rhel import tuning_contract_fields
 
 
 class TestResourceToProvisioning:
@@ -769,3 +770,99 @@ class TestNamedHostIdentity:
         }
         ok, _ = check_handoff("awaiting_provision", ticket)
         assert ok
+
+
+class TestTuningGateHandoff:
+    """The benchmark handoff must refuse unverified post-reboot tuning."""
+
+    @staticmethod
+    def _ticket(*, verification: dict | None, declared: bool = True) -> dict:
+        hosts = ["10.0.0.1", "10.0.0.2"]
+        cf = {
+            "provisioning_complete": True,
+            "hosts_provisioned": hosts,
+            "assigned_hardware_ips": {"controller": "10.0.0.100", "targets": hosts},
+            "provisioning_verification": {
+                "status": "verified",
+                "details": "harness verified on all hosts",
+            },
+            "execution_plan": {
+                "current_step": 3,
+                "steps": [
+                    {
+                        "id": 2,
+                        "agent_type": "provision",
+                        "params": {"kernel": {"release": "5.14.0-1.el9.x86_64"}},
+                    },
+                    {"id": 3, "agent_type": "benchmark", "params": {}},
+                ],
+            },
+            "kernel_transitions": {
+                "2": {
+                    "state": "verified",
+                    "kernel": "5.14.0-1.el9.x86_64",
+                    "kernel_spec": {
+                        "release": "5.14.0-1.el9.x86_64",
+                        "package": "kernel",
+                    },
+                    "requested_hosts": hosts,
+                    "reboot_policy": "always",
+                    "addresses": {host: host for host in hosts},
+                    "hosts": {
+                        host: {
+                            "state": "verified",
+                            "post_boot_id": "22222222-2222-2222-2222-222222222222",
+                            "pre_boot_id": "previous-boot",
+                            "reboot_issued": True,
+                            "reboot_pending": False,
+                            "observed_kernel": "5.14.0-1.el9.x86_64",
+                        }
+                        for host in hosts
+                    },
+                    "reboot_intents": [
+                        {
+                            "id": f"{host}:2026-01-01T00:00:00Z",
+                            "host": host,
+                            "at": "2026-01-01T00:00:00Z",
+                            "reason": "kernel transition",
+                            "preserve_tuning": False,
+                        }
+                        for host in hosts
+                    ],
+                    "tuning_verifications": [verification] if verification else [],
+                }
+            },
+        }
+        if declared:
+            cf.update(tuning_contract_fields(hosts))
+            cf["configuration_applied"] = {"qdisc": "pfifo_fast"}
+        return {"custom_fields": cf}
+
+    def test_missing_post_reboot_verification_blocks_handoff(self):
+        ok, reason = check_handoff(
+            "executing_benchmark", self._ticket(verification=None)
+        )
+        assert not ok
+        assert "tuning" in reason
+        assert "10.0.0.1" in reason
+
+    def test_verified_tuning_allows_handoff(self):
+        ok, reason = check_handoff(
+            "executing_benchmark",
+            self._ticket(
+                verification={
+                    "host": "10.0.0.1",
+                    "at": "2026-01-01T00:10:00Z",
+                    "interface": "eth0",
+                    "verified_elements": ["qdisc"],
+                    "element_values": {"qdisc": "pfifo_fast"},
+                    "ok": True,
+                    "failed": [],
+                    "boot_id": "22222222-2222-2222-2222-222222222222",
+                    "contract_hash": "abc123",
+                }
+            ),
+        )
+        # Host 2 has no verification, so the gate still blocks.
+        assert not ok
+        assert "10.0.0.2" in reason

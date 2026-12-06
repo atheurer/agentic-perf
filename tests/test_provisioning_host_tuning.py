@@ -15,8 +15,15 @@ import pytest
 from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce, parse_tc_qdisc
 from agents.provisioning.server import (
     _awk_regex_escape,
+    _banned_cpu_mask,
+    _cpu_settings_message,
     _device_path,
+    _effective_cpu_mask,
+    _format_cpu_bitmap,
     _free_mq_handle,
+    _irqbalance_cpu_command,
+    _irqbalance_socket_command,
+    _parse_cpu_bitmap,
     tune_tcp,
 )
 from tests.conftest import MockSSHExecutor, SSHResult, make_provisioning_handlers
@@ -68,7 +75,20 @@ Other:       1
 """
 
 
+CPU_TOPOLOGY_READS = (
+    "cat /sys/devices/system/cpu/possible",
+    "cat /sys/devices/system/cpu/online",
+)
+
+
 def make_handlers(ssh: MockSSHExecutor):
+    ssh._results.setdefault("tc qdisc show", SSHResult(stdout="qdisc fq 0: root"))
+    for command in CPU_TOPOLOGY_READS:
+        ssh._results.setdefault(command, SSHResult(stdout="0-767"))
+    ssh._results.setdefault(
+        "/proc/sys/kernel/random/boot_id",
+        SSHResult(stdout="11111111-1111-1111-1111-111111111111"),
+    )
     return make_provisioning_handlers(ssh)
 
 
@@ -425,6 +445,10 @@ class TestTuneTcp:
         counts = iter([2, 2, live_count])
 
         async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if "/proc/sys/kernel/random/boot_id" in command:
+                return SSHResult(stdout="11111111-1111-1111-1111-111111111111")
+            if command == "ip link show dev eth0":
+                return SSHResult(stdout="eth0")
             if command.startswith("tc qdisc show"):
                 return next(reads)
             if command.startswith("set -- /sys/class/net/"):
@@ -774,6 +798,10 @@ class TestTuneTcp:
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
             nonlocal root, root_handle
+            if "/proc/sys/kernel/random/boot_id" in command:
+                return SSHResult(stdout="11111111-1111-1111-1111-111111111111")
+            if command == "ip link show dev eth0":
+                return SSHResult(stdout="eth0")
             if command.startswith("set -- /sys/class/net/"):
                 return SSHResult(stdout=str(len(queues)))
             assert not command.startswith("tc class show")
@@ -1182,6 +1210,10 @@ class TestTuneTcp:
         calls = []
 
         async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if "/proc/sys/kernel/random/boot_id" in command:
+                return SSHResult(stdout="11111111-1111-1111-1111-111111111111")
+            if command == "ip link show dev eth0":
+                return SSHResult(stdout="eth0")
             if command.startswith("set -- /sys/class/net/"):
                 return SSHResult(stdout="2" if calls == [show] else str(live_count))
             calls.append(command)
@@ -1281,10 +1313,11 @@ class TestTuneTcp:
         result = await make_handlers(ssh)["tune_hosts"](
             targets=[{"host": "sut", "qdisc": "fq", "channels": 2}]
         )
-        host = result["results"]["sut"]
-        assert host["status"] == "error"
-        assert host["errors"] == ["host-level qdisc verification requires an interface"]
-        assert host["steps"] == []
+        assert (
+            result.is_error
+            and "host-level qdisc verification requires an interface"
+            in result.content[0].text
+        )
         assert not ssh.calls
 
     async def test_tune_hosts_preflights_kind_before_tuning_nic(self) -> None:
@@ -1294,10 +1327,10 @@ class TestTuneTcp:
                 {"host": "sut", "interface": "eth0", "channels": 2, "qdisc": "htb"}
             ]
         )
-        host = result["results"]["sut"]
-        assert host["status"] == "error"
-        assert "unsupported requested qdisc 'htb'" in host["errors"][0]
-        assert host["steps"] == []
+        assert (
+            result.is_error
+            and "unsupported requested qdisc 'htb'" in result.content[0].text
+        )
         assert not ssh.calls
 
     @pytest.mark.parametrize(
@@ -1353,6 +1386,10 @@ class TestTuneTcp:
         async def run(
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
+            if "/proc/sys/kernel/random/boot_id" in command:
+                return SSHResult(stdout="11111111-1111-1111-1111-111111111111")
+            if command == "ip link show dev eth0":
+                return SSHResult(stdout="eth0")
             if command.startswith("set -- /sys/class/net/"):
                 return SSHResult(stdout=str(len(queues)))
             if command.startswith(("tc qdisc ", "ethtool -l ", "ethtool -L ")):
@@ -1415,7 +1452,12 @@ class TestTuneTcp:
     async def test_tune_hosts_stops_target_after_qdisc_refusal(
         self, nic_options: dict, layout: str, error: str
     ) -> None:
-        ssh = MockSSHExecutor(results={"tc qdisc show": SSHResult(stdout=layout)})
+        ssh = MockSSHExecutor(
+            results={
+                "tc qdisc show dev eth0": SSHResult(stdout=layout),
+                "ip -o addr show": SSHResult(stdout="2: peer0 inet 192.0.2.1/24"),
+            }
+        )
         result = await make_handlers(ssh)["tune_hosts"](
             targets=[
                 {
@@ -1423,12 +1465,12 @@ class TestTuneTcp:
                     "interface": "eth0",
                     "qdisc": "fq",
                     "irq_cpus": [1],
-                    "xps": [],
+                    "xps": {"0": [1]},
                     "mtu": 9000,
                     "disable_firewall": True,
                     **nic_options,
                 },
-                {"host": "peer"},
+                {"host": "peer", "interface": "peer0", "require_address": True},
             ]
         )
         host = result["results"]["sut"]
@@ -1444,19 +1486,28 @@ class TestTuneTcp:
         assert [list(step) for step in host["steps"]] == (
             [] if nic_options else [["tune_tcp"]]
         )
-        assert [call["command"] for call in ssh.calls] == [
-            "tc qdisc show dev eth0 2>&1"
+        assert [call["command"] for call in ssh.calls if call["host"] == "sut"] == [
+            *CPU_TOPOLOGY_READS,
+            "ip link show dev eth0",
+            "tc qdisc show dev eth0 2>&1",
         ]
 
     @pytest.mark.parametrize("entry", ["tune_tcp", "tune_hosts"])
     async def test_ignores_preserve_without_qdisc(self, entry: str) -> None:
         ssh = MockSSHExecutor()
         target = {"host": "sut", "preserve_multiqueue": "unused"}
+        if entry == "tune_hosts":
+            target.update(interface="eth0", require_address=True)
+            ssh._results["ip -o addr show"] = SSHResult(
+                stdout="2: eth0 inet 192.0.2.1/24"
+            )
         args = {"targets": [target]} if entry == "tune_hosts" else target
         result = await make_handlers(ssh)[entry](**args)
         host = result["results"]["sut"] if entry == "tune_hosts" else result
         assert host["status"] == "ok"
-        assert not ssh.calls
+        assert not any("tc qdisc replace" in call["command"] for call in ssh.calls)
+        if entry == "tune_tcp":
+            assert not ssh.calls
 
     @pytest.mark.parametrize("value", ["maybe", "", 0.0, 2, [], {}])
     async def test_tune_hosts_rejects_invalid_preserve_multiqueue(
@@ -1473,11 +1524,10 @@ class TestTuneTcp:
                 }
             ]
         )
-        host = result["results"]["sut"]
-        assert host["status"] == "error"
-        assert host["host"] == "sut"
-        assert host["steps"] == []
-        assert f"preserve_multiqueue value {value!r}" in host["errors"][0]
+        assert (
+            result.is_error
+            and f"preserve_multiqueue value {value!r}" in result.content[0].text
+        )
         assert not ssh.calls
 
     @pytest.mark.parametrize(
@@ -1662,6 +1712,10 @@ class TestTuneTcp:
         async def run(
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
+            if "/proc/sys/kernel/random/boot_id" in command:
+                return SSHResult(stdout="11111111-1111-1111-1111-111111111111")
+            if command == "ip link show dev eth0":
+                return SSHResult(stdout="eth0")
             if command.startswith("set -- /sys/class/net/"):
                 return SSHResult(stdout="3")
             commands.append(command)
@@ -1819,6 +1873,19 @@ class TestTuneTcp:
 # ---------------------------------------------------------------------------
 
 
+def _pin_handlers(tracking_run):
+    ssh = MockSSHExecutor()
+    read_topology = ssh.run
+
+    async def run(host, command, timeout=300, mutating=None):
+        if command in CPU_TOPOLOGY_READS:
+            return await read_topology(host, command, timeout, mutating=mutating)
+        return await tracking_run(host, command, timeout)
+
+    ssh.run = run
+    return make_handlers(ssh)
+
+
 class TestPinIrq:
     @pytest.mark.asyncio
     async def test_happy_path_ban_irq(self):
@@ -1870,9 +1937,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback(cpu))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="eno16695np0", cpus=[194, 195]
         )
@@ -1917,9 +1982,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback("193", "0-767"))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="eno16695np0", cpus=[193]
         )
@@ -1959,9 +2022,7 @@ class TestPinIrq:
                 return SSHResult(stdout=readback)
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="eno16695np0", cpus=[193]
         )
@@ -1998,9 +2059,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback("2"))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="ens1f0np0", cpus=[2]
         )
@@ -2034,9 +2093,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback("2"))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="ens1f0np0", cpus=[2]
         )
@@ -2132,9 +2189,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback("2"))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](host="10.0.0.1", irqs=[407], cpus=[2])
         assert result["status"] == "ok"
         assert result["irq_numbers"] == [407]
@@ -2182,9 +2237,7 @@ class TestPinIrq:
                         return SSHResult(stdout=_affinity_readback(str(cpu)))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="ens1f0np0", cpus=[2, 3]
         )
@@ -2258,9 +2311,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback(cpu))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="ens1f0np0", numa_node=2
         )
@@ -2299,9 +2350,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback("194"))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1",
             interface="eno16695np0",
@@ -2322,16 +2371,16 @@ class TestPinIrq:
             commands_run.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n")
-            if "IRQBALANCE_BANNED_CPUS" in command:
-                return SSHResult(stdout="")
+            if command == _irqbalance_cpu_command([2, 3]):
+                return SSHResult(
+                    stdout='{"status":"banned","banned_cpus_mask":"0000000c"}'
+                )
             if JSON_IRQ_AFFINITY_READBACK in command:
                 cpu = "2" if "/407/" in command else "3"
                 return SSHResult(stdout=_affinity_readback(cpu))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1",
             interface="ens1f0np0",
@@ -2359,9 +2408,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback("0"))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="ens1f0np0", cpus=[192]
         )
@@ -2407,9 +2454,7 @@ class TestPinIrq:
                         return SSHResult(stdout=_affinity_readback(str(cpu)))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="eno16695np0", cpus=[192, 193]
         )
@@ -2419,41 +2464,26 @@ class TestPinIrq:
 
     @pytest.mark.asyncio
     async def test_errors_when_requested_cpu_set_not_fully_applied(self):
-        """Issue #1449: an explicit CPU list is a contract. If the device
-        exposes fewer IRQs than requested CPUs, the applied set cannot equal
-        the request and pin_irq must report an error instead of silently
-        pinning a subset."""
-        ssh = MockSSHExecutor(
-            results={
-                "msi_irqs": SSHResult(stdout="407\n408\n"),
-                "smp_affinity_list": SSHResult(
-                    stdout=_affinity_readback("192"), exit_code=0
-                ),
-                "base64": SSHResult(stdout="407 408"),
-            }
-        )
-
-        async def tracking_run(
-            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
-        ) -> SSHResult:
-            if "msi_irqs" in command:
-                return SSHResult(stdout="407\n408\n")
-            if "base64" in command:
-                return SSHResult(stdout="407 408")
-            if JSON_IRQ_AFFINITY_READBACK in command:
-                cpu = 192 if "/proc/irq/407/" in command else 193
-                return SSHResult(stdout=_affinity_readback(str(cpu)))
-            return SSHResult(stdout="", exit_code=0)
-
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
-        result = await handlers["pin_irq"](
+        ssh = MockSSHExecutor(results={"msi_irqs": SSHResult(stdout="407\n408\n")})
+        result = await make_handlers(ssh)["pin_irq"](
             host="10.0.0.1", interface="eno16695np0", cpus=[192, 193, 194]
         )
         assert result["status"] == "error"
-        assert result["applied_cpus"] == [192, 193]
-        assert any("does not equal requested" in e for e in result["errors"])
-        assert any("194" in e for e in result["errors"])
+        assert result["applied_cpus"] == []
+        assert "2 IRQ(s) for 3 explicitly requested CPU(s)" in result["errors"][0]
+
+    @pytest.mark.parametrize("mode", ["ban_irq", "ban_cpu", "disable"])
+    async def test_rejects_more_explicit_cpus_than_irqs_before_mutation(
+        self, mode: str
+    ) -> None:
+        ssh = MockSSHExecutor()
+        result = await make_handlers(ssh)["pin_irq"](
+            host="10.0.0.1", irqs=[42], cpus=[2, 3], irqbalance_mode=mode
+        )
+        assert result["status"] == "error"
+        assert result["applied_cpus"] == []
+        assert "1 IRQ(s) for 2 explicitly requested CPU(s)" in result["errors"][0]
+        assert not ssh.calls
 
     @pytest.mark.asyncio
     async def test_errors_when_live_affinity_widens_beyond_requested(self):
@@ -2473,9 +2503,7 @@ class TestPinIrq:
                 return SSHResult(stdout=_affinity_readback("193-255", "193"))
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["pin_irq"](
             host="10.0.0.1", interface="eno16695np0", cpus=[193]
         )
@@ -2515,20 +2543,21 @@ class TestResetIrqPinning:
         assert result["status"] == "ok"
         assert any("restored to default" in a for a in result["applied"])
         assert any("unmasked and restarted" in a for a in result["applied"])
-        # Stale config-file ban entries from older runs must be scrubbed.
-        assert any(
-            "IRQBALANCE_BANNED_INTERRUPTS" in c and "sed" in c for c in commands_run
-        )
+        assert any("All irqbalance CPU bans cleared" in a for a in result["applied"])
+        assert _irqbalance_cpu_command([], clear=True) in commands_run
 
     @pytest.mark.asyncio
-    async def test_reset_clears_banned_cpus_when_given(self):
+    @pytest.mark.parametrize("mechanism", ["runtime_override", "config_restart"])
+    async def test_reset_clears_banned_cpus_when_given(self, mechanism: str) -> None:
         async def tracking_run(
             host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
         ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
-            if "IRQBALANCE_BANNED_CPUS" in command:
-                return SSHResult(stdout='IRQBALANCE_BANNED_CPUS="0xc"')
+            if command == _irqbalance_cpu_command([2, 3], clear=True):
+                return SSHResult(
+                    stdout=json.dumps({"mechanism": mechanism, "status": "banned"})
+                )
             if JSON_RESET_AFFINITY_READBACK in command:
                 return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
             return SSHResult(stdout="", exit_code=0)
@@ -2540,7 +2569,8 @@ class TestResetIrqPinning:
             host="10.0.0.1", interface="ens1f0np0", cpus=[2, 3]
         )
         assert result["status"] == "ok"
-        assert any("IRQBALANCE_BANNED_CPUS cleared" in a for a in result["applied"])
+        assert result["irqbalance"]["mechanism"] == mechanism
+        assert any("IRQBALANCE_BANNED_CPULIST cleared" in a for a in result["applied"])
 
     @pytest.mark.asyncio
     async def test_reset_requires_device_identifier(self):
@@ -2742,6 +2772,7 @@ class TestVerifyHostTuning:
                 "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
                 "/proc/interrupts": SSHResult(stdout=PROC_INTERRUPTS_ONE_QUEUE),
                 "smp_affinity_list": SSHResult(stdout="194"),
+                "is-enabled irqbalance": SSHResult(stdout="masked", exit_code=1),
                 "is-active irqbalance": SSHResult(stdout="inactive"),
             }
         )
@@ -3038,6 +3069,10 @@ class TestVerifyHostTuning:
     @pytest.mark.asyncio
     async def test_declared_cpu_range_accepts_multi_cpu_affinity(self):
         async def tracking_run(host, command, timeout=300, **kwargs):
+            if command == CPU_TOPOLOGY_READS[0]:
+                return SSHResult(stdout="0-767")
+            if "/proc/sys/kernel/random/boot_id" in command:
+                return SSHResult(stdout="11111111-1111-1111-1111-111111111111")
             if "/proc/interrupts" in command:
                 return SSHResult(stdout=PROC_INTERRUPTS_TWO_QUEUES)
             if "smp_affinity_list" in command and "cat" in command:
@@ -3106,9 +3141,7 @@ class TestVerifyHostTuning:
                 return SSHResult(stdout="bbr")
             return SSHResult(stdout="", exit_code=0)
 
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
+        handlers = _pin_handlers(tracking_run)
         result = await handlers["tune_hosts"](
             targets=[
                 {
@@ -3826,6 +3859,7 @@ class TestGetNicState:
         xps_cmd = next(c["command"] for c in ssh.calls if "for d in" in c["command"])
         assert '[ -e "$d" ] || continue' in xps_cmd
         assert 'case "$n" in ""|*[!0-9]*) continue ;; esac' in xps_cmd
+        assert 'mask=$(cat "$d"/xps_cpus) || exit 1' in xps_cmd
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("prefix", ["", "qdisc fq 0: root\n"])
@@ -3936,6 +3970,19 @@ class TestVerifyExtended:
         assert result["checks"]["qdisc"]["error"]
 
     @pytest.mark.asyncio
+    async def test_dynamic_address_is_verified_by_presence(self):
+        handlers = make_handlers(
+            self._base(
+                {"ip -o addr show": SSHResult(stdout="2: eno1 inet 10.0.0.1/24")}
+            )
+        )
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1", interface="eno1", expected={"ip": "dhcp"}
+        )
+        assert result["all_ok"]
+        assert result["element_values"] == {"require_address": True}
+
+    @pytest.mark.asyncio
     async def test_qdisc_checks_every_leaf_not_just_mq_root(self):
         ssh = self._base(
             {
@@ -3996,6 +4043,29 @@ class TestVerifyExtended:
         )
         assert bad["checks"]["coalesce"]["ok"] is False
 
+        unavailable = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"coalesce": {"rx_frames": 12}},
+        )
+        assert unavailable["all_ok"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("inventory,ok", [("tx-0", True), ("tx-0 tx-1", False)])
+    async def test_xps_requires_readback_for_every_exposed_queue(self, inventory, ok):
+        ssh = self._base(
+            {
+                "for d in": SSHResult(stdout=_xps_readback({0: [1]})),
+                "ls /sys/class/net/eno1/queues/": SSHResult(stdout=inventory),
+            }
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="10.0.0.1", interface="eno1", expected={"xps": {"0": [1]}}
+        )
+        assert result["all_ok"] is ok
+        if not ok:
+            assert "inventory" in result["checks"]["xps"]["readback_error"]
+
     @pytest.mark.asyncio
     async def test_xps_mismatch_detected(self):
         ssh = self._base(
@@ -4014,10 +4084,16 @@ class TestVerifyExtended:
         assert result["all_ok"] is False
 
     @pytest.mark.asyncio
-    async def test_xps_partial_malformed_readback_surfaces_warning(self):
+    @pytest.mark.parametrize(
+        ("extra", "rc"),
+        [("not-json\n", 0), ('{"queue":1,"cpus":"garbage"}', 0), ("", 1)],
+    )
+    async def test_xps_partial_malformed_readback_surfaces_warning(self, extra, rc):
         ssh = self._base(
             {
-                "for d in": SSHResult(stdout=_xps_readback({0: [192]}) + "not-json\n"),
+                "for d in": SSHResult(
+                    stdout=_xps_readback({0: [192]}) + extra, exit_code=rc
+                ),
                 "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
             }
         )
@@ -4027,10 +4103,15 @@ class TestVerifyExtended:
             interface="eno16695np0",
             expected={"xps": [{"queue": 0, "cpus": [192]}]},
         )
-        assert result["checks"]["xps"]["ok"] is True
-        assert result["checks"]["xps"]["malformed_lines"] == 1
-        assert result["all_ok"] is True
-        assert any("1 malformed xps readback line" in w for w in result["warnings"])
+        assert result["checks"]["xps"]["ok"] is False
+        if rc:
+            assert (
+                result["checks"]["xps"]["readback_error"]
+                == f"XPS queue mask read failed (exit status {rc})"
+            )
+        else:
+            assert "malformed" in result["checks"]["xps"]["readback_error"]
+        assert result["all_ok"] is False
 
     @pytest.mark.asyncio
     async def test_xps_unlisted_queue_must_be_empty(self):
@@ -4177,3 +4258,2501 @@ async def test_irq_name_table_pci_matches_chip_field(monkeypatch):
     )
 
     assert [vector["name"] for vector in vectors] == ["bnxt1-TxRx-0"]
+
+
+# ---------------------------------------------------------------------------
+# Verification evidence recording (issue #1447)
+# ---------------------------------------------------------------------------
+
+
+class TestVerificationRecording:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("append_fails", [True, False])
+    async def test_contract_verification_is_recorded_on_the_kernel_step(
+        self, monkeypatch, append_fails
+    ):
+        from agents.provisioning import kernel, server
+
+        ssh = MockSSHExecutor(
+            results={
+                "tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2"),
+                "ip -o addr show": SSHResult(
+                    stdout="2: eno16695np0    inet 10.0.0.1/24 brd 10.0.0.255 scope global\n"
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        monkeypatch.setenv("TICKET_ID", "PERF-TEST")
+
+        async def _active(ticket_id=None, **kwargs):
+            return {
+                "id": "PERF-TEST",
+                "status": "awaiting_provision",
+                "custom_fields": {
+                    "assigned_hardware_ips": {"targets": ["10.0.0.1"]},
+                    "host_bindings": {"h1": {"host": "10.0.0.1"}},
+                },
+            }
+
+        monkeypatch.setattr(server, "assert_ticket_active", _active)
+        monkeypatch.setattr(kernel, "current_kernel_step", lambda ticket: (2, object()))
+        monkeypatch.setattr(
+            kernel, "read_transition", lambda cf, step_id: {"hosts": {}}
+        )
+        from tests.fake_rhel import FakeKernelStore
+
+        FakeKernelStore.reset({"custom_fields": {}})
+        monkeypatch.setattr(server, "AuditedAsyncHTTPClient", FakeKernelStore)
+        written: dict = {}
+
+        async def _write(ticket_id, step_id, transition, **kwargs):
+            if append_fails:
+                raise RuntimeError("transition unavailable")
+            written["ticket"] = ticket_id
+            written["step"] = step_id
+            written["transition"] = transition
+            written["authoritative_hosts"] = kwargs.get("authoritative_hosts")
+            return transition
+
+        monkeypatch.setattr(kernel, "write_transition", _write)
+
+        async def _fetch(ticket_id=None, state_store_url=None):
+            return {
+                "id": "PERF-TEST",
+                "status": "awaiting_provision",
+                "custom_fields": {},
+            }
+
+        monkeypatch.setattr(server, "fetch_ticket", _fetch)
+
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"qdisc": "fq", "require_address": True},
+        )
+
+        assert result.get("all_ok") is True, result
+        assert result["evidence_recorded"] is True
+        assert result["transition_recorded"] is (not append_fails)
+        if append_fails:
+            assert any(
+                "transition audit append failed" in w for w in result["warnings"]
+            )
+            assert any(
+                key.startswith("tuning_evidence:")
+                for key in FakeKernelStore.custom_fields()
+            )
+            return
+        assert written["ticket"] == "PERF-TEST"
+        assert written["step"] == 2
+        record = written["transition"]["tuning_verifications"][0]
+        assert record["host"] == "10.0.0.1"
+        assert record["ok"] is True
+        assert record["contract_hash"]
+        assert record["require_address"] is True
+        assert record["verified_elements"] == ["qdisc", "require_address"]
+        assert record["element_values"] == {"qdisc": "fq", "require_address": True}
+        assert record["failed"] == []
+        assert written["authoritative_hosts"] is False
+
+    @pytest.mark.asyncio
+    async def test_bare_probe_is_not_recorded_as_evidence(self, monkeypatch):
+        from agents.provisioning import kernel, server
+
+        ssh = MockSSHExecutor(
+            results={"tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2")}
+        )
+        handlers = make_handlers(ssh)
+        monkeypatch.setenv("TICKET_ID", "PERF-TEST")
+
+        async def _active(ticket_id=None, **kwargs):
+            return {
+                "id": "PERF-TEST",
+                "status": "awaiting_provision",
+                "custom_fields": {
+                    "assigned_hardware_ips": {"targets": ["10.0.0.1"]},
+                    "host_bindings": {"h1": {"host": "10.0.0.1"}},
+                },
+            }
+
+        monkeypatch.setattr(server, "assert_ticket_active", _active)
+        called = {"write": False}
+
+        async def _write(*args, **kwargs):  # pragma: no cover - must not run
+            called["write"] = True
+
+        monkeypatch.setattr(kernel, "write_transition", _write)
+
+        async def _fetch(ticket_id=None, state_store_url=None):
+            return {
+                "id": "PERF-TEST",
+                "status": "awaiting_provision",
+                "custom_fields": {},
+            }
+
+        monkeypatch.setattr(server, "fetch_ticket", _fetch)
+
+        await handlers["verify_host_tuning"](
+            host="10.0.0.1", interface="eno16695np0", expected=None
+        )
+        assert called["write"] is False
+
+    @pytest.mark.asyncio
+    async def test_evidence_patch_failure_returns_mcp_error(self, monkeypatch):
+        from agents.provisioning import kernel, server
+
+        ssh = MockSSHExecutor(
+            results={"tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2")}
+        )
+        handlers = make_handlers(ssh)
+        monkeypatch.setenv("TICKET_ID", "PERF-TEST")
+
+        async def _active(ticket_id=None, **kwargs):
+            return {
+                "id": "PERF-TEST",
+                "status": "awaiting_provision",
+                "custom_fields": {
+                    "assigned_hardware_ips": {"targets": ["10.0.0.1"]},
+                    "host_bindings": {"h1": {"host": "10.0.0.1"}},
+                },
+            }
+
+        monkeypatch.setattr(server, "assert_ticket_active", _active)
+        monkeypatch.setattr(kernel, "current_kernel_step", lambda ticket: (2, object()))
+        monkeypatch.setattr(kernel, "read_transition", lambda cf, step_id: {})
+
+        async def _fetch(ticket_id=None, state_store_url=None):
+            return {"status": "awaiting_provision", "custom_fields": {}}
+
+        monkeypatch.setattr(server, "fetch_ticket", _fetch)
+
+        from unittest.mock import AsyncMock
+
+        from tests.fake_rhel import FakeKernelStore
+
+        monkeypatch.setattr(server, "AuditedAsyncHTTPClient", FakeKernelStore)
+        monkeypatch.setattr(
+            FakeKernelStore,
+            "patch",
+            AsyncMock(side_effect=RuntimeError("PATCH failed")),
+        )
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1", interface="eno16695np0", expected={"qdisc": "fq"}
+        )
+        assert result.is_error
+        payload = json.loads(result.content[0].text)
+        assert payload["all_ok"] is False
+        assert payload["checks"]["evidence_recorded"]["ok"] is False
+
+
+class _ChangingBootSSH(MockSSHExecutor):
+    """SSH mock whose boot id changes between the two reads."""
+
+    def __init__(self, results, boot_ids):
+        super().__init__(results)
+        self._boot_ids = list(boot_ids)
+
+    async def run(self, host, command, timeout=300, mutating=None, **kwargs):
+        if "/proc/sys/kernel/random/boot_id" in command:
+            self.calls.append({"method": "run", "host": host, "command": command})
+            value = self._boot_ids.pop(0) if self._boot_ids else ""
+            return SSHResult(stdout=value + "\n", exit_code=0)
+        return await super().run(
+            host, command, timeout=timeout, mutating=mutating, **kwargs
+        )
+
+
+class TestVerificationBootStability:
+    @pytest.mark.asyncio
+    async def test_reboot_during_verification_is_not_evidence(self):
+        ssh = _ChangingBootSSH(
+            {"tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2")},
+            [
+                "11111111-1111-1111-1111-111111111111",
+                "22222222-2222-2222-2222-222222222222",
+            ],
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1", interface="eno16695np0", expected={"qdisc": "fq"}
+        )
+        assert result["all_ok"] is False
+        assert result["checks"]["boot_id"]["ok"] is False
+        assert result["boot_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_stable_boot_id_is_recorded(self):
+        ssh = _ChangingBootSSH(
+            {"tc qdisc show": SSHResult(stdout="qdisc fq 8001: root refcnt 2")},
+            [
+                "11111111-1111-1111-1111-111111111111",
+                "11111111-1111-1111-1111-111111111111",
+            ],
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1", interface="eno16695np0", expected={"qdisc": "fq"}
+        )
+        assert result["all_ok"] is True
+        assert result["boot_id"] == "11111111-1111-1111-1111-111111111111"
+
+
+@pytest.mark.parametrize(
+    "pair",
+    [
+        ("", "valid"),
+        ("valid", ""),
+        ("--------" * 4 + "----", "valid"),
+        ("valid", "garbage"),
+    ],
+)
+async def test_both_boot_id_reads_must_be_valid(pair):
+    ids = ["11111111-1111-1111-1111-111111111111" if v == "valid" else v for v in pair]
+    result = await make_handlers(_ChangingBootSSH({}, ids))["verify_host_tuning"](
+        host="10.0.0.1", interface="eth0", expected={"channels": 1}
+    )
+    assert result["all_ok"] is False and result["boot_id"] is None
+    assert result["checks"]["boot_id"]["ok"] is False
+
+
+async def test_unimplemented_readbacks_cannot_be_evidence():
+    expected = {"offloads": {"gro": False}, "ring_rx": 128, "ring_tx": 128}
+    result = await make_handlers(MockSSHExecutor())["verify_host_tuning"](
+        host="10.0.0.1", interface="eth0", expected=expected
+    )
+    assert result["verified_elements"] == []
+    assert result["all_ok"] is False
+    for key in expected:
+        assert result["checks"][f"unsupported:{key}"]["ok"] is False
+        assert any(key in warning for warning in result["warnings"])
+
+
+async def test_provision_evidence_survives_reboot_per_interface(monkeypatch):
+    import asyncio
+
+    from agents import server_utils
+    from agents.provisioning import server
+    from agents.provisioning.host_state import (
+        contract_field,
+        evidence_field,
+        gate_for_ticket,
+    )
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    before = "11111111-1111-1111-1111-111111111111"
+    after = "22222222-2222-2222-2222-222222222222"
+    canonical = "192.168.0.1"
+    fields = {
+        "resource_provider_metadata": {"ip_mapping": {host: canonical}},
+        "execution_plan": {
+            "current_step": 0,
+            "steps": [{"id": 0, "agent_type": "provision"}],
+        },
+        "assigned_hardware_ips": {"targets": [host]},
+        "host_bindings": {"h1": {"host": host}},
+    }
+    FakeKernelStore.reset(
+        {"id": "PERF-TEST", "status": "awaiting_provision", "custom_fields": fields}
+    )
+    monkeypatch.setenv("TICKET_ID", "PERF-TEST")
+    monkeypatch.setattr(server_utils, "AuditedAsyncHTTPClient", FakeKernelStore)
+    monkeypatch.setattr(server, "AuditedAsyncHTTPClient", FakeKernelStore)
+    monkeypatch.setattr(server, "assert_ticket_active", server_utils.fetch_ticket)
+    ssh = MockSSHExecutor(
+        results={
+            "ethtool -l": SSHResult(
+                stdout=ETHTOOL_L_MULTI_QUEUE.replace(
+                    "Combined:    4", "Combined:    16"
+                )
+            )
+        }
+    )
+    handlers = make_handlers(ssh)
+
+    async def verify(iface, **kwargs):
+        return await handlers["verify_host_tuning"](
+            host=host, interface=iface, expected={"channels": 16}, **kwargs
+        )
+
+    async def declare(interfaces, channels, replace=True):
+        return await handlers["declare_tuning_contract"](
+            host=host,
+            interfaces=interfaces,
+            expected={i: {"channels": channels} for i in interfaces},
+            replace=replace,
+            reason="test interface set",
+        )
+
+    assert (await declare(["typo", "eno1"], 16))["status"] == "ok"
+    assert (await declare(["eno2"], 16, replace=False))["status"] == "ok"
+    key = contract_field(canonical)
+    cf = FakeKernelStore.custom_fields()
+    ssh._results["ip link show dev missing"] = SSHResult(exit_code=1)
+    missing = await declare(["missing"], 16)
+    assert missing.is_error and "missing or inaccessible" in missing.content[0].text
+    assert "eno1" in cf[key]["interfaces"]
+
+    # Both writers must read the old snapshot before either PATCH lands.
+    barrier = asyncio.Barrier(2)
+    original_patch = FakeKernelStore.patch
+
+    async def interleaved_patch(client, url, **kwargs):
+        if kwargs["json"].get("append_evidence"):
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+        return await original_patch(client, url, **kwargs)
+
+    monkeypatch.setattr(FakeKernelStore, "patch", interleaved_patch)
+    assert all(
+        r["all_ok"] for r in await asyncio.gather(verify("eno1"), verify("eno2"))
+    )
+    cf = FakeKernelStore.custom_fields()
+    monkeypatch.setattr(FakeKernelStore, "patch", original_patch)
+    assert set(cf[key]["interfaces"]) == {"eno1", "eno2", "typo"}
+    assert cf[evidence_field(canonical, "eno1")]["records"][0]["boot_id"] == before
+    cf["kernel_transitions"] = {
+        "1": {
+            "requested_hosts": [canonical],
+            "hosts": {canonical: {"post_boot_id": after}},
+        }
+    }
+    ssh._results["/proc/sys/kernel/random/boot_id"] = SSHResult(stdout=after)
+    assert (await verify("eno1"))["all_ok"]
+
+    def decision():
+        return gate_for_ticket(cf, 1)[canonical]
+
+    assert decision()["action"] == "hold" and "eno2" in decision()["reason"]
+    ssh._results["ethtool -l"] = SSHResult(
+        stdout=ETHTOOL_L_MULTI_QUEUE.replace("Combined:    4", "Combined:    63")
+    )
+    assert not (await verify("eno2"))["all_ok"]
+    assert "channels" in decision()["reason"]
+    ssh._results["ethtool -l"] = SSHResult(
+        stdout=ETHTOOL_L_MULTI_QUEUE.replace("Combined:    4", "Combined:    16")
+    )
+    assert (await verify("eno2"))["all_ok"]
+    assert "typo" in decision()["reason"]
+    ssh._results["ip link show dev typo"] = SSHResult(
+        exit_code=1, stderr="missing device"
+    )
+    assert not (await verify("typo"))["all_ok"]
+    await declare(["eno1", "eno2"], 16)
+    assert "typo" in cf[key]["previous"]["interfaces"]
+    assert decision()["action"] == "ok"
+    cf["parsed_specs"] = {"combined_queues": 8}
+    ssh._results["ethtool -l"] = SSHResult(
+        stdout=ETHTOOL_L_MULTI_QUEUE.replace("Combined:    4", "Combined:    8")
+    )
+    assert decision()["action"] == "ok"
+    await declare(["eno1", "eno2"], 8)
+    assert decision()["action"] == "hold"
+    for iface in ("eno1", "eno2"):
+        result = await handlers["verify_host_tuning"](
+            host=host, interface=iface, expected={"channels": 8}
+        )
+        assert result["all_ok"]
+    assert decision()["action"] == "ok"
+
+    # The target set is durable even when apply raises before any readback.
+    async def failed_apply(**kwargs):
+        assert {"eno3", "eno4"} <= cf[key]["interfaces"].keys()
+        raise RuntimeError("device unavailable")
+
+    monkeypatch.setattr(server, "_tune_nic_one", failed_apply)
+    result = await handlers["tune_hosts"](
+        targets=[
+            {"host": host, "interface": iface, "channels": 8}
+            for iface in ("eno3", "eno4")
+        ]
+    )
+    assert result["results"][host]["status"] == "error"
+    assert decision()["action"] == "hold"
+    assert all(iface in decision()["reason"] for iface in ("eno3", "eno4"))
+
+    cf.pop("parsed_specs")
+    await handlers["tune_hosts"](
+        targets=[{"host": host, "interface": "eno1", "offloads": {"gro": "off"}}]
+    )
+    assert set(cf[key]["interfaces"]) == {"eno1", "eno2", "eno3", "eno4"}
+    assert decision()["action"] == "hold"
+    original = dict(cf[key])
+    error = await declare([], 16)
+    assert error.is_error and "at least one interface" in error.content[0].text
+    assert cf[key] == original
+    renamed = await handlers["tune_hosts"](
+        targets=[{"host": host, "interface": "renamed", "channels": 8}],
+        remove_interfaces=["eno2"],
+    )
+    assert "eno2" not in cf[key]["interfaces"] and "eno1" in cf[key]["interfaces"]
+    retirement = "eno2: explicitly removed verified interface"
+    assert f"{canonical}: {retirement}" in renamed["warnings"]
+    assert (await declare(["eno1"], 8))["status"] == "ok"
+    assert retirement in decision()["warnings"]
+    assert (await declare(["eno1"], 8, replace=False))["status"] == "ok"
+    assert retirement in decision()["warnings"]
+    assert (await declare(["eno2"], 8, replace=False))["status"] == "ok"
+    assert retirement not in decision()["warnings"]
+
+
+async def test_tune_hosts_warns_for_applied_settings_without_readback():
+    from agents.provisioning.host_state import ticket_requires_tuning
+
+    ssh = MockSSHExecutor(results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)})
+    settings = {"offloads": {"gro": "off"}, "ring_rx": 128, "ring_tx": 128}
+    host = "10.0.0.1"
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[{"host": host, "interface": "eno1", "channels": 1, **settings}]
+    )
+    target = result["results"][host]
+    assert target["status"] == "ok", target
+    assert all(any(key in w for w in target["warnings"]) for key in settings)
+    assert target["steps"][-1]["verify"]["verified_elements"] == ["channels"]
+    assert not ticket_requires_tuning({"parsed_specs": settings})
+
+
+@pytest.mark.parametrize(
+    ("specs", "expected"),
+    [
+        (
+            {"combined_queues": "max", "mtu": True},
+            {"channels": "4", "mtu": "9000", "coalesce": {"rx-usecs": "8"}},
+        ),
+        ({"qdisc": "FQ", "require_address": False}, {"qdisc": "FQ"}),
+        ({"congestion_control": "BBR"}, {"congestion_control": "BBR"}),
+        ({"xps": True}, {"xps": {"0": [1]}}),
+        ({"coalesce": True}, {"coalesce": {"rx-usecs": 8}}),
+        ({"coalesce": {"RX-USECS": "8"}}, {"coalesce": {"rx_usecs": 8}}),
+    ],
+)
+async def test_live_readback_enforces_only_declared_contract(
+    monkeypatch, specs: dict, expected: dict
+):
+    from agents import server_utils
+    from agents.provisioning import server
+    from agents.provisioning.host_state import contract_field, gate_for_ticket
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    fields = {
+        "assigned_hardware_ips": {"targets": [host]},
+        "host_bindings": {"h1": {"host": host}},
+        "parsed_specs": {**specs, "interfaces": {host: ["eno1/eno9"]}},
+        "kernel_transitions": {
+            "1": {
+                "hosts": {
+                    host: {"post_boot_id": "11111111-1111-1111-1111-111111111111"}
+                }
+            }
+        },
+    }
+    FakeKernelStore.reset(
+        {"id": "PERF-TEST", "status": "awaiting_provision", "custom_fields": fields}
+    )
+    monkeypatch.setenv("TICKET_ID", "PERF-TEST")
+    monkeypatch.setenv("AGENT_NAME", "provision-test")
+    monkeypatch.setattr(server_utils, "AuditedAsyncHTTPClient", FakeKernelStore)
+    monkeypatch.setattr(server, "AuditedAsyncHTTPClient", FakeKernelStore)
+    monkeypatch.setattr(server, "assert_ticket_active", server_utils.fetch_ticket)
+    handlers = make_handlers(
+        MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE),
+                "ip link show dev eno1": SSHResult(stdout="mtu 9000"),
+                "ip link show dev eno9": SSHResult(
+                    exit_code=1, stderr='Device "eno9" does not exist.'
+                ),
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
+                "sysctl -n net.ipv4.tcp_congestion_control": SSHResult(stdout="bbr"),
+                "ethtool -c": SSHResult(stdout="rx-usecs: 8"),
+                "for d in": SSHResult(stdout=_xps_readback({0: [1]})),
+                "ls /sys/class/net/eno1/queues/": SSHResult(stdout="tx-0"),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+            }
+        )
+    )
+    assert (
+        await handlers["declare_tuning_contract"](
+            host=host, interfaces={"eno1": expected}, reason="ticket settings"
+        )
+    )["status"] == "ok"
+    cf = FakeKernelStore.custom_fields()
+    assert cf[contract_field(host)]["updated_by"] == "provision-test"
+    assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
+    checked = await handlers["verify_host_tuning"](
+        host=host, interface="eno1", expected=expected
+    )
+    assert checked["all_ok"], checked
+    assert gate_for_ticket(cf, 1)[host]["action"] == "ok"
+
+    assert gate_for_ticket(cf, 1)[host]["warnings"] == []
+    previous = cf[contract_field(host)]
+    for invalid in (
+        {"coalesce": {}},
+        {"xps": []},
+        {"xps": {"0": []}},
+        {"require_address": False},
+        {"irq_cpus": "0-999999999"},
+        {"channels": -1},
+    ):
+        response = await handlers["declare_tuning_contract"](
+            host=host, interfaces={"eno1": invalid}, reason="invalid"
+        )
+        assert response.is_error
+        assert cf[contract_field(host)] == previous
+    for key in ("coalesce", "xps"):
+        response = await handlers["verify_host_tuning"](
+            host=host, interface="eno1", expected={key: {}}
+        )
+        assert not response["all_ok"]
+        assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
+    if "mtu" in expected:
+        narrowed = await handlers["declare_tuning_contract"](
+            host=host, interfaces={"eno1": {"channels": 4}}, reason="drop MTU"
+        )
+        assert any("dropped verified mtu" in w for w in narrowed["warnings"])
+        assert "eno1: dropped verified mtu" in cf[contract_field(host)]["warnings"]
+        repeated = await handlers["declare_tuning_contract"](
+            host=host, interfaces={"eno1": {"channels": 4}}, reason="same settings"
+        )
+        assert repeated["warnings"] == narrowed["warnings"]
+        restored = await handlers["declare_tuning_contract"](
+            host=host,
+            interfaces={"eno1": expected},
+            reason="restore MTU",
+            replace=False,
+        )
+        assert restored["warnings"] == []
+        checked = await handlers["verify_host_tuning"](
+            host=host, interface="eno1", expected=expected
+        )
+        assert checked["all_ok"]
+        assert gate_for_ticket(cf, 1)[host]["warnings"] == []
+
+
+@pytest.mark.parametrize(
+    "noop",
+    [
+        {},
+        {"require_address": False},
+        {"require_address": []},
+        {"xps": []},
+        {"coalesce": {}},
+    ],
+)
+async def test_bulk_tuning_rejects_noop_targets_before_applying(noop):
+    result = await make_handlers(MockSSHExecutor())["tune_hosts"](
+        targets=[{"host": "10.0.0.1", "interface": "eno1", **noop}]
+    )
+    assert result.is_error
+    assert not json.loads(result.content[0].text)["evidence_recorded"]
+
+
+@pytest.mark.parametrize(
+    "expected",
+    [
+        {"irq_name_pattern": []},
+        {"irq_assignments": ["bad"]},
+        {"expected_assignments": {}},
+        {"irq_assignments": [{"irq": [], "cpu": 1}]},
+    ],
+)
+async def test_malformed_irq_inputs_report_tool_error(expected):
+    result = await make_handlers(MockSSHExecutor())["verify_host_tuning"](
+        host="10.0.0.1", interface="eno1", expected=expected
+    )
+    assert result.is_error and "must be" in result.content[0].text
+
+
+async def test_hostname_expected_ip_checks_address_presence():
+    ssh = MockSSHExecutor(
+        results={"ip -o addr show": SSHResult(stdout="2: eno1 inet 192.0.2.7/24")}
+    )
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[
+            {"host": "10.0.0.1", "interface": "eno1", "expected_ip": "node.example"}
+        ]
+    )
+    checked = result["results"]["10.0.0.1"]["steps"][-1]["verify"]
+    assert checked["all_ok"] and checked["element_values"] == {"require_address": True}
+
+
+def test_bulk_target_schema_classifies_every_setting() -> None:
+    from pydantic import TypeAdapter
+
+    from agents.provisioning.host_state import CONTRACT_KEYS, UNVERIFIED_SETTINGS
+    from agents.provisioning.server import TuneHostTarget
+
+    schema = TypeAdapter(TuneHostTarget).json_schema()
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]) == CONTRACT_KEYS | set(UNVERIFIED_SETTINGS) | {
+        "host",
+        "interface",
+        "disable_firewall",
+        "expected_ip",
+        "flow_steering_clear_existing",
+        "irq_numa_node",
+        "irq_pci",
+        "pin_irq",
+        "preserve_multiqueue",
+        "xps_workload_cpus",
+    }
+
+
+async def test_unknown_bulk_target_key_rejects_whole_batch() -> None:
+    ssh = MockSSHExecutor()
+    target = {"host": "10.0.0.1", "interface": "eno1", "rmem_max": 4096}
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[target, {**target, "interface": "eno2", "rmem_mx": 8192}]
+    )
+    assert result.is_error and "rmem_mx" in result.content[0].text
+    assert not ssh.calls
+
+
+@pytest.fixture
+def tuning_ticket(monkeypatch) -> None:
+    from agents import server_utils
+    from agents.provisioning import server
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    fields = {
+        "assigned_hardware_ips": {"targets": [host]},
+        "host_bindings": {"h1": {"host": host}},
+    }
+    FakeKernelStore.reset(
+        {"id": "PERF-TEST", "status": "awaiting_provision", "custom_fields": fields}
+    )
+    monkeypatch.setenv("TICKET_ID", "PERF-TEST")
+    monkeypatch.setattr(server_utils, "AuditedAsyncHTTPClient", FakeKernelStore)
+    monkeypatch.setattr(server, "AuditedAsyncHTTPClient", FakeKernelStore)
+
+
+@pytest.mark.parametrize(
+    ("key", "wanted", "command", "good", "bad"),
+    [
+        ("rmem_max", "4096", "sysctl -n net.core.rmem_max", "4096", "8192"),
+        ("wmem_max", 8192, "sysctl -n net.core.wmem_max", "8192", "4096"),
+        ("irqbalance_mode", "disable", "is-active irqbalance", "inactive", "active"),
+        ("irqbalance_mode", "enable", "is-active irqbalance", "active", "inactive"),
+        (
+            "flow_steering_rules",
+            [{"flow_type": "tcp4", "queue": 3, "dst_port": "0x1bb"}],
+            "ethtool -u",
+            "flow",
+            "wrong queue",
+        ),
+    ],
+)
+async def test_bulk_tuning_contract_requires_post_reboot_readback(
+    monkeypatch,
+    tuning_ticket,
+    key: str,
+    wanted: object,
+    command: str,
+    good: str,
+    bad: str,
+) -> None:
+    from agents.provisioning.host_state import (
+        canonical_value,
+        contract_field,
+        evidence_field,
+        gate_for_ticket,
+    )
+    from tests.fake_rhel import FakeKernelStore
+    from tests.test_ethtool_flow_rules import _tcp4_table
+
+    if key == "flow_steering_rules":
+        good = _tcp4_table()
+        bad = _tcp4_table(action="Action: Direct to queue 4")
+    host = "10.0.0.1"
+    FakeKernelStore.custom_fields()["parsed_specs"] = {key: "auto"}
+    ssh = MockSSHExecutor(results={command: SSHResult(stdout=good)})
+    if key in ("rmem_max", "wmem_max"):
+        ssh._results[command.replace("_max", "_default")] = SSHResult(stdout=good)
+    if key == "irqbalance_mode":
+        ssh._results[command] = SSHResult(
+            stdout=bad, exit_code=3 if bad == "inactive" else 0
+        )
+        operation = (
+            "systemctl mask irqbalance && systemctl stop irqbalance"
+            if wanted == "disable"
+            else "systemctl unmask irqbalance && systemctl enable --now irqbalance"
+        )
+        run = ssh.run
+
+        enabled_at_boot = bad == "active"
+
+        async def apply_service(host: str, command_line: str, **kwargs) -> SSHResult:
+            nonlocal enabled_at_boot
+            if "systemctl mask irqbalance" in command_line:
+                enabled_at_boot = False
+            if "systemctl enable --now irqbalance" in command_line:
+                enabled_at_boot = True
+            if "systemctl is-enabled" in command_line:
+                return SSHResult(stdout="enabled" if enabled_at_boot else "disabled")
+            if operation in command_line:
+                ssh._results[command] = SSHResult(
+                    stdout=good, exit_code=3 if good == "inactive" else 0
+                )
+            return await run(host, command_line, **kwargs)
+
+        monkeypatch.setattr(ssh, "run", apply_service)
+    handlers = make_handlers(ssh)
+    pair = {"host": host, "interface": "eno1"}
+    result = await handlers["tune_hosts"](targets=[{**pair, key: wanted}])
+    assert result["results"][host]["status"] == "ok", result
+    if key == "irqbalance_mode":
+        assert any(operation in call["command"] for call in ssh.calls)
+    if key in ("rmem_max", "wmem_max"):
+        assert any(
+            f"sysctl -w net.core.{key}=" in call["command"] for call in ssh.calls
+        )
+    cf = FakeKernelStore.custom_fields()
+    elements = cf[contract_field(host)]["interfaces"]["eno1"]["elements"]
+    assert elements == {key: canonical_value(key, wanted)}
+    boot = "22222222-2222-2222-2222-222222222222"
+    cf["kernel_transitions"] = {"1": {"hosts": {host: {"post_boot_id": boot}}}}
+    ssh._results["/proc/sys/kernel/random/boot_id"] = SSHResult(stdout=boot)
+    assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
+    if key == "irqbalance_mode":
+        ssh._results[command] = SSHResult(
+            stdout="active" if enabled_at_boot else "inactive",
+            exit_code=0 if enabled_at_boot else 3,
+        )
+        checked = await handlers["verify_host_tuning"](**pair, expected=elements)
+        assert checked["all_ok"] and gate_for_ticket(cf, 1)[host]["action"] == "ok"
+    for readback, action in [
+        (SSHResult(stdout=good, exit_code=3 if good == "inactive" else 0), "ok"),
+        (SSHResult(stdout=bad), "hold"),
+        (SSHResult(stdout="", exit_code=1), "hold"),
+    ]:
+        ssh._results[command] = readback
+        checked = await handlers["verify_host_tuning"](**pair, expected=elements)
+        assert checked["all_ok"] == (action == "ok"), checked
+        evidence = cf[evidence_field(host, "eno1")]["records"][-1]
+        assert evidence["boot_id"] == boot
+        covered = {} if key == "irqbalance_mode" and action == "hold" else elements
+        if key == "irqbalance_mode" and action == "ok":
+            covered = {
+                **covered,
+                "irqbalance_enabled_state": "enabled"
+                if enabled_at_boot
+                else "disabled",
+            }
+        assert evidence["verified_elements"] == sorted(covered)
+        assert evidence["element_values"] == covered
+        assert gate_for_ticket(cf, 1)[host]["action"] == action
+
+
+@pytest.mark.parametrize(
+    ("key", "first", "other"),
+    [
+        ("irqbalance_mode", "disable", "enable"),
+        ("rmem_max", 4096, 8192),
+    ],
+)
+async def test_conflicting_bulk_or_merged_targets_precede_ssh(
+    tuning_ticket, key, first, other
+):
+    from agents.provisioning.host_state import contract_field, gate_for_ticket
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    ssh = MockSSHExecutor(
+        results={
+            "sysctl -n net.core.rmem_max": SSHResult(stdout="4096"),
+            "sysctl -n net.core.rmem_default": SSHResult(stdout="4096"),
+            "is-enabled irqbalance": SSHResult(stdout="masked", exit_code=1),
+            "is-active irqbalance": SSHResult(stdout="inactive", exit_code=3),
+        }
+    )
+    tune = make_handlers(ssh)["tune_hosts"]
+    eno1 = {"host": host, "interface": "eno1", key: first}
+    eno2 = {**eno1, "interface": "eno2", key: other}
+    rejected = await tune(targets=[eno1, eno2])
+    assert rejected.is_error and key in rejected.content[0].text
+    assert not ssh.calls
+
+    consistent = await tune(targets=[eno1, {**eno2, key: first}])
+    assert consistent["results"][host]["interfaces"] == {"eno1": "ok", "eno2": "ok"}
+    fields = FakeKernelStore.custom_fields()
+    fields["kernel_transitions"] = {
+        "1": {"hosts": {host: {"post_boot_id": "11111111-1111-1111-1111-111111111111"}}}
+    }
+    assert gate_for_ticket(fields, 1)[host]["action"] == "ok"
+    ssh.calls.clear()
+    for replace in (False, True):
+        rejected = await tune(targets=[eno2], replace_contract=replace)
+        assert rejected.is_error and "host-global" in rejected.content[0].text
+        assert not ssh.calls
+    fields[contract_field(host)]["interfaces"]["eno2"]["elements"][key] = other
+    decision = gate_for_ticket(fields, 1)[host]
+    assert decision["action"] == "hold" and "host-global" in decision["reason"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"irqbalance_mode": "ban_irq"},
+        {"irqbalance_mode": "ban_cpu"},
+        {"irqbalance_mode": "enable", "irq_cpus": [0]},
+    ],
+)
+async def test_invalid_irq_mode_contract_rejected_at_declaration_and_gate(
+    tuning_ticket, settings
+):
+    from agents.provisioning.host_state import contract_field, gate_for_ticket
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    ssh = MockSSHExecutor()
+    result = await make_handlers(ssh)["declare_tuning_contract"](
+        host=host, interfaces={"eno1": settings}, reason="pin contract"
+    )
+    assert result.is_error and "irq_cpus" in result.content[0].text
+    assert not ssh.calls
+    fields = FakeKernelStore.custom_fields()
+    fields["kernel_transitions"] = {
+        "1": {"hosts": {host: {"post_boot_id": "11111111-1111-1111-1111-111111111111"}}}
+    }
+    fields[contract_field(host)] = {
+        "host": host,
+        "version": 2,
+        "complete": True,
+        "interfaces": {"eno1": {"elements": settings}},
+    }
+    decision = gate_for_ticket(fields, 1)[host]
+    assert decision["action"] == "hold" and "irq_cpus" in decision["reason"]
+
+
+@pytest.mark.parametrize(
+    "indicator",
+    [
+        {"irq_numa_node": 0},
+        {"pin_irq": True},
+        {"irq_cpus": [0]},
+        {"irq_name_pattern": "mlx5"},
+    ],
+)
+async def test_enable_rejects_pin_before_cpu_discovery(indicator):
+    ssh = MockSSHExecutor()
+    handlers = make_handlers(ssh)
+    pair = {"host": "10.0.0.1", "interface": "eno1", "irqbalance_mode": "enable"}
+    rejected = await handlers["tune_hosts"](targets=[{**pair, **indicator}])
+    assert rejected.is_error and "pin" in rejected.content[0].text
+    result = await handlers["pin_irq"](**pair, cpus=[0])
+    assert result["status"] == "error" and "pin" in result["errors"][0]
+    assert not ssh.calls
+
+
+@pytest.mark.parametrize("mode", ["ban_irq", "ban_cpu"])
+async def test_standalone_irq_ban_requires_pin(mode: str) -> None:
+    ssh = MockSSHExecutor(
+        results={"is-active irqbalance": SSHResult(stdout="inactive", exit_code=3)}
+    )
+    handlers = make_handlers(ssh)
+    pair = {"host": "10.0.0.1", "interface": "eno1"}
+    result = await handlers["tune_hosts"](targets=[{**pair, "irqbalance_mode": mode}])
+    assert result.is_error and "pin_irq=true" in result.content[0].text
+    assert not ssh.calls
+    checked = await handlers["verify_host_tuning"](
+        **pair, expected={"irqbalance_mode": mode}
+    )
+    assert checked["all_ok"] is (mode == "ban_irq")
+
+
+@pytest.mark.parametrize("actual", ["fq", "pfifo"])
+async def test_review_phase_verifies_without_writing(
+    tuning_ticket, actual: str
+) -> None:
+    from tests.fake_rhel import FakeKernelStore
+
+    FakeKernelStore.ticket["status"] = "awaiting_review"
+    ssh = MockSSHExecutor(
+        results={"tc qdisc show": SSHResult(stdout=f"qdisc {actual} 0: root")}
+    )
+    result = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1", interface="eno1", expected={"qdisc": "fq"}
+    )
+    assert result["all_ok"] is (actual == "fq")
+    assert result["evidence_recorded"] is False
+    assert any("awaiting_review" in w for w in result["warnings"])
+    assert not FakeKernelStore.patches
+
+
+@pytest.mark.parametrize("clear_existing", [True, False])
+async def test_bulk_flow_table_contract(
+    monkeypatch, tuning_ticket, clear_existing: bool
+) -> None:
+    from agents.provisioning.host_state import canonical_value, contract_field
+    from tests.fake_rhel import FakeKernelStore
+    from tests.test_ethtool_flow_rules import _tcp4_table
+
+    host = "10.0.0.1"
+    key = "flow_steering_rules"
+    old = _tcp4_table()
+    new = _tcp4_table(action="Action: Direct to queue 4").replace(
+        "Filter: 5", "Filter: 6"
+    )
+    combined = old.replace("Total 1", "Total 2") + new.split("Total 1 rules")[1]
+    rules = (
+        [] if clear_existing else [{"flow_type": "tcp4", "queue": 4, "dst_port": 443}]
+    )
+    ssh = MockSSHExecutor(results={"ethtool -u": SSHResult(stdout=old)})
+    run = ssh.run
+
+    async def apply_rules(host: str, command: str, **kwargs) -> SSHResult:
+        if "ethtool -N eno1 delete 5" in command:
+            ssh._results["ethtool -u"] = SSHResult(stdout="Total 0 rules")
+        if "ethtool -N eno1 flow-type tcp4" in command:
+            ssh._results["ethtool -u"] = SSHResult(stdout=combined)
+        return await run(host, command, **kwargs)
+
+    monkeypatch.setattr(ssh, "run", apply_rules)
+    handlers = make_handlers(ssh)
+    target = {
+        "host": host,
+        "interface": "eno1",
+        key: rules,
+        "flow_steering_clear_existing": clear_existing,
+    }
+    result = await handlers["tune_hosts"](targets=[target])
+    assert result["results"][host]["status"] == "ok", result
+    elements = FakeKernelStore.custom_fields()[contract_field(host)]["interfaces"][
+        "eno1"
+    ]["elements"]
+    assert elements == {
+        key: canonical_value(key, rules if clear_existing else {"includes": rules})
+    }
+    assert result["results"][host]["steps"][-1]["verify"]["element_values"] == elements
+    assert any("delete 5" in call["command"] for call in ssh.calls) == clear_existing
+    if clear_existing:
+        for table in ("", old):
+            ssh._results["ethtool -u"] = SSHResult(stdout=table)
+            checked = await handlers["verify_host_tuning"](
+                host=host, interface="eno1", expected=elements
+            )
+            assert not checked["all_ok"]
+        invalid = await handlers["tune_hosts"](
+            targets=[{**target, "flow_steering_clear_existing": False}]
+        )
+        assert invalid.is_error and "nonempty" in invalid.content[0].text
+
+
+@pytest.mark.parametrize(
+    ("mode", "query", "response", "field", "expected"),
+    [
+        ("ban_irq", "base64", "43", "banned_irqs", [43]),
+        (
+            "ban_cpu",
+            "base64",
+            "SLEEP 10 IRQ 42 LOAD 0 DIFF 0 CLASS 2 BANNED 00000008",
+            "banned_cpus",
+            [3],
+        ),
+        (
+            "ban_cpu",
+            "base64",
+            "SLEEP 10",
+            "banned_cpus",
+            None,
+        ),
+        ("ban_irq", "base64", "IRQBALANCE_INACTIVE", "banned_irqs", None),
+    ],
+)
+async def test_active_irqbalance_requires_ban_proof(
+    mode, query, response, field, expected
+):
+    ssh = MockSSHExecutor(
+        results={
+            "msi_irqs": SSHResult(stdout="42"),
+            "smp_affinity_list": SSHResult(stdout="2"),
+            "is-active irqbalance": SSHResult(stdout="active"),
+            "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-63"),
+            "cat /etc/sysconfig/irqbalance": SSHResult(
+                stdout="IRQBALANCE_BANNED_CPULIST=2"
+            ),
+            query: SSHResult(stdout=response),
+        }
+    )
+    result = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1",
+        interface="eno1",
+        expected={"irq_cpus": [2], "irqbalance_mode": mode},
+    )
+    assert result["checks"]["irq"]["ok"]
+    check = result["checks"]["irqbalance"]
+    assert not result["all_ok"] and not check["ban_proven"] and check["error"]
+    assert check.get(field) == expected
+    assert "irqbalance_mode" not in result["element_values"]
+
+
+@pytest.mark.parametrize(
+    ("mask", "encoded"),
+    [
+        (0, "00000000"),
+        (8, "00000008"),
+        (1 << 40, "00000100,00000000"),
+        ((1 << 64) | 8, "00000001,00000000,00000008"),
+    ],
+)
+def test_irqbalance_bitmap_round_trip(mask, encoded):
+    assert _format_cpu_bitmap(mask) == encoded
+    assert _parse_cpu_bitmap(encoded) == mask
+    assert _banned_cpu_mask(f'IRQBALANCE_BANNED_CPUS="{encoded}"') == mask
+    assert _banned_cpu_mask(f"IRQBALANCE_BANNED_CPUS={mask:x}") == mask
+
+
+@pytest.mark.parametrize(
+    ("setup", "mask"),
+    [
+        ("SLEEP 10 BANNED 00000008", 1 << 3),
+        (
+            "SLEEP 10 IRQ 42  LOAD 0 DIFF 0 CLASS 2   BANNED   "
+            + "00000100"
+            + ",00000000" * 6,
+            1 << 200,
+        ),
+        ("SLEEP 10 BANNED 00000000,0000000A,00000000  \t\n", (1 << 35) | (1 << 33)),
+    ],
+)
+def test_irqbalance_setup_bitmap(setup: str, mask: int) -> None:
+    assert _effective_cpu_mask(setup) == mask
+
+
+@pytest.mark.parametrize("value", ["", " ", "\t"])
+def test_empty_cpu_settings_always_send_null(value: str) -> None:
+    assert _cpu_settings_message(value) == b"settings cpus NULL"
+
+
+@pytest.mark.parametrize("token", ["0x8", "300000000"])
+def test_bitmap_parse_accepts_single_hex_token(token: str) -> None:
+    assert _parse_cpu_bitmap(token) == int(token, 16)
+
+
+@pytest.mark.parametrize("value", ["1,", "0xNO", "1,000000000", '"'])
+def test_invalid_config_mask(value):
+    with pytest.raises(ValueError):
+        _banned_cpu_mask(f"IRQBALANCE_BANNED_CPUS={value}")
+
+
+@pytest.mark.parametrize(
+    ("setup", "ok"),
+    [
+        ("SLEEP 10 IRQ 42 LOAD 0 DIFF 0 CLASS 2 BANNED 00000100,00000004", True),
+        ("sleep 10  bAnNeD\t 10000000004  ", True),
+        ("sleep 10\n  bAnNeD\t 10000000004  ", False),
+        ("BANNED 00000100,00000000", False),
+        ("BANNED unknown", False),
+        ("SLEEP 10", False),
+        ("BANNED", False),
+    ],
+)
+async def test_ban_cpu_effective_mask_with_persisted_contract(setup, ok):
+    ssh = MockSSHExecutor(
+        results={
+            "msi_irqs": SSHResult(stdout="42"),
+            "smp_affinity_list": SSHResult(stdout="2"),
+            "is-active irqbalance": SSHResult(stdout="active"),
+            "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-63"),
+            "cat /etc/sysconfig/irqbalance": SSHResult(
+                stdout="IRQBALANCE_BANNED_CPULIST=2"
+            ),
+            "base64": SSHResult(stdout=setup),
+        }
+    )
+    result = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1",
+        interface="eno1",
+        expected={"irq_cpus": [2], "irqbalance_mode": "ban_cpu"},
+    )
+    proof = result["checks"]["irqbalance"]
+    assert result["all_ok"] is proof["ok"] is proof["ban_proven"] is ok
+    assert proof["config_cpus"] == [2]
+    if ok:
+        assert proof["banned_cpus"] == [2, 40]
+        assert any(
+            "differ from effective CPUs" in warning for warning in result["warnings"]
+        )
+    else:
+        assert proof["error"]
+
+
+@pytest.mark.parametrize(
+    "command", [_irqbalance_cpu_command([40]), _irqbalance_socket_command([42])]
+)
+def test_irqbalance_mutations_use_host_lock(command):
+    assert "command -v flock" in command
+    assert "install -d -m 700 /run/agentic-perf || exit 1" in command
+    assert 'flock -E 75 -w 360 /run/agentic-perf/irqbalance.lock "$@"' in command
+    assert "without a lock' >&2" in command
+
+
+@pytest.fixture
+def local_irqbalance(tmp_path, monkeypatch):
+    import os
+    import shlex
+    import shutil
+    import subprocess
+    import sys
+
+    from agents.provisioning import server
+
+    # Run the actual encoded commands. Redirect only host paths and process discovery.
+    config = tmp_path / "irqbalance"
+    lock_dir = tmp_path / "agentic-perf"
+    (tmp_path / "install").symlink_to(shutil.which("install"))
+    (tmp_path / "flock").symlink_to(shutil.which("flock"))
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CTL_LOG"\n')
+    systemctl.chmod(0o755)
+    (tmp_path / "python3").symlink_to(sys.executable)
+    (tmp_path / "sed").symlink_to(shutil.which("sed"))
+    pgrep = tmp_path / "pgrep"
+    pgrep.write_text('#!/bin/sh\n[ -n "$PIDS" ] || exit 1\nprintf "%s\\n" "$PIDS"')
+    pgrep.chmod(0o755)
+    possible = tmp_path / "possible"
+    possible.write_text("0-63")
+    monkeypatch.setattr(server, "_IRQBALANCE_SNAPSHOT", str(lock_dir / "pending-irqs"))
+    original = server._irqbalance_command
+
+    def redirect(script, *, lock):
+        return original(
+            script.replace('"/etc/sysconfig/irqbalance"', repr(str(config))).replace(
+                '"/sys/devices/system/cpu/possible"', repr(str(possible))
+            ),
+            lock=lock,
+        )
+
+    monkeypatch.setattr(server, "_irqbalance_command", redirect)
+
+    def run(command, pids=""):
+        return subprocess.run(
+            command.replace("/run/agentic-perf", shlex.quote(str(lock_dir))),
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={
+                **os.environ,
+                "PIDS": pids,
+                "PATH": str(tmp_path),
+                "CTL_LOG": str(tmp_path / "ctl.log"),
+            },
+        )
+
+    return config, run
+
+
+def test_irqbalance_lock_timeout_reports_contention(local_irqbalance) -> None:
+    config, run = local_irqbalance
+    flock = config.parent / "flock"
+    flock.unlink()
+    flock.write_text("#!/bin/sh\nexit 75\n")
+    flock.chmod(0o755)
+    result = run(_irqbalance_cpu_command([3]))
+    assert result.returncode == 75
+    assert "Timed out waiting 360s for the irqbalance lock" in result.stderr
+    assert not config.exists()
+
+
+async def test_pending_irq_restore_blocks_inactive_cpu_ban_proof() -> None:
+    from agents.provisioning import server
+
+    ssh = MockSSHExecutor(
+        results={
+            "is-active irqbalance": SSHResult(stdout="inactive", exit_code=3),
+            "cat /etc/sysconfig/irqbalance": SSHResult(
+                stdout="IRQBALANCE_BANNED_CPULIST=2"
+            ),
+            f"test ! -e {server._IRQBALANCE_SNAPSHOT}": SSHResult(exit_code=1),
+        }
+    )
+    proof = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1",
+        interface="eno1",
+        expected={"irq_cpus": [2], "irqbalance_mode": "ban_cpu"},
+    )
+    assert not proof["checks"]["irqbalance"]["ok"]
+    assert "retry the ban_cpu apply" in proof["checks"]["irqbalance"]["error"]
+    assert "irqbalance_mode" not in proof["element_values"]
+
+
+def test_remote_cpu_migration_inactive_without_flock(local_irqbalance, monkeypatch):
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    config.write_text(
+        'OTHER=yes\nIRQBALANCE_BANNED_CPUS=0x8\nIRQBALANCE_BANNED_CPULIST="2,41-47"\n'
+    )
+    (config.parent / "flock").unlink()
+    result = run(_irqbalance_cpu_command([40]))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["status"] == "not_running"
+    assert "without a lock" in result.stderr
+    assert config.read_text() == 'OTHER=yes\nIRQBALANCE_BANNED_CPULIST="2-3,40-47"\n'
+    # The inactive daemon starts with the persisted list on reset.
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        server._IRQBALANCE_RPC
+        + f"""
+def daemon_socket():
+    log = Path({str(config.parent / "ctl.log")!r})
+    return "new" if log.exists() and "restart irqbalance" in log.read_text() else None
+def rpc(sock, msg):
+    if msg == b"setup":
+        cpus = _config_cpus(path.read_text())
+        return f"SLEEP 10 BANNED {{sum(1 << cpu for cpu in cpus):x}}"
+""",
+    )
+    assert run(_irqbalance_cpu_command([3, 40], clear=True)).returncode == 0
+    assert config.read_text() == 'OTHER=yes\nIRQBALANCE_BANNED_CPULIST="2,41-47"\n'
+    config.write_text("IRQBALANCE_BANNED_CPUS=\nIRQBALANCE_BANNED_CPULIST=\n")
+    assert run(_irqbalance_cpu_command([3])).returncode == 0
+    assert config.read_text() == 'IRQBALANCE_BANNED_CPULIST="3"\n'
+    config.write_text("IRQBALANCE_BANNED_CPULIST=broken")
+    assert run(_irqbalance_cpu_command([3])).returncode != 0
+    assert config.read_text() == "IRQBALANCE_BANNED_CPULIST=broken"
+
+
+@pytest.mark.parametrize(
+    "command", [_irqbalance_cpu_command, _irqbalance_socket_command]
+)
+def test_ambiguous_daemon_pid_fails_before_mutation(local_irqbalance, command):
+    config, run = local_irqbalance
+    result = run(command([42]), pids="123\n124")
+    assert (
+        result.returncode != 0 and "exactly one irqbalance daemon PID" in result.stderr
+    )
+    assert not config.exists()
+
+
+def test_concurrent_ban_cpu_preserves_live_and_persistent_bans(
+    local_irqbalance, monkeypatch
+):
+    import socketserver
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agents.provisioning import server
+    from agents.provisioning.host_state import parse_cpu_range
+
+    config, run = local_irqbalance
+    config.write_text("IRQBALANCE_BANNED_CPUS=00000008\nIRQBALANCE_BANNED_CPULIST=2")
+    # Bind a short relative path within this test's isolated directory.
+    monkeypatch.chdir(config.parent)
+    address = "irqbalance.sock"
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        server._IRQBALANCE_RPC.replace(
+            '"/run/irqbalance/irqbalance" + pids[0] + ".sock"', repr(address)
+        ),
+    )
+    effective = {8}
+    commands = []
+    pending = None
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            nonlocal pending
+            msg = self.request.recv(500).decode()
+            if msg == "setup":
+                self.request.sendall(b"SLEEP 10 ")
+                mask = sum(1 << cpu for cpu in effective)
+                self.request.sendall(f"BANNED {_format_cpu_bitmap(mask)}".encode())
+                # settings schedules a rescan. The first readback is still stale.
+                if pending is not None:
+                    effective.clear()
+                    effective.update(pending)
+                    pending = None
+            else:
+                commands.append(msg)
+                value = msg.removeprefix("settings cpus ")
+                pending = set() if value == "NULL" else set(parse_cpu_range(value))
+
+    with socketserver.UnixStreamServer(address, Handler) as daemon:
+        thread = threading.Thread(target=daemon.serve_forever)
+        thread.start()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(
+                    pool.map(
+                        lambda cpu: run(_irqbalance_cpu_command([cpu]), "123"), [40, 41]
+                    )
+                )
+            for result in results:
+                assert result.returncode == 0, result.stderr
+                assert json.loads(result.stdout)["status"] == "banned"
+                assert json.loads(result.stdout)["mechanism"] == "runtime_override"
+            assert commands[-1] == "settings cpus 2-3,8,40-41"
+            assert (
+                config.read_text()
+                == f'IRQBALANCE_BANNED_CPULIST="{commands[-1].split()[2]}"\n'
+            )
+            assert effective == {2, 3, 8, 40, 41}
+            for cpus, expected in [([40, 41], "2-3,8"), ([2, 3, 8], "NULL")]:
+                result = run(_irqbalance_cpu_command(cpus, clear=True), "123")
+                assert result.returncode == 0, result.stderr
+                assert json.loads(result.stdout)["mechanism"] == "config_restart"
+                assert commands[-1] == f"settings cpus {expected}"
+                assert config.read_text() == (
+                    ""
+                    if expected == "NULL"
+                    else f'IRQBALANCE_BANNED_CPULIST="{expected}"\n'
+                )
+            result = run(_irqbalance_cpu_command([]), "123")
+            assert result.returncode == 0, result.stderr
+            assert commands[-1] == "settings cpus NULL"
+            assert all(
+                command.split()[:2] == ["settings", "cpus"]
+                and len(command.split()) == 3
+                for command in commands
+            )
+        finally:
+            daemon.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize(
+    "enabled", ["enabled", "enabled-runtime", "disabled", "masked"]
+)
+async def test_active_service_enable_requires_unit_enablement(enabled):
+    ssh = MockSSHExecutor(
+        results={
+            "is-active irqbalance": SSHResult(stdout="active"),
+            "is-enabled irqbalance": SSHResult(stdout=enabled),
+        }
+    )
+    result = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1", interface="eno1", expected={"irqbalance_mode": "enable"}
+    )
+    assert result["all_ok"] == (enabled in ("enabled", "enabled-runtime"))
+
+
+@pytest.mark.parametrize("mode", ["ban_irq", "ban_cpu"])
+async def test_bulk_interfaces_preserve_shared_bans(mode, tuning_ticket):
+    import asyncio
+
+    from agents.provisioning.host_state import contract_field, evidence_field
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    bans = set()
+    mask = 0
+    ssh = MockSSHExecutor(
+        results={
+            "is-active irqbalance": SSHResult(stdout="active"),
+            "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-63"),
+        }
+    )
+    fallback = ssh.run
+
+    async def shared(host, command, **kwargs):
+        nonlocal mask
+        if "msi_irqs" in command:
+            return SSHResult(stdout="42" if "eno1" in command else "43")
+        if "smp_affinity_list" in command:
+            cpu = "2" if "/42/" in command else "3"
+            return SSHResult(
+                stdout=_affinity_readback(cpu)
+                if JSON_IRQ_AFFINITY_READBACK in command
+                else cpu
+            )
+        for irq in (42, 43):
+            if command == _irqbalance_socket_command([irq]):
+                updated = bans | {irq}
+                await asyncio.sleep(0)
+                bans.clear()
+                bans.update(updated)
+                return SSHResult(stdout=" ".join(map(str, sorted(bans))))
+        if command == _irqbalance_socket_command():
+            return SSHResult(stdout=" ".join(map(str, sorted(bans))))
+        if command == _irqbalance_socket_command(setup=True):
+            return SSHResult(stdout=f"SLEEP 10 BANNED {mask:08x}")
+        if command == "cat /etc/sysconfig/irqbalance":
+            cpus = ",".join(str(cpu) for cpu in range(4) if mask & (1 << cpu))
+            return SSHResult(stdout=f'IRQBALANCE_BANNED_CPULIST="{cpus}"')
+        for cpu in (2, 3):
+            if command == _irqbalance_cpu_command([cpu]):
+                mask |= 1 << cpu
+                return SSHResult(
+                    stdout=json.dumps(
+                        {"status": "banned", "banned_cpus_mask": f"{mask:08x}"}
+                    )
+                )
+        return await fallback(host, command, **kwargs)
+
+    ssh.run = shared
+    targets = [
+        {
+            "host": host,
+            "interface": f"eno{i}",
+            "irq_cpus": [cpu],
+            **({"irqbalance_mode": mode} if mode == "ban_cpu" else {}),
+        }
+        for i, cpu in ((1, 2), (2, 3))
+    ]
+    result = await make_handlers(ssh)["tune_hosts"](targets=targets)
+    actual = result["results"][host]
+    assert actual["status"] == "ok", actual
+    if mode == "ban_cpu":
+        assert mask == 12
+    else:
+        assert bans == {42, 43}
+    assert list(actual["interfaces"]) == ["eno1", "eno2"]
+    verified = [s["verify"] for s in actual["steps"] if "verify" in s]
+    assert len(verified) == 2 and all(
+        v["checks"]["irqbalance"]["ban_proven"] for v in verified
+    )
+    cf = FakeKernelStore.custom_fields()
+    for nic in actual["interfaces"]:
+        assert (
+            cf[contract_field(host)]["interfaces"][nic]["elements"]["irqbalance_mode"]
+            == mode
+        )
+        evidence = cf[evidence_field(host, nic)]["records"][-1]
+        assert evidence["ok"]
+        field = "banned_cpus" if mode == "ban_cpu" else "banned_irqs"
+        assert (
+            evidence["element_values"][field]
+            and evidence["element_values"]["irqbalance_state"] == "active"
+        )
+
+
+async def test_pin_failure_overrides_passing_live_affinity(tuning_ticket):
+    from agents.provisioning.host_state import evidence_field
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    ssh = MockSSHExecutor(
+        results={
+            "msi_irqs": SSHResult(stdout="42"),
+            "is-active irqbalance": SSHResult(stdout="inactive", exit_code=3),
+            "base64": SSHResult(stdout="socket failed", exit_code=1),
+            JSON_IRQ_AFFINITY_READBACK: SSHResult(stdout=_affinity_readback("2")),
+            "smp_affinity_list": SSHResult(stdout="2"),
+        }
+    )
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[{"host": host, "interface": "eno1", "irq_cpus": [2]}]
+    )
+    verify = result["results"][host]["steps"][-1]["verify"]
+    assert verify["checks"]["irq"]["ok"] and verify["checks"]["irqbalance"]["ok"]
+    assert not verify["all_ok"] and not verify["checks"]["pin_irq"]["ok"]
+    rec = FakeKernelStore.custom_fields()[evidence_field(host, "eno1")]["records"][-1]
+    assert not rec["ok"] and "pin_irq" in rec["failed"]
+
+
+@pytest.mark.parametrize(
+    "enabled,ok",
+    [
+        ("enabled", False),
+        ("disabled", True),
+        ("masked", True),
+        ("masked-runtime", False),
+    ],
+)
+async def test_stopped_unit_boot_policy(enabled: str, ok: bool) -> None:
+    ssh = MockSSHExecutor(
+        results={
+            "is-active irqbalance": SSHResult(stdout="inactive", exit_code=3),
+            "is-enabled irqbalance": SSHResult(
+                stdout=enabled, exit_code=int(enabled != "enabled")
+            ),
+        }
+    )
+    result = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1", interface="eno1", expected={"irqbalance_mode": "disable"}
+    )
+    assert result["all_ok"] is ok
+
+
+@pytest.mark.parametrize(
+    "active,config,mask,ok",
+    [
+        (True, "full", 12, True),
+        (True, "full", 4, False),
+        (True, "partial", 12, False),
+        (True, "missing", 12, False),
+        (False, "full", 0, True),
+        (False, "partial", 0, False),
+        (False, "missing", 0, False),
+    ],
+)
+async def test_numa_cpu_ban_covers_full_name_scoped_contract(
+    tuning_ticket, active: bool, config: str, mask: int, ok: bool
+) -> None:
+    from agents.provisioning.host_state import gate_for_ticket
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    ssh = MockSSHExecutor(
+        results={
+            "node0/cpulist": SSHResult(stdout="2-3"),
+            "readlink -f": SSHResult(stdout="0001:3f:00.0"),
+            "awk -v pat=": SSHResult(stdout=IRQ_NAME_LINES),
+            JSON_IRQ_AFFINITY_READBACK: SSHResult(stdout=_affinity_readback("2")),
+            "smp_affinity_list": SSHResult(stdout="2"),
+            "is-active irqbalance": SSHResult(
+                stdout="active" if active else "inactive", exit_code=0 if active else 3
+            ),
+            _irqbalance_cpu_command([2, 3]): SSHResult(stdout='{"status":"banned"}'),
+            _irqbalance_socket_command(setup=True): SSHResult(
+                stdout=f"SLEEP 10 BANNED {mask:x}"
+            ),
+            "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-63"),
+            "cat /etc/sysconfig/irqbalance": SSHResult(
+                stdout="IRQBALANCE_BANNED_CPULIST="
+                + ("2-3,5" if config == "full" else "2,5"),
+                exit_code=int(config == "missing"),
+            ),
+        }
+    )
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[
+            {
+                "host": host,
+                "interface": "eno1",
+                "irq_numa_node": 0,
+                "irq_name_pattern": "mlx5_comp0@",
+                "irqbalance_mode": "ban_cpu",
+            }
+        ]
+    )
+    steps = result["results"][host]["steps"]
+    pin = next(s["pin_irq"] for s in steps if "pin_irq" in s)
+    assert pin["status"] == "ok" and pin["applied_cpus"] == [2]
+    assert _irqbalance_cpu_command([2, 3]) in [call["command"] for call in ssh.calls]
+    verify = steps[-1]["verify"]
+    assert verify["checks"]["irq"]["ok"]
+    assert verify["all_ok"] is ok
+    if not ok:
+        assert verify["checks"]["irqbalance"]["error"]
+    cf = FakeKernelStore.custom_fields()
+    cf["kernel_transitions"] = {
+        "1": {"hosts": {host: {"post_boot_id": verify["boot_id"]}}}
+    }
+    assert gate_for_ticket(cf, 1)[host]["action"] == ("ok" if ok else "hold")
+
+
+def test_missing_daemon_socket_names_ui_support(local_irqbalance) -> None:
+    _, run = local_irqbalance
+    result = run(_irqbalance_cpu_command([3]), "99999999")
+    assert result.returncode and "is missing; check HAVE_IRQBALANCEUI" in result.stderr
+
+
+@pytest.mark.parametrize("verify", [True, False])
+@pytest.mark.parametrize("mask", ["1,00000000,00000000", "20"])
+def test_remote_banned_mask_exceeding_possible_cpus(
+    local_irqbalance, monkeypatch, verify: bool, mask: str
+) -> None:
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    (config.parent / "possible").write_text("0-3,8-11")
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        f'def daemon_socket(): return "socket"\ndef rpc(*args): return "SLEEP 30 BANNED {mask}"\n',
+    )
+    command = (
+        _irqbalance_socket_command(setup=True)
+        if verify
+        else _irqbalance_cpu_command([3])
+    )
+    result = run(command)
+    assert result.returncode and "outside host possible CPU set" in result.stderr
+    assert not config.exists()
+
+
+@pytest.mark.parametrize("interval,budget", [(5, 24), (30, 65), (200, 180)])
+def test_rescan_timeout_preserves_config(
+    local_irqbalance, monkeypatch, interval: int, budget: int
+) -> None:
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        f"""
+import time
+elapsed = 0
+real_sleep = time.sleep
+def advance(seconds):
+    global elapsed
+    elapsed += seconds
+time.monotonic = lambda: elapsed
+time.sleep = advance
+def daemon_socket(): return "socket"
+def rpc(sock, message):
+    if message.startswith(b"settings"):
+        assert message == b"settings cpus 2-3"
+        assert Path({str(config)!r}).read_text().strip() == 'IRQBALANCE_BANNED_CPULIST="2-3"'
+    print("read at", elapsed)
+    return "SLEEP {interval} BANNED 0"
+""",
+    )
+    result = run(_irqbalance_cpu_command([2, 3]))
+    assert result.returncode and f"after {budget} seconds" in result.stderr
+    assert result.stdout.splitlines()[-1] == f"read at {budget}"
+    assert config.read_text().strip() == 'IRQBALANCE_BANNED_CPULIST="2-3"'
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [{"pin_irq": True}, {"irq_numa_node": 0}, {"irq_name_pattern": "mlx5_comp0@"}],
+)
+async def test_auto_cpu_ban_covers_four_cpu_node_with_one_irq(
+    selector: dict, tuning_ticket
+) -> None:
+    from agents.provisioning.host_state import contract_field
+    from tests.fake_rhel import FakeKernelStore
+
+    host = "10.0.0.1"
+    cpus = [0, 1, 2, 3]
+    ssh = MockSSHExecutor(
+        results={
+            "node0/cpulist": SSHResult(stdout="0-3"),
+            "/numa_node": SSHResult(stdout="0"),
+            "msi_irqs": SSHResult(stdout="1473"),
+            "readlink -f": SSHResult(stdout="0001:3f:00.0"),
+            "awk -v pat=": SSHResult(stdout=IRQ_NAME_LINES.splitlines()[0]),
+            JSON_IRQ_AFFINITY_READBACK: SSHResult(stdout=_affinity_readback("0")),
+            "smp_affinity_list": SSHResult(stdout="0"),
+            "is-active irqbalance": SSHResult(stdout="active"),
+            _irqbalance_cpu_command(cpus): SSHResult(
+                stdout='{"status":"banned","banned_cpus_mask":"0000000f"}'
+            ),
+            _irqbalance_socket_command(setup=True): SSHResult(
+                stdout="SLEEP 10 BANNED f"
+            ),
+            "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-63"),
+            "cat /etc/sysconfig/irqbalance": SSHResult(
+                stdout="IRQBALANCE_BANNED_CPULIST=0-3"
+            ),
+        }
+    )
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[
+            {
+                "host": host,
+                "interface": "eno1",
+                "irqbalance_mode": "ban_cpu",
+                **selector,
+            }
+        ]
+    )
+    actual = result["results"][host]
+    assert actual["status"] == "ok", actual
+    assert _irqbalance_cpu_command(cpus) in [call["command"] for call in ssh.calls]
+    pin = next(step["pin_irq"] for step in actual["steps"] if "pin_irq" in step)
+    assert pin["irq_numbers"] == [1473] and pin["applied_cpus"] == [0]
+    contract = FakeKernelStore.custom_fields()[contract_field(host)]
+    assert contract["interfaces"]["eno1"]["elements"]["irq_cpus"] == cpus
+    proof = actual["steps"][-1]["verify"]["checks"]["irqbalance"]
+    assert proof["ban_proven"] and proof["banned_cpus"] == proof["config_cpus"] == cpus
+
+
+@pytest.mark.parametrize(
+    "clear,failure", [(False, ""), (True, ""), (True, "stale"), (False, "restart")]
+)
+def test_fragmented_cpu_bans_restart_and_verify(
+    local_irqbalance, monkeypatch, clear: bool, failure: str
+) -> None:
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    possible = 2048 if clear else 4096
+    (config.parent / "possible").write_text(f"0-{possible - 1}")
+    fragmented = set(range(0, possible, 2))
+    before = fragmented | {401} if clear else {402}
+    desired = fragmented if clear else fragmented | before
+    initial_list = ",".join(map(str, sorted(before)))
+    config.write_text(
+        f'IRQBALANCE_BANNED_CPULIST="{initial_list}"\nIRQBALANCE_ARGS=old\n'
+    )
+    assert len(_cpu_settings_message(",".join(map(str, sorted(desired))))) > 500
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        f"""
+import subprocess, time
+elapsed = 0
+real_sleep = time.sleep
+def advance(seconds):
+    global elapsed
+    elapsed += seconds
+time.monotonic = lambda: elapsed
+time.sleep = advance
+irq_restored = False
+def daemon_socket():
+    log = Path({str(config.parent / "ctl.log")!r})
+    return "new" if log.exists() and "restart irqbalance" in log.read_text() else "old"
+def rpc(sock, msg):
+    global irq_restored
+    assert sock == daemon_socket()
+    if sock == "old":
+        assert msg == b"setup"
+        return "IRQ 99\\nSLEEP 10 IRQ 42 BANNED {sum(1 << c for c in before):x}"
+    assert _config_cpus(path.read_text()) == {desired!r}
+    if msg == b"settings ban irqs 42":
+        irq_restored = True
+        return ""
+    assert msg == b"setup"
+    irqs = "IRQ 42 " if irq_restored else ""
+    return f"SLEEP 10 {{irqs}}BANNED {sum(1 << c for c in (before if failure == "stale" else desired)):x}"
+""",
+    )
+    if failure == "restart":
+        systemctl = config.parent / "systemctl"
+        systemctl.write_text(systemctl.read_text() + "exit 1\n")
+    result = run(
+        _irqbalance_cpu_command([401] if clear else sorted(fragmented), clear=clear)
+    )
+    assert (config.parent / "ctl.log").read_text().splitlines() == (
+        ["unmask irqbalance", "restart irqbalance"] if clear else ["restart irqbalance"]
+    )
+    if failure == "restart":
+        assert result.returncode != 0 and "restart" in result.stderr
+        assert server._config_cpus(config.read_text()) == desired
+    elif failure == "stale":
+        assert json.loads(
+            (config.parent / "agentic-perf/pending-irqs").read_text()
+        ) == ["42"]
+        assert "IRQ ban restoration pending" in result.stderr
+        assert (
+            result.returncode != 0
+            and "expected bans" in result.stderr
+            and "removals [401]" in result.stderr
+        )
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["mechanism"] == "config_restart"
+
+
+@pytest.mark.parametrize("failure", ["", "missing_socket", "lost_bans", "extra_ban"])
+def test_replacement_setup_preserves_irq_bans(
+    local_irqbalance, monkeypatch, failure: str
+) -> None:
+    import re
+
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    root = config.parent
+    (root / "possible").write_text("0-2047")
+    (root / "pid").write_text("123")
+    (root / "sock123").touch()
+    (root / "pgrep").write_text(
+        f'#!/bin/sh\nread -r pid < "{root}/pid"\n[ -n "$pid" ] || exit 1\necho "$pid"\n'
+    )
+    systemctl = root / "systemctl"
+    systemctl.write_text(systemctl.read_text() + f'echo 456 > "{root}/pid"\n')
+    cpus = list(range(0, 2048, 2))
+    expected_irqs = {"42", "73"}
+    # Use real PID/socket discovery, a virtual clock, and independent setup
+    # records for the two daemon lifetimes. Only a settings RPC can restore IRQs.
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        server._IRQBALANCE_RPC.replace(
+            '"/run/irqbalance/irqbalance"', repr(str(root / "sock"))
+        ).replace(' + ".sock"', "")
+        + f"""
+import time
+from pathlib import Path
+root = Path({str(root)!r})
+elapsed = 0
+real_sleep = time.sleep
+def advance(seconds):
+    global elapsed
+    elapsed += seconds
+    if seconds != 0.5:
+        return
+    with (root / "readiness-sleeps").open("a") as log:
+        print(seconds, file=log)
+    if (root / "readiness-sleeps").read_text().count("0.5") >= 2 and not (root / "missing_socket").exists():
+        (root / "sock456").touch()
+time.monotonic = lambda: elapsed
+time.sleep = advance
+def rpc(sock, msg):
+    if sock.endswith("123"):
+        assert msg == b"setup"
+        return "SLEEP 10 IRQ 42 IRQ 73 BANNED 0"
+    assert sock.endswith("456")
+    record = root / "replacement-setup"
+    if msg.startswith(b"settings ban irqs "):
+        irqs = [] if (root / "lost_bans").exists() else msg.decode().split()[3:]
+        if (root / "extra_ban").exists():
+            irqs.append("99")
+        record.write_text("SLEEP 10 " + " ".join("IRQ " + irq for irq in irqs) + " BANNED {sum(1 << c for c in cpus):x}")
+        return ""
+    assert msg == b"setup"
+    if not record.exists():
+        record.write_text("SLEEP 10 BANNED {sum(1 << c for c in cpus):x}")
+    return record.read_text()
+""",
+    )
+    if failure:
+        (root / failure).touch()
+    command = _irqbalance_cpu_command(cpus)
+    result = run(command)
+    snapshot = root / "agentic-perf/pending-irqs"
+    assert (root / "readiness-sleeps").read_text().splitlines()[:2] == ["0.5", "0.5"]
+    if failure:
+        assert result.returncode and not result.stdout
+        reason = (
+            "socket unavailable after 15 seconds"
+            if failure == "missing_socket"
+            else "did not restore IRQ bans"
+        )
+        assert reason in result.stderr
+        assert snapshot.stat().st_mode & 0o777 == 0o600
+        assert set(json.loads(snapshot.read_text())) == expected_irqs
+        (root / failure).unlink()
+        if failure != "extra_ban":
+            (root / "pid").write_text("")
+        result = run(command)
+    assert result.returncode == 0, result.stderr
+    reported = json.loads(result.stdout)
+    assert reported["mechanism"] == "config_restart" and reported["status"] == "banned"
+    assert reported["recovered_irq_snapshot"] == bool(failure)
+    assert (root / "ctl.log").read_text().splitlines() == ["restart irqbalance"] * (
+        1 + bool(failure)
+    )
+    assert (
+        set(re.findall(r"IRQ (\d+)", (root / "replacement-setup").read_text()))
+        == expected_irqs
+    )
+    assert not snapshot.exists()
+
+
+@pytest.mark.parametrize("restart_ok", [True, False])
+def test_full_reset_releases_pending_snapshot_and_stale_config(
+    local_irqbalance, monkeypatch, restart_ok: bool
+) -> None:
+    from agents.provisioning import server
+
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        "import subprocess\ndef daemon_socket(): return 'new'\n",
+    )
+    config, run = local_irqbalance
+    snapshot = config.parent / "agentic-perf/pending-irqs"
+    snapshot.parent.mkdir(mode=0o700)
+    snapshot.write_text("broken")
+    config.write_text(
+        "OTHER=yes\nIRQBALANCE_BANNED_INTERRUPTS=42\nIRQBALANCE_ARGS=old\n"
+        "IRQBALANCE_BANNED_CPUS=10000000000000000\nIRQBALANCE_BANNED_CPULIST=64-70\n"
+    )
+    if not restart_ok:
+        (config.parent / "systemctl").write_text('#!/bin/sh\n[ "$1" != restart ]\n')
+    result = run(_irqbalance_cpu_command([], clear=True))
+    assert (result.returncode == 0) == restart_ok, result.stderr
+    assert config.read_text() == "OTHER=yes\n"
+    assert snapshot.exists() != restart_ok
+    assert (snapshot.parent / "irqbalance.lock").exists()
+
+
+@pytest.mark.parametrize("action", ["pin", "read", "partial_reset"])
+def test_pending_snapshot_guards_preserve_bans(local_irqbalance, action: str) -> None:
+    config, run = local_irqbalance
+    snapshot = config.parent / "agentic-perf/pending-irqs"
+    snapshot.parent.mkdir(mode=0o700)
+    snapshot.write_text('["42"]')
+    config.write_text("IRQBALANCE_BANNED_CPULIST=2\n")
+    command = {
+        "pin": _irqbalance_socket_command([42]),
+        "read": _irqbalance_socket_command(),
+        "partial_reset": _irqbalance_cpu_command([2], clear=True),
+    }[action]
+    result = run(command)
+    assert result.returncode and "IRQ ban restoration pending" in result.stderr
+    assert "reset_irq_pinning without cpus" in result.stderr
+    assert snapshot.read_text() == '["42"]'
+    assert config.read_text() == "IRQBALANCE_BANNED_CPULIST=2\n"
+    assert not (config.parent / "ctl.log").exists()
+
+
+@pytest.mark.parametrize(
+    "data", ["", "broken", '{"42": 1}', '"42"', "[42]", '["oops"]']
+)
+def test_corrupt_snapshot_names_recovery_without_mutation(
+    local_irqbalance, data: str
+) -> None:
+    config, run = local_irqbalance
+    snapshot = config.parent / "agentic-perf/pending-irqs"
+    snapshot.parent.mkdir(mode=0o700)
+    snapshot.write_text(data)
+    result = run(_irqbalance_cpu_command([2]))
+    assert result.returncode and str(snapshot) in result.stderr
+    assert (
+        "reset_irq_pinning without cpus" in result.stderr
+        and "Traceback" not in result.stderr
+    )
+    assert snapshot.read_text() == data and not config.exists()
+    assert not (config.parent / "ctl.log").exists()
+
+
+@pytest.mark.parametrize("size", [500, 501])
+def test_irq_ban_command_socket_limit(local_irqbalance, monkeypatch, size: int) -> None:
+    import socketserver
+    import threading
+
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    monkeypatch.chdir(config.parent)
+    address = "irqbalance.sock"
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        server._IRQBALANCE_RPC + f"\ndef daemon_socket(): return {address!r}\n",
+    )
+    irqs = list(range(1000, 1095))
+    prefix = "settings ban irqs " + " ".join(map(str, irqs)) + " "
+    irqs.append(int("9" * (size - len(prefix))))
+    expected = ("settings ban irqs " + " ".join(map(str, sorted(irqs)))).encode()
+    assert len(expected) == size
+    received = []
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            message = self.request.recv(500)
+            received.append(message)
+            if message == b"setup":
+                self.request.sendall(b"SLEEP 10 BANNED 0")
+
+    with socketserver.UnixStreamServer(address, Handler) as daemon:
+        thread = threading.Thread(target=daemon.serve_forever)
+        thread.start()
+        try:
+            result = run(_irqbalance_socket_command(irqs))
+        finally:
+            daemon.shutdown()
+            thread.join()
+    if size == 500:
+        assert result.returncode == 0 and received == [b"setup", expected]
+    else:
+        assert result.returncode and "cannot pin requested IRQs" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert "exceeds 500 bytes" in result.stderr
+        assert received == [b"setup"]
+
+
+@pytest.mark.parametrize("active", [True, False])
+async def test_verify_requires_migrated_cpulist(local_irqbalance, active: bool) -> None:
+    config, run = local_irqbalance
+    config.write_text("IRQBALANCE_BANNED_CPUS=4")
+    ssh = MockSSHExecutor(
+        results={
+            "msi_irqs": SSHResult(stdout="42"),
+            "smp_affinity_list": SSHResult(stdout="2"),
+            "is-active irqbalance": SSHResult(
+                stdout="active" if active else "inactive", exit_code=0 if active else 3
+            ),
+            "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-3,8-11"),
+            "base64": SSHResult(stdout="SLEEP 10 BANNED 4"),
+        }
+    )
+    verify = make_handlers(ssh)["verify_host_tuning"]
+    for migrated in (False, True):
+        if migrated:
+            result = run(_irqbalance_cpu_command([3]))
+            assert result.returncode == 0, result.stderr
+            assert config.read_text().strip() == 'IRQBALANCE_BANNED_CPULIST="2-3"'
+        ssh._results["cat /etc/sysconfig/irqbalance"] = SSHResult(
+            stdout=config.read_text()
+        )
+        proof = await verify(
+            host="10.0.0.1",
+            interface="eno1",
+            expected={"irq_cpus": [2], "irqbalance_mode": "ban_cpu"},
+        )
+        assert proof["all_ok"] is migrated
+        if migrated:
+            assert proof["element_values"]["possible_cpus"] == "0-3,8-11"
+            assert proof["element_values"]["config_cpus"] == [2, 3]
+
+
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize(
+    "requested,config_line",
+    [
+        ([5], "IRQBALANCE_BANNED_CPULIST=2"),
+        ([2], "IRQBALANCE_BANNED_CPULIST=2,5"),
+        ([2], "IRQBALANCE_BANNED_CPUS=24"),
+        ([64], "IRQBALANCE_BANNED_CPULIST=2"),
+        ([2], "IRQBALANCE_BANNED_CPULIST=2,64"),
+        ([2], "IRQBALANCE_BANNED_CPUS=10000000000000004"),
+    ],
+)
+def test_invalid_inactive_ban_precedes_mutation(
+    local_irqbalance, clear: bool, requested: list[int], config_line: str
+) -> None:
+    config, run = local_irqbalance
+    (config.parent / "possible").write_text("0-3,8-11")
+    initial = config_line + "\nIRQBALANCE_ARGS=old\n"
+    config.write_text(initial)
+    result = run(_irqbalance_cpu_command(requested, clear=clear))
+    assert result.returncode and "outside host possible CPU set" in result.stderr
+    assert config.read_text() == initial
+    assert not (config.parent / "ctl.log").exists()
+
+
+@pytest.mark.parametrize(
+    "configured,mask",
+    [("2,64", "4"), ("2", "10000000000000004"), ("2,5", "4"), ("2", "24")],
+)
+async def test_verify_rejects_excess_cpu_in_config_or_setup(
+    configured: str, mask: str
+) -> None:
+    ssh = MockSSHExecutor(
+        results={
+            "msi_irqs": SSHResult(stdout="42"),
+            "smp_affinity_list": SSHResult(stdout="2"),
+            "is-active irqbalance": SSHResult(stdout="active"),
+            "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-3,8-11"),
+            "cat /etc/sysconfig/irqbalance": SSHResult(
+                stdout="IRQBALANCE_BANNED_CPULIST=" + configured
+            ),
+            "base64": SSHResult(stdout="SLEEP 10 BANNED " + mask),
+        }
+    )
+    proof = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1",
+        interface="eno1",
+        expected={"irq_cpus": [2], "irqbalance_mode": "ban_cpu"},
+    )
+    assert (
+        not proof["all_ok"]
+        and "outside host possible CPU set" in proof["checks"]["irqbalance"]["error"]
+    )
+    assert "irqbalance_mode" not in proof["element_values"]
+
+
+@pytest.mark.parametrize("mode,state", [("enable", "active"), ("disable", "inactive")])
+async def test_irqbalance_unit_file_absent_fails_verification(
+    mode: str, state: str
+) -> None:
+    ssh = MockSSHExecutor(
+        results={
+            "is-active irqbalance": SSHResult(
+                stdout=state, exit_code=3 if state == "inactive" else 0
+            ),
+            "is-enabled irqbalance": SSHResult(
+                stdout="Failed to get unit file state: No such file or directory",
+                exit_code=1,
+            ),
+        }
+    )
+    proof = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1", interface="eno1", expected={"irqbalance_mode": mode}
+    )
+    assert not proof["all_ok"]
+    assert "irqbalance_mode" not in proof["element_values"]
+
+
+@pytest.mark.parametrize("size,short_ids", [(500, 3), (501, 2)])
+def test_cpu_ban_message_boundary(
+    local_irqbalance, monkeypatch, size: int, short_ids: int
+) -> None:
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    (config.parent / "possible").write_text("0-2047")
+    cpus = list(range(100, 100 + 2 * short_ids, 2)) + list(
+        range(1000, 1000 + 2 * (98 - short_ids), 2)
+    )
+    message = _cpu_settings_message(",".join(map(str, cpus)))
+    assert len(message) == size
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        f"""
+import subprocess
+updated = False
+def daemon_socket():
+    return "new" if Path({str(config.parent / "ctl.log")!r}).exists() else "old"
+def rpc(sock, msg):
+    global updated
+    if msg != b"setup":
+        assert {size} == 500 and sock == "old" and msg == {message!r}
+        updated = True
+    if updated or sock == "new":
+        assert _config_cpus(path.read_text()) == set({cpus!r})
+        return "SLEEP 10 BANNED {sum(1 << c for c in cpus):x}"
+    return "SLEEP 10 BANNED 0"
+""",
+    )
+    result = run(_irqbalance_cpu_command(cpus))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["mechanism"] == (
+        "runtime_override" if size == 500 else "config_restart"
+    )
+    assert (config.parent / "ctl.log").exists() == (size == 501)
+
+
+def test_oversized_irq_restore_aborts_cpu_fallback_before_mutation(
+    local_irqbalance, monkeypatch
+) -> None:
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    (config.parent / "possible").write_text("0-2047")
+    initial = "IRQBALANCE_BANNED_CPUS=4\n"
+    config.write_text(initial)
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        """
+def daemon_socket(): return "old"
+def rpc(sock, msg):
+    assert msg == b"setup"
+    return "SLEEP 10 " + " ".join(f"IRQ {irq}" for irq in range(1000, 1100)) + " BANNED 4"
+""",
+    )
+    result = run(_irqbalance_cpu_command(list(range(0, 2048, 2))))
+    assert result.returncode and "cannot restore IRQ bans" in result.stderr
+    assert not (config.parent / "agentic-perf/pending-irqs").exists()
+    assert "100 IRQs need 517 bytes" in result.stderr and "reset pins" in result.stderr
+    assert config.read_text() == initial
+    assert not (config.parent / "ctl.log").exists()
+
+
+async def test_cpu_ban_preflight_failure_skips_affinity_writes() -> None:
+    command = _irqbalance_cpu_command([64])
+    ssh = MockSSHExecutor(
+        results={
+            command: SSHResult(exit_code=1, stderr="outside host possible CPU set")
+        }
+    )
+    result = await make_handlers(ssh)["pin_irq"](
+        host="10.0.0.1", irqs=[42], cpus=[64], irqbalance_mode="ban_cpu"
+    )
+    assert result["status"] == "error" and result["applied_cpus"] == []
+    assert [call["command"] for call in ssh.calls] == [*CPU_TOPOLOGY_READS, command]
+
+
+@pytest.mark.parametrize("mode", ["ban_irq", "ban_cpu", "disable"])
+@pytest.mark.parametrize(
+    "cpu, reason", [(999999, "not possible"), (5, "not possible"), (11, "not online")]
+)
+async def test_pin_rejects_unavailable_cpu_before_mutation(
+    mode: str, cpu: int, reason: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    ssh = MockSSHExecutor(
+        results={
+            CPU_TOPOLOGY_READS[0]: SSHResult(stdout="0-3,8-11"),
+            CPU_TOPOLOGY_READS[1]: SSHResult(stdout="0-3,8-10"),
+        }
+    )
+    ssh.run = AsyncMock(wraps=ssh.run)
+    result = await make_handlers(ssh)["pin_irq"](
+        host="10.0.0.1", irqs=[42, 43], cpus=[cpu], irqbalance_mode=mode
+    )
+    assert result["status"] == "error" and result["applied_cpus"] == []
+    assert any(reason in error for error in result["errors"])
+    assert [call["command"] for call in ssh.calls] == list(CPU_TOPOLOGY_READS)
+    assert all(call.kwargs["mutating"] is False for call in ssh.run.await_args_list)
+
+
+async def test_pin_rejects_offline_member_of_resolved_node() -> None:
+    ssh = MockSSHExecutor(
+        results={
+            "node0/cpulist": SSHResult(stdout="2-3"),
+            CPU_TOPOLOGY_READS[1]: SSHResult(stdout="0-2"),
+        }
+    )
+    result = await make_handlers(ssh)["pin_irq"](
+        host="10.0.0.1", irqs=[42], numa_node=0
+    )
+    assert result["status"] == "error" and result["errors"] == [
+        "Target CPUs [3] are not online"
+    ]
+    assert [call["command"] for call in ssh.calls] == [
+        "cat /sys/devices/system/node/node0/cpulist 2>&1",
+        *CPU_TOPOLOGY_READS,
+    ]
+
+
+async def test_bulk_offline_cpu_rejected_before_any_interface_changes(
+    tuning_ticket,
+) -> None:
+    ssh = MockSSHExecutor(results={CPU_TOPOLOGY_READS[1]: SSHResult(stdout="0-3")})
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[
+            {"host": "10.0.0.1", "interface": "eno1", "channels": 2},
+            {"host": "10.0.0.1", "interface": "eno2", "irq_cpus": [40]},
+        ]
+    )
+    assert (
+        result.is_error and "Target CPUs [40] are not online" in result.content[0].text
+    )
+    assert [call["command"] for call in ssh.calls] == list(CPU_TOPOLOGY_READS)
+
+
+@pytest.mark.parametrize("xps", [{"0": [2], "1": [5]}, [{"queue": 0, "cpus": [5]}]])
+async def test_bulk_xps_rejects_impossible_cpu_before_any_mutation(
+    tuning_ticket, xps
+) -> None:
+    from unittest.mock import AsyncMock
+
+    ssh = MockSSHExecutor(results={CPU_TOPOLOGY_READS[0]: SSHResult(stdout="0-3,8-11")})
+    ssh.run = AsyncMock(wraps=ssh.run)
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[
+            {"host": "10.0.0.1", "interface": "eno1", "channels": 2},
+            {"host": "10.0.0.1", "interface": "eno2", "channels": 1, "xps": xps},
+        ]
+    )
+    assert [call["command"] for call in ssh.calls] == [CPU_TOPOLOGY_READS[0]]
+    assert ssh.run.await_args.kwargs["mutating"] is False
+    assert result.is_error and "CPUs [5] are not possible" in result.content[0].text
+
+
+async def test_inactive_irq_ban_records_runtime_proof_as_inapplicable() -> None:
+    ssh = MockSSHExecutor(
+        results={
+            "is-active irqbalance": SSHResult(stdout="inactive", exit_code=3),
+            "msi_irqs": SSHResult(stdout="42"),
+            "smp_affinity_list": SSHResult(stdout="2"),
+        }
+    )
+    proof = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1",
+        interface="eno1",
+        expected={"irq_cpus": [2], "irqbalance_mode": "ban_irq"},
+    )
+    assert proof["all_ok"]
+    assert proof["element_values"]["ban_proof"] == "not_applicable_inactive"
+    assert "banned_irqs" not in proof["element_values"]
+
+
+async def test_xps_sparse_possible_rejects_before_writes_and_at_readback() -> None:
+    ssh = MockSSHExecutor(
+        results={
+            CPU_TOPOLOGY_READS[0]: SSHResult(stdout="0-3,8-11"),
+            "queues/": SSHResult(stdout="tx-0"),
+        }
+    )
+    handlers = make_handlers(ssh)
+    result = await handlers["configure_xps"](
+        host="10.0.0.1", interface="eno1", mapping=[{"queue": 0, "cpus": [5]}]
+    )
+    assert result["status"] == "error"
+    assert not any(" > " in call["command"] for call in ssh.calls)
+    ssh._results = {
+        "for d in": SSHResult(stdout=_xps_readback({0: [5]})),
+        **ssh._results,
+    }
+    result = await handlers["verify_host_tuning"](
+        host="10.0.0.1", interface="eno1", expected={"xps": {"0": [5]}}
+    )
+    assert not result["all_ok"] and result["checks"]["xps"]["malformed_lines"] == 1
+    assert result["element_values"]["possible_cpus"] == "0-3,8-11"
+
+
+@pytest.mark.parametrize("mode", ["ban_irq", "disable"])
+async def test_verify_irq_declared_cpu_in_possible_hole(mode: str) -> None:
+    ssh = MockSSHExecutor(
+        results={
+            CPU_TOPOLOGY_READS[0]: SSHResult(stdout="0-3,8-11"),
+            "is-active irqbalance": SSHResult(
+                stdout="active" if mode == "ban_irq" else "inactive"
+            ),
+            "is-enabled irqbalance": SSHResult(stdout="masked"),
+            "msi_irqs": SSHResult(stdout="42"),
+            "smp_affinity_list": SSHResult(stdout="0"),
+            "base64": SSHResult(stdout="42"),
+        }
+    )
+    proof = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1",
+        interface="eno1",
+        expected={"irq_cpus": [0, 5], "irqbalance_mode": mode},
+    )
+    assert proof["checks"]["irqbalance"]["ok"]
+    assert (
+        not proof["all_ok"]
+        and "possible CPU set" in proof["checks"]["irq"]["contract_error"]
+    )
+    assert proof["element_values"]["possible_cpus"] == "0-3,8-11"
+
+
+@pytest.mark.parametrize(
+    ("readback", "error"),
+    [
+        ("SLEEP 10 IRQ 42 BANNED 0", ""),
+        ("SLEEP 10 IRQ 42 IRQ 99 BANNED 0", "unexpected ['99']"),
+        ("IRQ 42\nSLEEP 10 BANNED 0", "missing ['42']"),
+        ("SLEEP 10 IRQ 42 BANNED 0\nIRQ 99", ""),
+        ("SLEEP 10 IRQ 42 BANNED 0\nSLEEP 10 IRQ 99 BANNED invalid", ""),
+        ("IRQ 42\nBANNED 0", "no valid SLEEP"),
+        ("SLEEP 10 IRQ 42x BANNED 0", "no valid SLEEP"),
+        ("SLEEP 10 IRQ 42 BANNED 0\nSLEEP 10 BANNED 0", "conflicting SLEEP"),
+        ("SLEEP 10 IRQ 42 BANNED 1\nSLEEP 11 IRQ 42 BANNED 1", "conflicting SLEEP"),
+        ("SLEEP 10 IRQ 42 BANNED 1\nSLEEP 10 IRQ 42 BANNED 2", "conflicting SLEEP"),
+        ("SLEEP 10 IRQ 42 BANNED 0\nSLEEP 10 IRQ 42 BANNED 00000000", ""),
+    ],
+)
+def test_partial_reset_restores_irq_bans_after_rescan(
+    local_irqbalance, monkeypatch, readback: str, error: str
+) -> None:
+    from agents.provisioning import server
+
+    config, run = local_irqbalance
+    config.write_text("IRQBALANCE_BANNED_CPULIST=2")
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        f"""
+import subprocess, time
+elapsed = 0
+def advance(seconds):
+    global elapsed
+    elapsed += seconds
+time.sleep = advance
+time.monotonic = lambda: elapsed
+restored = False
+def daemon_socket():
+    return "new" if Path({str(config.parent / "ctl.log")!r}).exists() else "old"
+def rpc(sock,msg):
+    global restored
+    if sock == "old" and msg == b"setup":
+        return "SLEEP 10 IRQ 42 BANNED 4"
+    assert snapshot.stat().st_mode & 0o777 == 0o600
+    assert json.loads(snapshot.read_text()) == ["42"]
+    if sock == "old":
+        assert msg == b"settings cpus NULL"
+    elif msg == b"settings ban irqs 42":
+        restored = True
+    else:
+        assert msg == b"setup"
+        if restored and elapsed >= 3:
+            return {readback!r}
+        return "SLEEP 10 BANNED 0"
+""",
+    )
+    result = run(_irqbalance_cpu_command([2], clear=True))
+    snapshot = config.parent / "agentic-perf/pending-irqs"
+    if error:
+        assert result.returncode != 0
+        assert error in result.stderr
+        assert "restoration pending" in result.stderr
+        assert snapshot.stat().st_mode & 0o777 == 0o600
+        assert json.loads(snapshot.read_text()) == ["42"]
+    else:
+        assert result.returncode == 0, result.stderr
+        assert not snapshot.exists()
+
+
+@pytest.mark.parametrize("new_irqs", [None, [73]])
+def test_socket_ban_read_and_merge_ignore_stale_irq_line(
+    local_irqbalance, monkeypatch, new_irqs: list[int] | None
+) -> None:
+    from agents.provisioning import server
+
+    _, run = local_irqbalance
+    monkeypatch.setattr(
+        server,
+        "_IRQBALANCE_RPC",
+        """
+def daemon_socket(): return "socket"
+def rpc(sock, msg):
+    if msg == b"setup":
+        return "IRQ 99\\nSLEEP 10 IRQ 42 BANNED 0"
+    assert msg == b"settings ban irqs 42 73"
+""",
+    )
+    result = run(_irqbalance_socket_command(new_irqs))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == (["42"] if new_irqs is None else ["42", "73"])
+
+
+async def test_empty_cpu_reset_requires_explicit_full_reset() -> None:
+    ssh = MockSSHExecutor()
+    result = await make_handlers(ssh)["reset_irq_pinning"](
+        host="10.0.0.1", irqs=[42], cpus=[]
+    )
+    assert result["status"] == "error" and not ssh.calls
+
+
+@pytest.mark.parametrize("mode", ["ban_irq", "ban_cpu", "disable"])
+async def test_verification_reads_are_classified_read_only(mode: str) -> None:
+    from unittest.mock import AsyncMock
+
+    ssh = MockSSHExecutor(
+        results={
+            "msi_irqs": SSHResult(stdout="42"),
+            "is-active irqbalance": SSHResult(
+                stdout="inactive" if mode == "disable" else "active"
+            ),
+            "cat /etc/sysconfig/irqbalance": SSHResult(
+                stdout="IRQBALANCE_BANNED_CPULIST=2"
+            ),
+        }
+    )
+    ssh.run = AsyncMock(wraps=ssh.run)
+    handlers = make_handlers(ssh)
+    await handlers["verify_host_tuning"](
+        host="10.0.0.1",
+        interface="eno1",
+        expected={
+            "irq_cpus": [2],
+            "irqbalance_mode": mode,
+            "xps": {"0": [2]},
+            "mtu": 9000,
+            "require_address": True,
+            "coalesce": {"rx-usecs": 3},
+            "rmem_max": 8192,
+            "wmem_max": 8192,
+            "flow_steering_rules": [],
+        },
+    )
+    assert all(call.kwargs.get("mutating") is False for call in ssh.run.await_args_list)
+    ssh.run.reset_mock()
+    await handlers["pin_irq"](
+        host="10.0.0.1", irqs=[42], cpus=[2], irqbalance_mode=mode
+    )
+    assert any(
+        call.kwargs.get("mutating") is not False for call in ssh.run.await_args_list
+    )
+
+
+async def test_malformed_irqbalance_config_has_bounded_tool_diagnostic(
+    local_irqbalance,
+) -> None:
+    config, run = local_irqbalance
+    config.write_text("IRQBALANCE_BANNED_CPULIST=broken")
+    command = _irqbalance_cpu_command([2])
+    failure = run(command)
+    assert failure.returncode and len(failure.stderr) < 500
+    assert "IRQBALANCE_BANNED_CPULIST" in failure.stderr
+    assert "Traceback" not in failure.stderr and "b64decode" not in failure.stderr
+    payload = "YWFh" * 4000
+    ssh = MockSSHExecutor(
+        results={
+            command: SSHResult(
+                exit_code=1,
+                stderr="Traceback (most recent call last):\n"
+                + failure.stderr.strip()
+                + " "
+                + payload
+                + " detail" * 1000,
+            )
+        }
+    )
+    result = await make_handlers(ssh)["pin_irq"](
+        host="10.0.0.1", irqs=[42], cpus=[2], irqbalance_mode="ban_cpu"
+    )
+    error = next(e for e in result["errors"] if "irqbalance ban_cpu failed" in e)
+    assert len(error) <= 530 and "IRQBALANCE_BANNED_CPULIST" in error
+    assert "Traceback" not in error and "YWFh" not in error

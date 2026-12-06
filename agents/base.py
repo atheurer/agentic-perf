@@ -712,7 +712,7 @@ class AgentBase(ABC):
                     return updated
         return messages
 
-    async def run(self, ticket_id: str) -> None:
+    async def run(self, ticket_id: str, *, handoff_message: str = "") -> None:
         self._current_ticket_id = ticket_id
         self._trace_terminal_state = LifecycleState.COMPLETED
         # Dispatcher normally supplies this context.  Direct agent use (tests,
@@ -874,6 +874,8 @@ class AgentBase(ABC):
             )
         else:
             messages = self._build_messages(ticket)
+        if handoff_message:
+            messages.append({"role": "user", "content": handoff_message})
         messages = self._attach_host_reference_catalog(messages, ticket)
         initial_messages = self._include_investigation_context(
             messages, investigation_ctx

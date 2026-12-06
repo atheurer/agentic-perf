@@ -155,8 +155,10 @@ works for any driver's naming scheme: mlx5 names vectors
 
 
 **Undoing a pin:** use `reset_irq_pinning` (same device-selection params) to
-restore default `smp_affinity`, clear the IRQ from
-`IRQBALANCE_BANNED_INTERRUPTS`, and unmask+restart irqbalance. Hosts are
+restore default `smp_affinity` and unmask and restart irqbalance. For a `ban_cpu` pin, pass the original
+resolved CPU list as `cpus` to remove those CPUs from
+`IRQBALANCE_BANNED_CPULIST` while preserving runtime IRQ bans. Omitting `cpus` releases all host-wide IRQ and CPU bans, clears the persisted
+list and legacy mask, and discards pending IRQ restoration after restart succeeds. Hosts are
 often reused across ticket iterations without teardown — if a previous
 ticket pinned IRQs differently (different NUMA node, different CPU count),
 call `reset_irq_pinning` before re-tuning rather than layering a new pin on
@@ -192,9 +194,49 @@ Three modes, choose based on the situation:
 
 | Mode | What it does | When to use |
 |------|-------------|-------------|
-| `ban_irq` (default) | Adds the NIC IRQ(s) to `IRQBALANCE_BANNED_INTERRUPTS`; irqbalance restarts and keeps balancing everything else | Preferred — surgical, least disruptive |
-| `ban_cpu` | Adds every CPU used by this pin to `IRQBALANCE_BANNED_CPUS`; irqbalance won't place any interrupt on those CPUs | Use when you also want the application CPU(s) free from all irqbalance activity |
+| `ban_irq` (default) | Adds the selected IRQs to the running daemon's ban set through its socket | Preferred — surgical, least disruptive |
+| `ban_cpu` | Adds the pinned CPUs to the running daemon with `settings cpus` and persists them in `IRQBALANCE_BANNED_CPULIST` | Use when you also want the application CPU(s) free from all irqbalance activity |
 | `disable` | Masks and stops irqbalance entirely | Use only when you control all IRQ affinity on the host and don't want any automatic balancing |
+
+Declare the mode alongside `irq_cpus` on the same interface. Bulk pinning
+records `ban_irq` by default. Verify affinity after a reboot. If irqbalance
+is active, verification also checks that its socket lists all selected IRQs
+for `ban_irq`, or that its `setup` response reports a `BANNED` mask covering all
+requested CPUs for `ban_cpu`. An unreadable or malformed effective mask
+fails verification. Verification also requires persisted `config_cpus` to cover every
+declared CPU, even when the daemon is inactive. For `disable`, verify that
+the unit is masked or disabled and the daemon is inactive. In `/etc/sysconfig/irqbalance`, use a decimal
+list such as `IRQBALANCE_BANNED_CPULIST="2,40-47"`. Tuning merges any legacy
+`IRQBALANCE_BANNED_CPUS` hex mask into the list and removes the old key.
+The socket UI override takes precedence over config. Tuning persists the
+merged decimal list before applying it. If the socket command exceeds
+500 bytes, tuning restarts irqbalance to load the list from config and checks
+the replacement daemon’s `BANNED` mask. When that list is empty, tuning clears the
+config entry and sends `settings cpus NULL` to release the override. Never
+send an empty argument to `settings cpus`: it can crash irqbalance 1.9.4.
+Allow a `SLEEP` interval (10 seconds by default) for the rescan. Tuning polls
+`setup` for `max(24, 2*SLEEP + 5)` seconds, capped at 180 seconds. Read `BANNED` as comma-separated 8-hex-digit
+words, most significant word first, with CPUs 0–31 in the rightmost word.
+An inactive daemon leaves affinity alone. For `ban_irq` the gate requires
+`ban_proof: not_applicable_inactive`. Verify the live ban set again when the
+daemon starts. Tuning still saves the CPU list
+for the next daemon start.
+
+An apply restart or partial CPU reset saves runtime IRQ bans under the host lock and restores them
+through the replacement daemon’s UI socket. A pending snapshot blocks new
+`ban_irq` pins, socket ban readback, verification of both ban modes, and partial
+resets with `cpus`. To release all bans, call `reset_irq_pinning` for the
+device with `cpus` omitted. If discovery fails, pass known current IRQs
+explicitly, e.g. `reset_irq_pinning(host=host, irqs=[42])`. This also clears a corrupt snapshot. To preserve
+the saved IRQ bans, retry the
+`ban_cpu` apply, including when irqbalance is stopped. A successful retry
+reports `recovered_irq_snapshot=true`. The entire `settings ban irqs` command
+must fit in 500 bytes because it replaces all runtime IRQ bans at once.
+If the error reports too many bytes, coordinate with the pin owners to reduce
+the set (for example, reset completed pins) before retrying.
+Use `irqbalance_mode="enable"` on a standalone `tune_hosts` target to
+unmask, start and enable the service. Verification requires both active and
+enabled (`enabled` or `enabled-runtime`) states.
 
 ## Application CPU and IRQ CPU Relationship
 
@@ -260,7 +302,7 @@ nothing that could override the pin.
 
 `verify_host_tuning` also checks every per-queue qdisc leaf (not just the `mq`
 root), the declared coalescing keys (`n/a` fields are reported as
-`not_applicable`, not failed), decoded XPS CPU lists, and `require_address`
+`not_applicable` and cannot satisfy a requested numeric value), decoded XPS CPU lists, and `require_address`
 (fails immediately when the interface came back with no address, which would
 otherwise make the benchmark hang). Its IRQ check reports each vector's `name`
 next to its number so results can be re-identified across boots.
@@ -286,9 +328,19 @@ fails or reports a mismatch, use
 read-only inspection and do not report provisioning complete until the rules
 are verified or the user has provided guidance.
 
-Include the full `verify_host_tuning` result in the provisioning completion
-report. The benchmark agent uses this to confirm the host was correctly tuned
-before launching a run.
+Translate parsed specs and directives into a complete host/interface contract
+with `tune_hosts` or `declare_tuning_contract`. The gate activates on a sticky
+tuning marker, a stored contract field, or a recognized key at top level or
+under `interfaces` in parsed specs or applied configuration, even for ambiguous
+values. The gate enforces the declared settings on every declared NIC. Resolve
+ticket prose, interface names and free-form values when making the declaration.
+
+For a rename, declare the new name and pass the old one in `remove_interfaces`.
+Replacement retains omitted NICs with passing target-boot evidence. Check
+declaration warnings for retired verified settings or interfaces. The runner
+posts non-blocking warnings before completion. Verify each interface on the
+target boot. Offloads and rings lack readback (#1519). A boot change between
+dispatch and launch can escape detection (#1520).
 
 ## Post-Benchmark Verification
 

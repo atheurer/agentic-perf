@@ -18,8 +18,8 @@ the plan already names, the ticket's full host list, and the approval id.
 
 Retrieve this guidance with `get_skill_context(subject="platform/kernel")`,
 then read the returned project entrypoint ref. The deterministic runner follows
-its fixed code path and submits after kernel verification; the following tool
-sequence describes the optional model workflow.
+its fixed code path and submits once kernel verification and the tuning gate pass.
+The following tool sequence describes the optional model workflow.
 
 1. `get_kernel_inventory` — what is running, installed and available on
    each host. Read-only.
@@ -40,7 +40,11 @@ sequence describes the optional model workflow.
      verifies `vmlinuz` and `initramfs` exist first.
    - `reboot_hosts_and_verify` — serial reboot with fresh-session
      reconnect polling and `uname -r` / `boot_id` verification.
-     Long-lived; progress is posted to the ticket.
+     Long-lived; progress is posted to the ticket. Pass `reason` (why the
+     reboot happens) — it is required and recorded per host — and
+     `preserve_tuning` (`"true"` only when the declared tuning contract is
+     still the intended target). With `"auto"` or `"false"`, re-verify tuning
+     on the target boot. Re-declare only when the intended contract changed.
    Every action is authorized against the current plan and allocation under
    the state-store lock.
    A tool called out of order, or for an action the intent does not
@@ -49,11 +53,35 @@ sequence describes the optional model workflow.
    harness after the kernel change when applicable. The deterministic runner
    does not perform this additional check; its completion gate proves the
    kernel transition, not harness readiness.
-6. `submit_provisioning_result` with `provisioning_complete=true` only
-   when the reboot tool reported `status: "verified"`. The submission is
-   rejected unless the step's checkpoint is verified for every host; the
-   verification details are derived from the checkpoint, not from your
-   summary.
+6. A reboot can reset channels, XPS, IRQ affinity and qdisc, so kernel
+   verification alone is not completion. If the ticket declares host
+   tuning, declare the complete interface set once per host with
+   `tune_hosts` or `declare_tuning_contract`. Rediscover IRQ vectors by name with
+   `get_irq_affinity`, use `tune_hosts` for the declared tuning and `nm_set_ip`
+   for a declared static address. Run `verify_host_tuning` on each interface
+   with the full expected contract, including `irq_cpus` for a declared `irq_name_pattern`
+   and `require_address: true` when needed. That call
+   records the evidence the completion gate reads. When tuning holds completion, the deterministic runner hands the
+   step back to you and posts the per-host reasons.
+7. `submit_provisioning_result` with `provisioning_complete=true` only
+   when the reboot tool reported `status: "verified"` and the tuning gate
+   is `ok` for every host. The submission is rejected otherwise; the
+   verification details are derived from the checkpoint and the recorded
+   tuning verifications, not from your summary.
+
+Translate parsed specs and directives into a complete host/interface contract
+with `tune_hosts` or `declare_tuning_contract`. The gate activates on a sticky
+tuning marker, a stored contract field, or a recognized key at top level or
+under `interfaces` in parsed specs or applied configuration, even for ambiguous
+values. The gate enforces the declared settings on every declared NIC. Resolve
+ticket prose, interface names and free-form values when making the declaration.
+
+For a rename, declare the new name and pass the old one in `remove_interfaces`.
+Replacement retains omitted NICs with passing target-boot evidence. Check
+declaration warnings for retired verified settings or interfaces. The runner
+posts non-blocking warnings before completion. Verify each interface on the
+target boot. Offloads and rings lack readback (#1519). A boot change between
+dispatch and launch can escape detection (#1520).
 
 ## Host identity
 
@@ -189,7 +217,7 @@ Timeout, cancellation, crash, and reconciliation invalidation preserve that
 evidence. A matching kernel on the unchanged boot cannot verify; missing prior
 boot identity also remains indeterminate. Only a live nonempty changed boot ID
 clears pending status. Legacy ambiguous evidence fails closed. Ordinary failed
-read-only reconciliation carries no pending reboot and remains recoverable.
+live reconciliation carries no pending reboot and remains recoverable.
 
 The immutable intent and digest include the reboot policy, which appears in the
 approval presentation. Current ticket policy and the reboot tool argument must

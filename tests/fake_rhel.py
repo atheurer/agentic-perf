@@ -121,6 +121,9 @@ class FakeRHELHost:
                     return SSHResult(stdout="", stderr="", exit_code=0)
             return SSHResult(stdout="", stderr="file not found", exit_code=1)
 
+        if "/proc/sys/kernel/random/boot_id" in command:
+            return SSHResult(stdout=self.boot_id + "\n", stderr="", exit_code=0)
+
         if "systemctl reboot" in command:
             return self._handle_reboot()
 
@@ -492,8 +495,18 @@ class FakeKernelStore:
     async def patch(self, url: str, *args: Any, **kwargs: Any) -> _FakeResponse:
         body = kwargs.get("json", {})
         type(self).patches.append(json.loads(json.dumps(body)))
-        self.custom_fields().update(body.get("fields", {}))
-        return _FakeResponse(200, {})
+        from state_store.models import apply_tuning_updates
+
+        fields = dict(body.get("fields", {}))
+        self.custom_fields().update(
+            apply_tuning_updates(
+                self.custom_fields(),
+                fields,
+                body.get("expected_contract_versions", {}),
+                body.get("append_evidence", {}),
+            )
+        )
+        return _FakeResponse(200, {"custom_fields": self.custom_fields()})
 
     async def post(self, url: str, *args: Any, **kwargs: Any) -> _FakeResponse:
         url = str(url)
@@ -575,3 +588,17 @@ class FakeKernelStore:
         if url.endswith("/comments"):
             return _FakeResponse(200, {"id": "c-1"})
         return _FakeResponse(200, {})
+
+
+def tuning_contract_fields(hosts: list[str]) -> dict:
+    from agents.provisioning.host_state import contract_field
+
+    return {
+        contract_field(host): {
+            "host": host,
+            "version": 2,
+            "complete": True,
+            "interfaces": {"eth0": {"elements": {"qdisc": "pfifo_fast"}}},
+        }
+        for host in hosts
+    }

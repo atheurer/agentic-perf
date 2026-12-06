@@ -64,6 +64,11 @@ TOOL_CAPABILITIES: dict[str, dict[str, Any]] = {
         "satisfies": ["host.tuning"],
         "verifies": "verify_host_tuning",
     },
+    "declare_tuning_contract": {
+        "use_when": "Declare the complete interface set once per host for low-level or verify-only tuning.",
+        "satisfies": [],
+        "verifies": "verify_host_tuning",
+    },
     "verify_host_tuning": {
         "use_when": "Verify that declared host tuning took effect.",
         "satisfies": [],

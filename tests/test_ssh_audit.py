@@ -419,9 +419,10 @@ async def test_qdisc_inspections_record_read_only_and_redact_errors(
         f"Connection lost {secret} {'x' * 800}tail".encode(),
     )
     responses = iter(
-        [failure_output]
+        [(0, b"eth0", b""), failure_output]
         if failure == "preflight"
         else [
+            (0, b"eth0", b""),
             (0, b"qdisc fq_codel 0: root", b""),
             (0, b"", b""),
             (255, f"{secret} remote output {'x' * 800}tail".encode(), b""),
@@ -460,10 +461,10 @@ async def test_qdisc_inspections_record_read_only_and_redact_errors(
         if event.lifecycle.state == LifecycleState.REQUESTED
     ]
     if failure == "preflight":
-        assert result["steps"] == [] and requested == [False]
+        assert result["steps"] == [] and requested == [False, False]
         assert "Connection lost" in result["errors"][0]
     else:
-        assert requested == [False, True, False]
+        assert requested == [False, False, True, False]
         tc = result["steps"][0]["tune_tcp"]["tc_qdisc"]
         assert len(tc["output"]) <= 500
     (message,) = result["errors"]
@@ -509,7 +510,12 @@ async def test_sysctl_and_final_verification_reads_are_audited_and_redacted(
     verified = await server._verify_host_tuning_one(
         "host",
         "eth0",
-        {"coalesce": {}, "mtu": 1500, "ip": "192.0.2.1", "require_address": True},
+        {
+            "coalesce": {"rx_usecs": 1},
+            "mtu": 1500,
+            "ip": "192.0.2.1",
+            "require_address": True,
+        },
     )
     nic = await server._get_nic_state_one("host", "eth0")
     applied = await server._apply_interface_qdisc("host", "eth0", "fq", True)
@@ -539,7 +545,7 @@ async def test_sysctl_and_final_verification_reads_are_audited_and_redacted(
     assert commands.count("ip -o addr show dev eth0 2>/dev/null") == 2
     assert {
         "ip link show dev eth0 2>/dev/null",
-        "ip addr show dev eth0 2>/dev/null | grep 'inet '",
+        "ip addr show dev eth0 2>/dev/null",
         "cat /proc/irq/42/smp_affinity_list 2>&1",
         "systemctl is-active irqbalance 2>&1",
     } <= set(commands)

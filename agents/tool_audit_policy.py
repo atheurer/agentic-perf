@@ -31,6 +31,7 @@ class ToolAuditPolicy:
     classification: ToolClassification
     fixture_exemption: FixtureExemption | None = None
     operation_owner: str | None = None
+    additional_operation_owners: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -206,7 +207,6 @@ TOOL_AUDIT_POLICY = (
         "agents/provisioning/server.py:check_existing_install",
         "agents/provisioning/server.py:list_skill_docs",
         "agents/provisioning/server.py:read_skills",
-        "agents/provisioning/server.py:verify_host_tuning",
         "agents/provisioning/server.py:nm_show_connection",
         "agents/provisioning/server.py:nm_verify_interface",
         "agents/provisioning/server.py:get_flow_steering_rules",
@@ -233,7 +233,6 @@ TOOL_AUDIT_POLICY = (
         "agents/provisioning/server.py:tune_tcp",
         "agents/provisioning/server.py:pin_irq",
         "agents/provisioning/server.py:reset_irq_pinning",
-        "agents/provisioning/server.py:tune_hosts",
         "agents/provisioning/server.py:nm_set_mtu",
         "agents/provisioning/server.py:nm_set_ip",
         "agents/provisioning/server.py:nm_set_dhcp",
@@ -243,6 +242,26 @@ TOOL_AUDIT_POLICY = (
         "agents/provisioning/server.py:select_default_kernel",
         "agents/provisioning/server.py:verify_kernel_state",
         "agents/provisioning/server.py:run_repo_cleanup",
+    ),
+    ToolAuditPolicy(
+        registration="agents/provisioning/server.py:verify_host_tuning",
+        classification="side_effecting",
+        operation_owner="state_store.tuning_evidence",
+        additional_operation_owners=("state_store.kernel_transition",),
+    ),
+    ToolAuditPolicy(
+        registration="agents/provisioning/server.py:declare_tuning_contract",
+        classification="side_effecting",
+        operation_owner="state_store.tuning_evidence",
+    ),
+    ToolAuditPolicy(
+        registration="agents/provisioning/server.py:tune_hosts",
+        classification="side_effecting",
+        operation_owner="providers.ssh.SSHExecutor",
+        additional_operation_owners=(
+            "state_store.tuning_evidence",
+            "state_store.kernel_transition",
+        ),
     ),
     *_read_only(
         "agents/resource/server.py:get_skill_context",
@@ -400,6 +419,8 @@ POLICY_BY_REGISTRATION = {policy.registration: policy for policy in TOOL_AUDIT_P
 # registration and its canonical audit/operation boundary; it prevents a
 # plausible-looking owner label from becoming dead documentation.
 OPERATION_OWNER_CONTRACTS = {
+    "state_store.tuning_evidence": "agents/provisioning/server.py:_patch_tuning_fields",
+    "state_store.kernel_transition": "agents/provisioning/kernel.py:write_transition",
     "state_store.ticket_transition": "agents/base.py:_transition_ticket",
     "state_store.ticket_fields": "state_store/api/tickets.py:update_host_bindings",
     "providers.ssh.SSHExecutor": "providers/ssh.py:SSHExecutor",

@@ -14,6 +14,7 @@ the shared ``providers.execution`` symbol.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -65,14 +66,20 @@ def _ip_mapping(ticket: dict[str, Any]) -> dict[str, str]:
     if isinstance(meta, dict):
         mapping = meta.get("ip_mapping", {})
         if isinstance(mapping, dict):
-            return mapping
+            return {
+                k.strip().rstrip(".").casefold(): v
+                for k, v in mapping.items()
+                if isinstance(k, str)
+            }
     return {}
 
 
 def _canonicalize_host(host: str, ip_mapping: dict[str, str]) -> str:
     """Return the canonical address for a host (public -> private mapping)."""
-    host = host.strip()
-    host = ip_mapping.get(host, host)
+    host = host.strip().rstrip(".").casefold()
+    mapped = ip_mapping.get(host)
+    if isinstance(mapped, str) and mapped.strip():
+        host = mapped.strip().rstrip(".").casefold()
     try:
         return normalize_address(host)
     except ValueError:
@@ -386,9 +393,11 @@ async def _write_kernel_record(
     record_id: str,
     record: dict[str, Any],
     expected_version: int,
+    *,
+    store_url: str | None = None,
 ) -> dict[str, Any]:
     response = await client.post(
-        f"{_store_url()}/api/v1/tickets/{ticket_id}/kernel-control",
+        f"{store_url or _store_url()}/api/v1/tickets/{ticket_id}/kernel-control",
         json={
             "kind": kind,
             "record_id": record_id,
@@ -963,6 +972,12 @@ async def write_transition(
     ticket_id: str,
     step_id: int | str,
     transition: dict[str, Any],
+    *,
+    dispatch_boots: dict[str, str | None] | None = None,
+    dispatch_client: Any = None,
+    store_url: str | None = None,
+    authoritative_hosts: bool = True,
+    appended_verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """CAS the version actually observed, retrying stale-version conflicts.
 
@@ -971,7 +986,40 @@ async def write_transition(
     capture races the reboot checkpoint). The retry re-reads the stored
     record, merges the host records on top of it, and rewrites with the
     fresh version — the checkpoint content is always authoritative.
+
+    Evidence writers (``authoritative_hosts=False``) only append their own
+    record: on a conflict they keep the stored host records instead of
+    writing a stale snapshot over a newer checkpoint.
     """
+    from agents.provisioning.host_state import retain_verifications
+
+    if dispatch_boots is not None:
+        # Dispatch owns only its observations. The leader fence and CAS reject a
+        # stale probe; the poller must take a new measurement before retrying.
+        return await _write_kernel_record(
+            dispatch_client,
+            ticket_id,
+            "dispatch_boots",
+            str(step_id),
+            dispatch_boots,
+            int(transition.get("record_version", 0)),
+            store_url=store_url,
+        )
+
+    # The verification tool read an entire transition but only owns its append.
+    # A concurrent binding reset may have intentionally discarded older history.
+    local_checks = (
+        [appended_verification]
+        if appended_verification is not None
+        else transition.get("tuning_verifications")
+    )
+    local_intents = (
+        [] if appended_verification is not None else transition.get("reboot_intents")
+    )
+    if transition.get("tuning_verifications"):
+        transition["tuning_verifications"] = retain_verifications(
+            transition["tuning_verifications"]
+        )
     for attempt in range(4):
         async with _write_lock:
             async with AuditedAsyncHTTPClient(
@@ -999,20 +1047,94 @@ async def write_transition(
                     stored_record = await _read_transition_record(
                         client, ticket_id, step_id
                     )
-                    merged_hosts = dict(stored_record.get("hosts") or {})
-                    merged_hosts.update(transition.get("hosts") or {})
-                    transition["hosts"] = merged_hosts
-                    transition["state"] = transition_state(
-                        merged_hosts, list(transition.get("requested_hosts", []))
+                    intents = _merge_append_records(
+                        stored_record.get("reboot_intents"),
+                        local_intents,
+                        key="id",
                     )
-                    transition["record_version"] = int(
-                        stored_record.get("record_version", 0)
+                    checks = retain_verifications(
+                        _merge_append_records(
+                            stored_record.get("tuning_verifications"),
+                            local_checks,
+                            key=None,
+                        )
+                    )
+                    required = stored_record.get("tuning_required") or transition.get(
+                        "tuning_required"
+                    )
+                    if authoritative_hosts:
+                        merged_hosts = dict(stored_record.get("hosts") or {})
+                        merged_hosts.update(transition.get("hosts") or {})
+                        transition["hosts"] = merged_hosts
+                        transition["state"] = transition_state(
+                            merged_hosts, list(transition.get("requested_hosts", []))
+                        )
+                    else:
+                        transition.clear()
+                        transition.update(stored_record)
+                    if required:
+                        transition["tuning_required"] = True
+                    transition.update(
+                        reboot_intents=intents,
+                        tuning_verifications=checks,
+                        record_version=int(stored_record.get("record_version", 0)),
                     )
                     continue
                 transition.clear()
                 transition.update(stored)
         return transition
     return transition
+
+
+def _merge_append_records(
+    stored: Any, local: Any, *, key: str | None
+) -> list[dict[str, Any]]:
+    """Union two append-only evidence lists without losing either writer's entries.
+
+    ``key`` names the field that identifies a record (reboot intents use
+    ``id``).  Records without that field are identified by their host, time and
+    contract so a retry cannot duplicate them either.
+    """
+
+    def identity(item: dict) -> str:
+        # JSON keeps even malformed legacy values comparable during CAS retries.
+        if key and item.get(key):
+            return json.dumps(["key", item[key]], sort_keys=True)
+        fields = (
+            "host",
+            "interface",
+            "at",
+            "contract_hash",
+            "boot_id",
+            "ok",
+            "failed",
+            "element_values",
+            "verified_elements",
+        )
+        return json.dumps([item.get(field) for field in fields], sort_keys=True)
+
+    merged: list[dict[str, Any]] = []
+    seen: dict[str, int] = {}
+    for source in (stored, local):
+        if not isinstance(source, list):
+            continue
+        for item in source:
+            if not isinstance(item, dict):
+                continue
+            marker = identity(item)
+            if marker in seen:
+                if key == "id" and (
+                    item.get("issued") is True
+                    or (
+                        item.get("issued") is False
+                        and merged[seen[marker]].get("issued") is not True
+                    )
+                ):
+                    merged[seen[marker]] = item
+                continue
+            seen[marker] = len(merged)
+            merged.append(item)
+    return merged
 
 
 async def _read_transition_record(
@@ -1062,6 +1184,8 @@ def verification_from_transition(
         if hosts.get(host, {}).get("state") in ("verified", "already_verified")
         and hosts.get(host, {}).get("observed_kernel") == transition.get("kernel")
         and bool(hosts.get(host, {}).get("post_boot_id"))
+        and hosts[host].get("dispatch_boot_id", hosts[host]["post_boot_id"])
+        == hosts[host]["post_boot_id"]
         and host_verification_proved(hosts[host], transition.get("reboot_policy", ""))
     ]
     kernel = transition.get("kernel", "?")

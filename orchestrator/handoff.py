@@ -357,6 +357,22 @@ def _check_executing_benchmark(ticket: dict[str, Any]) -> tuple[bool, str]:
                     f" (expected kernel: {expected})",
                 )
 
+            from agents.provisioning.host_state import gate_for_ticket, gate_summary
+
+            decisions = gate_for_ticket(cf, step_id)
+            blocked_tuning = {
+                host: decision
+                for host, decision in decisions.items()
+                if decision.get("action") != "ok"
+            }
+            if blocked_tuning:
+                return (
+                    False,
+                    "The kernel transition is verified but host tuning is not "
+                    "verified on the current boot: "
+                    f"{gate_summary(decisions)}",
+                )
+
     return True, ""
 
 

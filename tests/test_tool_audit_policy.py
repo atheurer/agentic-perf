@@ -1054,6 +1054,7 @@ def test_tool_audit_exemptions_and_side_effect_owners_are_reviewable() -> None:
         if policy.classification == "side_effecting":
             assert policy.operation_owner, policy.registration
             used_owners.add(policy.operation_owner)
+            used_owners.update(policy.additional_operation_owners)
         else:
             assert policy.operation_owner is None, policy.registration
 
@@ -1305,6 +1306,11 @@ async def test_each_registered_mcp_name_gets_a_correlated_audit_pair() -> None:
         assert {event.attributes["operation_owner"] for event in events} == {
             POLICY_BY_REGISTRATION[registration.key].operation_owner
         }
+        assert all(
+            tuple(event.attributes.get("additional_operation_owners", ()))
+            == POLICY_BY_REGISTRATION[registration.key].additional_operation_owners
+            for event in events
+        )
         assert {event.attributes["audit_boundary"] for event in events} == {
             "MCPAuditMiddleware.on_call_tool"
         }
@@ -2378,3 +2384,26 @@ def test_protected_call_aliases_resolve_to_the_canonical_api() -> None:
         "pathlib.Path.open",
         "pathlib.Path",
     ]
+
+
+def test_tuning_evidence_writes_have_a_concrete_audit_owner():
+    owner = "state_store.kernel_transition"
+    assert (
+        OPERATION_OWNER_CONTRACTS[owner]
+        == "agents/provisioning/kernel.py:write_transition"
+    )
+    verify = POLICY_BY_REGISTRATION["agents/provisioning/server.py:verify_host_tuning"]
+    tune = POLICY_BY_REGISTRATION["agents/provisioning/server.py:tune_hosts"]
+    assert verify.classification == tune.classification == "side_effecting"
+    declare = POLICY_BY_REGISTRATION[
+        "agents/provisioning/server.py:declare_tuning_contract"
+    ]
+    assert declare.classification == "side_effecting"
+    assert (
+        declare.operation_owner
+        == verify.operation_owner
+        == "state_store.tuning_evidence"
+    )
+    assert verify.additional_operation_owners == (owner,)
+    assert tune.operation_owner == "providers.ssh.SSHExecutor"
+    assert tune.additional_operation_owners == (verify.operation_owner, owner)

@@ -47,7 +47,7 @@ tools listed below. Provider-specific tools are attached only when configured.
 | Triage | `read_skills`, `list_benchmarks`, `get_benchmark_details`, `resolve_benchmark` |
 | Resource | `parse_host_config`, `list_resource_providers`, `check_available_resources`, `reserve_resources`, `get_reservation_status`, `validate_host`, `get_host_inventory`, `get_accumulated_metadata` |
 | Platform | `provision_platform`, `submit_platform_result` |
-| Provisioning | `check_platform_contract` `get_capability_catalog` `check_crucible_coordination_ports` `check_host_prerequisites` `install_packages` `ensure_prerequisites` `install_harness` `verify_harness_install` `check_existing_install` `update_install` `uninstall_harness` `install_k3s` `list_skill_docs` `read_skills` `disable_firewall` `open_firewall_port` `tune_nic` `configure_flow_steering` `get_flow_steering_rules` `reset_flow_steering` `tune_tcp` `pin_irq` `reset_irq_pinning` `verify_host_tuning` `tune_hosts` `nm_set_mtu` `nm_set_ip` `nm_set_dhcp` `nm_show_connection` `nm_verify_interface` `ensure_harness_installed` `get_private_config` `get_kernel_inventory` `prepare_kernel_change` `install_kernel` `select_default_kernel` `reboot_hosts_and_verify` `verify_kernel_state` `capture_environment_fingerprint` `present_kernel_change_for_approval`, `resolve_kernel_approval`, `run_repo_cleanup` |
+| Provisioning | `check_platform_contract` `get_capability_catalog` `check_crucible_coordination_ports` `check_host_prerequisites` `install_packages` `ensure_prerequisites` `install_harness` `verify_harness_install` `check_existing_install` `update_install` `uninstall_harness` `install_k3s` `list_skill_docs` `read_skills` `disable_firewall` `open_firewall_port` `tune_nic` `configure_flow_steering` `get_flow_steering_rules` `reset_flow_steering` `tune_tcp` `pin_irq` `reset_irq_pinning` `declare_tuning_contract` `verify_host_tuning` `tune_hosts` `nm_set_mtu` `nm_set_ip` `nm_set_dhcp` `nm_show_connection` `nm_verify_interface` `ensure_harness_installed` `get_private_config` `get_kernel_inventory` `prepare_kernel_change` `install_kernel` `select_default_kernel` `reboot_hosts_and_verify` `verify_kernel_state` `capture_environment_fingerprint` `present_kernel_change_for_approval`, `resolve_kernel_approval`, `run_repo_cleanup` |
 
 | Benchmark | `read_skills`, `list_harness_docs`, `read_harness_doc`, `get_execution_config`, `get_capability_catalog`, `get_runfile_schema`, `get_benchmark_params`, `get_tool_params`, `get_example_runfile`, `setup_passwordless_ssh`, `execute_benchmark`, `get_run_logs`, `get_controller_diagnostics`, `reindex_benchmark_run`, `execute_boot_time_test` |
 | Analyze | `read_skills`, `list_skill_docs`, `get_ticket_results`, `search_tickets`, `list_benchmark_artifacts`, `read_benchmark_artifact`, `submit_analysis_result` |
@@ -58,6 +58,10 @@ tools listed below. Provider-specific tools are attached only when configured.
 | Synthesis | `submit_synthesis_result` |
 | Retrospective | `get_transcript_analysis` |
 | Infrastructure | `set_ssh_context`, `check_host`, `write_remote_file`, `read_remote_file`, `read_remote_dir`, `get_ethtool_info`, `get_sysctl_values`, `get_hardware_topology`, `get_cache_topology`, `verify_ssh_path`, `list_interfaces`, `get_interface_inventory`, `list_controller_userenvs`, `crucible_service_probe`, `crucible_service_logs`, `deploy_secret`, `transfer_file`, `check_hosts`, `test_port_connectivity` |
+
+Declare the complete tuning interface set once per host with `tune_hosts`.
+For low-level or verify-only workflows, use `declare_tuning_contract`.
+See [the tuning gate](provisioning-tuning-gate.md).
 
 Agent-specific filtering is assembled when the dispatcher creates the agent
 MCP client. A tool in this table is not evidence that every agent can call it.

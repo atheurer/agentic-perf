@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 from typing import Any
 
@@ -223,6 +224,56 @@ def _is_wildcard_mask(value: Any, field_name: str, flow_type: str) -> bool:
     return _normalize_value(value) == ("number", (1 << width) - 1)
 
 
+def canonical_flow_rules(rules: Any) -> list[dict[str, Any]]:
+    """Normalize configured rules for an order-independent, JSON-safe contract."""
+    if not isinstance(rules, list) or not rules:
+        raise ValueError("expected a nonempty list of flow steering rules")
+    normalized = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise ValueError("expected a flow steering rule object")
+        flow = rule.get("flow_type")
+        queue = rule.get("queue")
+        if not isinstance(flow, str) or flow not in _REQUIRED_FIELDS:
+            raise ValueError("invalid flow_type")
+        if type(queue) is not int or queue < -1:
+            raise ValueError("invalid flow steering queue")
+        result = {"flow_type": flow, "queue": queue}
+        for key, value in rule.items():
+            if key in ("flow_type", "queue"):
+                continue
+            if not isinstance(key, str):
+                raise ValueError("expected a flow steering field name")
+            field = key.removesuffix("_mask")
+            if field not in _CONFIG_FIELDS or key not in _CONFIG_FIELDS[field]:
+                raise ValueError(f"unsupported flow steering field {key}")
+            if value is None:
+                continue
+            read_field = "tclass" if field == "tos" and flow.endswith("6") else field
+            if (
+                (
+                    read_field not in _REQUIRED_FIELDS[flow]
+                    and field not in ("dst_mac", "vlan_ether_type")
+                )
+                or rule.get(field) is None
+                or not _field_token_is_valid(value, read_field, flow)
+            ):
+                raise ValueError(f"invalid {key} for {flow}")
+            kind, token = _normalize_value(value)
+            if kind == "ip":
+                token = str(ipaddress.ip_address(token[1]))
+            if key.endswith("_mask"):
+                if _is_wildcard_mask(value, read_field, flow):
+                    raise ValueError(f"{key} wildcards a requested field")
+                if _normalize_value(value) == _normalize_value(
+                    _full_match_mask(read_field, flow)
+                ):
+                    continue
+            result[key] = token
+        normalized.append(result)
+    return sorted(normalized, key=lambda rule: json.dumps(rule, sort_keys=True))
+
+
 def flow_rule_is_verifiable(actual: dict[str, Any]) -> bool:
     """Check that a raw parsed rule is complete enough for verification."""
     if actual.get("partial") is True or any(
@@ -349,6 +400,22 @@ def flow_rule_matches_config(
         if _is_wildcard_mask(actual_field.get("mask"), field_name, flow_type):
             return False
     return expected_fields.keys() <= fields.keys()
+
+
+def compare_flow_rules(
+    actual: list[dict], configured: list[dict]
+) -> tuple[list[dict], list[dict]]:
+    """Pair each configured filter with one readback, ignoring order and filter IDs."""
+    remaining = list(actual)
+    missing = []
+    for rule in configured:
+        for index, candidate in enumerate(remaining):
+            if flow_rule_matches_config(candidate, rule):
+                remaining.pop(index)
+                break
+        else:
+            missing.append(rule)
+    return missing, remaining
 
 
 def same_parsed_flow_rule(left: dict[str, Any], right: dict[str, Any]) -> bool:
@@ -648,7 +715,7 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
         line = raw.strip()
         match = _QDISC_LINE.match(line)
         if not match or (
-            match["kind"] not in {"clsact", "ingress"}
+            match["kind"].casefold() not in {"clsact", "ingress"}
             and not match["handle"].endswith(":")
         ):
             if strict and line:
@@ -656,7 +723,7 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
             continue
         if strict:
             handles.add(match["handle"])
-        kind = match["kind"]
+        kind = match["kind"].casefold()
         if kind in {"clsact", "ingress"}:
             if strict:
                 parent = match["parent"]
@@ -671,7 +738,7 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
             if strict and root is not None:
                 raise ValueError("multiple root qdiscs")
             root = kind
-            root_handle = match["handle"]
+            root_handle = f"{int(match['handle'][:-1], 16):x}:"
         else:
             leaves.append({"kind": kind, "parent": match["parent"]})
     kinds = sorted({leaf["kind"] for leaf in leaves})
@@ -753,16 +820,17 @@ def decode_cpu_mask(mask: str, possible: int | None = None) -> list[int]:
     return cpus
 
 
-def encode_cpu_mask(cpus: list[int], possible: int) -> str:
+def encode_cpu_mask(cpus: list[int], possible: int | set[int]) -> str:
     """Encode CPU ids into the grouped hex bitmap Linux expects in sysfs."""
     value = 0
+    allowed = range(possible) if isinstance(possible, int) else possible
     for cpu in cpus:
-        if cpu < 0 or cpu >= possible:
-            raise ValueError(f"CPU {cpu} outside possible range 0..{possible - 1}")
+        if cpu not in allowed:
+            raise ValueError(f"CPU {cpu} outside possible range on host")
         value |= 1 << cpu
     if value == 0:
         return "0"
-    groups = (possible + 31) // 32
+    groups = (value.bit_length() + 31) // 32
     parts = [
         f"{(value >> (32 * group)) & 0xFFFFFFFF:08x}"
         for group in range(groups - 1, -1, -1)
