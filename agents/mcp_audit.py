@@ -182,6 +182,10 @@ class MCPAuditMiddleware(Middleware):
                     "policy_classification": policy.classification,
                     "operation_owner": policy.operation_owner,
                 }
+                if policy.additional_operation_owners:
+                    policy_attributes["additional_operation_owners"] = list(
+                        policy.additional_operation_owners
+                    )
         event = TraceEventV1(
             ticket_id=context.ticket_id,
             agent_id=context.agent_id,

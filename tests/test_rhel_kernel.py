@@ -200,7 +200,7 @@ class TestParseInventory:
 class TestParseProbe:
     def test_normal(self):
         stdout = (
-            "@@boot_id\nabc-123\n"
+            "@@boot_id\nAbC-123\n"
             "@@uname\n5.14.0-503.14.1.el9_5.x86_64\n"
             "@@default\n/boot/vmlinuz-5.14.0-503.14.1.el9_5.x86_64\n"
         )

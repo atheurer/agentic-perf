@@ -18,6 +18,7 @@ import paths  # noqa: F401
 from agents.provisioning.agent import ProvisioningAgent
 from agents.provisioning.kernel import new_intent
 from providers.rhel_kernel import KernelSpec
+from tests.fake_rhel import tuning_contract_fields
 from tests.test_provisioning_kernel_tools import KERNEL_B, kernel_step_ticket
 
 HOSTS = ["10.0.0.1", "10.0.0.2"]
@@ -31,7 +32,8 @@ def _make_agent() -> ProvisioningAgent:
     agent.tools = []
     agent._tool_handlers = {}
     agent._events = None
-    agent._mcp = None
+    agent._mcp = AsyncMock()
+    agent._mcp.call_tool.return_value = {"transition_state": "verified"}
     agent._stop_requested = False
     agent._client = AsyncMock()
     agent._ticket_id = "PERF-TEST"
@@ -85,7 +87,9 @@ def _ticket_with_intent(transition_state: str | None = None) -> tuple[dict, dict
                 "hosts": {
                     host: {
                         "state": "verified" if verified else "reconnect_timeout",
-                        "post_boot_id": f"boot-{host}" if verified else None,
+                        "post_boot_id": "22222222-2222-2222-2222-222222222222"
+                        if verified
+                        else None,
                         "pre_boot_id": "previous-boot",
                         "reboot_issued": verified,
                         "reboot_pending": not verified,
@@ -525,13 +529,161 @@ class TestCompletionDerivesVerification:
         )
 
     @pytest.mark.asyncio
-    async def test_single_ticket_read_serves_gate_and_projection(self):
+    async def test_validated_submit_uses_one_live_probe(self):
         agent = _make_agent()
         ticket, _ = _ticket_with_intent("verified")
         agent._get_ticket = AsyncMock(return_value=copy.deepcopy(ticket))
         agent._plan_controls_next_transition = AsyncMock(return_value=True)
         agent._transition_ticket = AsyncMock()
 
-        await agent._handle_completion("PERF-TEST", _llm_response(COMPLETE))
+        response = _llm_response(COMPLETE)
+        assert (
+            await agent._validate_submit_call("PERF-TEST", response.tool_calls[0])
+            is None
+        )
+        await agent._handle_completion("PERF-TEST", response)
+        agent._mcp.call_tool.assert_awaited_once()
 
-        agent._get_ticket.assert_awaited_once()
+
+class TestTuningGate:
+    """A verified kernel is not enough: post-reboot tuning must be verified."""
+
+    @staticmethod
+    def _with_tuning(ticket: dict, *, verify_hosts: tuple[str, ...] = ()) -> dict:
+        cf = ticket["custom_fields"]
+        cf["configuration_applied"] = {"irq_pinning": "cpu2 verified"}
+        transition = cf["kernel_transitions"]["2"]
+        transition["reboot_intents"] = [
+            {
+                "id": f"{host}:2026-01-01T00:00:00Z",
+                "host": host,
+                "at": "2026-01-01T00:00:00Z",
+                "reason": "kernel transition",
+                "requested_preserve_tuning": "auto",
+                "preserve_tuning": False,
+                "boot_id_before": "previous-boot",
+            }
+            for host in HOSTS
+        ]
+        cf.update(tuning_contract_fields(HOSTS))
+        transition["tuning_verifications"] = [
+            {
+                "host": host,
+                "at": "2026-01-01T00:10:00Z",
+                "interface": "eth0",
+                "verified_elements": ["qdisc"],
+                "element_values": {"qdisc": "pfifo_fast"},
+                "ok": True,
+                "failed": [],
+                "boot_id": "22222222-2222-2222-2222-222222222222",
+                "contract_hash": "abc123",
+            }
+            for host in verify_hosts
+        ]
+        return ticket
+
+    @pytest.mark.asyncio
+    async def test_missing_post_reboot_verification_blocks_completion(self):
+        agent = _make_agent()
+        ticket, _ = _ticket_with_intent("verified")
+        ticket = self._with_tuning(ticket)
+        agent._get_ticket = AsyncMock(return_value=ticket)
+        is_kernel, ok, verification = await agent._kernel_step_verification(
+            "PERF-TEST", ticket
+        )
+        assert is_kernel is True
+        assert ok is False
+        assert "tuning" in verification["details"]
+        for host in HOSTS:
+            assert host in verification["details"]
+
+    @pytest.mark.asyncio
+    async def test_verified_tuning_after_reboot_allows_completion(self):
+        agent = _make_agent()
+        ticket, _ = _ticket_with_intent("verified")
+        ticket = self._with_tuning(ticket, verify_hosts=tuple(HOSTS))
+        agent._get_ticket = AsyncMock(return_value=ticket)
+        is_kernel, ok, verification = await agent._kernel_step_verification(
+            "PERF-TEST", ticket
+        )
+        assert is_kernel is True
+        assert ok is True
+
+    @pytest.mark.parametrize("handoff", [False, True])
+    async def test_kernel_completion_comments_declaration_warnings(
+        self, handoff: bool
+    ) -> None:
+        from agents.provisioning.host_state import contract_field
+
+        agent = _make_agent()
+        ticket, _ = _ticket_with_intent("verified")
+        self._with_tuning(ticket, verify_hosts=() if handoff else tuple(HOSTS))
+        agent._get_ticket = AsyncMock(return_value=ticket)
+        agent._plan_controls_next_transition = AsyncMock(return_value=True)
+        warning = "eno2: explicitly removed verified interface"
+
+        if handoff:
+            assert (
+                await agent._run_kernel_step(ticket["id"], ticket, agent._mcp)
+                == "handoff"
+            )
+            self._with_tuning(ticket, verify_hosts=tuple(HOSTS))
+        ticket["custom_fields"][contract_field(HOSTS[0])]["warnings"] = [warning]
+        if handoff:
+            response = _llm_response(COMPLETE)
+            assert (
+                await agent._validate_submit_call(ticket["id"], response.tool_calls[0])
+                is None
+            )
+            await agent._handle_completion(ticket["id"], response)
+        else:
+            await agent._run_kernel_step(ticket["id"], ticket, agent._mcp)
+        comments = [
+            c.args[1]
+            for c in agent._add_comment.await_args_list
+            if warning in c.args[1]
+        ]
+        assert len(comments) == 1
+        assert "**Provisioning Complete**" in comments[0]
+        assert f"{HOSTS[0]}: {warning}" in comments[0]
+
+
+class TestKernelSubmissionPreservesTuningEvidence:
+    @pytest.mark.asyncio
+    async def test_prior_configuration_applied_survives_the_kernel_step(self):
+        agent = _make_agent()
+        ticket, _ = _ticket_with_intent("verified")
+        ticket["custom_fields"]["configuration_applied"] = {
+            "qdisc": "pfifo_fast",
+            "irq_pinning": "cpu2 verified",
+        }
+        agent._get_ticket = AsyncMock(return_value=copy.deepcopy(ticket))
+        agent._plan_controls_next_transition = AsyncMock(return_value=True)
+        agent._transition_ticket = AsyncMock()
+        response = _llm_response(
+            dict(
+                COMPLETE,
+                configuration_applied={"kernel_transition": {"step_id": 2}},
+            )
+        )
+
+        with patch("providers.workspace.manager.WorkspaceManager.save_file"):
+            await agent._handle_completion("PERF-TEST", response)
+
+        fields = agent._update_fields.await_args_list[0].args[1]
+        applied = fields["configuration_applied"]
+        assert applied["qdisc"] == "pfifo_fast"
+        assert applied["irq_pinning"] == "cpu2 verified"
+        assert applied["kernel_transition"]["step_id"] == 2
+
+
+async def test_rejected_submission_preserves_configuration_applied():
+    agent = _make_agent()
+    ticket, _ = _ticket_with_intent("verified")
+    fields = ticket["custom_fields"]
+    fields["configuration_applied"] = {"qdisc": "fq"}
+    agent._get_ticket = AsyncMock(return_value=ticket)
+    error = await agent._validate_submit_call(ticket["id"], _submit_call(COMPLETE))
+    assert "declare the tuning contract first" in error
+    fields.update(agent._update_fields.await_args.args[1])
+    assert fields["configuration_applied"] == {"qdisc": "fq"}

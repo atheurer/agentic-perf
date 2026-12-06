@@ -2891,6 +2891,7 @@ async def build_ssh_from_ticket(
     state_store_url: str | None = None,
     *,
     ticket: dict[str, Any] | None = None,
+    resource_stack: AsyncExitStack | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Create an SSHExecutor from a ticket snapshot and custom_fields.
 
@@ -2934,21 +2935,23 @@ async def build_ssh_from_ticket(
     # Rebuilding the executor (for a new ticket or server reinitialization)
     # closes its predecessor's key material and TraceClient transport first.
     global _ssh_key_stack
-    if _ssh_key_stack is not None:
-        await _ssh_key_stack.aclose()
-    _ssh_key_stack = AsyncExitStack()
+    local_process = resource_stack is None
+    if resource_stack is None:
+        if _ssh_key_stack is not None:
+            await _ssh_key_stack.aclose()
+        resource_stack = _ssh_key_stack = AsyncExitStack()
 
     vault_secret_name = _resolve_vault_secret_name(fields)
     resolved_key = ssh_key
     if vault_secret_name:
         sp = build_secrets_provider()
-        resolved_key = await _ssh_key_stack.enter_async_context(
+        resolved_key = await resource_stack.enter_async_context(
             resolve_ssh_key(ssh_key, sp, vault_secret_name),
         )
 
     trace_recorder = TraceClient(state_store_url, api_token) if api_token else None
     if trace_recorder is not None:
-        _ssh_key_stack.callback(trace_recorder.close)
+        resource_stack.callback(trace_recorder.close)
     trace_context = trace_context_from_environment(
         ticket_id=ticket_id, agent_id=os.environ.get("AGENT_NAME")
     ) or new_trace_context(
@@ -2957,7 +2960,8 @@ async def build_ssh_from_ticket(
     )
     # A local MCP process is ticket-owned. Bind its inherited context before
     # callers initialize caches or providers that may perform audited actions.
-    bind_trace_context(trace_context)
+    if local_process:
+        bind_trace_context(trace_context)
     return SSHExecutor(
         user=ssh_user,
         key_path=resolved_key,

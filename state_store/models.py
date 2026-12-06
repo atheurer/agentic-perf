@@ -19,6 +19,169 @@ from providers.iteration_budget import ITERATION_BUDGET_FIELD
 from providers.tracing import PayloadDescriptor
 
 
+def is_tuning_field(key: str) -> bool:
+    return key in ("tuning_contract", "tuning_evidence") or key.startswith(
+        ("tuning_contract:", "tuning_evidence:")
+    )
+
+
+def has_tuning_fields(fields: dict[str, Any]) -> bool:
+    return any(is_tuning_field(k) for k in fields)
+
+
+class TuningContractConflict(ValueError):
+    def __init__(self, key: str, current: dict | None) -> None:
+        self.key = key
+        self.current = current
+        super().__init__("tuning contract revision changed")
+
+
+def apply_tuning_updates(
+    current: dict, fields: dict, expected_versions: dict, append_evidence: dict
+) -> dict:
+    """Capture the previous declaration and resolve explicit merges under the store lock."""
+    from agents.provisioning.host_state import (
+        canonical_host,
+        contract_field,
+        contract_records_by_host,
+        evidence_field,
+        retain_verifications,
+        retained_interfaces,
+        target_boot_evidence,
+        validate_contract_interfaces,
+    )
+
+    evidence_updates = {}
+    if any(is_tuning_field(k) and not k.startswith("tuning_contract:") for k in fields):
+        raise ValueError(
+            "use append_evidence for evidence and revisioned fields for contracts"
+        )
+    for key, record in append_evidence.items():
+        host, nic = record.get("host"), record.get("interface")
+        if (
+            not isinstance(host, str)
+            or not isinstance(nic, str)
+            or key != evidence_field(host, nic)
+        ):
+            raise ValueError("invalid tuning evidence identity")
+        stored = current.get(key)
+        records = stored.get("records") if isinstance(stored, dict) else None
+        history = (
+            [
+                r
+                for r in records
+                if isinstance(r, dict)
+                and r.get("host") == host
+                and r.get("interface") == nic
+            ]
+            if isinstance(records, list)
+            else []
+        )
+        identity = ("host", "interface", "at", "boot_id", "contract_hash")
+        for i, old in enumerate(history):
+            if all(old.get(k) == record.get(k) for k in identity):
+                # On a collision keep failure visible even when success is replayed.
+                if old.get("ok") is True and record.get("ok") is not True:
+                    history = [*history[:i], record, *history[i + 1 :]]
+                break
+        else:
+            history = retain_verifications([*history, record])
+        evidence_updates[key] = {"host": host, "interface": nic, "records": history}
+
+    updates = {**fields, **evidence_updates}
+    contract_keys = {k for k in fields if k.startswith("tuning_contract:")}
+    if contract_keys != expected_versions.keys():
+        raise ValueError("each tuning contract requires an expected version")
+    for key in contract_keys:
+        value = fields[key]
+        if not isinstance(value, dict) or not isinstance(value.get("host"), str):
+            raise ValueError("tuning contract requires a host")
+        entry = dict(value)
+        host = canonical_host(entry["host"], current)
+        if (
+            key != contract_field(host)
+            or entry.get("version") != 2
+            or entry.get("complete") is not True
+        ):
+            raise ValueError("invalid tuning contract identity or schema")
+        interfaces = entry.get("interfaces")
+        if not isinstance(interfaces, dict) or not interfaces:
+            raise ValueError(
+                f"{host}: declare at least one interface with verifiable settings"
+            )
+        previous = contract_records_by_host(current).get(host)
+        revision = previous.get("revision", 0) if previous else 0
+        if expected_versions[key] != revision:
+            raise TuningContractConflict(key, previous)
+        entry["revision"] = revision + 1
+        if not isinstance(entry.get("warnings", []), list) or not all(
+            isinstance(w, str) for w in entry.get("warnings", [])
+        ):
+            raise ValueError("warnings must be a list of strings")
+        merge = entry.pop("replace", True) is False
+        remove = entry.pop("remove_interfaces", [])
+        if not isinstance(remove, list) or not all(
+            isinstance(n, str) and n.strip() for n in remove
+        ):
+            raise ValueError("remove_interfaces must list interface names")
+        if interfaces.keys() & set(remove):
+            raise ValueError("cannot declare and remove the same interface")
+        old = previous["interfaces"] if previous else {}
+        omitted = old.keys() - interfaces.keys()
+        evidence = list(target_boot_evidence(current | evidence_updates, host))
+        protected = {rec["interface"] for rec in evidence}
+        retained = retained_interfaces(
+            old, interfaces, replace=not merge, remove=remove, evidence=evidence
+        )
+        entry["interfaces"] = validate_contract_interfaces({**retained, **interfaces})
+        if previous:
+            entry["previous"] = {k: v for k, v in previous.items() if k != "previous"}
+            interfaces = {nic: entry["interfaces"][nic] for nic in interfaces}
+            warnings = set(entry.get("warnings", []))
+            if isinstance(previous.get("warnings"), list):
+                warnings.update(
+                    w
+                    for w in previous["warnings"]
+                    if isinstance(w, str)
+                    and (
+                        (merge and w.partition(": ")[0] in retained)
+                        or w.endswith(": explicitly removed verified interface")
+                        or ": dropped verified " in w
+                    )
+                )
+            warnings.difference_update(
+                f"{nic}: explicitly removed verified interface" for nic in interfaces
+            )
+            warnings.difference_update(
+                f"{nic}: dropped verified {element}"
+                for nic, item in interfaces.items()
+                for element in item["elements"]
+            )
+            warnings.update(
+                f"{nic}: explicitly removed verified interface"
+                for nic in omitted.intersection(remove, protected)
+            )
+            for rec in evidence:
+                nic = rec["interface"]
+                if nic not in interfaces or not isinstance(old.get(nic), dict):
+                    continue
+                previous_elements = old[nic].get("elements")
+                verified = rec.get("verified_elements")
+                if not isinstance(previous_elements, dict) or not isinstance(
+                    verified, list
+                ):
+                    continue
+                removed = previous_elements.keys() - interfaces[nic]["elements"].keys()
+                warnings.update(
+                    f"{nic}: dropped verified {element}"
+                    for element in removed
+                    if element in verified
+                )
+            entry["warnings"] = sorted(warnings)
+        updates[key] = entry
+    return updates
+
+
 def contains_kernel_reserved(value: object) -> bool:
     """Reject caller-supplied control records, including nested import payloads."""
     if isinstance(value, dict):
@@ -324,7 +487,9 @@ class CreateTicketRequest(BaseModel):
             raise ValueError("host_bindings is an application-owned registry")
         if "foreman_reinstall_state" in self.custom_fields:
             raise ValueError("Foreman reinstall checkpoints are server-owned")
-        if contains_kernel_reserved(self.custom_fields):
+        if has_tuning_fields(self.custom_fields) or contains_kernel_reserved(
+            self.custom_fields
+        ):
             raise ValueError("kernel control and approval fields are server-owned")
         if ITERATION_BUDGET_FIELD in self.custom_fields:
             raise ValueError("iteration budget records are reserved")
@@ -346,7 +511,7 @@ class TransitionRequest(BaseModel):
 class KernelControlRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["intent", "transition"]
+    kind: Literal["intent", "transition", "dispatch_boots"]
     record_id: str = Field(min_length=1, max_length=255)
     expected_version: StrictInt = Field(ge=0)
     record: dict[str, Any]
@@ -381,7 +546,9 @@ class HarnessInstallsRequest(BaseModel):
 
 
 class UpdateFieldsRequest(BaseModel):
-    fields: dict[str, Any]
+    fields: dict[str, Any] = Field(default_factory=dict)
+    append_evidence: dict[str, dict] = Field(default_factory=dict)
+    expected_contract_versions: dict[str, StrictInt] = Field(default_factory=dict)
     require_unsuperseded_validation_id: StrictStr | None = Field(
         default=None, min_length=1, max_length=255
     )

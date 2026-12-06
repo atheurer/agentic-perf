@@ -279,7 +279,7 @@ class ProbeResult:
 
 def parse_probe(stdout: str) -> ProbeResult:
     sections = _split_sections(stdout)
-    boot_id = sections.get("boot_id", "").strip()
+    boot_id = sections.get("boot_id", "").strip().lower()
     kernel = sections.get("uname", "").strip()
     default_entry = sections.get("default", "").strip()
     if not boot_id or not kernel:

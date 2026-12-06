@@ -19,7 +19,10 @@ from ..models import (
     HostBindingsRequest,
     KernelControlRequest,
     TicketStatus,
+    TuningContractConflict,
     UpdateFieldsRequest,
+    has_tuning_fields,
+    is_tuning_field,
 )
 from ..store import (
     ClaimFenceError,
@@ -96,10 +99,12 @@ _HEAVY_FIELDS = {
 
 def _strip_heavy_fields(ticket: dict) -> dict:
     cf = ticket.get("custom_fields")
-    if cf and any(k in cf for k in _HEAVY_FIELDS):
+    if cf:
         ticket = dict(ticket)
         ticket["custom_fields"] = {
-            k: v for k, v in cf.items() if k not in _HEAVY_FIELDS
+            k: v
+            for k, v in cf.items()
+            if k not in _HEAVY_FIELDS and not is_tuning_field(k)
         }
     return ticket
 
@@ -351,14 +356,15 @@ def kernel_control(ticket_id: str, body: KernelControlRequest, request: Request)
         ticket = store.get_ticket(ticket_id)
         require_write_access(_get_principal(request), ticket, _is_multi_user(request))
         session_id, epoch, claim_id, leader_only = mutation_fence(request)
-        if leader_only:
-            raise ValueError("kernel control requires a provisioning claim")
+        if leader_only != (body.kind == "dispatch_boots"):
+            raise ValueError("invalid kernel control fence scope")
         return store.kernel_control(
             ticket_id,
             body.kind,
             body.record_id,
             body.expected_version,
             body.record,
+            leader_only=leader_only,
             session_id=session_id,
             epoch=epoch,
             claim_id=claim_id,
@@ -381,6 +387,12 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
     require_write_access(_get_principal(request), ticket, _is_multi_user(request))
 
     fields = body.fields
+    if (body.append_evidence or has_tuning_fields(fields)) and _get_principal(
+        request
+    ).kind != "service":
+        raise HTTPException(
+            status_code=403, detail="Tuning evidence requires service authentication"
+        )
     if (
         "foreman_reinstall_state" in fields
         and _get_principal(request).kind != "service"
@@ -424,6 +436,8 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
                 body.require_unsuperseded_validation_id
             ),
             expected_execution_plan=body.expected_execution_plan,
+            expected_contract_versions=body.expected_contract_versions,
+            append_evidence=body.append_evidence,
             expected_comparison_evidence=(
                 body.expected_comparison_evidence.model_dump()
                 if body.expected_comparison_evidence is not None
@@ -444,6 +458,10 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
             # Re-fetch so the response includes the comment
             result = store.get_ticket(ticket_id).model_dump(mode="json")
         return result
+    except TuningContractConflict as exc:
+        raise HTTPException(
+            status_code=409, detail={"field": exc.key, "current": exc.current}
+        ) from exc
     except ClaimFenceError as e:
         raise HTTPException(
             status_code=409,

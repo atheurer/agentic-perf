@@ -873,8 +873,8 @@ class ProvisioningAgent(AgentBase):
         elif reboot_reconciliation_available:
             transition_comment = (
                 "The reboot checkpoint is durable. Use verify_kernel_state with "
-                "the full assigned host list to reconcile it; this check is "
-                "read-only and will not issue another reboot. If the checkpoint "
+                "the full assigned host list to reconcile it. This check "
+                "updates host checkpoints without issuing another reboot. If the checkpoint "
                 "cannot be verified, a host owner must reconcile the host state."
             )
         else:
@@ -961,13 +961,17 @@ class ProvisioningAgent(AgentBase):
 
     async def _run_kernel_step(
         self, ticket_id: str, ticket: dict[str, Any], mcp: Any
-    ) -> None:
+    ) -> str | None:
         """Drive a kernel transition step with fixed tool calls.
 
         Order: inventory -> prepare (persisted intent) -> approval pause ->
         the intent's actions (install, select_default, reboot) -> submit.
         The human reply to the approval is interpreted by a strict pattern,
         never by a model; anything that is not a clear yes is a rejection.
+
+        Returns ``"handoff"`` when the kernel is verified but the reboot
+        invalidated host tuning and the model must re-apply and verify it;
+        every other path returns ``None`` (the step is finished or paused).
         """
         from agents.provisioning.kernel import (
             authorized_kernel_hosts,
@@ -1216,7 +1220,44 @@ class ProvisioningAgent(AgentBase):
                     )
                 ],
             )
+            self._live_checked_submit = completion.tool_calls[0]
             await self._handle_completion(ticket_id, completion)
+
+        from agents.provisioning.host_state import blocking, gate_for_ticket
+        from agents.provisioning.kernel import verification_from_transition
+
+        async def handoff(blocked: dict[str, Any]) -> str:
+            self._tuning_handoff = self._tuning_handoff_comment(blocked)
+            await self._add_comment(ticket_id, self._tuning_handoff)
+            return "handoff"
+
+        if not prior_unresolved:
+            ticket, error = await self._refresh_verified_kernel(
+                ticket_id, ticket, step, mcp
+            )
+            if error:
+                await self._kernel_step_stop(
+                    ticket_id,
+                    "dispatch boot needs live kernel verification; retry reconciliation",
+                    error,
+                )
+                return
+            cf = ticket.get("custom_fields") or {}
+        if not prior_unresolved and verification_from_transition(ticket, step_id)[0]:
+            tuning_gate = gate_for_ticket(cf, step_id)
+            blocked = blocking(tuning_gate)
+            if await cleanup_final_repo():
+                if blocked:
+                    return await handoff(blocked)
+                transition = read_transition(cf, step_id)
+                intent_id = transition.get("intent_id")
+                intent = read_intents(cf).get(intent_id, {})
+                await submit_kernel_completion(
+                    intent.get("actions_required", []),
+                    intent_id,
+                    transition.get("approval_request_id"),
+                )
+            return
 
         if prior_unresolved:
             unresolved_step = prior_unresolved.get("record_id")
@@ -1256,10 +1297,17 @@ class ProvisioningAgent(AgentBase):
                         "approval_request_id"
                     )
                     if await cleanup_final_repo():
+                        latest = await self._get_ticket(ticket_id)
+                        tuning_gate = gate_for_ticket(
+                            latest.get("custom_fields"), step_id
+                        )
+                        blocked = blocking(tuning_gate)
+                        if blocked:
+                            return await handoff(blocked)
                         await submit_kernel_completion(actions, intent_id, approval_id)
                     return
                 await stop_kernel_step(
-                    "the prior reboot remains unresolved after read-only verification; "
+                    "the prior reboot remains unresolved after live verification; "
                     "a host owner must reconcile it before kernel actions can resume",
                     reconciliation,
                     reboot_intent_id=(
@@ -1435,6 +1483,8 @@ class ProvisioningAgent(AgentBase):
                     expected_kernel=spec.release,
                     approval_request_id=approval_id,
                     reboot_policy=reboot_policy,
+                    reason=f"kernel transition to {spec.release}",
+                    preserve_tuning="auto",
                 )
                 await self._add_comment(
                     ticket_id,
@@ -1475,6 +1525,19 @@ class ProvisioningAgent(AgentBase):
                         reboot_intent_id=intent_id,
                     )
                     return
+                tuning_gate = result.get("tuning_gate") or {}
+                blocked_tuning = {
+                    host: decision
+                    for host, decision in tuning_gate.items()
+                    if isinstance(decision, dict) and decision.get("action") != "ok"
+                }
+                if blocked_tuning:
+                    # The fixed command list has no tuning tools. Hand the
+                    # post-reboot half of the transition to the model instead
+                    # of submitting a completion the gate would refuse.
+                    if not await cleanup_final_repo():
+                        return
+                    return await handoff(blocked_tuning)
                 continue
             else:
                 await stop_kernel_step(
@@ -1535,8 +1598,57 @@ class ProvisioningAgent(AgentBase):
             return
         await submit_kernel_completion(actions, intent_id, approval_id)
 
+    @staticmethod
+    def _tuning_handoff_comment(blocked: dict[str, Any]) -> str:
+        """Operator/agent-facing reason the kernel step is not complete."""
+        from agents.provisioning.host_state import tuning_instructions
+
+        return (
+            "**Kernel verified; host tuning requires attention**\n\n"
+            + tuning_instructions(blocked)
+        )
+
+    async def _refresh_verified_kernel(
+        self, ticket_id: str, ticket: dict[str, Any], step: tuple, mcp: Any
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Reconcile a verified checkpoint or dispatch rewind with the current boot."""
+        from agents.provisioning.kernel import (
+            authorized_kernel_hosts,
+            read_transition,
+            verification_from_transition,
+        )
+
+        step_id, spec = step
+        transition = read_transition(ticket.get("custom_fields") or {}, step_id)
+        if not verification_from_transition(ticket, step_id)[0] and not any(
+            "dispatch_boot_id" in record
+            for record in transition.get("hosts", {}).values()
+        ):
+            return ticket, None
+        if mcp is None:
+            return ticket, {"error": "live kernel verification is unavailable"}
+        result = await self._kernel_tool(
+            mcp,
+            "verify_kernel_state",
+            hosts=sorted(authorized_kernel_hosts(ticket)),
+            expected_kernel=spec.release,
+        )
+        latest = await self._get_ticket(ticket_id)
+        if (
+            result.get("transition_state") != "verified"
+            or not verification_from_transition(latest, step_id)[0]
+        ):
+            return latest, result or {
+                "error": "could not confirm dispatch boot identity"
+            }
+        return latest, None
+
     async def _kernel_step_verification(
-        self, ticket_id: str, ticket: dict[str, Any] | None = None
+        self,
+        ticket_id: str,
+        ticket: dict[str, Any] | None = None,
+        *,
+        refresh: bool = True,
     ) -> tuple[bool, bool, dict[str, str]]:
         """Return (is_kernel_step, verified, verification) from the checkpoint.
 
@@ -1569,7 +1681,55 @@ class ProvisioningAgent(AgentBase):
         step = current_kernel_step(ticket)
         if step is None:
             return False, False, {}
+        if refresh:
+            ticket, error = await self._refresh_verified_kernel(
+                ticket_id, ticket, step, getattr(self, "_mcp", None)
+            )
+            if error:
+                return (
+                    True,
+                    False,
+                    {
+                        "status": "not_verified",
+                        "details": "Live kernel and boot verification failed; retry verify_kernel_state.",
+                    },
+                )
         ok, verification = verification_from_transition(ticket, step[0])
+        if ok:
+            from agents.provisioning.host_state import (
+                gate_for_ticket,
+                tuning_instructions,
+            )
+
+            decisions = gate_for_ticket(ticket.get("custom_fields") or {}, step[0])
+            if decisions:
+                blocked = {
+                    host: decision
+                    for host, decision in decisions.items()
+                    if decision.get("action") != "ok"
+                }
+                if blocked:
+                    return (
+                        True,
+                        False,
+                        {
+                            "status": "not_verified",
+                            "details": (
+                                "the kernel is verified but host tuning is not "
+                                "yet verified after the reboot: "
+                                + tuning_instructions(blocked)
+                            ),
+                        },
+                    )
+                warnings = [
+                    f"- {host}: {message}"
+                    for host, decision in decisions.items()
+                    for message in decision.get("warnings", [])
+                ]
+                if warnings:
+                    verification["details"] += (
+                        "\n\n**Host tuning warnings**\n" + "\n".join(warnings)
+                    )
         return True, ok, verification
 
     async def _validate_submit_call(
@@ -1711,6 +1871,8 @@ class ProvisioningAgent(AgentBase):
                 verified,
                 verification,
             ) = await self._kernel_step_verification(ticket_id)
+            if is_kernel_step and verified:
+                self._live_checked_submit = submit_call
             if is_kernel_step and not verified:
                 details = verification.get("details", "no checkpoint")
                 if "may still be running" in details:
@@ -1719,6 +1881,8 @@ class ProvisioningAgent(AgentBase):
                         "submit completion. A host owner must reconcile it, and "
                         f"automated resumption is currently unavailable ({details})"
                     )
+                elif "tuning" in details:
+                    errors.append(details)
                 else:
                     errors.append(
                         "this is a kernel transition step and its checkpoint is not "
@@ -1742,7 +1906,6 @@ class ProvisioningAgent(AgentBase):
                     "details": "The latest provisioning submission was rejected.",
                 },
                 "harness_version": "unknown",
-                "configuration_applied": {},
                 "k3s_installed": False,
                 "k3s_version": "",
             },
@@ -2062,124 +2225,145 @@ class ProvisioningAgent(AgentBase):
         infra_server = str(Path(__file__).parent.parent / "infra" / "server.py")
 
         mcp = AgentMCPClient()
-        await mcp.connect_ticket_server(
-            prov_server,
-            name="provisioning",
-            ticket_id=ticket_id,
-            state_store_url=self.store_url,
-            agent_name=self.agent_name,
-        )
-        await mcp.connect_ticket_server(
-            infra_server,
-            name="infra",
-            ticket_id=ticket_id,
-            state_store_url=self.store_url,
-            agent_name=self.agent_name,
-        )
+        try:
+            await mcp.connect_ticket_server(
+                prov_server,
+                name="provisioning",
+                ticket_id=ticket_id,
+                state_store_url=self.store_url,
+                agent_name=self.agent_name,
+            )
+            await mcp.connect_ticket_server(
+                infra_server,
+                name="infra",
+                ticket_id=ticket_id,
+                state_store_url=self.store_url,
+                agent_name=self.agent_name,
+            )
 
-        self._mcp = mcp
+            self._mcp = mcp
+            self._tuning_handoff = ""
 
-        # Resolve whether this harness is self-installing
-        # (no host-side provisioning needed). Cache it for
-        # use by _apply_tool_scoping and the auto-complete check.
-        ticket = await self._get_ticket(ticket_id)
-        cf = ticket.get("custom_fields", {})
-        harness = self._effective_harness(
-            cf.get("directives", {}), getattr(self, "_skill_provider", None)
-        )
-        self._harness_self_installing = await self._is_self_installing(harness)
-        is_jumpstarter = cf.get("resource_provider") == "jumpstarter"
+            # Resolve whether this harness is self-installing
+            # (no host-side provisioning needed). Cache it for
+            # use by _apply_tool_scoping and the auto-complete check.
+            ticket = await self._get_ticket(ticket_id)
+            cf = ticket.get("custom_fields", {})
+            harness = self._effective_harness(
+                cf.get("directives", {}), getattr(self, "_skill_provider", None)
+            )
+            self._harness_self_installing = await self._is_self_installing(harness)
+            is_jumpstarter = cf.get("resource_provider") == "jumpstarter"
 
-        # A kernel transition step has no decisions left for a model to make:
-        # the plan names the kernel, the ticket names the hosts, and every
-        # action is a fixed, audited tool call.  Run it in code (the same
-        # pattern as deterministic Jumpstarter provisioning) unless the
-        # ticket explicitly asks for the LLM path.
-        if self._kernel_step_is_deterministic(cf):
-            try:
-                await self._run_kernel_step(ticket_id, ticket, mcp)
-            finally:
-                await mcp.disconnect()
-                self._mcp = None
-            return
+            # A kernel transition step has no decisions left for a model to make:
+            # the plan names the kernel, the ticket names the hosts, and every
+            # action is a fixed, audited tool call.  Run it in code (the same
+            # pattern as deterministic Jumpstarter provisioning) unless the
+            # ticket explicitly asks for the LLM path.
+            if self._kernel_step_is_deterministic(cf):
+                if await self._run_kernel_step(ticket_id, ticket, mcp) != "handoff":
+                    return
+                logger.info(
+                    "[provisioning] %s: kernel verified; handing tuning decisions to the model",
+                    ticket_id,
+                )
 
-        if is_jumpstarter and (not harness or self._harness_self_installing):
-            # Platform agent already provisioned the
-            # board. For self-installing harnesses,
-            # there's nothing more to do — unless
-            # system_config directives require post-
-            # flash configuration.
-            if cf.get("platform_ready") and cf.get("hosts_provisioned"):
-                directives = cf.get("directives", {})
-                system_config = directives.get("system_config")
-                # Fall back to custom_fields.system_config when
-                # directives has no system_config, or triage
-                # stored a description string instead of a list.
-                if not isinstance(system_config, list) or not system_config:
-                    system_config = cf.get("system_config", [])
-                if system_config:
-                    hosts = cf["hosts_provisioned"]
-                    await self._apply_system_config(
-                        ticket_id,
-                        hosts,
-                        system_config,
-                        cf,
-                    )
-                    # Abort if any system_config operation
-                    # failed — proceeding to benchmark with
-                    # incomplete configuration is meaningless.
-                    updated = await self._get_ticket(ticket_id)
-                    config_errors = updated.get("custom_fields", {}).get(
-                        "system_config_errors", []
-                    )
-                    if config_errors:
-                        await self._add_comment(
-                            ticket_id,
-                            "**Provisioning aborted:** "
-                            "system_config errors prevent "
-                            "meaningful benchmark execution.",
-                        )
-                        await self._transition_ticket(
-                            ticket_id,
-                            "awaiting_customer_guidance",
-                            comment=(
-                                "System configuration failed. "
-                                "Review errors above and "
-                                "decide whether to retry "
-                                "or abort."
-                            ),
-                        )
-                        await mcp.disconnect()
-                        self._mcp = None
-                        return
+            else:
                 from agents.provisioning.kernel import current_kernel_step
 
-                if current_kernel_step({"custom_fields": cf}) is None:
-                    await self._auto_complete_jumpstarter(
-                        ticket_id,
-                        cf,
+                if step := current_kernel_step(ticket):
+                    ticket, error = await self._refresh_verified_kernel(
+                        ticket_id, ticket, step, mcp
                     )
-                    await mcp.disconnect()
-                    self._mcp = None
-                    return
+                    if error:
+                        await self._kernel_step_stop(
+                            ticket_id,
+                            "live kernel verification failed on resume",
+                            error,
+                        )
+                        return
+                    cf = ticket.get("custom_fields", {})
 
-        mcp_tools = await mcp.list_tools()
-        self._install_mcp_tools(mcp_tools)
+            if (
+                not self._tuning_handoff
+                and is_jumpstarter
+                and (not harness or self._harness_self_installing)
+            ):
+                # Platform agent already provisioned the
+                # board. For self-installing harnesses,
+                # there's nothing more to do — unless
+                # system_config directives require post-
+                # flash configuration.
+                if cf.get("platform_ready") and cf.get("hosts_provisioned"):
+                    directives = cf.get("directives", {})
+                    system_config = directives.get("system_config")
+                    # Fall back to custom_fields.system_config when
+                    # directives has no system_config, or triage
+                    # stored a description string instead of a list.
+                    if not isinstance(system_config, list) or not system_config:
+                        system_config = cf.get("system_config", [])
+                    if system_config:
+                        hosts = cf["hosts_provisioned"]
+                        await self._apply_system_config(
+                            ticket_id,
+                            hosts,
+                            system_config,
+                            cf,
+                        )
+                        # Abort if any system_config operation
+                        # failed — proceeding to benchmark with
+                        # incomplete configuration is meaningless.
+                        updated = await self._get_ticket(ticket_id)
+                        config_errors = updated.get("custom_fields", {}).get(
+                            "system_config_errors", []
+                        )
+                        if config_errors:
+                            await self._add_comment(
+                                ticket_id,
+                                "**Provisioning aborted:** "
+                                "system_config errors prevent "
+                                "meaningful benchmark execution.",
+                            )
+                            await self._transition_ticket(
+                                ticket_id,
+                                "awaiting_customer_guidance",
+                                comment=(
+                                    "System configuration failed. "
+                                    "Review errors above and "
+                                    "decide whether to retry "
+                                    "or abort."
+                                ),
+                            )
+                            return
+                    from agents.provisioning.kernel import current_kernel_step
 
-        # For Jumpstarter with non-self-installing
-        # harnesses, keep install tools but don't
-        # attach Jumpstarter MCP (platform agent
-        # handled device operations).
-        # For non-Jumpstarter, apply harness-based
-        # scoping as before.
-        if not is_jumpstarter:
-            self._apply_tool_scoping(ticket)
+                    if current_kernel_step({"custom_fields": cf}) is None:
+                        await self._auto_complete_jumpstarter(
+                            ticket_id,
+                            cf,
+                        )
+                        return
 
-        try:
-            await super().run(ticket_id)
+            mcp_tools = await mcp.list_tools()
+            self._install_mcp_tools(mcp_tools)
+
+            # For Jumpstarter with non-self-installing
+            # harnesses, keep install tools but don't
+            # attach Jumpstarter MCP (platform agent
+            # handled device operations).
+            # For non-Jumpstarter, apply harness-based
+            # scoping as before.
+            if not is_jumpstarter:
+                self._apply_tool_scoping(ticket)
+
+            if self._tuning_handoff:
+                await super().run(ticket_id, handoff_message=self._tuning_handoff)
+            else:
+                await super().run(ticket_id)
         finally:
             await mcp.disconnect()
             self._mcp = None
+            self._tuning_handoff = ""
 
     def _system_prompt(self, ticket: dict[str, Any]) -> str:
         cf = ticket.get("custom_fields", {})
@@ -2384,12 +2568,18 @@ class ProvisioningAgent(AgentBase):
                     "operations could not be ruled out"
                 ),
             }
+        checked_submit = getattr(self, "_live_checked_submit", None)
+        self._live_checked_submit = None
         if prov_complete and ticket_cache is not None:
             (
                 is_kernel_step,
                 kernel_verified,
                 kernel_verification,
-            ) = await self._kernel_step_verification(ticket_id, ticket_cache)
+            ) = await self._kernel_step_verification(
+                ticket_id,
+                ticket_cache,
+                refresh=not any(tc is checked_submit for tc in response.tool_calls),
+            )
         if is_kernel_step:
             # Code decides whether a kernel step is complete: the checkpoint,
             # not the model's summary, is the evidence.
@@ -2414,13 +2604,24 @@ class ProvisioningAgent(AgentBase):
                 f"for self-installing harness {harness}"
             )
 
+        applied = self._ticket_safe_kernel_configuration(
+            result.get("configuration_applied", {})
+        )
+        prior_applied = None
+        if ticket_cache is not None:
+            prior_applied = (ticket_cache.get("custom_fields") or {}).get(
+                "configuration_applied"
+            )
+        if isinstance(prior_applied, dict) and isinstance(applied, dict):
+            # A kernel step's own submission only describes the transition;
+            # keeping the earlier tuning evidence prevents a resumed step
+            # from looking like a ticket that never requested tuning.
+            applied = {**prior_applied, **applied}
         fields = {
             "provisioning_complete": prov_complete,
             "harness_version": result.get("harness_version", "unknown"),
             "harness_name": harness,
-            "configuration_applied": self._ticket_safe_kernel_configuration(
-                result.get("configuration_applied", {})
-            ),
+            "configuration_applied": applied,
             "k3s_installed": result.get("k3s_installed", False),
             "k3s_version": result.get("k3s_version", ""),
             "provisioning_verification": verification

@@ -850,6 +850,7 @@ async def test_all_tools_use_hosts_or_targets():
             "tune_tcp",
             "pin_irq",
             "reset_irq_pinning",
+            "declare_tuning_contract",
             "verify_host_tuning",
             "get_nic_state",
             "get_irq_affinity",

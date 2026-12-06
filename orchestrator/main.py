@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -902,11 +903,10 @@ def _capture_step_results(
 # If any of these are present, the provisioning agent must have applied
 # and verified the tuning (see agents/provisioning/prompts.py) — the
 # benchmark agent has no tools to do this itself.
-_HOST_TUNING_SPEC_KEYS = (
-    "irq_pinning_cpu",
-    "combined_queues",
-    "congestion_control",
-    "qdisc",
+# One definition, shared with the provisioning tuning gate: the two must not
+# disagree about what counts as "this ticket declares host tuning".
+from agents.provisioning.host_state import (  # noqa: E402
+    requested_tuning_keys,
 )
 
 
@@ -915,8 +915,7 @@ def _missing_host_tuning(cf: dict) -> str:
     ticket's parsed_specs requires host tuning but configuration_applied
     is empty. Empty string if tuning wasn't requested or was recorded.
     """
-    parsed_specs = cf.get("parsed_specs") or {}
-    requested = [k for k in _HOST_TUNING_SPEC_KEYS if k in parsed_specs]
+    requested = requested_tuning_keys(cf)
     if requested and not cf.get("configuration_applied"):
         return ", ".join(requested)
     return ""
@@ -1014,6 +1013,107 @@ async def _apply_step_overrides(
         response.raise_for_status()
 
 
+async def _probe_benchmark_boot(ssh: Any, address: str) -> str | None:
+    from agents.provisioning.host_state import valid_boot_id
+
+    for attempt in range(3):
+        try:
+            result = await ssh.run(
+                address,
+                "cat /proc/sys/kernel/random/boot_id",
+                timeout=5,
+                mutating=False,
+            )
+            boot = result.stdout.strip().lower()
+            if result.exit_code == 0 and valid_boot_id(boot):
+                return boot
+        except Exception:
+            logger.warning("Boot identity probe failed for %s", address, exc_info=True)
+        if attempt < 2:
+            await asyncio.sleep(2 ** (attempt + 1))
+    return None
+
+
+async def _confirm_benchmark_boots(
+    ticket: dict[str, Any], store_url: str
+) -> tuple[bool, str]:
+    """Probe pinned SSH destinations at dispatch using the ticket's own executor."""
+    from agents.provisioning.host_state import (
+        blocking,
+        gate_for_ticket,
+        gate_summary,
+    )
+    from agents.server_utils import build_ssh_from_ticket
+    from providers.kernel_plan import preceding_kernel_step
+
+    cf = ticket.get("custom_fields") or {}
+    plan = cf.get("execution_plan") or {}
+    current = plan.get("current_step")
+    if current is None:
+        return True, ""
+    step = preceding_kernel_step(plan, current)
+    if not step:
+        return True, ""
+    decisions = gate_for_ticket(cf, step["id"])
+    transition = (cf.get("kernel_transitions") or {}).get(str(step["id"]), {})
+    if transition.get("state") != "verified" and not decisions:
+        return True, ""
+    if blocking(decisions):
+        return False, gate_summary(decisions)
+    from agents.provisioning.kernel import write_transition
+
+    hosts = transition["requested_hosts"]
+    addresses = transition["addresses"]
+    changed = {}
+    failures = []
+
+    for attempt in range(3):
+        async with AsyncExitStack() as stack:
+            try:
+                ssh, _ = await build_ssh_from_ticket(
+                    ticket["id"], store_url, ticket=ticket, resource_stack=stack
+                )
+            except Exception:
+                logger.warning(
+                    "Could not build benchmark boot probe executor", exc_info=True
+                )
+            else:
+                boots = await asyncio.gather(
+                    *(_probe_benchmark_boot(ssh, addresses[host]) for host in hosts)
+                )
+                break
+        if attempt < 2:
+            await asyncio.sleep(2 ** (attempt + 1))
+    else:
+        boots = [None] * len(hosts)
+
+    for host, boot in zip(hosts, boots):
+        checkpoint = transition["hosts"][host]
+        if boot is None:
+            changed[host] = None
+            failures.append(
+                f"{host}: could not confirm boot identity before benchmarking after 3 attempts"
+            )
+        elif boot != checkpoint.get("dispatch_boot_id", checkpoint.get("post_boot_id")):
+            changed[host] = boot
+            failures.append(f"{host}: boot identity changed since kernel verification")
+    if changed:
+        async with AuditedAsyncHTTPClient(
+            timeout=10, headers=_mutation_headers(None)
+        ) as client:
+            await write_transition(
+                ticket["id"],
+                step["id"],
+                transition,
+                dispatch_boots=changed,
+                dispatch_client=client,
+                store_url=store_url,
+            )
+    if failures:
+        return False, "; ".join(failures)
+    return True, ""
+
+
 async def _advance_plan(
     store_url: str,
     ticket_id: str,
@@ -1102,7 +1202,10 @@ async def _advance_plan(
                 response.raise_for_status()
                 return
 
-            missing = _missing_host_tuning(cf)
+            # Kernel steps verify the declared contract against the target boot below.
+            missing = (
+                "" if step.get("params", {}).get("kernel") else _missing_host_tuning(cf)
+            )
             if missing:
                 logger.warning(
                     f"[advance-plan] {ticket_id}: parsed_specs requests host "
@@ -1153,6 +1256,35 @@ async def _advance_plan(
                             f" ({kernel_rel}) is {t_state!r}, not"
                             f" 'verified'. The benchmark cannot proceed"
                             f" until the kernel is verified on all hosts."
+                        ),
+                    },
+                )
+                response.raise_for_status()
+                return
+
+            from agents.provisioning.host_state import gate_for_ticket, gate_summary
+
+            decisions = gate_for_ticket(cf, step_id)
+            blocked_tuning = {
+                host: decision
+                for host, decision in decisions.items()
+                if decision.get("action") != "ok"
+            }
+            if blocked_tuning:
+                logger.warning(
+                    f"[advance-plan] {ticket_id}: kernel step {step_id} is "
+                    f"verified but host tuning is not ({gate_summary(decisions)})"
+                )
+                response = await client.post(
+                    f"{store_url}/api/v1/tickets/{ticket_id}/transition",
+                    json={
+                        "status": "awaiting_customer_guidance",
+                        "comment": (
+                            "The kernel transition is verified on every host, "
+                            "but current-boot tuning verification is incomplete. "
+                            f"{gate_summary(decisions)}. Confirm each interface's "
+                            "contract against the ticket and run verify_host_tuning. "
+                            "Use declare_tuning_contract for a new complete host declaration."
                         ),
                     },
                 )
@@ -4653,7 +4785,37 @@ async def _poll_loop_after_lease(
                             ticket,
                         )
 
+                    if status == "executing_benchmark" and cf.get("kernel_transitions"):
+                        # The poll projection omits per-host tuning evidence.
+                        try:
+                            async with AuditedAsyncHTTPClient(
+                                timeout=10.0, headers=_auth_headers()
+                            ) as client:
+                                response = await client.get(
+                                    f"{config.state_store_url}/api/v1/tickets/{tid}"
+                                )
+                                response.raise_for_status()
+                                ticket = response.json()
+                        except Exception:
+                            logger.exception(
+                                "Could not load kernel handoff evidence for %s", tid
+                            )
+                            continue
+                        if ticket.get("status") != status:
+                            continue
+                        cf = ticket.get("custom_fields", {})
                     ok, reason = check_handoff(status, ticket)
+                    if ok and status == "executing_benchmark":
+                        try:
+                            ok, reason = await _confirm_benchmark_boots(
+                                ticket, config.state_store_url
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Could not checkpoint dispatch boots for %s; retrying probe",
+                                tid,
+                            )
+                            continue
                     if not ok:
                         if retry_is_suppressed(cf, "handoff", status, now=time.time()):
                             continue

@@ -7,6 +7,7 @@ import json
 import pytest
 
 from agents.ethtool import (
+    canonical_flow_rules,
     flow_rule_is_verifiable,
     flow_rule_matches_config,
     parse_ethtool_flow_rules,
@@ -394,9 +395,16 @@ async def test_configure_flow_steering_verifies_mocked_readback(monkeypatch) -> 
             self.calls: list[dict[str, str]] = []
             self.readbacks = iter((before, after))
 
-        async def run(self, host: str, command: str, timeout: int = 300):
+        async def run(
+            self,
+            host: str,
+            command: str,
+            timeout: int = 300,
+            mutating: bool | None = None,
+        ) -> SSHResult:
             self.calls.append({"host": host, "command": command})
             if "ethtool -u" in command:
+                assert mutating is False
                 return SSHResult(stdout=next(self.readbacks))
             if "flow-type tcp4" in command:
                 return SSHResult(stdout="Added rule with ID 5\n")
@@ -548,3 +556,34 @@ def test_flow_rule_read_tool_policy_and_ssh_boundary_are_audited() -> None:
     assert POLICY_BY_REGISTRATION[registration].classification == "read_only"
     assert boundary in INVENTORIED_SIDE_EFFECTS
     assert INVENTORY_DISPOSITIONS[boundary][0] == "audited"
+
+
+async def test_flow_contract_compares_the_table_as_a_rule_set(monkeypatch) -> None:
+    tcp = {"flow_type": "tcp4", "queue": 3, "dst_port": "0x1bb"}
+    second = {**tcp, "queue": 4}
+    assert canonical_flow_rules([tcp, second]) == canonical_flow_rules(
+        [second, {**tcp, "dst_port": 443, "dst_port_mask": 0}]
+    )
+    table = _tcp4_table().replace("Total 1", "Total 2") + _tcp4_table(
+        action="Action: Direct to queue 4"
+    ).split("Total 1 rules")[1].replace("Filter: 5", "Filter: 12")
+    ssh = MockSSHExecutor(
+        results={
+            "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
+            "ethtool -u": SSHResult(stdout=table),
+            "/proc/sys/kernel/random/boot_id": SSHResult(
+                stdout="11111111-1111-1111-1111-111111111111"
+            ),
+        }
+    )
+    monkeypatch.setattr(provisioning_server, "_ssh", ssh)
+    for rules, ok in [
+        ([second, tcp], True),
+        ([tcp], False),
+        ([tcp, tcp], False),
+        ({"includes": [tcp]}, True),
+    ]:
+        result = await provisioning_server._verify_host_tuning_one(
+            "h1", "eno1", {"flow_steering_rules": rules}
+        )
+        assert result["all_ok"] == ok, result

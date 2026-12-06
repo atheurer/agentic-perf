@@ -99,6 +99,50 @@ def full_script(actions=("install", "select_default", "reboot")):
 
 
 class TestDeterministicKernelStep:
+    @pytest.mark.asyncio
+    async def test_blocked_tuning_hands_the_step_to_the_model(self):
+        """A verified kernel with unverified tuning must not submit."""
+        ticket = kernel_step_ticket()
+        ticket["custom_fields"]["parsed_specs"] = {"qdisc": "pfifo_fast"}
+        agent = _agent(ticket)
+        script = full_script()
+        script["reboot_hosts_and_verify"] = {
+            "status": "verified",
+            "hosts": {
+                h: {"state": "verified", "observed_kernel": KERNEL_B} for h in HOSTS
+            },
+            "tuning_gate": {
+                h: {"action": "hold", "reason": "tuning must be re-declared"}
+                for h in HOSTS
+            },
+            "tuning_gate_blocked": True,
+        }
+        mcp = ScriptedMCP(script)
+
+        outcome = await agent._run_kernel_step(ticket["id"], ticket, mcp)
+
+        assert outcome == "handoff"
+        agent._handle_completion.assert_not_awaited()
+        comments = " ".join(
+            str(call.args[1]) for call in agent._add_comment.await_args_list
+        )
+        assert "tuning must be re-declared" in comments
+        assert HOSTS[0] in comments
+        # The fixed tool list stops after the reboot: no completion submit.
+        assert [name for name, _ in mcp.calls][-1] == "reboot_hosts_and_verify"
+
+    @pytest.mark.asyncio
+    async def test_handoff_comment_names_hosts_and_next_steps(self):
+        comment = ProvisioningAgent._tuning_handoff_comment(
+            {
+                "10.0.0.1": {"action": "hold", "reason": "re-declare"},
+                "10.0.0.2": {"action": "reapply", "reason": "preserved"},
+            }
+        )
+        assert "10.0.0.1" in comment and "10.0.0.2" in comment
+        assert "verify_host_tuning" in comment
+        assert "require_address" in comment
+
     def test_mode_detection(self):
         cf = kernel_step_ticket()["custom_fields"]
         assert ProvisioningAgent._kernel_step_is_deterministic(cf) is True
@@ -526,7 +570,10 @@ class TestDeterministicKernelStep:
         assert "host owner must reconcile it" in comments
 
     @pytest.mark.asyncio
-    async def test_resumed_pending_reboot_reconciles_before_completing(self):
+    @pytest.mark.parametrize("tuning_required", [True, False])
+    async def test_resumed_pending_reboot_reconciles_before_completing(
+        self, tuning_required
+    ):
         from agents.provisioning.kernel import new_intent
         from providers.rhel_kernel import KernelSpec
 
@@ -576,6 +623,9 @@ class TestDeterministicKernelStep:
                 },
             }
         }
+        ticket["custom_fields"]["kernel_transitions"]["2"]["tuning_required"] = (
+            tuning_required
+        )
         agent = _agent(ticket)
         mcp = ScriptedMCP(
             {
@@ -595,12 +645,16 @@ class TestDeterministicKernelStep:
             }
         )
 
-        await agent._run_kernel_step(ticket["id"], ticket, mcp)
+        outcome = await agent._run_kernel_step(ticket["id"], ticket, mcp)
 
         assert [name for name, _ in mcp.calls] == [
             "verify_kernel_state",
             "run_repo_cleanup",
         ]
+        if tuning_required:
+            assert outcome == "handoff"
+            agent._handle_completion.assert_not_awaited()
+            return
         agent._handle_completion.assert_awaited_once()
         submitted = agent._handle_completion.await_args.args[1].tool_calls[0].input
         assert submitted["provisioning_complete"] is True
@@ -760,7 +814,7 @@ class TestDeterministicKernelStep:
         assert not any(name == "run_repo_cleanup" for name, _ in mcp.calls)
         transition_comment = agent._transition_ticket.await_args.kwargs["comment"]
         assert "verify_kernel_state" in transition_comment
-        assert "will not issue another reboot" in transition_comment
+        assert "without issuing another reboot" in transition_comment
         assert "Automated resumption is currently unavailable" not in transition_comment
 
     @pytest.mark.asyncio
@@ -1184,7 +1238,7 @@ class TestDeterministicKernelStep:
             (
                 False,
                 True,
-                "read-only and will not issue another reboot",
+                "updates host checkpoints without issuing another reboot",
             ),
         ],
     )
@@ -1378,3 +1432,62 @@ async def test_exact_positive_approval_authorizes_full_intent(reply):
         "reboot_hosts_and_verify",
     ]
     agent._handle_completion.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mode", ["listing_failure", "fresh", "remembered"])
+async def test_run_resumes_verified_kernel_with_model_tuning_tools(monkeypatch, mode):
+    from agents.base import AgentAbortedError
+    from tests.test_provisioning_kernel_agent import _ticket_with_intent
+
+    ticket, _ = _ticket_with_intent("verified")
+    ticket.update(summary="test", description="test")
+    ticket["custom_fields"]["parsed_specs"] = {"qdisc": "fq"}
+    agent = _agent(ticket)
+    agent._is_self_installing = AsyncMock(return_value=True)
+    agent._local_tools_snapshot = []
+    mcp = AsyncMock()
+    mcp.call_tool.return_value = {"transition_state": "verified"}
+    tool = MagicMock()
+    tool.name = "tune_hosts"
+    mcp.list_tools.return_value = [tool]
+    monkeypatch.setattr("agents.provisioning.agent.AgentMCPClient", lambda: mcp)
+
+    if mode == "remembered":
+        ticket["custom_fields"].update(
+            remember_previous=True,
+            previous_messages=[{"role": "user", "content": "previous"}],
+        )
+    agent._client = MagicMock()
+    agent._emit = MagicMock()
+    agent._update_fields = AsyncMock()
+    agent._check_interject = AsyncMock(return_value=None)
+    agent._get_previous_iteration_counts = MagicMock(return_value=(0, 0))
+    agent.max_iterations = 1
+    agent._stop_requested = False
+    agent.llm = AsyncMock()
+
+    async def model(*, system_prompt, messages, tools):
+        assert agent._mcp is mcp and tool in tools
+        message = next(
+            msg["content"]
+            for msg in messages
+            if "Declare the complete" in msg["content"]
+        )
+        assert HOSTS[0] in message and "declare the tuning contract first" in message
+        assert "verify_host_tuning" in message
+        raise AgentAbortedError("test stops at the first model request")
+
+    agent.llm.complete.side_effect = model
+    if mode == "listing_failure":
+        mcp.list_tools.side_effect = RuntimeError("listing failed")
+        with pytest.raises(RuntimeError, match="listing failed"):
+            await agent.run(ticket["id"])
+    else:
+        with pytest.raises(AgentAbortedError, match="first model request"):
+            await agent.run(ticket["id"])
+        agent.llm.complete.assert_awaited_once()
+    mcp.call_tool.assert_awaited_once_with(
+        "verify_kernel_state", {"hosts": HOSTS, "expected_kernel": KERNEL_B}
+    )
+    mcp.disconnect.assert_awaited_once()
+    assert agent._mcp is None

@@ -116,6 +116,7 @@ async def run_reboot(handlers, approval_id, **overrides):
         approval_request_id=approval_id,
         reconnect_timeout_seconds=300,
         poll_interval_seconds=1,
+        reason="test: reboot for kernel change",
     )
     kwargs.update(overrides)
     return await handlers["reboot_hosts_and_verify"](**kwargs)
@@ -810,12 +811,15 @@ class TestRecovery:
             {ip: host_record(ip, "verified", post_boot_id="x") for ip in HOSTS},
             kernel=KERNEL_A,
         )
+        fake_store.custom_fields()["kernel_transitions"]["2"]["tuning_required"] = True
         result = await run_reboot(handlers, approval)
         assert result["status"] == "verified", result
         assert len(reboot_calls(fleet_ssh)) == 2
         final = fake_store.custom_fields()["kernel_transitions"]["2"]
         assert final["kernel"] == KERNEL_B
         assert final["record_version"] > 3
+        assert final["tuning_required"] is True
+        assert result["tuning_gate_blocked"]
 
 
 # ---------------------------------------------------------------------------
@@ -837,7 +841,12 @@ class TestVerifyKernelState:
         seed_transition(
             fake_store,
             {
-                ip: host_record(ip, "reconnect_timeout", pre_boot_id="old")
+                ip: host_record(
+                    ip,
+                    "reconnect_timeout",
+                    pre_boot_id="old",
+                    dispatch_boot_id="33333333-3333-3333-3333-333333333333",
+                )
                 for ip in HOSTS
             },
         )
@@ -848,6 +857,10 @@ class TestVerifyKernelState:
         assert result["results"]["10.0.0.1"]["reconciled"] is True
         assert result["transition_state"] == "verified"
         final = checkpoints(fake_store)[-1]
+        assert all(
+            final["hosts"][h]["dispatch_boot_id"] == two_hosts_ready[h].boot_id
+            for h in HOSTS
+        )
         assert final["state"] == "verified"
         assert final["hosts"]["10.0.0.1"]["reconciled"] is True
         assert (
@@ -1202,6 +1215,90 @@ class TestCheckpointWriter:
         assert calls == 2
         assert transition["state"] == "in_progress"
         assert transition["hosts"][HOSTS[1]]["state"] == "pending"
+
+    @pytest.mark.parametrize("authoritative", [True, False])
+    async def test_conflict_retry_keeps_concurrent_evidence_records(
+        self, monkeypatch, authoritative
+    ):
+        import copy
+
+        import agents.provisioning.kernel as kernel
+        from agents.provisioning.kernel import new_transition, write_transition
+        from providers.rhel_kernel import KernelSpec
+
+        transition = new_transition(
+            2, KernelSpec(KERNEL_B), HOSTS, intent_id=None, approval_request_id=None
+        )
+        transition["reboot_intents"] = [
+            {"id": f"{HOSTS[0]}:t1", "host": HOSTS[0], "at": "2026-01-01T00:00:00Z"}
+        ]
+        transition["tuning_verifications"] = [
+            {
+                "host": HOSTS[0],
+                "at": "2026-01-01T00:05:00Z",
+                "ok": True,
+                "contract_hash": "c1",
+            }
+        ]
+
+        # Another writer appended its own host's records after our read.
+        stored = copy.deepcopy(transition)
+        stored["reboot_intents"].append(
+            {"id": f"{HOSTS[1]}:t2", "host": HOSTS[1], "at": "2026-01-01T00:01:00Z"}
+        )
+        stored["tuning_verifications"].append(
+            {
+                "host": HOSTS[1],
+                "at": "2026-01-01T00:06:00Z",
+                "ok": True,
+                "contract_hash": "c1",
+            }
+        )
+        stored.update(
+            record_version=1,
+            tuning_required=True,
+            strategy="concurrent",
+            state="concurrent",
+        )
+        transition["strategy"] = "stale"
+
+        async def fake_read(*args, **kwargs):
+            return copy.deepcopy(stored)
+
+        calls = 0
+
+        async def fake_write(
+            client, ticket_id, kind, record_id, record, expected_version
+        ):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+
+                class Response:
+                    status_code = 409
+
+                class Conflict(Exception):
+                    response = Response()
+
+                raise Conflict("version conflict")
+            return {**record, "record_version": expected_version + 1}
+
+        monkeypatch.setattr(kernel, "_read_transition_record", fake_read)
+        monkeypatch.setattr(kernel, "_write_kernel_record", fake_write)
+        await write_transition(
+            "PERF-TEST", 2, transition, authoritative_hosts=authoritative
+        )
+        assert transition["tuning_required"]
+        if not authoritative:
+            assert transition["strategy"] == transition["state"] == "concurrent"
+
+        assert [item["id"] for item in transition["reboot_intents"]] == [
+            f"{HOSTS[0]}:t1",
+            f"{HOSTS[1]}:t2",
+        ]
+        assert {item["host"] for item in transition["tuning_verifications"]} == set(
+            HOSTS
+        )
 
     def test_state_table_covers_thirteen_states(self):
         from providers.rhel_kernel import (
@@ -1661,3 +1758,183 @@ async def test_recovery_read_rechecks_current_ticket_after_context_snapshot(
     assert result["reason_code"] == "stale_kernel_context"
     assert fleet_ssh.calls == []
     assert fake_store.consumes == []
+
+
+# ---------------------------------------------------------------------------
+# Reboot intent records and the tuning gate (issue #1447)
+# ---------------------------------------------------------------------------
+
+
+class TestRebootIntents:
+    @pytest.mark.asyncio
+    async def test_success_records_one_intent_per_host(
+        self, handlers, two_hosts_ready, approval, fake_store
+    ):
+        result = await run_reboot(handlers, approval, preserve_tuning="true")
+        assert result["status"] == "verified"
+        last = checkpoints(fake_store)[-1]
+        intents = last["reboot_intents"]
+        assert len(intents) == 2
+        assert {item["host"] for item in intents} == set(HOSTS)
+        for item in intents:
+            host_record = last["hosts"][item["host"]]
+            assert item["id"] == f"{item['host']}:{approval}"
+            assert item["at"] == host_record["started_at"]
+            assert item["reason"] == "test: reboot for kernel change"
+            assert item["requested_preserve_tuning"] == "true"
+            assert item["preserve_tuning"] is True
+            assert item["boot_id_before"] == host_record["pre_boot_id"]
+            assert item["approval_intent_id"] == approval
+
+    @pytest.mark.asyncio
+    async def test_if_needed_without_reboot_records_no_intent(
+        self, handlers, two_hosts_ready, approval_if_needed, fake_store
+    ):
+        for host in two_hosts_ready.values():
+            host.running = KERNEL_B
+        await run_reboot(handlers, approval_if_needed, reboot_policy="if_needed")
+        last = checkpoints(fake_store)[-1]
+        assert not last.get("reboot_intents")
+
+    @pytest.mark.asyncio
+    async def test_partial_failure_records_only_the_issued_reboot(
+        self, handlers, two_hosts_ready, approval, fake_store
+    ):
+        # Host 1's reboot is issued but never comes back; host 2 is never
+        # attempted, so only host 1 may carry a reboot intent.
+        two_hosts_ready[HOSTS[0]].behavior = "ignores_reboot"
+        result = await run_reboot(handlers, approval, reconnect_timeout_seconds=3)
+        assert result["status"] == "paused"
+        last = checkpoints(fake_store)[-1]
+        intents = last.get("reboot_intents") or []
+        assert [item["host"] for item in intents] == [HOSTS[0]]
+        assert last["hosts"][HOSTS[1]]["state"] == "not_attempted"
+
+    @pytest.mark.asyncio
+    async def test_unreachable_host_records_no_intent(
+        self, handlers, two_hosts_ready, approval, fake_store
+    ):
+        two_hosts_ready[HOSTS[0]].behavior = "unreachable"
+        result = await run_reboot(handlers, approval)
+        assert result["status"] == "paused"
+        assert not checkpoints(fake_store)[-1].get("reboot_intents")
+
+    @pytest.mark.asyncio
+    async def test_recovery_invocation_does_not_duplicate_intents(
+        self, handlers, approval, fake_store
+    ):
+        await run_reboot(handlers, approval)
+        first = len(checkpoints(fake_store)[-1]["reboot_intents"])
+        assert first == 2
+        await run_reboot(handlers, approval)
+        assert len(checkpoints(fake_store)[-1]["reboot_intents"]) == first
+
+    @pytest.mark.asyncio
+    async def test_gate_is_reported_for_tickets_that_require_tuning(
+        self, handlers, approval, fake_store
+    ):
+        fake_store.custom_fields()["configuration_applied"] = {
+            "irq_pinning": "cpu2 verified"
+        }
+        result = await run_reboot(handlers, approval)
+        assert result["status"] == "verified"
+        assert result["tuning_gate_blocked"] is True
+        assert result["tuning_gate"][HOSTS[0]]["action"] == "hold"
+        assert (
+            "declare the tuning contract first"
+            in result["tuning_gate"][HOSTS[0]]["reason"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_legacy_interface_names_require_explicit_declaration(
+        self, handlers, approval, fake_store
+    ):
+        fake_store.custom_fields()["configuration_applied"] = {"qdisc": "pfifo_fast"}
+        fake_store.custom_fields()["tuning_contract"] = {
+            h: {"eno1": {"first_seen_at": "2026-01-01T00:00:00Z"}} for h in HOSTS
+        }
+        result = await run_reboot(handlers, approval, preserve_tuning="true")
+        assert result["tuning_gate"][HOSTS[0]]["action"] == "hold"
+
+    @pytest.mark.asyncio
+    async def test_kernel_only_ticket_reports_no_gate(self, handlers, approval):
+        result = await run_reboot(handlers, approval)
+        assert result["tuning_gate"] == {}
+        assert result["tuning_gate_blocked"] is False
+
+
+class TestRebootIntentValidation:
+    @pytest.mark.asyncio
+    async def test_empty_reason_is_rejected(self, handlers, approval):
+        result = await run_reboot(handlers, approval, reason="   ")
+        assert result["status"] == "rejected"
+        assert result["reason_code"] == "reboot_reason_required"
+
+    @pytest.mark.asyncio
+    async def test_invalid_preserve_tuning_is_rejected(self, handlers, approval):
+        result = await run_reboot(handlers, approval, preserve_tuning="maybe")
+        assert result["status"] == "rejected"
+        assert result["reason_code"] == "invalid_preserve_tuning"
+
+
+async def test_verify_kernel_state_reset_preserves_marker(
+    handlers, fake_store, two_hosts_ready
+):
+    for host in two_hosts_ready.values():
+        host.running = KERNEL_B
+    fake_store.custom_fields()["directives"] = {"kernel_reboot_policy": "if_needed"}
+    seed_transition(fake_store, {}, kernel=KERNEL_A)
+    fake_store.custom_fields()["kernel_transitions"]["2"]["tuning_required"] = True
+    result = await handlers["verify_kernel_state"](
+        hosts=HOSTS, expected_kernel=KERNEL_B
+    )
+    assert result["transition_state"] == "verified"
+    assert checkpoints(fake_store)[-1]["tuning_required"] is True
+
+
+async def test_definite_reboot_failure_revokes_checkpointed_intent(
+    handlers, approval, fake_store, two_hosts_ready, monkeypatch
+):
+    from tests.conftest import SSHResult
+
+    host = HOSTS[0]
+    monkeypatch.setattr(
+        two_hosts_ready[host],
+        "_handle_reboot",
+        lambda: SSHResult(exit_code=255, stderr="ssh: Connection refused"),
+    )
+    result = await run_reboot(handlers, approval)
+    assert result["status"] == "paused"
+    record = checkpoints(fake_store)[-1]
+    assert (
+        record["hosts"][HOSTS[0]]["reboot_attempt_id"]
+        == record["reboot_intents"][0]["id"]
+    )
+    assert record["reboot_intents"][0]["issued"] is False
+    assert not record["hosts"][host]["reboot_pending"]
+    assert not record["hosts"][host]["reboot_issued"]
+
+
+async def test_unexplained_reboot_rc_keeps_the_issued_intent(
+    handlers, approval, fake_store, two_hosts_ready, monkeypatch
+):
+    from tests.conftest import SSHResult
+
+    host = HOSTS[0]
+    monkeypatch.setattr(
+        two_hosts_ready[host], "_handle_reboot", lambda: SSHResult(exit_code=3)
+    )
+    await run_reboot(handlers, approval, reconnect_timeout_seconds=1)
+    record = checkpoints(fake_store)[-1]
+    assert record["reboot_intents"][0]["issued"] is True
+    assert "ambiguous" in record["hosts"][host]["note"]
+
+
+@pytest.mark.parametrize("flags", [(True, False), (False, True)])
+def test_intent_merge_preserves_positive_delivery(flags):
+    from agents.provisioning.kernel import _merge_append_records
+
+    a, b = ({"id": "attempt", "issued": value} for value in flags)
+    assert _merge_append_records([a], [b], key="id") == [
+        {"id": "attempt", "issued": True}
+    ]

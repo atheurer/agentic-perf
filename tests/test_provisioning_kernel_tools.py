@@ -1283,7 +1283,10 @@ async def test_recovery_read_rejects_dns_pin_race_after_context_snapshot(
         patch.object(FakeKernelStore, "get", race_get),
     ):
         result = await handlers["reboot_hosts_and_verify"](
-            hosts=hosts, expected_kernel=KERNEL_B, approval_request_id=approval
+            hosts=hosts,
+            expected_kernel=KERNEL_B,
+            approval_request_id=approval,
+            reason="test: recovery read",
         )
     assert raced
     assert result["status"] == "rejected", result

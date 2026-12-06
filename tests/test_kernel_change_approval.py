@@ -1123,3 +1123,41 @@ def test_pending_reboot_survives_failed_reconciliation_write_and_store_restart(
     assert evidence["reboot_pending"] is True
     assert evidence["pre_boot_id"] == "old-still-running"
     assert not verification_from_transition(recovered.model_dump(mode="json"), 2)[0]
+
+
+@pytest.mark.parametrize("approval", ["apr-attempt", None])
+def test_reboot_checkpoint_accepts_non_delivery_only_for_provisional_attempt(
+    tmp_path, approval
+):
+    from copy import deepcopy
+
+    store, ticket, session_id, claim_id = _claimed_store(tmp_path)
+    fence = dict(session_id=UUID(session_id), epoch=1, claim_id=claim_id)
+    record = _verified_checkpoint()
+    host = record["requested_hosts"][0]
+    attempt_id = f"{host}:{approval or UUID(int=1)}"
+    record.update(
+        state="in_progress",
+        approval_request_id=approval,
+        reboot_intents=[{"id": attempt_id, "host": host}],
+    )
+    record["hosts"][host].update(
+        state="rebooting",
+        reboot_pending=True,
+        post_boot_id=None,
+        reboot_attempt_id=attempt_id,
+    )
+    record = store.kernel_control(ticket.id, "transition", "2", 0, record, **fence)
+    failed = deepcopy(record)
+    failed.update(state="indeterminate")
+    failed["hosts"][host].update(
+        state="indeterminate",
+        reboot_pending=False,
+        reboot_issued=False,
+        reboot_command_failed=True,
+    )
+    with pytest.raises(ValueError, match="remains unresolved"):
+        store.kernel_control(ticket.id, "transition", "2", 1, failed, **fence)
+    failed["reboot_intents"][0]["issued"] = False
+    stored = store.kernel_control(ticket.id, "transition", "2", 1, failed, **fence)
+    assert stored["hosts"][host]["reboot_pending"] is False

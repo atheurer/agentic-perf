@@ -161,6 +161,16 @@ class TestTicketCreation:
 
 
 class TestWriteGating:
+    @pytest.mark.parametrize("key", ["tuning_contract", "tuning_contract:abc"])
+    def test_owner_cannot_patch_tuning_contract(self, admin_client, app, key):
+        client = _user_client(app, _create_user(admin_client, "alice"))
+        ticket = _create_ticket(client)
+        response = client.patch(
+            f"/api/v1/tickets/{ticket}/fields", json={"fields": {key: {}}}
+        )
+        assert response.status_code == 403
+        assert "service authentication" in response.json()["detail"]
+
     def test_owner_can_update_fields(self, admin_client, app):
         token = _create_user(admin_client, "alice")
         c = _user_client(app, token)
