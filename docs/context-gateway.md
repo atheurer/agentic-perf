@@ -103,6 +103,37 @@ where a registered schema and allowlisted view exist. The gateway keeps raw
 service configuration and resolved secrets out of model-readable documents;
 runtime consumers continue to use validated service-side configuration.
 
+## Reading a bootstrap entrypoint
+
+Match a ref in `entrypoints` to its record in `documents`. Each document and
+configuration view includes a `read_action`. Call the named tool with the
+returned arguments, for example:
+
+```json
+{"tool": "get_skill_context", "arguments": {"subject": "harness/crucible", "operation": "read", "ref": "skill://project/skills/crucible/benchmark-discovery.md"}}
+```
+
+Keep the originating subject even when the ref omits it. Continue a bounded
+read with the same arguments and `offset_bytes=document.next_offset_bytes`
+until the offset is null. The returned `read_action` is the supported way to
+read an entrypoint. The gateway refreshes a controller snapshot when its stored
+subject differs from the requested subject, including a legacy snapshot with
+no subject when the request names one.
+
+Controller snapshot provenance records the effective source, subject, controller,
+and requested path. Host document snapshots also record the resolved path.
+MCP metadata snapshots record the tool, contract version, revision, and capture
+time. These fields are available on cached workspace document reads.
+
+If you pass a configuration, local, upstream, or organization skill ref to
+the workspace reader, its redirect includes the subject-scoped `read_action`.
+For project and controller software refs, re-run
+`get_skill_context(operation='bootstrap')` with the ticket's subject and use
+the matching document's returned `read_action`. The workspace reader has no
+record of the subject selected for that bootstrap. Project refs omit it, and
+older controller software refs used the `harness/crucible` prefix for every
+harness. For a legacy ref, match the document by its controller path.
+
 ## Current source paths
 
 Context currently reaches agents through several mechanisms. They serve

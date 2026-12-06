@@ -32,12 +32,20 @@ from providers.execution import (
     durable_filesystem_emitter,
 )
 from providers.secrets.base import SecretsProvider
+from providers.skills.refs import (
+    SUBJECT_PATTERN,
+)
+from providers.skills.refs import (
+    gateway_read_action as gateway_read_action,
+)
+from providers.skills.refs import (
+    workspace_gateway_redirect as workspace_gateway_redirect,
+)
 from providers.skills.runtime_config import validate_runtime_config
 
 MAX_PAGE_BYTES = 16 * 1024
 MAX_DOCUMENT_BYTES = 1024 * 1024
 MAX_PACKAGE_BYTES = 16 * MAX_DOCUMENT_BYTES
-SUBJECT_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
 class SkillGatewayError(ValueError):

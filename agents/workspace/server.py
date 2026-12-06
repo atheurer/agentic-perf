@@ -157,8 +157,9 @@ async def read_document_from_workspace(
 ) -> str:
     """Read an exact context document previously inventoried into the workspace.
 
-    Pass a logical ref or URI returned by the context gateway. The effective
-    phase source is used by default; alternate sources require explicit opt-in.
+    For skill:// refs, follow the document or configuration view's
+    get_skill_context read_action.
+    Alternate workspace sources require explicit opt-in.
     The returned content is capped at 16 KiB and returns ``next_offset_bytes``
     when more document bytes remain.
     """
