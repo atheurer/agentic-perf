@@ -626,7 +626,7 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
 
 
 _QDISC_LINE = re.compile(
-    r"^qdisc\s+(?P<kind>\S+)\s+(?P<handle>[0-9a-fA-F]+:[0-9a-fA-F]*)\s+"
+    r"^qdisc\s+(?P<kind>\S+)\s+(?P<handle>[0-9a-fA-F]{1,4}:[0-9a-fA-F]{0,4})\s+"
     r"(root\b|parent\s+(?P<parent>\S+))",
     re.IGNORECASE,
 )
@@ -642,7 +642,7 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
     root: str | None = None
     root_handle: str | None = None
     handles: set[str] = set()
-    hook_records: set[tuple[str, str, str]] = set()
+    hook_records: dict[str, tuple[str, str, str]] = {}
     leaves: list[dict[str, str]] = []
     for raw in output.splitlines():
         line = raw.strip()
@@ -660,12 +660,13 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
         if kind in {"clsact", "ingress"}:
             if strict:
                 parent = match["parent"]
-                if not parent or not re.fullmatch(r"[0-9a-fA-F]+:[0-9a-fA-F]+", parent):
+                if not parent or not re.fullmatch(
+                    r"[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}", parent
+                ):
                     raise ValueError(f"invalid hook parent: {line}")
-                record = (kind, match["handle"].lower(), parent.lower())
-                if record in hook_records:
+                if kind in hook_records:
                     raise ValueError(f"duplicate hook: {line}")
-                hook_records.add(record)
+                hook_records[kind] = (kind, match["handle"].lower(), parent.lower())
         elif match["parent"] is None:
             if strict and root is not None:
                 raise ValueError("multiple root qdiscs")
@@ -680,8 +681,10 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
         **(
             {
                 "handles": sorted(handles),
-                "hooks": sorted({kind for kind, _, _ in hook_records}),
-                "hook_records": [list(record) for record in sorted(hook_records)],
+                "hooks": sorted(hook_records),
+                "hook_records": [
+                    list(record) for record in sorted(hook_records.values())
+                ],
             }
             if strict
             else {}

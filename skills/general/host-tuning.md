@@ -63,7 +63,7 @@ ingress and clsact hooks before mutation and checks them after root recreation
 and after grafting. The result reports the original and observed hook kinds
 in `before_hooks` and `hooks`, and the corresponding `[kind, handle, parent]`
 records in `before_hook_records` and `hook_records`. A changed record or a
-duplicate hook line fails verification.
+second hook of the same kind fails verification.
 
 A root recreation with an ambiguous SSH outcome reports
 `root_recreation_state="unknown"` and attempts one read-only snapshot for
@@ -270,6 +270,8 @@ into `expected["hook_records"]`, including when the list is empty. This checks
 hook identity for every root, including a deliberately flattened mq.
 For a preserved mq, `expected` must also include `qdisc` and `mq_root`.
 The `mq_root` object requires `root_handle`, the full `leaf_count`, and `hooks`.
+If a direct `verify_host_tuning` call omits `hook_records`, `mq_root.hooks`
+checks only hook kinds. A changed handle or parent can then pass verification.
 For example, `{"qdisc": "fq", "hook_records": [], "mq_root": {"root_handle": "8001:", "leaf_count": 4, "hooks": []}}`
 requires four live TX queues with `fq` at parents `8001:1` through `8001:4`
 and an empty hook list. `tune_hosts` builds this expectation automatically.

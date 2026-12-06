@@ -12,7 +12,7 @@ from typing import get_type_hints
 
 import pytest
 
-from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce
+from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce, parse_tc_qdisc
 from agents.provisioning.server import (
     _awk_regex_escape,
     _device_path,
@@ -290,6 +290,44 @@ qdisc fq_codel 0: parent 8001:2
 TC_MQ_FQ = TC_MQ_HANDLES.replace("fq_codel", "fq")
 
 
+@pytest.mark.parametrize(
+    ("handle", "parent", "error"),
+    [
+        ("10000:", "ffff:fff1", "unrecognized tc qdisc line"),
+        ("ffff:10000", "ffff:fff1", "unrecognized tc qdisc line"),
+        ("ffff:", "10000:fff1", "invalid hook parent"),
+        ("ffff:", "ffff:fffff", "invalid hook parent"),
+        ("ffff:", "ffff:00000", "invalid hook parent"),
+    ],
+)
+def test_strict_qdisc_rejects_overlong_classid(
+    handle: str, parent: str, error: str
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        parse_tc_qdisc(f"qdisc clsact {handle} parent {parent}", strict=True)
+
+
+@pytest.mark.parametrize(("root", "major"), [("0:", ""), ("8001:", "8001")])
+def test_strict_qdisc_accepts_valid_classids(root: str, major: str) -> None:
+    parsed = parse_tc_qdisc(
+        f"qdisc mq {root} root\n"
+        f"qdisc fq 8001: parent {major}:1\n"
+        f"qdisc fq 0: parent {major}:2\n"
+        "qdisc clsact ffff: parent ffff:fff1\n"
+        "qdisc ingress FFFF:FFFF parent FFFF:FFFF",
+        strict=True,
+    )
+    assert parsed["root_handle"] == root
+    assert parsed["leaves"] == [
+        {"kind": "fq", "parent": f"{major}:1"},
+        {"kind": "fq", "parent": f"{major}:2"},
+    ]
+    assert parsed["hook_records"] == [
+        ["clsact", "ffff:", "ffff:fff1"],
+        ["ingress", "ffff:ffff", "ffff:ffff"],
+    ]
+
+
 class TestTuneTcp:
     @pytest.mark.parametrize(
         ("snapshot", "live_count", "exit_code", "error"),
@@ -407,6 +445,22 @@ class TestTuneTcp:
         )
         return result["results"]["sut"]
 
+    @pytest.mark.parametrize("malformed_at_start", [False, True])
+    async def test_tune_hosts_rejects_matching_malformed_readbacks(
+        self, malformed_at_start: bool
+    ) -> None:
+        hook = "qdisc clsact ffff: parent ffff:00000"
+        host = await self._tune_hosts_with_final_snapshot(
+            TC_MQ_FQ + hook,
+            2,
+            0,
+            initial_root=TC_MQ_HANDLES + (hook if malformed_at_start else ""),
+            applied_root=TC_MQ_FQ + hook,
+        )
+        assert host["status"] == "error"
+        tc = host["steps"][0]["tune_tcp"]["tc_qdisc"]
+        assert not tc["ok"] and "invalid hook parent" in tc["error"]
+
     @pytest.mark.parametrize(
         ("applied", "observed"),
         [
@@ -483,6 +537,10 @@ class TestTuneTcp:
             ("qdisc clsact ffff: parent ffff", "invalid hook parent"),
             ("qdisc ingress bad!: parent ffff:fff1", "unrecognized tc qdisc line"),
             ("qdisc clsact ffff: parent ffff:fff1\n" * 2, "duplicate hook"),
+            (
+                "qdisc clsact ffff: parent ffff:fff1\nqdisc clsact 8002: parent ffff:fff2",
+                "duplicate hook",
+            ),
             ("qdisc clsact ffff: parent ffff:fff2", "ffff:fff2"),
         ],
     )

@@ -5606,7 +5606,8 @@ async def verify_host_tuning(
     To verify a preserved mq root, pass `expected["mq_root"]` with the applied
     root_handle, leaf_count and hooks list, alongside the requested qdisc.
     For any root, pass the apply readback's hook_records in expected to verify
-    each ingress or clsact hook's kind, handle and parent.
+    each ingress or clsact hook's kind, handle and parent. If hook_records is
+    omitted, mq_root.hooks checks only the kinds, so handle or parent drift can pass.
 
     Also supported: `expected["coalesce"]` (snake_case key -> value; fields the
     driver reports as n/a are listed as not_applicable, not failed),
