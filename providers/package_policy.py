@@ -18,10 +18,18 @@ def install_role(fields: dict[str, Any], host: str) -> str | None:
         identities.add(bound_identity.casefold().rstrip("."))
 
     def matches(value: object) -> bool:
-        return (
-            isinstance(value, str)
-            and value.strip().casefold().rstrip(".") in identities
-        )
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if value.strip().casefold().rstrip(".") in identities:
+            return True
+        if bound_identity:
+            # Allocation slots may name a different alias of the same binding.
+            allocated_identity, _ = resolve_app_host_reference(value, bindings)
+            return (
+                allocated_identity is not None
+                and allocated_identity.casefold().rstrip(".") in identities
+            )
+        return False
 
     roles = set()
     controller = assigned.get("controller")
@@ -41,21 +49,28 @@ def install_role(fields: dict[str, Any], host: str) -> str | None:
             ):
                 roles.add("target")
 
-    if bound_identity and roles == {"controller"}:
-        controller_identity, _ = resolve_app_host_reference(
-            host, bindings, role="controller"
-        )
-        if not controller_identity:
-            return None
-        for target_role in ("target", "sut", "client", "server"):
-            endpoint, _ = resolve_app_host_reference(host, bindings, role=target_role)
-            if endpoint:
+    if len(roles) != 1:
+        return None
+    role = roles.pop()
+    if bound_identity:
+        # Bindings can narrow the allocation, including when one machine
+        # serves multiple benchmark roles. Older bindings may omit roles.
+        if role == "controller":
+            controller, _ = resolve_app_host_reference(
+                host, bindings, role="controller", allow_unrecorded_role=True
+            )
+            if not controller:
                 return None
-    if bound_identity and roles == {"target"}:
-        endpoint, _ = resolve_app_host_reference(host, bindings, role="controller")
-        if endpoint:
-            return None
-    return roles.pop() if len(roles) == 1 else None
+        else:
+            controller, _ = resolve_app_host_reference(
+                host, bindings, role="controller"
+            )
+            if controller and not any(
+                resolve_app_host_reference(host, bindings, role=target_role)[0]
+                for target_role in ("target", "sut", "client", "server")
+            ):
+                return None
+    return role
 
 
 def restriction(

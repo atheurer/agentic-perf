@@ -247,7 +247,15 @@ class TestProvisioningSystemConfig:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "change", ["narrowed", "reclassified", "refresh_error", "unchanged"]
+        "change",
+        [
+            "narrowed",
+            "reclassified",
+            "refresh_error",
+            "no_config",
+            "removed",
+            "unchanged",
+        ],
     )
     async def test_run_authorizes_system_config_from_current_ticket(
         self, agent, change
@@ -269,7 +277,11 @@ class TestProvisioningSystemConfig:
                 ],
             },
         }
+        if change == "no_config":
+            del initial["directives"]["system_config"]
         current = deepcopy(initial)
+        if change == "removed":
+            del current["directives"]["system_config"]
         if change == "narrowed":
             current["directives"]["package_mutation"]["controller"] = "read_only"
         if change == "reclassified":
@@ -280,7 +292,7 @@ class TestProvisioningSystemConfig:
 
         refresh = (
             OSError("ticket unavailable")
-            if change == "refresh_error"
+            if change in {"no_config", "refresh_error"}
             else {"custom_fields": current}
         )
         agent._get_ticket = AsyncMock(
@@ -302,7 +314,12 @@ class TestProvisioningSystemConfig:
             ssh.return_value.communicate.return_value = (b"", b"")
             await agent.run("T123")
 
-        if change == "unchanged":
+        if change in {"no_config", "removed"}:
+            ssh.assert_not_called()
+            agent._auto_complete_jumpstarter.assert_awaited_once()
+            agent._transition_ticket.assert_not_awaited()
+            assert agent._get_ticket.await_count == (1 if change == "no_config" else 2)
+        elif change == "unchanged":
             assert ssh.await_count == 3
             assert current["system_config_applied"] == [
                 "write_file: /etc/example.conf",

@@ -1772,7 +1772,9 @@ class TicketStore:
                         fields, role, planned_kernel=kernel
                     ):
                         raise ValueError(
-                            "Generic field updates cannot widen package_mutation permissions"
+                            "Generic field updates cannot widen package_mutation permissions. "
+                            "To relax a restriction or restore the default, create a new ticket "
+                            "with the intended policy."
                         )
             if ticket.custom_fields.get("host_bindings_launch_fence") and {
                 "crucible_controller_context",

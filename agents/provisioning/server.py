@@ -357,6 +357,11 @@ async def _resolve_host_reference_arguments(
                 allow_exact_hosts=trusted_hosts,
                 identity_field="ssh_host",
                 role=role,
+                allow_unrecorded_role=(
+                    role == "controller"
+                    and isinstance(fields, dict)
+                    and package_policy.install_role(fields, lookup) == role
+                ),
             )
             if error or canonical is None:
                 raise _HostReferenceError(

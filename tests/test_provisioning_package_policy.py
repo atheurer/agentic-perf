@@ -134,7 +134,7 @@ def test_plan_and_generic_ticket_writes_preserve_protection(tmp_path):
     assert "Use existing machines" in message
     assert '"target": "read_only"' in message
     for attempted in [{}, step["params"]["directives"]]:
-        with pytest.raises(ValueError, match="cannot widen"):
+        with pytest.raises(ValueError, match="cannot widen.*create a new ticket"):
             store.update_fields(ticket.id, {"directives": attempted})
     assert (
         store.get_ticket(ticket.id).custom_fields["directives"] == fields["directives"]
@@ -143,7 +143,60 @@ def test_plan_and_generic_ticket_writes_preserve_protection(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "change", ["invalid_policy", "conflicting_role", "unknown_allocation"]
+    "roles", [None, ["controller", "client"]], ids=["roleless", "controller_client"]
+)
+@pytest.mark.parametrize("explicit", [False, True], ids=["inferred", "explicit"])
+async def test_allocated_controller_install(
+    provision: tuple[dict, MockSSHExecutor],
+    monkeypatch: pytest.MonkeyPatch,
+    roles: list[str] | None,
+    explicit: bool,
+) -> None:
+    fields, ssh = provision
+    binding = fields["host_bindings"]["H1"]
+    if roles is None:
+        del binding["roles"]
+    else:
+        binding["roles"] = roles
+        fields["directives"]["package_mutation"] = {"controller": "allow"}
+    kwargs = {"controller_host": "host_ref:H1"} if explicit else {}
+    result = await server.ensure_prerequisites(["host_ref:H1"], **kwargs)
+    assert isinstance(result, str)
+    assert json.loads(result)["results"]["host_ref:H1"]["newly_installed"] == [
+        "nmap-ncat"
+    ]
+    assert [c["host"] for c in ssh.calls if c["command"].startswith("dnf install")] == [
+        "ctrl-ssh"
+    ]
+
+    install = AsyncMock(return_value={"status": "success"})
+    monkeypatch.setattr(server, "_install_harness_one", install)
+    monkeypatch.setattr(server, "_record_harness_install_provenance", AsyncMock())
+    result = await server.install_harness(["host_ref:H1"], "demo", **kwargs)
+    assert json.loads(result)["results"]["host_ref:H1"]["status"] == "success"
+    assert install.await_args.args[0] == "ctrl-ssh"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("roles", [[], ["controller", "client"]])
+async def test_allocated_target_keeps_read_only_default(
+    provision: tuple[dict, MockSSHExecutor], roles: list[str]
+) -> None:
+    fields, ssh = provision
+    fields["host_bindings"]["H2"]["roles"] = roles
+    result = await server.install_packages(
+        [{"host": "host_ref:H2", "packages": ["jq"]}]
+    )
+    assert result.is_error
+    host = json.loads(result.content[0].text)["results"]["host_ref:H2"]
+    assert "read-only for the target" in host["message"]
+    assert [c["command"] for c in ssh.calls] == ["rpm -q -- jq 2>/dev/null"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["invalid_policy", "contradictory_binding", "both_slots", "unknown_allocation"],
 )
 @pytest.mark.parametrize("all_present", [False, True])
 async def test_controller_argument_never_grants_permission(
@@ -152,15 +205,18 @@ async def test_controller_argument_never_grants_permission(
     fields, ssh = provision
     if all_present:
         ssh._results.clear()
+    kwargs = {"controller_host": "host_ref:H1"}
     if change == "invalid_policy":
         fields["directives"]["package_mutation"] = {"targets": "read_only"}
-    elif change == "conflicting_role":
-        fields["host_bindings"]["H1"]["roles"].append("client")
+    elif change == "contradictory_binding":
+        fields["host_bindings"]["H1"]["roles"] = ["client"]
+        kwargs = {}
+    elif change == "both_slots":
+        fields["host_bindings"]["H1"]["identity_aliases"] = ["ctrl-alias"]
+        fields["assigned_hardware_ips"]["targets"].append("ctrl-alias")
     else:
         fields["assigned_hardware_ips"] = {}
-    result = await server.ensure_prerequisites(
-        ["host_ref:H1"], controller_host="host_ref:H1"
-    )
+    result = await server.ensure_prerequisites(["host_ref:H1"], **kwargs)
     assert result.is_error
     assert all(c["command"].startswith(("rpm -q", "which ")) for c in ssh.calls)
 
@@ -185,6 +241,7 @@ async def test_mixed_prerequisites_with_all_present_target(provision, policy_cas
     if policy_case == "malformed":
         fields["directives"]["package_mutation"] = {"bad": "allow"}
     elif policy_case == "unknown_role":
+        del fields["host_bindings"]["H2"]["roles"]
         for allocation in ("assigned_hardware_ips", "ssh_hardware_ips"):
             fields[allocation]["targets"] = []
     else:

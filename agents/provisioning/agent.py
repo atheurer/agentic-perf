@@ -2368,37 +2368,41 @@ class ProvisioningAgent(AgentBase):
                 and is_jumpstarter
                 and (not harness or self._harness_self_installing)
             ):
-                # Platform agent already provisioned the
-                # board. For self-installing harnesses,
-                # there's nothing more to do — unless
-                # system_config directives require post-
-                # flash configuration.
-                # The operator can narrow permissions or reassign hosts while
-                # provisioning runs. Select the configuration and authorize
-                # its SSH destination from the same current ticket.
-                try:
-                    ticket = await self._get_ticket(ticket_id)
-                    cf = ticket["custom_fields"]
-                    if not isinstance(cf, dict):
-                        raise ValueError("Invalid ticket custom_fields")
-                except Exception:
-                    logger.exception(
-                        "Could not refresh %s before system configuration", ticket_id
-                    )
-                    await self._transition_ticket(
-                        ticket_id,
-                        "awaiting_customer_guidance",
-                        comment="Could not refresh the ticket to authorize system configuration. Request operator guidance.",
-                    )
-                    return
+
+                def system_config_for(fields: dict[str, Any]) -> list:
+                    config = fields.get("directives", {}).get("system_config")
+                    # Triage may store a description in directives and the
+                    # structured operations in the top-level field.
+                    if isinstance(config, list) and config:
+                        return config
+                    return fields.get("system_config", [])
+
+                system_config = system_config_for(cf)
+                if (
+                    cf.get("platform_ready")
+                    and cf.get("hosts_provisioned")
+                    and system_config
+                ):
+                    # Permissions, destination and operations can change together.
+                    # Authorize all three from the same current ticket.
+                    try:
+                        ticket = await self._get_ticket(ticket_id)
+                        cf = ticket["custom_fields"]
+                        if not isinstance(cf, dict):
+                            raise ValueError("Invalid ticket custom_fields")
+                        system_config = system_config_for(cf)
+                    except Exception:
+                        logger.exception(
+                            "Could not refresh %s before system configuration",
+                            ticket_id,
+                        )
+                        await self._transition_ticket(
+                            ticket_id,
+                            "awaiting_customer_guidance",
+                            comment="Could not refresh the ticket to authorize system configuration. Request operator guidance.",
+                        )
+                        return
                 if cf.get("platform_ready") and cf.get("hosts_provisioned"):
-                    directives = cf.get("directives", {})
-                    system_config = directives.get("system_config")
-                    # Fall back to custom_fields.system_config when
-                    # directives has no system_config, or triage
-                    # stored a description string instead of a list.
-                    if not isinstance(system_config, list) or not system_config:
-                        system_config = cf.get("system_config", [])
                     if system_config:
                         hosts = cf["hosts_provisioned"]
                         await self._apply_system_config(
