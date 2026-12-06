@@ -4981,6 +4981,42 @@ async def test_applied_qdisc_topology_reboot_gate(
         assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
 
 
+async def test_firewall_failure_preserves_applied_qdisc_topology_for_reboot_gate(
+    qdisc_ticket: tuple,
+) -> None:
+    from agents.provisioning.host_state import (
+        contract_field,
+        evidence_field,
+        gate_for_ticket,
+    )
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    ssh._results["iptables -F"] = SSHResult(stdout="flush failed", exit_code=1)
+    result = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "disable_firewall": True}]
+    )
+    tuned = result["results"][host]
+    assert tuned["status"] == "error"
+    assert tuned["errors"] == ["iptables flush rules: flush failed"]
+    verified = tuned["steps"][-1]["verify"]
+    assert verified["all_ok"] and verified["evidence_recorded"]
+
+    elements = cf[contract_field(host)]["interfaces"][iface]["elements"]
+    assert {"qdisc", "hooks", "hook_records", "mq_root"} == elements.keys()
+    assert cf[evidence_field(host, iface)]["records"][-1]["element_values"] == elements
+
+    boot = "22222222-2222-2222-2222-222222222222"
+    cf["kernel_transitions"] = {"1": {"hosts": {host: {"post_boot_id": boot}}}}
+    ssh._results["/proc/sys/kernel/random/boot_id"] = SSHResult(stdout=boot)
+    ssh._results["tc qdisc show"] = SSHResult(
+        stdout=TC_MQ_FQ + "qdisc clsact ffff: parent ffff:fff2"
+    )
+    checked = await handlers["verify_host_tuning"](**pair, expected=elements)
+    assert checked["evidence_recorded"] and not checked["checks"]["qdisc"]["ok"]
+    assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
+
+
 async def test_qdisc_topology_apply_conflict(qdisc_ticket, monkeypatch) -> None:
     from agents.provisioning.host_state import contract_field, evidence_field
     from tests.fake_rhel import FakeKernelStore

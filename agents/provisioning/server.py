@@ -7081,7 +7081,7 @@ async def tune_hosts(
                 r,
                 expected,
                 applied_revisions=saved_revisions
-                if qdisc is not None and not errors and r.get("all_ok")
+                if qdisc is not None and r.get("all_ok")
                 else None,
             )
             if not r.get("all_ok"):
