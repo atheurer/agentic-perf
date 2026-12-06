@@ -64,6 +64,18 @@ ticket registry. Historical Crucible details are available through the shared
 roles extracted by application code. A runfile's configured identities describe
 historical intent and do not establish present-day reachability.
 
+Provisioning records the latest validated submission in the service-owned
+ticket field `provisioning_host_snapshot`. The tool-call ID and current plan
+step (null outside a plan) identify the ordered pairs of submitted host and
+resolved allocation identity. Completion reads this record even after restart,
+resolves every handle and direct hostname or IP again, and checks each identity
+against the current allocation. A rejected submission clears the record.
+
+A missing or mismatched snapshot, revoked allocation, or changed binding
+pauses completion for customer guidance. The summary keeps the recorded hosts
+and SSH endpoints. The ticket comment and transition name the affected hosts
+and explain what to re-verify before resubmission.
+
 Before a validated Crucible start, state store atomically fences the exact
 registry fingerprint. Authorized corrections wait until the start request
 resolves. If the benchmark process exits while the outcome is ambiguous, the

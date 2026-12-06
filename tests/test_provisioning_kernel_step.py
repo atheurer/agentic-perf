@@ -64,6 +64,7 @@ def _agent(ticket, reply="The user replied: approve\n\nInterpret this response."
     agent._transition_ticket = AsyncMock()
     agent._get_ticket = AsyncMock(return_value=ticket)
     agent._handle_completion = AsyncMock()
+    agent._update_fields = AsyncMock()
     agent._resolve_kernel_approval = AsyncMock()
 
     async def _approval(*, intent_id, summary):

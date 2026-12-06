@@ -926,6 +926,8 @@ class TicketStore:
             custom_fields = dict(request.custom_fields)
             if "host_bindings" in custom_fields:
                 raise ValueError("host_bindings is an application-owned registry")
+            if "provisioning_host_snapshot" in custom_fields:
+                raise ValueError("Provisioning host snapshots are server-owned")
             if "foreman_reinstall_state" in custom_fields:
                 raise ValueError("Foreman reinstall checkpoints are server-owned")
             if has_tuning_fields(custom_fields) or self._contains_kernel_reserved(
@@ -1809,20 +1811,31 @@ class TicketStore:
                 append_evidence
             ):
                 raise ValueError("kernel control and approval fields are server-owned")
-            if "foreman_reinstall_state" in fields:
+            for checkpoint, status, owner in (
+                (
+                    "foreman_reinstall_state",
+                    TicketStatus.PREPARING_PLATFORM,
+                    "platform",
+                ),
+                (
+                    "provisioning_host_snapshot",
+                    TicketStatus.AWAITING_PROVISION,
+                    "provisioning",
+                ),
+            ):
+                if checkpoint not in fields:
+                    continue
                 claim = ticket.custom_fields.get("claim")
                 if (
                     session_id is None
                     or epoch is None
                     or not claim_id
                     or leader_only
-                    or ticket.status != TicketStatus.PREPARING_PLATFORM
+                    or ticket.status != status
                     or not isinstance(claim, dict)
-                    or claim.get("status") != TicketStatus.PREPARING_PLATFORM.value
+                    or claim.get("status") != status.value
                 ):
-                    raise ValueError(
-                        "Foreman checkpoint requires an active platform claim"
-                    )
+                    raise ValueError(f"{checkpoint} requires an active {owner} claim")
             evidence_write = has_tuning_fields(fields) or bool(append_evidence)
             if evidence_write and (
                 not claim_id
