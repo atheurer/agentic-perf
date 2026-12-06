@@ -526,6 +526,12 @@ class InstalledMetadataMCP:
                     "revision": "iperf-v1",
                 }
             )
+        if name == "list_tools":
+            tool = arguments["name"]
+            assert tool in {"sysstat", "procstat", "ethtool", "kernel"}
+            return json.dumps(
+                {"name": tool, "description": f"installed {tool} collector"}
+            )
         raise AssertionError(f"unexpected MCP tool {name}")
 
 
@@ -887,6 +893,85 @@ async def test_skill_gateway_reports_partial_controller_source_and_reads_schema(
     )
     assert benchmark["document"]["benchmark"] == "iperf"
     assert "version-specific-option" in benchmark["document"]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selector", "guidance"),
+    [
+        ("benchmark/iperf", "version-specific-option"),
+        ("tools/sysstat", "installed sysstat collector"),
+        ("tools/procstat", "installed procstat collector"),
+        ("tools/ethtool", "installed ethtool collector"),
+        ("tools/kernel", "installed kernel collector"),
+    ],
+)
+async def test_benchmark_agent_recovers_from_metadata_selector_read(
+    production_controller_tree: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selector: str,
+    guidance: str,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from agents.benchmark import server
+    from providers.skills.gateway import OrganizationSkillResolver
+
+    class Provider:
+        organization_resolver = OrganizationSkillResolver.from_instance_config({})
+
+        async def get_all_private_config(self, harness: str) -> dict:
+            return {}
+
+    adapter = InstalledMetadataMCP()
+    ssh = InstalledCrucibleSSH(production_controller_tree, tmp_path)
+    monkeypatch.setattr("paths.TICKET_DIR", tmp_path / "tickets")
+    monkeypatch.setenv("CRUCIBLE_HOME", str(production_controller_tree))
+    monkeypatch.setenv("TICKET_ID", "PERF-1534")
+    monkeypatch.setattr(server, "_ensure_init", AsyncMock())
+    monkeypatch.setattr(server, "_skill_provider", Provider())
+    monkeypatch.setattr(server, "_ssh", ssh)
+    monkeypatch.setattr(server, "_controller_host", lambda: "controller")
+    monkeypatch.setattr(server, "_crucible_mcp", adapter)
+    monkeypatch.setattr(
+        server,
+        "_crucible_context",
+        SimpleNamespace(get_runfile_contract=lambda: {"guidance": "x" * 512}),
+    )
+
+    audit = Mock()
+    monkeypatch.setattr(server_utils, "emit_private_tool_audit_event", audit)
+    subject = "harness/crucible"
+    response = await server.get_skill_context(
+        subject, operation="read", ref=selector, max_bytes=512
+    )
+    assert len(response.encode()) <= 512
+    error = json.loads(response)
+    assert error["found"] is False
+    assert error["reason"] == "metadata_selector_requires_discovery"
+    assert error["ref"] == selector
+    assert error["subject"] == subject
+    assert error["next_action"]["tool"] == "get_skill_context"
+    assert ssh.commands == []
+    discovery = json.loads(
+        await server.get_skill_context(**error["next_action"]["arguments"])
+    )
+    [document] = [
+        item for item in discovery["documents"] if item.get("path") == selector
+    ]
+    assert document["ref"] == f"skill://software/controller/{subject}/{selector}"
+    assert adapter.tool_calls == []
+    read = json.loads(
+        await server.get_skill_context(**document["read_action"]["arguments"])
+    )
+    assert read["found"] is True
+    assert guidance in read["document"]["content"]
+    assert len(adapter.tool_calls) == 1
+    assert [call.kwargs["data"]["operation"] for call in audit.call_args_list] == [
+        "bootstrap",
+        "read",
+    ]
 
 
 @pytest.mark.asyncio

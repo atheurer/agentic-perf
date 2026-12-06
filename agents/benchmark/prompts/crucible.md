@@ -16,7 +16,8 @@ blocking condition.
 
 - **Discover** through `get_skill_context(subject="harness/crucible")`. The
   bootstrap reports applicable documentation entrypoints and metadata
-  selectors. Read the refs it reports:
+  selectors. For a named selector, bootstrap the same subject with the selector
+  in `ref`. Follow the matching document's returned `read_action`.
   - `benchmarks` — installed benchmark inventory;
   - `benchmark/<name>` — that benchmark's description, CDM/output metadata,
     and `parameter_validation` rules (the `describe_benchmark` contract);

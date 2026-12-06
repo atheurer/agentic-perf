@@ -2629,6 +2629,94 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(installed_ga
     assert ("list_benchmarks", {}) in adapter.calls
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("subject", "phase", "ref"),
+    [
+        ("harness/crucible", "triage", "tools/sysstat"),
+        ("harness/example", "benchmark", "benchmark/iperf"),
+        ("harness/crucible", "review", "unregistered/ref"),
+        ("harness/crucible", "benchmark", "tools/.."),
+        ("harness/crucible", "benchmark", "benchmark/../secrets"),
+        ("harness/crucible", "benchmark", "tools/%2e%2e"),
+        ("harness/crucible", "benchmark", "tools/" + "a" * 129),
+    ],
+)
+async def test_selector_recovery_rejects_out_of_scope_refs(
+    installed_gateway: dict,
+    subject: str,
+    phase: str,
+    ref: str,
+) -> None:
+    from agents.skill_gateway import skill_context_gateway
+
+    common = {**installed_gateway, "subject": subject, "phase": phase}
+    result = json.loads(
+        await skill_context_gateway(**common, operation="read", ref=ref)
+    )
+    assert result["reason"] == "invalid_ref"
+    assert "next_action" not in result
+    assert common["mcp_adapter"].calls == []
+
+
+@pytest.mark.asyncio
+async def test_selector_recovery_budget_and_unavailable_metadata(
+    installed_gateway: dict,
+) -> None:
+    from agents.skill_gateway import skill_context_gateway
+
+    common = {**installed_gateway, "mcp_adapter": None}
+    for budget in (4, 128, 512):
+        response = await skill_context_gateway(
+            **common,
+            subject="harness/crucible",
+            operation="read",
+            ref="tools/sysstat",
+            max_bytes=budget,
+        )
+        assert len(response.encode()) <= budget
+    error = json.loads(response)
+    discovery = json.loads(
+        await skill_context_gateway(
+            **common,
+            **error["next_action"]["arguments"],
+        )
+    )
+    controller = next(
+        item for item in discovery["sources"] if item["source"] == "controller"
+    )
+    assert controller["metadata_selectors"] == []
+    assert all(item.get("path") != "tools/sysstat" for item in discovery["documents"])
+
+
+@pytest.mark.asyncio
+async def test_selector_discovery_respects_required_organization(
+    installed_gateway: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agents.skill_gateway import skill_context_gateway
+
+    resolver = installed_gateway["provider"].organization_resolver
+    monkeypatch.setattr(
+        resolver,
+        "bootstrap",
+        lambda subject: {"status": "unavailable", "required": True},
+    )
+    for operation in ("read", "bootstrap"):
+        result = json.loads(
+            await skill_context_gateway(
+                **installed_gateway,
+                operation=operation,
+                subject="harness/crucible",
+                ref="tools/sysstat",
+            )
+        )
+        assert result["reason"] == "organization_unavailable"
+        assert "documents" not in result
+        assert "next_action" not in result
+    assert installed_gateway["mcp_adapter"].calls == []
+
+
 class TestMvParamsRoleContract:
     """#1432: paired run files must carry role-scoped mv-params.
 

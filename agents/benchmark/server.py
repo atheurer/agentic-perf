@@ -2439,7 +2439,20 @@ async def get_skill_context(
             if len(error_response.encode("utf-8")) > max_bytes:
                 return "{}"
             return error_response
-        return _with_crucible_runfile_contract(response, runfile_contract)
+        decorated = _with_crucible_runfile_contract(response, runfile_contract)
+        if (
+            operation == "read"
+            and type(max_bytes) is int
+            and len(decorated.encode()) > max_bytes
+        ):
+            # Preserve the bounded recovery action when the optional contract cannot fit.
+            error = json.loads(response)
+            if not error or error.get("reason") in {
+                "metadata_selector_requires_discovery",
+                "page_too_small",
+            }:
+                return response
+        return decorated
     return response
 
 
@@ -2642,7 +2655,7 @@ async def get_runfile_schema(harness: str = "crucible") -> str:
 
 @mcp.tool()
 async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str:
-    """Get the parameter definitions for a specific benchmark. For Crucible, use the gateway ref `benchmark/<name>`, which returns parameter validation rules, CDM/output metadata, and the benchmark description."""
+    """Get the parameter definitions for a specific benchmark. For Crucible, bootstrap the gateway with selector `benchmark/<name>` and follow the returned read_action for parameter validation rules, CDM/output metadata, and the benchmark description."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
@@ -2653,8 +2666,9 @@ async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str
                 "harness": "crucible",
                 "message": (
                     "Crucible benchmark metadata is controller-sourced context. "
-                    "Read get_skill_context(subject='harness/crucible', "
-                    "operation='read', ref='benchmark/<name>') for the description, "
+                    "Call get_skill_context(subject='harness/crucible', "
+                    "operation='bootstrap', ref='benchmark/<name>') with the benchmark name "
+                    "and follow the matching read_action for the description, "
                     "CDM/output metadata, and parameter_validation rules. Named "
                     "presets are not exposed; parameters that are omitted keep "
                     "their preset defaults automatically."
@@ -3492,8 +3506,9 @@ async def get_tool_params(tool: str, harness: str = "crucible") -> str:
                 "harness": "crucible",
                 "message": (
                     "Crucible tool metadata is controller-sourced context. "
-                    "Read get_skill_context(subject='harness/crucible', "
-                    "operation='read', ref='tools/<tool>') for the tool metadata, "
+                    "Call get_skill_context(subject='harness/crucible', "
+                    "operation='bootstrap', ref='tools/<tool>') with the tool name "
+                    "and follow the matching read_action for the tool metadata, "
                     "and docs/tool-collection for the default tools and their "
                     "common arguments."
                 ),
