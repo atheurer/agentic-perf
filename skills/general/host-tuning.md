@@ -55,7 +55,8 @@ under the mq root major. Inspection, recreation readback, and final verification
 require each parent exactly once. Before grafting, an incomplete snapshot gets
 up to three reads. If sysfs cannot establish the queue indices, tuning stops.
 The channels reported by `ethtool -l` are IRQ/queue groups and may each serve
-multiple TX queues.
+multiple TX queues. After NIC tuning, the tool reads sysfs again to determine
+how many parents the current hierarchy must contain.
 
 An existing nonzero mq handle can be used directly. The tool records the
 ingress and clsact hooks before mutation and checks them after root recreation
@@ -83,7 +84,10 @@ Use `tune_tcp` or `tune_hosts` with `interface` for both `mq` and plain roots.
 Do not run `tc qdisc replace` manually. The tools verify the live qdisc change
 before writing any requested sysctls. If a queue replacement fails,
 inspect `attempted_parents`, `changed_parents`, and the readback `leaves`.
-A null `leaves` means readback was unavailable.
+A null `leaves` means readback was unavailable. NIC state, apply, and verification
+results report up to 64 leaves and effective kinds. `leaf_count` and
+`effective_count` give the full totals. On apply, `before_leaf_count` gives the
+full size of the pre-change leaf list. Validation covers every parent.
 
 If the initial `sysctl -n` read fails, the tool skips the write for that key.
 Its result contains `before` (the read diagnostic), `requested`, and `ok=False`.

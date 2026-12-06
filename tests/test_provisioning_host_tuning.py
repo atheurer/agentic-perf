@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import shlex
+import subprocess
+from pathlib import Path
 from typing import get_type_hints
 
 import pytest
@@ -856,15 +859,19 @@ class TestTuneTcp:
         [
             ([TC_MQ_HANDLES], 2, 1, None),
             (["qdisc mq 8001: root", TC_MQ_HANDLES], 2, 2, None),
-            *[
-                (
-                    ["qdisc mq 8001: root\nqdisc fq 0: parent 8001:2"] * 3,
-                    count,
-                    3,
-                    "saw 1 mq leaves, expected 2 TX queues",
-                )
-                for count in (1, 2)
-            ],
+            (
+                ["qdisc mq 8001: root\nqdisc fq 0: parent 8001:2"],
+                1,
+                1,
+                "queue minors",
+            ),
+            (
+                ["qdisc mq 8001: root\nqdisc fq 0: parent 8001:2"] * 3,
+                2,
+                3,
+                "saw 1 mq leaves, expected 2 TX queues",
+            ),
+            (["qdisc fq_codel 0: root"], 1, 1, "expected mq root"),
             (
                 ["qdisc mq 8001: root"] * 3,
                 2,
@@ -1012,11 +1019,54 @@ class TestTuneTcp:
         assert host["steps"] == []
         assert not ssh.calls
 
-    async def test_tune_hosts_reinspects_queues_after_channel_change(self) -> None:
+    @pytest.mark.parametrize(
+        ("directories", "files", "expected"),
+        [
+            ([f"tx-{i}" for i in range(12)], [], 12),
+            (["tx-0", "tx-2"], [], None),
+            (["tx-1"], [], None),
+            (["tx-0"], ["tx-1"], None),
+            ([], [], None),
+            (["tx-0", "tx-extra"], [], None),
+        ],
+    )
+    async def test_sysfs_queue_count_command(
+        self,
+        directories: list[str],
+        files: list[str],
+        expected: int | None,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agents.provisioning import server
+
+        for name in directories:
+            (tmp_path / name).mkdir()
+        for name in files:
+            (tmp_path / name).touch()
+
+        async def run(host: str, command: str, *, mutating: bool) -> SSHResult:
+            assert mutating is False
+            command = command.replace(
+                "/sys/class/net/eth0/queues", shlex.quote(str(tmp_path))
+            )
+            proc = subprocess.run(["sh", "-c", command], capture_output=True, text=True)
+            assert (proc.returncode == 0) == (expected is not None)
+            return SSHResult(stdout=proc.stdout, exit_code=proc.returncode)
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        monkeypatch.setattr(server, "_ssh", ssh)
+        assert await server._tx_queue_count("sut", "eth0") == expected
+
+    @pytest.mark.parametrize(("initial_queues", "live_queues"), [(1, 4), (8, 8)])
+    async def test_tune_hosts_reinspects_queues_after_channel_change(
+        self, initial_queues: int, live_queues: int
+    ) -> None:
         show = "tc qdisc show dev eth0 2>&1"
         channels = "ethtool -l eth0 2>&1"
         resize = "ethtool -L eth0 combined 4 2>&1"
-        queues = {"8001:1": "fq_codel"}
+        queues = {f"8001:{i}": "fq_codel" for i in range(1, initial_queues + 1)}
         commands = []
 
         async def run(
@@ -1034,11 +1084,15 @@ class TestTuneTcp:
                 return SSHResult(stdout="\n".join(lines))
             if command == channels:
                 output = (
-                    ETHTOOL_L_ONE_QUEUE if len(queues) == 1 else ETHTOOL_L_MULTI_QUEUE
+                    ETHTOOL_L_ONE_QUEUE
+                    if resize not in commands
+                    else ETHTOOL_L_MULTI_QUEUE
                 )
                 return SSHResult(stdout=output)
             if command == resize:
-                queues.update({f"8001:{i}": "fq_codel" for i in range(2, 5)})
+                queues.update(
+                    {f"8001:{i}": "fq_codel" for i in range(1, live_queues + 1)}
+                )
             if command.startswith("tc qdisc replace"):
                 parent, kind = command.split()[6:8]
                 queues[parent] = kind
@@ -1058,7 +1112,7 @@ class TestTuneTcp:
             show,
             *(
                 f"tc qdisc replace dev eth0 parent 8001:{i} fq 2>&1"
-                for i in range(1, 5)
+                for i in range(1, live_queues + 1)
             ),
             show,  # tune_tcp readback
             show,
@@ -1522,7 +1576,9 @@ class TestPinIrq:
     async def test_assignments_report_smp_and_effective_readback(self):
         commands = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n")
@@ -1567,7 +1623,9 @@ class TestPinIrq:
 
     @pytest.mark.asyncio
     async def test_wider_effective_affinity_is_warning_not_error(self):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if "base64" in command:
@@ -1609,7 +1667,9 @@ class TestPinIrq:
     )
     @pytest.mark.asyncio
     async def test_empty_or_absent_effective_affinity_is_unavailable(self, readback):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if "base64" in command:
@@ -1647,7 +1707,9 @@ class TestPinIrq:
         host with CPU 192 (1<<192 hex string fails, smp_affinity_list succeeds)."""
         commands_run = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands_run.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="408\n")
@@ -1679,7 +1741,9 @@ class TestPinIrq:
         and sends the combined list. The mock simulates the script's output
         for a host that already had IRQ 999 banned by another device."""
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n")
             if "base64" in command:
@@ -1779,7 +1843,9 @@ class TestPinIrq:
     async def test_explicit_irqs_skips_discovery(self):
         commands_run = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands_run.append(command)
             if JSON_IRQ_AFFINITY_READBACK in command:
                 return SSHResult(stdout=_affinity_readback("2"))
@@ -1824,7 +1890,9 @@ class TestPinIrq:
         # Readback must return the CPU that was written for each IRQ.
         irq_to_cpu = {407: 2, 408: 3, 409: 2}
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n409\n")
             if JSON_IRQ_AFFINITY_READBACK in command:
@@ -1896,7 +1964,9 @@ class TestPinIrq:
     async def test_explicit_numa_node_skips_local_detection(self):
         commands_run = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands_run.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n")
@@ -1938,7 +2008,9 @@ class TestPinIrq:
     async def test_disable_mode_masks_irqbalance(self):
         commands_run = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands_run.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="42\n")
@@ -1963,7 +2035,9 @@ class TestPinIrq:
     async def test_ban_cpu_bans_union_of_used_cpus(self):
         commands_run = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands_run.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n")
@@ -1994,7 +2068,9 @@ class TestPinIrq:
         (write returns exit=0 but affinity doesn't change). Readback verify must
         catch this and report an error rather than silently claiming success."""
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if JSON_IRQ_AFFINITY_READBACK in command:
@@ -2037,7 +2113,9 @@ class TestPinIrq:
 
     @pytest.mark.asyncio
     async def test_echoes_requested_and_applied_cpus(self):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n409\n")
             if "base64" in command:
@@ -2074,7 +2152,9 @@ class TestPinIrq:
             }
         )
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n")
             if "base64" in command:
@@ -2100,7 +2180,9 @@ class TestPinIrq:
         requested list must fail pin_irq, not be accepted because the intended
         CPU is present in the mask."""
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if "base64" in command:
@@ -2131,7 +2213,9 @@ class TestResetIrqPinning:
     async def test_reset_restores_default_affinity_and_clears_matching_ban(self):
         commands_run = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands_run.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n")
@@ -2157,7 +2241,9 @@ class TestResetIrqPinning:
 
     @pytest.mark.asyncio
     async def test_reset_clears_banned_cpus_when_given(self):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if "IRQBALANCE_BANNED_CPUS" in command:
@@ -2185,7 +2271,9 @@ class TestResetIrqPinning:
 
     @pytest.mark.asyncio
     async def test_reset_accepts_name_pattern_alone(self):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "awk" in command:
                 return SSHResult(stdout=IRQ_NAME_LINES)
             if "default_smp_affinity" in command:
@@ -2208,7 +2296,9 @@ class TestResetIrqPinning:
     async def test_reset_reports_readback_masks(self):
         commands = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
@@ -2245,7 +2335,9 @@ class TestResetIrqPinning:
 
     @pytest.mark.asyncio
     async def test_reset_allows_missing_effective_readback(self):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if "default_smp_affinity" in command:
@@ -2276,7 +2368,9 @@ class TestResetIrqPinning:
 
     @pytest.mark.asyncio
     async def test_reset_errors_on_unparseable_readback(self):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if "default_smp_affinity" in command:
@@ -2308,7 +2402,9 @@ class TestResetIrqPinning:
     async def test_reset_errors_on_invalid_readback_format(
         self, smp_affinity, effective_affinity_list, error_fragment
     ):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if "default_smp_affinity" in command:
@@ -3432,12 +3528,15 @@ class TestGetNicState:
         assert 'case "$n" in ""|*[!0-9]*) continue ;; esac' in xps_cmd
 
     @pytest.mark.asyncio
-    async def test_unparsable_qdisc_marks_state_error(self):
+    @pytest.mark.parametrize("prefix", ["", "qdisc fq 0: root\n"])
+    async def test_unparsable_qdisc_marks_state_error(self, prefix: str) -> None:
         ssh = MockSSHExecutor(
             results={
                 "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
                 "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
-                "tc qdisc show": SSHResult(stdout="garbage that is not a qdisc\n"),
+                "tc qdisc show": SSHResult(
+                    stdout=prefix + "garbage that is not a qdisc\n"
+                ),
                 "for d in": SSHResult(stdout=_xps_readback({0: [192]})),
                 "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
                 "cat /sys/class/net/eno16695np0/mtu": SSHResult(stdout="1500"),

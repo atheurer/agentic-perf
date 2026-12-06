@@ -2483,7 +2483,7 @@ async def _tune_nic_one(
 
     if channels is not None:
         # Read current channel count
-        r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1")
+        r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
         channel_info = parse_ethtool_channels(r.stdout)
         before_channels: int | None = channel_info.get("combined", {}).get("current")
         if before_channels is None:
@@ -2516,7 +2516,7 @@ async def _tune_nic_one(
             except ValueError as exc:
                 errors.append(str(exc))
         if not errors:
-            rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1")
+            rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
             if rb.exit_code != 0:
                 errors.append(f"ethtool -c read-back failed: {rb.stdout.strip()}")
             else:
@@ -2526,7 +2526,9 @@ async def _tune_nic_one(
                 )
                 if rc.exit_code == 0:
                     applied.append(f"coalesce: {' '.join(parts)}")
-                    ra = await _ssh.run(host, f"ethtool -c {quoted} 2>&1")
+                    ra = await _ssh.run(
+                        host, f"ethtool -c {quoted} 2>&1", mutating=False
+                    )
                     if ra.exit_code == 0:
                         coalesce_after = parse_ethtool_coalesce(ra.stdout)
                     else:
@@ -2940,20 +2942,22 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         errors.append(f"ethtool -c failed: {r.stdout.strip()}")
 
     r = await _ssh.run(host, f"tc qdisc show dev {quoted} 2>&1", mutating=False)
-    if r.exit_code != 0:
-        errors.append(f"tc qdisc show failed: {r.stdout.strip()}")
-    qdisc = parse_tc_qdisc(r.stdout)
-    qdisc["effective"] = effective_qdisc_kinds(qdisc)
-    if r.exit_code == 0 and not qdisc.get("root") and not qdisc.get("leaf_kinds"):
-        errors.append("tc qdisc output could not be parsed")
-    if qdisc["root"] == "mq":
-        live = await _tx_queue_count(host, interface)
-        qdisc["expected_tx_queues"] = live
-        try:
+    qdisc = parse_tc_qdisc("", strict=True)
+    live = None
+    try:
+        if r.exit_code:
+            raise ValueError(f"tc qdisc show failed: {_qdisc_command_error(r)}")
+        qdisc = parse_tc_qdisc(r.stdout, strict=True)
+        if not qdisc["root"]:
+            raise ValueError("missing root qdisc")
+        if qdisc["root"] == "mq":
+            live = await _tx_queue_count(host, interface)
             _check_mq_parents(qdisc, live, live)
-        except ValueError as exc:
-            errors.append(str(exc))
-    result["qdisc"] = qdisc
+    except ValueError as exc:
+        errors.append(f"tc qdisc output could not be parsed or verified: {exc}")
+    result["qdisc"] = _qdisc_result(qdisc)
+    if qdisc["root"] == "mq":
+        result["qdisc"]["expected_tx_queues"] = live
 
     possible = await _possible_cpu_count(host)
     result["possible_cpus"] = possible
@@ -3740,19 +3744,34 @@ def _check_qdisc_hooks(result: dict, snapshot: dict) -> None:
         )
 
 
-_VERIFY_QDISC_LIST_LIMIT = 64
+_QDISC_LIST_LIMIT = 64
 
 
-def _qdisc_result_leaves(
-    parsed: dict, *, limit: int | None = None
-) -> list[dict[str, str]]:
+def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
     return [
         {
             "kind": _qdisc_diagnostic(leaf["kind"]),
             "parent": _qdisc_diagnostic(leaf["parent"]),
         }
-        for leaf in parsed["leaves"][:limit]
+        for leaf in parsed["leaves"][:_QDISC_LIST_LIMIT]
     ]
+
+
+def _qdisc_result(parsed: dict) -> dict:
+    kinds = effective_qdisc_kinds(parsed)
+    effective = [_qdisc_diagnostic(kind) for kind in kinds[:_QDISC_LIST_LIMIT]]
+    return {
+        "root": _qdisc_diagnostic(parsed["root"]) if parsed["root"] else None,
+        "root_handle": _qdisc_diagnostic(parsed["root_handle"])
+        if parsed["root_handle"]
+        else None,
+        "leaves": _qdisc_result_leaves(parsed),
+        "leaf_count": parsed["leaf_count"],
+        "effective": effective,
+        "effective_count": len(kinds),
+        "leaf_kinds": effective if parsed["leaf_kinds"] else [],
+        "uniform_leaf": effective[0] if parsed["uniform_leaf"] else None,
+    }
 
 
 def _initial_tc_qdisc_result(interface: str | None, qdisc: str | None) -> dict:
@@ -3774,6 +3793,7 @@ async def _inspect_qdisc_targets(
     *,
     expected_queues: int | None = None,
     expected_handle: str | None = None,
+    require_mq: bool = False,
 ) -> tuple[dict, list[str], int | None]:
     attempts = 3
     command = f"tc qdisc show dev {shlex.quote(interface)} 2>&1"
@@ -3796,10 +3816,8 @@ async def _inspect_qdisc_targets(
                 if expected_queues is None:
                     expected_queues = live
                 _check_mq_parents(before, live, expected_queues)
-            elif expected_queues is not None:
-                raise ValueError(
-                    f"expected mq root with {expected_queues} TX queues, saw {before['root']}"
-                )
+            elif require_mq or expected_queues is not None:
+                raise ValueError(f"expected mq root, saw {before['root']}")
             # An unrecognized qdisc can expose classes without child qdiscs.
             # Probe only when preservation depends on its classless status.
             if preserve:
@@ -3830,7 +3848,7 @@ async def _apply_interface_qdisc(
     qdisc: str,
     preserve_multiqueue: bool,
     *,
-    expected_queues: int | None = None,
+    require_mq: bool = False,
 ) -> dict:
     iface = shlex.quote(interface)
     show = f"tc qdisc show dev {iface} 2>&1"
@@ -3841,10 +3859,11 @@ async def _apply_interface_qdisc(
             host,
             interface,
             preserve_multiqueue,
-            expected_queues=expected_queues,
+            require_mq=require_mq,
         )
         result["before_hooks"] = before["hooks"]
         if targets != ["root"]:
+            result["before_leaf_count"] = before["leaf_count"]
             result["before_leaves"] = _qdisc_result_leaves(before)
             # qdisc_lookup(0) returns NULL before mq_find can resolve a queue.
             # Keep mq and give it an addressable major before grafting leaves.
@@ -3913,14 +3932,7 @@ async def _apply_interface_qdisc(
         if readback.exit_code:
             raise ValueError(_qdisc_command_error(readback))
         after = parse_tc_qdisc(readback.stdout, strict=True)
-        result.update(
-            root=_qdisc_diagnostic(after["root"]) if after["root"] else None,
-            root_handle=after["root_handle"],
-            leaves=_qdisc_result_leaves(after),
-            effective=[
-                _qdisc_diagnostic(kind) for kind in effective_qdisc_kinds(after)
-            ],
-        )
+        result.update(_qdisc_result(after))
         _check_qdisc_hooks(result, after)
         if targets == ["root"]:
             if after["root"] != qdisc or effective_qdisc_kinds(after) != [qdisc]:
@@ -3969,7 +3981,7 @@ async def _tune_tcp_one(
     extra_sysctls: dict | None = None,
     preserve_multiqueue: object = True,
     *,
-    expected_queues: int | None = None,
+    require_mq: bool = False,
 ) -> dict:
     results = {}
     errors = []
@@ -3987,7 +3999,7 @@ async def _tune_tcp_one(
                     interface,
                     qdisc,
                     preserve,
-                    expected_queues=expected_queues,
+                    require_mq=require_mq,
                 )
     except ValueError as exc:
         tc_result = _initial_tc_qdisc_result(interface, qdisc)
@@ -4270,7 +4282,9 @@ async def _discover_irqs(
 
     if device_path and not resolved_pci:
         rp = await _ssh.run(
-            host, f"basename $(readlink -f {shlex.quote(device_path)}) 2>&1"
+            host,
+            f"basename $(readlink -f {shlex.quote(device_path)}) 2>&1",
+            mutating=False,
         )
         candidate = rp.stdout.strip()
         if candidate and "/" not in candidate:
@@ -4278,21 +4292,23 @@ async def _discover_irqs(
 
     irq_numbers: list[int] = []
     if device_path:
-        rm = await _ssh.run(host, f"ls {shlex.quote(device_path + '/msi_irqs/')} 2>&1")
+        rm = await _ssh.run(
+            host, f"ls {shlex.quote(device_path + '/msi_irqs/')} 2>&1", mutating=False
+        )
         candidates = sorted(int(tok) for tok in rm.stdout.split() if tok.isdigit())
         if candidates:
             # msi_irqs/ lists ALL allocated MSI-X vectors, including inactive
             # ones the driver has not bound to a queue. Inactive vectors have
             # no /proc/irq/N/ entry and smp_affinity writes fail against them.
             # Filter to only vectors the kernel has created irq dirs for.
-            ra = await _ssh.run(host, "ls /proc/irq/ 2>/dev/null")
+            ra = await _ssh.run(host, "ls /proc/irq/ 2>/dev/null", mutating=False)
             active = {int(tok) for tok in ra.stdout.split() if tok.isdigit()}
             irq_numbers = (
                 sorted(n for n in candidates if n in active) if active else candidates
             )
 
     if not irq_numbers and (interface or resolved_pci):
-        ri = await _ssh.run(host, "cat /proc/interrupts 2>&1")
+        ri = await _ssh.run(host, "cat /proc/interrupts 2>&1", mutating=False)
         seen = set()
         for line in ri.stdout.splitlines():
             if (interface and interface in line) or (
@@ -4327,7 +4343,9 @@ async def _irq_name_table(
     resolved_pci = pci
     if device_path and not resolved_pci:
         rp = await _ssh.run(
-            host, f"basename $(readlink -f {shlex.quote(device_path)}) 2>&1"
+            host,
+            f"basename $(readlink -f {shlex.quote(device_path)}) 2>&1",
+            mutating=False,
         )
         candidate = rp.stdout.strip()
         if candidate and "/" not in candidate:
@@ -4359,7 +4377,7 @@ async def _irq_name_table(
         command = f"awk {shlex.quote('NR>1 { ' + body)} /proc/interrupts 2>&1"
     else:
         return resolved_pci, []
-    result = await _ssh.run(host, command)
+    result = await _ssh.run(host, command, mutating=False)
     vectors = parse_irq_name_lines(result.stdout)
     if resolved_pci or interface:
 
@@ -5159,20 +5177,15 @@ async def _verify_host_tuning_one(
             error = _qdisc_diagnostic(str(exc))
     kinds = effective_qdisc_kinds(qdisc_parsed)
     qdisc_ok = error is None and (expected_qdisc is None or kinds == [expected_qdisc])
-    effective = [_qdisc_diagnostic(kind) for kind in kinds[:_VERIFY_QDISC_LIST_LIMIT]]
+    summary = _qdisc_result(qdisc_parsed)
+    effective = summary["effective"]
     all_ok = all_ok and qdisc_ok
     actual_qdisc = effective[0] if len(effective) == 1 else effective or None
     checks["qdisc"] = {
+        **summary,
         "interface": interface,
-        "root": _qdisc_diagnostic(qdisc_parsed["root"])
-        if qdisc_parsed["root"]
-        else None,
         "actual": actual_qdisc,
-        "effective": effective,
-        "leaves": _qdisc_result_leaves(qdisc_parsed, limit=_VERIFY_QDISC_LIST_LIMIT),
-        "leaf_count": qdisc_parsed["leaf_count"],
         "expected_tx_queues": expected_tx_queues,
-        "leaf_kinds": effective if qdisc_parsed["leaf_kinds"] else [],
         "expected": expected_qdisc,
         "ok": qdisc_ok,
         "tc_output": _qdisc_diagnostic(r_tc.stdout.strip()),
@@ -5309,7 +5322,9 @@ async def _verify_host_tuning_one(
     expected_mtu = exp.get("mtu")
     if expected_mtu is not None:
         r_link = await _ssh.run(
-            host, f"ip link show dev {shlex.quote(interface)} 2>/dev/null"
+            host,
+            f"ip link show dev {shlex.quote(interface)} 2>/dev/null",
+            mutating=False,
         )
         mtu_match = re.search(r"mtu (\d+)", r_link.stdout)
         actual_mtu = int(mtu_match.group(1)) if mtu_match else None
@@ -5330,6 +5345,7 @@ async def _verify_host_tuning_one(
         r_addr = await _ssh.run(
             host,
             f"ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
+            mutating=False,
         )
         actual_interfaces = [
             fields[1]
@@ -5354,7 +5370,9 @@ async def _verify_host_tuning_one(
     # an immediate, explicit failure (#1447).
     if exp.get("require_address"):
         r_all = await _ssh.run(
-            host, f"ip -o addr show dev {shlex.quote(interface)} 2>/dev/null"
+            host,
+            f"ip -o addr show dev {shlex.quote(interface)} 2>/dev/null",
+            mutating=False,
         )
         live_addresses = []
         for line in r_all.stdout.splitlines():
@@ -5445,7 +5463,7 @@ async def _verify_host_tuning_one(
         affinities: dict[int, list[int]] = {}
         for irq in irq_numbers:
             ra = await _ssh.run(
-                host, f"cat /proc/irq/{int(irq)}/smp_affinity_list 2>&1"
+                host, f"cat /proc/irq/{int(irq)}/smp_affinity_list 2>&1", mutating=False
             )
             raw_affinities[irq] = ra.stdout.strip()
             affinities[irq] = _parse_affinity_list(raw_affinities[irq])
@@ -5498,7 +5516,7 @@ async def _verify_host_tuning_one(
     checks["irq"] = irq_check
 
     # irqbalance status
-    rib = await _ssh.run(host, "systemctl is-active irqbalance 2>&1")
+    rib = await _ssh.run(host, "systemctl is-active irqbalance 2>&1", mutating=False)
     ib_active = rib.stdout.strip() == "active"
     expected_ib_mode = exp.get("irqbalance_mode")
     ib_check: dict = {"active": ib_active}
@@ -5581,7 +5599,7 @@ async def tune_hosts(targets: list[dict]) -> str:
         h = t.get("host", "")
         iface = t.get("interface", "")
         qdisc = t.get("qdisc")
-        expected_queues = None
+        require_mq = False
         tune_nic_requested = any(
             t.get(key) is not None
             for key in ("channels", "ring_rx", "ring_tx", "offloads", "coalesce")
@@ -5595,11 +5613,8 @@ async def tune_hosts(targets: list[dict]) -> str:
                         "host-level qdisc verification requires an interface"
                     )
                 if tune_nic_requested:
-                    _, _, expected_queues = await _inspect_qdisc_targets(
-                        h, iface, preserve
-                    )
-                    if expected_queues is not None and type(t.get("channels")) is int:
-                        expected_queues = t["channels"]
+                    before, _, _ = await _inspect_qdisc_targets(h, iface, preserve)
+                    require_mq = before["root"] == "mq"
         except Exception as exc:
             error = _qdisc_diagnostic(str(exc) or type(exc).__name__)
             if isinstance(exc, _ProtectedQueueError) and t.get("channels") is not None:
@@ -5639,7 +5654,7 @@ async def tune_hosts(targets: list[dict]) -> str:
                 rmem_max=t.get("rmem_max"),
                 wmem_max=t.get("wmem_max"),
                 preserve_multiqueue=t.get("preserve_multiqueue"),
-                expected_queues=expected_queues,
+                require_mq=require_mq,
             )
             steps.append({"tune_tcp": r})
             if r.get("status") == "error":
