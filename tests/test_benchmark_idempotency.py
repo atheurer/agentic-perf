@@ -2017,7 +2017,7 @@ async def test_alias_without_approval_id_rejects_reconnect(
     del ticket.custom_fields["approval_requests"][second_id]["approval_request_id"]
     case.store._persist_ticket(ticket)
     result = await case.execute()
-    assert result["reason_code"] == "approval_binding_mismatch"
+    assert result == {"status": "rejected", "reason_code": "malformed_approval"}
     assert len(case.calls) == 1
 
 
@@ -2265,6 +2265,9 @@ async def test_old_numbered_prelaunch_failure_retry(
 @pytest.mark.parametrize(
     "invalid_fields",
     [
+        {"approval_request_id": None},
+        {"approval_request_id": ""},
+        {"approval_request_id": 42},
         {"attempt_no": None, "attempt_id": None},
         {"attempt_no": True},
         {"automatic_attempt_no": "2"},
@@ -2297,8 +2300,46 @@ async def test_malformed_persisted_approval_rejected_before_lookup(
     )
     assert operation is None
     assert json.loads(rejection)["reason_code"] == "malformed_approval"
-    assert (await case.execute())["reason_code"] == "malformed_approval"
+    assert await case.execute(approval_request_id=approval_id) == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
     assert not case.calls
+
+
+@pytest.mark.parametrize("invalid_id", [None, "apr-other"])
+async def test_retry_rejects_malformed_predecessor_before_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_id: str | None
+) -> None:
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    first = await case.execute()
+    assert first["status"] == "failed"
+    first_id = first["approval_request_id"]
+    minted = await benchmark_server._autoconsume_runfile_approval(
+        await case.active(), "val-788", automatic_attempt_no=2, mint_only=True
+    )
+    assert minted["status"] == "ok"
+    ticket = case.store.get_ticket(case.ticket.id)
+    previous = ticket.custom_fields["approval_requests"][first_id]
+    if invalid_id is None:
+        del previous["approval_request_id"]
+    else:
+        previous["approval_request_id"] = invalid_id
+    case.store._persist_ticket(ticket)
+
+    async def unexpected_lookup(*args, **kwargs) -> None:
+        pytest.fail("malformed predecessor reached operation lookup")
+
+    monkeypatch.setattr(
+        benchmark_server, "_lookup_attempt_operation", unexpected_lookup
+    )
+    assert await case.execute(retry_after_approval_id=first_id) == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    assert len(case.calls) == 1
 
 
 @pytest.mark.parametrize(

@@ -28,7 +28,7 @@ from providers.benchmark_identity import (
     benchmark_intent_identity,
     comparison_fingerprint,
     comparison_step_requested,
-    valid_attempt_approval,
+    validation_approvals,
 )
 from providers.events import EventBus
 from providers.execution import (
@@ -746,15 +746,7 @@ def _comparison_attempts(
 ) -> Iterator[tuple[str, str, dict]]:
     """Check consumed approvals newest first, including pre-upgrade executions."""
     _, _, record = legacy_identity
-    approvals = [
-        item
-        for item in (fields.get("approval_requests") or {}).values()
-        if isinstance(item, dict)
-        and item.get("validation_id") == record["validation_id"]
-        and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
-    ]
-    if not all(valid_attempt_approval(item) for item in approvals):
-        raise ValueError("malformed_approval")
+    approvals = validation_approvals(fields, record["validation_id"]).values()
     seen = set()
     for approval in sorted(
         (item for item in approvals if item.get("consumed_at")),

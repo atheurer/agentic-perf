@@ -60,8 +60,15 @@ def approval_creation_time(approval: dict) -> datetime | None:
     return created if created.tzinfo is not None else None
 
 
-def valid_attempt_approval(approval: dict) -> bool:
+def valid_attempt_approval(approval: dict, approval_key: str | None = None) -> bool:
     """Unnumbered legacy approvals inherit validation identity as a unit."""
+    approval_id = approval.get("approval_request_id")
+    if (
+        not isinstance(approval_id, str)
+        or not approval_id.strip()
+        or (approval_key is not None and approval_key != approval_id)
+    ):
+        return False
     if (
         needs_automatic_approval_upgrade(approval)
         and approval_creation_time(approval) is None
@@ -93,6 +100,23 @@ def valid_attempt_approval(approval: dict) -> bool:
             or approval.get(key) is not None
         )
     )
+
+
+def validation_approvals(fields: dict, validation_id: str | None) -> dict[str, dict]:
+    """Validate the approvals for this run file before selecting any attempt."""
+    requests = fields.get("approval_requests", {})
+    if not isinstance(requests, dict):
+        raise ValueError("malformed_approval")
+    approvals = {
+        key: item
+        for key, item in requests.items()
+        if isinstance(item, dict)
+        and item.get("validation_id") == validation_id
+        and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
+    }
+    if not all(valid_attempt_approval(item, key) for key, item in approvals.items()):
+        raise ValueError("malformed_approval")
+    return approvals
 
 
 def attempt_record(record: dict, approval: dict) -> dict:

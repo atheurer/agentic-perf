@@ -1009,6 +1009,8 @@ async def test_arcaflow_workflow_comparison_rejected_before_engine_call(monkeypa
         ("transport", "ConnectError"),
         ("failure", "no matching successful completion"),
         ("malformed", "malformed_approval"),
+        ("invalid-container", "malformed_approval"),
+        ("mismatched-id", "malformed_approval"),
         (404, None),
     ],
 )
@@ -1017,6 +1019,7 @@ async def test_comparison_only_searches_older_receipts_after_404(
 ) -> None:
     cf, record, older = _example()
     approval = {
+        "approval_request_id": "apr-second",
         "validation_id": record["validation_id"],
         "consumed_at": "today",
         "attempt_no": 2,
@@ -1026,6 +1029,10 @@ async def test_comparison_only_searches_older_receipts_after_404(
     cf["approval_requests"] = {"apr-second": approval}
     if fault == "malformed":
         del approval["attempt_id"]
+    elif fault == "invalid-container":
+        cf["approval_requests"] = [approval]
+    elif fault == "mismatched-id":
+        approval["approval_request_id"] = "apr-other"
     get = _Client.get
     keys = []
 
@@ -1064,6 +1071,8 @@ async def test_comparison_only_searches_older_receipts_after_404(
         assert keys[-1] == older["operation_key"]
         assert client.patches
     else:
+        if reason == "malformed_approval":
+            assert not keys
         assert older["operation_key"] not in keys
         assert not client.patch_attempts
         pause = client.posts[0][1]["json"]

@@ -43,8 +43,10 @@ same approval return `conflicting_terminal_operations` and require reconciliatio
 A no-argument reconnect that selects an unused migrated approval replays the
 completed legacy operation. An explicit approval ID on a legacy terminal replay
 must match the ID in the operation's external IDs. Unbound terminal records
-reject explicit IDs. Incomplete or incorrectly typed attempt fields return
-`malformed_approval` before operation lookup.
+reject explicit IDs. Each persisted approval must have a nonblank string
+`approval_request_id` matching its key in `approval_requests`. An invalid ID
+or incomplete or incorrectly typed attempt fields return `malformed_approval`
+before operation lookup.
 
 A successor checks its predecessor in the operation registry before claiming an
 operation or a launch fence. An absent operation permits a new authorization.

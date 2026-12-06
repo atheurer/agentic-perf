@@ -78,6 +78,7 @@ from providers.benchmark_identity import (
     comparison_step_requested,
     legacy_automatic_approval,
     valid_attempt_approval,
+    validation_approvals,
 )
 from providers.benchmark_identity import (
     benchmark_intent_identity as _benchmark_intent_identity,
@@ -1720,7 +1721,7 @@ def _attempt_in_progress(operation_key: str, *, released: bool = False) -> str:
 
 async def _lookup_attempt_operation(
     validation: dict,
-    approval: dict,
+    approval: dict | None,
     controller: str,
     harness: str,
     *,
@@ -1755,13 +1756,13 @@ async def _lookup_attempt_operation(
         )
 
     owner = os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname())
-    if not valid_attempt_approval(approval):
+    if approval is None:
+        approval = {}  # Legacy validation-only replay.
+    elif not valid_attempt_approval(approval):
         return reject("", "malformed_approval")
     key, digest = identity(attempt_record(validation, approval))
     guard = _BenchmarkOperation(key, digest, owner)
     legacy = approval.get("legacy_execution_intent_id")
-    if legacy and not approval.get("approval_request_id"):
-        return reject(key, "approval_binding_mismatch")
     old = None
     try:
         # Only a single-key replay has a fenced acquire on that same key
@@ -1920,7 +1921,12 @@ async def _terminal_replay_payload(
     if not validation:
         return None
     replay_key, replay_operation, rejection = await _lookup_attempt_operation(
-        validation, approval, controller, harness_name, replay=True, reconnect=reconnect
+        validation,
+        approval or None,
+        controller,
+        harness_name,
+        replay=True,
+        reconnect=reconnect,
     )
     if rejection:
         return rejection
@@ -4688,15 +4694,10 @@ async def execute_benchmark(
     )
     if not validation and validation_id and not os.environ.get("TICKET_ID"):
         validation = _validation_records.get(validation_id, {})
-    approvals = {
-        key: item
-        for key, item in (fields.get("approval_requests") or {}).items()
-        if isinstance(item, dict)
-        and item.get("validation_id") == validation_id
-        and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
-    }
-    if not all(valid_attempt_approval(item) for item in approvals.values()):
-        return json.dumps({"status": "rejected", "reason_code": "malformed_approval"})
+    try:
+        approvals = validation_approvals(fields, validation_id)
+    except ValueError as exc:
+        return json.dumps({"status": "rejected", "reason_code": str(exc)})
     automatic = (fields.get("directives") or {}).get("user_pre_run_approval") is False
     automatic_attempt_no = 1
     if approval_request_id:
