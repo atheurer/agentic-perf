@@ -351,32 +351,107 @@ def test_read_file_slice(workspace):
     assert len(res_bytes["content"]) <= 50
 
 
-def test_line_read_can_continue_when_byte_limit_splits_selected_lines(workspace):
-    content = "".join(f"line {index}: {'x' * 30}\n" for index in range(8))
-    workspace.save_file("long-lines.log", content)
+@pytest.mark.parametrize(
+    ("arguments", "field"),
+    [
+        ({"start_line": 0, "max_lines": 0}, "max_lines"),
+        ({"max_lines": 0}, "max_lines"),
+        ({"start_line": 0}, "start_line"),
+        ({"max_lines": -1}, "max_lines"),
+        ({"start_line": -1, "max_lines": 1}, "start_line"),
+    ],
+)
+def test_read_file_slice_rejects_invalid_line_arguments(
+    workspace: WorkspaceManager, arguments: dict[str, int], field: str
+) -> None:
+    ref, _ = workspace.save_file("test.txt", "first\nsecond")
+    result = workspace.read_file_slice(ref, **arguments)
+    assert result["status"] == "error"
+    assert f"{field} must be >= 1" in result["error"]
 
-    first = workspace.read_file_slice(
-        "workspace://long-lines.log", start_line=2, max_lines=4, max_bytes=64
-    )
+
+@pytest.mark.parametrize("arguments", [{}, {"start_line": None, "max_lines": None}])
+def test_read_file_slice_byte_pages(
+    workspace: WorkspaceManager, arguments: dict[str, None]
+) -> None:
+    ref, _ = workspace.save_file("test.txt", "one\ntwo")
+    first = workspace.read_file_slice(ref, max_bytes=4, **arguments)
     assert first["status"] == "ok"
-    assert first["next_offset_bytes"] is not None
-
-    pages = [first]
-    while pages[-1]["next_offset_bytes"] is not None:
-        pages.append(
-            workspace.read_file_slice(
-                "workspace://long-lines.log",
-                start_line=2,
-                max_lines=4,
-                offset_bytes=pages[-1]["next_offset_bytes"],
-                max_bytes=64,
-            )
-        )
-    assert all(page["status"] == "ok" for page in pages)
-    assert "".join(page["content"] for page in pages) == "".join(
-        f"line {index}: {'x' * 30}\n" for index in range(1, 5)
+    assert first["content"] == "one\n"
+    assert first["eof"] is False
+    assert first["next_offset_bytes"] == 4
+    last = workspace.read_file_slice(
+        ref, offset_bytes=first["next_offset_bytes"], **arguments
     )
-    assert pages[-1]["next_start_line"] == 6
+    assert last["status"] == "ok"
+    assert last["content"] == "two"
+    assert last["eof"] is True
+    assert last["next_offset_bytes"] is None
+
+
+@pytest.mark.parametrize(
+    ("content", "arguments"),
+    [
+        ("", {}),
+        ("", {"max_lines": 1}),
+        ("abc", {"offset_bytes": 3}),
+        ("abc", {"start_line": 2, "max_lines": 1}),
+    ],
+)
+def test_read_file_slice_empty_at_eof(
+    workspace: WorkspaceManager, content: str, arguments: dict[str, int]
+) -> None:
+    ref, _ = workspace.save_file("test.txt", content)
+    page = workspace.read_file_slice(ref, **arguments)
+    assert page["status"] == "ok"
+    assert page["content"] == ""
+    assert page["eof"] is True
+    assert page["next_offset_bytes"] is None
+    assert page.get("next_start_line") is None
+
+
+def test_line_read_can_continue_when_byte_limit_splits_selected_lines(
+    workspace: WorkspaceManager,
+) -> None:
+    prefix = "skip\n"
+    selected = "茶" * 12000 + "\nshort\n"
+    following = "last line"
+    ref, _ = workspace.save_file("long-lines.log", prefix + selected + following)
+    start_line = 2
+    offset = 0
+    chunks = []
+    while True:
+        page = workspace.read_file_slice(
+            ref,
+            start_line=start_line,
+            max_lines=2,
+            offset_bytes=offset,
+            max_bytes=32768,
+        )
+        assert page["status"] == "ok"
+        assert page["content"]
+        assert page["bytes_returned"] == len(page["content"].encode()) <= 16384
+        chunks.append(page["content"])
+        if page["next_offset_bytes"] is None:
+            break
+        assert (
+            page["next_offset_bytes"] == page["offset_bytes"] + page["bytes_returned"]
+        )
+        assert page["next_offset_bytes"] > offset
+        assert page["next_start_line"] is None
+        assert page["eof"] is False
+        offset = page["next_offset_bytes"]
+
+    assert "".join(chunks) == selected
+    assert page["eof"] is False
+    assert page["next_start_line"] == 4
+    last = workspace.read_file_slice(
+        ref, start_line=page["next_start_line"], max_lines=2, offset_bytes=0
+    )
+    assert last["status"] == "ok"
+    assert last["content"] == following
+    assert last["eof"] is True
+    assert last["next_start_line"] is last["next_offset_bytes"] is None
 
 
 def test_read_document_and_generic_reader_share_offset_paging(workspace):

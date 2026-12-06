@@ -195,6 +195,27 @@ async def test_mcp_read_file_from_workspace(ws_env):
     assert resp["next_offset_bytes"] == 15
 
 
+@pytest.mark.parametrize(
+    ("arguments", "field"),
+    [
+        ({"start_line": 0, "max_lines": 0}, "max_lines"),
+        ({"start_line": 0}, "start_line"),
+        ({"max_lines": 0}, "max_lines"),
+        ({"start_line": -1}, "start_line"),
+        ({"max_lines": -1}, "max_lines"),
+    ],
+)
+async def test_registered_read_file_rejects_invalid_line_arguments(
+    ws_env: WorkspaceManager, arguments: dict[str, int], field: str
+) -> None:
+    ref, _ = ws_env.save_file("test.txt", "one\ntwo")
+    tool = await ws_server.mcp.get_tool("read_file_from_workspace")
+    result = await tool.run({"file_ref": ref, **arguments})
+    payload = json.loads(result.content[0].text)
+    assert payload["status"] == "error"
+    assert f"{field} must be >= 1" in payload["error"]
+
+
 async def test_mcp_list_files_from_workspace(ws_env):
     ws_env.save_file("file1.json", "{}")
     ws_env.save_file("file2.txt", "abc")
@@ -258,6 +279,13 @@ async def test_mcp_context_document_pages_are_accessible_by_generic_reader(ws_en
 
 async def test_workspace_tool_schemas_advertise_paging_parameters():
     definitions = {item.name: item for item in WORKSPACE_TOOLS}
+    reader = "read_file_from_workspace"
+    native = definitions[reader].input_schema["properties"]
+    registered = await ws_server.mcp.get_tool(reader)
+    for field in ("start_line", "max_lines"):
+        assert native[field]["minimum"] == 1
+        variants = registered.parameters["properties"][field]["anyOf"]
+        assert {"type": "integer", "minimum": 1} in variants
     jq_properties = definitions["jq_file_from_workspace"].input_schema["properties"]
     assert {"max_bytes", "offset_bytes"} <= set(jq_properties)
     document_properties = definitions["read_document_from_workspace"].input_schema[

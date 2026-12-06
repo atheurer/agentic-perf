@@ -1059,6 +1059,13 @@ class WorkspaceManager:
         invalid_page_request = self._invalid_page_request(offset_bytes, max_bytes)
         if invalid_page_request:
             return {"status": "error", "error": invalid_page_request}
+        if max_lines is not None and max_lines < 1:
+            return {
+                "status": "error",
+                "error": "max_lines must be >= 1; omit it for byte pagination",
+            }
+        if start_line is not None and start_line < 1:
+            return {"status": "error", "error": "start_line must be >= 1"}
         requested_ref = file_ref
         context_item = self._context_document(
             file_ref, include_alternates=include_alternates
@@ -1080,8 +1087,8 @@ class WorkspaceManager:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
             total_lines = len(lines)
-            start_line = start_line or 1
-            start_idx = max(0, start_line - 1)
+            start_line = 1 if start_line is None else start_line
+            start_idx = start_line - 1
             end_idx = min(total_lines, start_idx + max_lines)
             slice_lines = lines[start_idx:end_idx]
             raw_content = "".join(slice_lines).encode("utf-8")

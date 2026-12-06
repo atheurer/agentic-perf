@@ -12,6 +12,14 @@ returned `status`, size, and truncation metadata before relying on a result.
 `read_file_slice` supports byte or line windows. References are resolved inside
 the ticket workspace and path traversal is rejected.
 
+For `read_file_from_workspace`, omit `max_lines` to page by bytes using
+`next_offset_bytes`. To read a line range, pass a positive `max_lines` and
+an optional one-based `start_line` (default 1). Both arguments must be at
+least 1 when supplied. Each page is capped at 16 KiB. While
+`next_offset_bytes` is present and non-null, keep the same line range and
+pass that offset. When it becomes null, use `next_start_line` with
+`offset_bytes=0` for the following range, or stop at EOF.
+
 ## Namespaces and manifest kinds
 
 New producers should use these ticket-workspace namespaces:

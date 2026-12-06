@@ -60,6 +60,20 @@ async def test_agent_has_native_workspace_tools(agent):
     assert "search_documents_from_workspace" in tool_names
 
 
+async def test_native_workspace_read_rejects_zero_line_limit(agent: DummyAgent) -> None:
+    result = await agent._execute_tool(
+        ToolCall(
+            id="read",
+            name="read_file_from_workspace",
+            input={"file_ref": "workspace://test.txt", "max_lines": 0},
+        )
+    )
+    assert json.loads(result.content) == {
+        "status": "error",
+        "error": "max_lines must be >= 1; omit it for byte pagination",
+    }
+
+
 async def test_tool_output_under_threshold_not_spilled(agent):
     small_payload = json.dumps({"status": "ok", "count": 5})
     agent._tool_handlers["fetch_status"] = AsyncMock(return_value=small_payload)
