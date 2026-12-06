@@ -1855,10 +1855,18 @@ async def _predecessor_rejection(
         # Before approval consumption a legacy automatic attempt can fail
         # without attaching its approval ID. Its verified request hash and
         # approval_required descriptor identify this pre-launch failure.
+        number = previous.get("automatic_attempt_no") or 0
+        intent = previous.get("execution_intent_id")
+        validation_intent = (
+            validation.get("execution_intent_id") or validation["validation_id"]
+        )
+        legacy_attempt = (number == 1 and intent == validation_intent) or (
+            number > 1
+            and previous.get("legacy_execution_intent_id") == validation_intent
+            and intent == f"{validation['validation_id']}:automatic:{number}"
+        )
         unbound_prelaunch_failure = (
-            previous.get("automatic_attempt_no") == 1
-            and previous.get("execution_intent_id")
-            == (validation.get("execution_intent_id") or validation["validation_id"])
+            legacy_attempt
             and not (operation.get("external_ids") or {}).get("approval_request_id")
             and (operation.get("result_descriptor") or {}).get("outcome")
             == "approval_required"

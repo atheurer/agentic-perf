@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -2107,3 +2108,88 @@ async def test_retry_mint_loser_reads_winning_approval(tmp_path, monkeypatch) ->
     assert loser == winner
     assert reads == 2
     assert len(case.store.list_approval_requests(case.ticket.id)) == 2
+
+
+@pytest.mark.parametrize("evidence", ["unbound", "wrong-hash", "wrong-approval"])
+async def test_old_numbered_prelaunch_failure_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str
+) -> None:
+    from providers.benchmark_identity import attempt_record
+
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    first = await case.execute()
+    assert first["status"] == "failed"
+    minted = await benchmark_server._autoconsume_runfile_approval(
+        await case.active(), "val-788", automatic_attempt_no=2, mint_only=True
+    )
+    second_id = minted["approval"]["approval_request_id"]
+    ticket = case.store.get_ticket(case.ticket.id)
+    second = ticket.custom_fields["approval_requests"][second_id]
+    intent = "val-788:automatic:2"
+    second.update(attempt_id=intent, execution_intent_id=intent)
+    assert second["automatic_attempt_no"] == second["attempt_no"] == 2
+    assert second["previous_execution_intent_id"] == "intent-1"
+    assert not second.get("legacy_execution_intent_id")
+    case.store._persist_ticket(ticket)
+    second = case.store.get_ticket(ticket.id).custom_fields["approval_requests"][
+        second_id
+    ]
+    assert second["legacy_execution_intent_id"] == "intent-1"
+
+    key, digest, _ = _benchmark_intent_identity(
+        ticket.id,
+        "val-788",
+        attempt_record(case.record, second),
+        "controller",
+        "crucible",
+        "crucible run",
+    )
+    assert key == f"benchmark-execution:{ticket.id}:{intent}"
+    guard = _BenchmarkOperation(
+        key, "0" * 64 if evidence == "wrong-hash" else digest, "test"
+    )
+    try:
+        op, _ = await guard.acquire()
+        if evidence == "wrong-approval":
+            await guard.transition(
+                "external-id",
+                op,
+                external_ids={"approval_request_id": first["approval_request_id"]},
+            )
+        await guard.transition(
+            "fail",
+            op,
+            descriptor={
+                "outcome": "approval_required",
+                "benchmark_result": {
+                    "status": "rejected",
+                    "reason_code": "approval_required",
+                    "approval_request_id": second_id,
+                    "operation_id": key,
+                },
+            },
+        )
+    finally:
+        await guard.close()
+
+    retry = await case.execute(retry_after_approval_id=second_id)
+    if evidence != "unbound":
+        expected = (
+            "attempt_request_hash_mismatch"
+            if evidence == "wrong-hash"
+            else "approval_binding_mismatch"
+        )
+        assert retry["status"] == "rejected" and retry["reason_code"] == expected, retry
+        assert len(case.store.list_approval_requests(ticket.id)) == 2
+        assert len(case.calls) == 1
+        return
+
+    assert retry["status"] == "completed", retry
+    assert retry["attempt_no"] == 3 and retry["previous_execution_intent_id"] == intent
+    replay = await case.execute(retry_after_approval_id=second_id)
+    assert (
+        replay["existing_operation"] and replay["operation_id"] == retry["operation_id"]
+    )
+    assert replay["approval_request_id"] == retry["approval_request_id"]
+    assert len(case.store.list_approval_requests(ticket.id)) == 3
+    assert len(case.calls) == 2

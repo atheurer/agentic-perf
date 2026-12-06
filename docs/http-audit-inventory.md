@@ -60,8 +60,10 @@ starting another. The rejection trace records the attempted operation key alongs
 occupying key. Concurrent retry mints read back the winning approval and check
 its intent and fence. A pre-launch automatic approval failure identifies the
 operation and its selected approval. Pass that approval ID as
-`retry_after_approval_id` to advance, including when the first legacy attempt
-failed before attaching its approval to the operation.
+`retry_after_approval_id` to advance. If a legacy automatic attempt failed before attaching its
+approval ID, the retry checks the operation's request hash and
+`approval_required` descriptor. This applies to the original validation intent
+and to migrated successors with a numbered `validation_id:automatic:N` intent.
 
 Terminal failure permits an automatic retry, including when a completed
 Crucible job reports partial or unavailable results. A terminal success rejects
