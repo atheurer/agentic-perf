@@ -507,6 +507,50 @@ def test_search_and_context_manifest_return_document_sizes(workspace):
     assert manifest["documents"][0]["size_bytes"] == len(text.encode("utf-8"))
 
 
+def test_provenance_subject_requires_exact_workspace_ref(
+    workspace: WorkspaceManager,
+) -> None:
+    path = "docs/workflow"
+    ref = "controller/workflow"
+    uri = "crucible://workflow"
+    subject = "harness/example"
+    snapshot = workspace.save_source_snapshot(
+        "controller", {"subject": subject}, {path: "scoped"}, subject=subject
+    )
+    workspace_ref = snapshot["files"][path]
+    entry = {
+        "ref": ref,
+        "path": path,
+        "uri": uri,
+        "workspace_ref": workspace_ref,
+        "source": "controller",
+        "authority": "effective",
+        "provenance": {"subject": subject},
+    }
+    workspace.index_context_documents([entry])
+    workspace.save_file(path, "scratch")
+    for alias in (
+        path,
+        ref,
+        uri,
+        workspace_ref.removeprefix("workspace://"),
+        "crucible://" + workspace_ref,
+    ):
+        assert workspace.read_document(alias)["error"] == "document_not_found"
+        assert workspace.read_file_slice(alias)["error"] == "document_not_found"
+    assert workspace.read_file_slice(workspace_ref)["subject"] == subject
+    assert workspace.context_manifest()["documents"][0]["subject"] == subject
+
+    legacy_ref, _ = workspace.save_file("context/legacy", "legacy")
+    workspace.index_context_documents(
+        [{**entry, "provenance": {}, "workspace_ref": legacy_ref}]
+    )
+    for alias in (path, ref, uri):
+        assert workspace.read_document(alias)["content"] == "legacy"
+        assert workspace.read_file_slice(alias)["content"] == "legacy"
+        assert workspace.read_document(alias, subject=subject)["content"] == "scoped"
+
+
 def test_generate_preview_json_and_text():
     json_payload = json.dumps(
         {

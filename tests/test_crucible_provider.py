@@ -2435,58 +2435,75 @@ async def test_bootstrap_controller_and_configuration_read_actions(
     assert (await read(view["read_action"]))["reason"] == "configuration_view_denied"
 
 
+@pytest.mark.parametrize("beta_agent", ["benchmark-agent", "benchmark"])
 @pytest.mark.asyncio
 async def test_controller_actions_keep_subject_after_another_bootstrap(
-    installed_gateway, monkeypatch
+    installed_gateway: dict, monkeypatch: pytest.MonkeyPatch, beta_agent: str
 ) -> None:
     from agents.skill_gateway import skill_context_gateway
     from agents.workspace import server
 
     monkeypatch.setenv("TICKET_ID", installed_gateway["ticket_id"])
-    monkeypatch.setenv("AGENT_NAME", installed_gateway["agent_name"])
     monkeypatch.delenv("WORKSPACE_DIR", raising=False)
-    monkeypatch.setattr(server, "_manager", None)
-
-    async def bootstrap_entry(subject: str) -> dict:
+    entries = []
+    for subject, agent in (
+        ("harness/beta", beta_agent),
+        ("harness/alpha", "benchmark-agent"),
+    ):
+        caller = {**installed_gateway, "agent_name": agent}
+        content = f"installed guidance for {subject}"
+        caller["ssh"].content = content
         bootstrap = json.loads(
             await skill_context_gateway(
-                **installed_gateway, subject=subject, operation="bootstrap"
+                **caller, subject=subject, operation="bootstrap"
             )
         )
-        return next(
+        entry = next(
             doc
             for doc in bootstrap["documents"]
             if doc["scope"] == "software" and doc["ref"] in bootstrap["entrypoints"]
         )
+        entries.append((caller, subject, content, entry))
 
-    subject = "harness/example"
-    entry = await bootstrap_entry(subject)
-    read = entry["read_action"]
-    snapshot = entry["workspace_read_action"]
-    installed_gateway["ssh"].content = "second harness guidance"
-    other = await bootstrap_entry("harness/second")
+    for caller, subject, content, entry in entries:
+        monkeypatch.setenv("AGENT_NAME", caller["agent_name"])
+        monkeypatch.setattr(server, "_manager", None)
+        bare_path = entry["path"]
+        assert bare_path == "docs/agentic-perf-workflow"
+        for response in (
+            await server.read_document_from_workspace(bare_path),
+            await server.read_file_from_workspace(bare_path),
+        ):
+            assert json.loads(response)["error"] == "document_not_found"
 
-    assert read["tool"] == "get_skill_context"
-    result = json.loads(
-        await skill_context_gateway(**installed_gateway, **read["arguments"])
-    )
-    assert result["document"]["content"] == "installed guidance"
-    assert result["document"]["ref"] == entry["ref"]
-    assert f"/{subject}/" in entry["ref"]
-    assert snapshot["tool"] == "read_document_from_workspace"
-    page = json.loads(
-        await server.read_document_from_workspace(**snapshot["arguments"])
-    )
-    assert page["content"] == "installed guidance"
-    assert page["workspace_ref"] == snapshot["arguments"]["ref"]
-    assert f"/{subject}/" in page["workspace_ref"]
-    assert page["workspace_ref"] != other["workspace_read_action"]["arguments"]["ref"]
-    assert page["source"] == "controller"
-    assert page["provenance"] == {
-        "subject": subject,
-        "controller": installed_gateway["controller_host"],
-        "path": entry["path"],
-    }
+        read = entry["read_action"]
+        assert read["tool"] == "get_skill_context"
+        result = json.loads(await skill_context_gateway(**caller, **read["arguments"]))
+        assert result["document"]["content"] == content
+        assert result["document"]["ref"] == entry["ref"]
+        assert f"/{subject}/" in entry["ref"]
+        snapshot = entry["workspace_read_action"]
+        assert snapshot["tool"] == "read_document_from_workspace"
+        page = json.loads(
+            await server.read_document_from_workspace(**snapshot["arguments"])
+        )
+        assert page["content"] == content
+        assert page["workspace_ref"] == snapshot["arguments"]["ref"]
+        assert f"/{subject}/" in page["workspace_ref"]
+        assert page["source"] == "controller"
+        assert page["provenance"] == {
+            "subject": subject,
+            "controller": caller["controller_host"],
+            "path": bare_path,
+        }
+        for max_lines in (None, 1):
+            sliced = json.loads(
+                await server.read_file_from_workspace(
+                    page["workspace_ref"], max_lines=max_lines
+                )
+            )
+            assert sliced["content"] == content
+            assert sliced["subject"] == subject
 
 
 @pytest.mark.asyncio

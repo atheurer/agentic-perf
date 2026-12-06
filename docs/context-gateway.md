@@ -119,7 +119,13 @@ until the offset is null. When a document also has a `workspace_read_action`,
 its arguments identify a visible indexed snapshot in the current ticket.
 Controller snapshots are scoped to the selected subject. Two harnesses can
 advertise the same controller-relative path and each action still reads its
-own harness's copy. A subject-scoped gateway read refreshes a legacy unscoped
+own harness's copy. Workspace document and file readers require the exact
+`workspace_ref` from that action for a subject-scoped snapshot. A bare
+controller path such as `docs/agentic-perf-workflow` cannot select it. If
+you only have that path, bootstrap the subject again and follow the returned
+action. Legacy unscoped index entries still accept logical aliases.
+
+A subject-scoped gateway read refreshes a legacy unscoped
 snapshot from the controller once, then uses the indexed copy for that subject.
 Workspace reads return content and continuation fields at the top level.
 

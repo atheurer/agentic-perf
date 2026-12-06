@@ -121,7 +121,8 @@ async def read_file_from_workspace(
 ) -> str:
     """Read a slice/chunk of a workspace file by lines or bytes.
 
-    ``file_ref`` may also be a logical ref from the context inventory. Byte
+    For a subject-scoped snapshot, pass the exact ref from workspace_read_action.
+    Legacy unscoped documents also accept their indexed logical refs. Byte
     reads are capped at 16 KiB and return ``next_offset_bytes`` for continuation.
     Omit ``max_lines`` for byte pagination. Both line arguments start at 1.
     With ``max_lines``, continue the same line range by byte offset until that
