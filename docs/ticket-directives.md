@@ -39,10 +39,11 @@ can narrow permissions. If a prerequisite is missing on a protected host,
 the operator can supply it independently or authorize a new ticket.
 Triage can extract restrictions from prose. Plan steps and tool arguments
 cannot grant target installation. Unknown roles and malformed policies
-require operator guidance. Explicit read-only settings also fence kernel
-changes that would otherwise require their own plan and approval. Provisioning
-also checks the host before running unrestricted `system_config` shell
-operations, which can install packages.
+require operator guidance even when all prerequisites are present. Explicit
+read-only settings also fence kernel changes that would otherwise require their
+own plan and approval. Provisioning refreshes the ticket before applying `system_config` so its shell operations
+honor the current allocation and permissions. If the refresh fails, provisioning
+requests operator guidance.
 
 ### Structured host identities
 

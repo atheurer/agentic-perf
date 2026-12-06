@@ -195,9 +195,13 @@ def _call_fields() -> dict[str, Any]:
     return (ticket if ticket is not None else _ticket).get("custom_fields", {})
 
 
-def _install_restriction(host: str) -> str:
+def _install_restriction(host: str, *, mutation_required: bool = True) -> str:
     fields = _call_fields()
-    return package_policy.restriction(fields, package_policy.install_role(fields, host))
+    return package_policy.restriction(
+        fields,
+        package_policy.install_role(fields, host),
+        mutation_required=mutation_required,
+    )
 
 
 def _filter_installable(hosts: list[str], skipped: dict[str, dict]) -> list[str]:
@@ -833,8 +837,8 @@ async def _ensure_prerequisites_one(
             elif pkg not in to_install:
                 to_install.append(pkg)
 
-    reason = _install_restriction(host)
-    if to_install and reason:
+    reason = _install_restriction(host, mutation_required=bool(to_install))
+    if reason:
         return {
             **package_policy.skipped(host, reason),
             "already_present": already_present,
@@ -2179,7 +2183,11 @@ async def ensure_prerequisites(
     await _ensure_init()
     custom_fields = _call_fields()
     directives = custom_fields.get("directives", {})
-    endpoint_type = directives.get("endpoint_type", "remotehosts")
+    endpoint_type = (
+        directives.get("endpoint_type", "remotehosts")
+        if isinstance(directives, dict)
+        else "remotehosts"
+    )
     if endpoint_type not in {"remotehosts", "kube"}:
         return json.dumps({"error": "endpoint_type must be 'remotehosts' or 'kube'."})
     extras = extra_packages or []

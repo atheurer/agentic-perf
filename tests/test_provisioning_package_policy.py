@@ -145,8 +145,13 @@ def test_plan_and_generic_ticket_writes_preserve_protection(tmp_path):
 @pytest.mark.parametrize(
     "change", ["invalid_policy", "conflicting_role", "unknown_allocation"]
 )
-async def test_controller_argument_never_grants_permission(provision, change):
+@pytest.mark.parametrize("all_present", [False, True])
+async def test_controller_argument_never_grants_permission(
+    provision, change, all_present
+):
     fields, ssh = provision
+    if all_present:
+        ssh._results.clear()
     if change == "invalid_policy":
         fields["directives"]["package_mutation"] = {"targets": "read_only"}
     elif change == "conflicting_role":
@@ -158,3 +163,50 @@ async def test_controller_argument_never_grants_permission(provision, change):
     )
     assert result.is_error
     assert all(c["command"].startswith(("rpm -q", "which ")) for c in ssh.calls)
+
+    payload = json.loads(result.content[0].text)
+    assert payload["status"] == "guidance_required"
+    host = payload["results"]["host_ref:H1"]
+    reason = (
+        "Invalid package_mutation"
+        if change == "invalid_policy"
+        else "unambiguous allocated host role"
+    )
+    assert reason in host["message"]
+    assert host["missing_packages"] == ([] if all_present else ["nmap-ncat"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_case", ["malformed", "unknown_role", "read_only"])
+async def test_mixed_prerequisites_with_all_present_target(provision, policy_case):
+    fields, ssh = provision
+    # Both hosts have the RPM. Only the controller checks for podman.
+    ssh._results = {"which podman": SSHResult(exit_code=1, stdout="")}
+    if policy_case == "malformed":
+        fields["directives"]["package_mutation"] = {"bad": "allow"}
+    elif policy_case == "unknown_role":
+        for allocation in ("assigned_hardware_ips", "ssh_hardware_ips"):
+            fields[allocation]["targets"] = []
+    else:
+        fields["directives"]["package_mutation"] = {"target": "read_only"}
+
+    result = await server.ensure_prerequisites(["host_ref:H1", "host_ref:H2"])
+    if policy_case == "read_only":
+        payload = json.loads(result)
+    else:
+        assert result.is_error
+        payload = json.loads(result.content[0].text)
+        assert payload["status"] == "guidance_required"
+
+    controller = payload["results"]["host_ref:H1"]
+    target = payload["results"]["host_ref:H2"]
+    assert target["already_present"] == ["nmap-ncat"]
+    assert target["status"] == ("success" if policy_case == "read_only" else "skipped")
+    installs = [c["host"] for c in ssh.calls if c["command"].startswith("dnf install")]
+    if policy_case == "malformed":
+        assert "Invalid package_mutation" in target["message"]
+        assert controller["missing_packages"] == ["podman"]
+        assert installs == []
+    else:
+        assert controller["newly_installed"] == ["podman"]
+        assert installs == ["ctrl-ssh"]

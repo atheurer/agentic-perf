@@ -59,7 +59,11 @@ def install_role(fields: dict[str, Any], host: str) -> str | None:
 
 
 def restriction(
-    fields: dict[str, Any], role: str | None, *, planned_kernel: bool = False
+    fields: dict[str, Any],
+    role: str | None,
+    *,
+    planned_kernel: bool = False,
+    mutation_required: bool = True,
 ) -> str:
     """Return the reason to skip, or an empty string when the action is permitted."""
     directives = fields.get("directives", {})
@@ -73,6 +77,8 @@ def restriction(
         return "Invalid package_mutation directive"
     if role is None:
         return "Cannot establish an unambiguous allocated host role"
+    if not mutation_required:
+        return ""
     default = "allow" if role == "controller" or planned_kernel else "read_only"
     if policy.get(role, default) == "allow":
         return ""

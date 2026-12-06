@@ -2373,6 +2373,24 @@ class ProvisioningAgent(AgentBase):
                 # there's nothing more to do — unless
                 # system_config directives require post-
                 # flash configuration.
+                # The operator can narrow permissions or reassign hosts while
+                # provisioning runs. Select the configuration and authorize
+                # its SSH destination from the same current ticket.
+                try:
+                    ticket = await self._get_ticket(ticket_id)
+                    cf = ticket["custom_fields"]
+                    if not isinstance(cf, dict):
+                        raise ValueError("Invalid ticket custom_fields")
+                except Exception:
+                    logger.exception(
+                        "Could not refresh %s before system configuration", ticket_id
+                    )
+                    await self._transition_ticket(
+                        ticket_id,
+                        "awaiting_customer_guidance",
+                        comment="Could not refresh the ticket to authorize system configuration. Request operator guidance.",
+                    )
+                    return
                 if cf.get("platform_ready") and cf.get("hosts_provisioned"):
                     directives = cf.get("directives", {})
                     system_config = directives.get("system_config")
