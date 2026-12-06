@@ -3534,7 +3534,7 @@ def _parse_preserve_multiqueue(value: object) -> bool:
 
 
 _MULTIQUEUE_CLASS_ROOTS = {"mqprio", "multiq", "taprio"}
-_SUPPORTED_MQ_REPLACEMENTS = {"fq", "fq_codel", "pfifo", "pfifo_fast", "sfq", "cake"}
+_SUPPORTED_TCP_QDISCS = {"fq", "fq_codel", "pfifo", "pfifo_fast", "sfq", "cake"}
 _CLASSFUL_QDISCS = _MULTIQUEUE_CLASS_ROOTS | {
     "htb",
     "prio",
@@ -3545,12 +3545,20 @@ _CLASSFUL_QDISCS = _MULTIQUEUE_CLASS_ROOTS | {
     "qfq",
     "skbprio",
     "dsmark",
+    "cbs",
+    "atm",
 }
 
 
-def _qdisc_replace_targets(
-    parsed: dict, qdisc: str, preserve_multiqueue: bool
-) -> list[str]:
+def _validate_tcp_qdisc(qdisc: object) -> None:
+    if not isinstance(qdisc, str) or qdisc not in _SUPPORTED_TCP_QDISCS:
+        raise ValueError(
+            f"unsupported requested qdisc {qdisc!r}; "
+            f"supported kinds: {', '.join(sorted(_SUPPORTED_TCP_QDISCS))}"
+        )
+
+
+def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]:
     if not parsed["root"]:
         raise ValueError("could not identify the root qdisc")
     if preserve_multiqueue and parsed["root"] in _MULTIQUEUE_CLASS_ROOTS:
@@ -3559,12 +3567,6 @@ def _qdisc_replace_targets(
         )
     if parsed["root"] != "mq" or not preserve_multiqueue:
         return ["root"]
-
-    if qdisc not in _SUPPORTED_MQ_REPLACEMENTS:
-        raise ValueError(
-            f"unsupported requested qdisc {qdisc!r} on mq queue parents; "
-            f"supported kinds: {', '.join(sorted(_SUPPORTED_MQ_REPLACEMENTS))}"
-        )
 
     # Validate the whole tree before changing any queue. A different major
     # identifies a subtree that replacing its queue's qdisc would destroy.
@@ -3602,7 +3604,7 @@ async def _apply_interface_qdisc(
         if inspection.exit_code:
             raise ValueError(inspection.stdout.strip())
         before = parse_tc_qdisc(inspection.stdout, strict=True)
-        targets = _qdisc_replace_targets(before, qdisc, preserve_multiqueue)
+        targets = _qdisc_replace_targets(before, preserve_multiqueue)
     except Exception as exc:
         result["error"] = (
             f"tc qdisc inspection {interface}: {str(exc) or type(exc).__name__}"
@@ -3698,26 +3700,31 @@ async def _tune_tcp_one(
 
     tc_result: dict = {}
     try:
-        preserve = _parse_preserve_multiqueue(preserve_multiqueue)
+        if extra_sysctls and "net.core.default_qdisc" in extra_sysctls:
+            _validate_tcp_qdisc(extra_sysctls["net.core.default_qdisc"])
+        if qdisc is not None:
+            _validate_tcp_qdisc(qdisc)
+            preserve = _parse_preserve_multiqueue(preserve_multiqueue)
+            if interface:
+                tc_result = await _apply_interface_qdisc(
+                    host, interface, qdisc, preserve
+                )
     except ValueError as exc:
+        tc_result = {
+            "interface": interface,
+            "qdisc": qdisc,
+            "ok": False,
+            "error": str(exc),
+        }
+
+    if tc_result and not tc_result["ok"]:
         return {
             "host": host,
             "status": "error",
             "sysctls": {},
-            "tc_qdisc": {},
-            "errors": [str(exc)],
+            "tc_qdisc": tc_result,
+            "errors": [tc_result["error"]],
         }
-
-    if qdisc and interface:
-        tc_result = await _apply_interface_qdisc(host, interface, qdisc, preserve)
-        if not tc_result["ok"]:
-            return {
-                "host": host,
-                "status": "error",
-                "sysctls": {},
-                "tc_qdisc": tc_result,
-                "errors": [tc_result["error"]],
-            }
 
     sysctls: dict[str, str] = {}
     if congestion_control:
@@ -3771,7 +3778,16 @@ async def tune_tcp(
     ssh_key_path: str = "",
     preserve_multiqueue: bool = True,
 ) -> str:
-    """Apply TCP/network stack settings on a host. Sets congestion control and qdisc via sysctl AND applies the qdisc directly to existing interfaces via 'tc qdisc replace' — the sysctl alone only affects newly-created interfaces. On mq devices each queue accepts a classless qdisc by default. Replacing an mq, mqprio, multiq or taprio root requires preserve_multiqueue=false. BBR requires fq (not fq_codel) for per-flow pacing; always set both. Optionally sets socket buffer sizes (rmem_max, wmem_max)."""
+    """Apply congestion control, qdisc and optional socket buffer sizes via sysctl.
+
+    Every qdisc request must use fq, fq_codel, pfifo, pfifo_fast, sfq, or cake.
+    Without an interface the qdisc setting only changes net.core.default_qdisc.
+    With an interface, verify the live change before writing sysctls. The default
+    preserve_multiqueue=True preserves an mq root by rewriting each queue leaf
+    and protects mqprio, multiq and taprio roots. Use False only to intentionally
+    replace the whole root, discarding its queue hierarchy. Installing a classful
+    root requires a future explicit mechanism. Pair BBR with fq for per-flow pacing.
+    """
     await _ensure_init()
     return json.dumps(
         await _tune_tcp_one(
@@ -5233,10 +5249,11 @@ async def tune_hosts(targets: list[dict]) -> str:
     async def _tune_one(t: dict) -> dict:
         h = t.get("host", "")
         iface = t.get("interface", "")
+        qdisc = t.get("qdisc")
         try:
-            preserve_multiqueue = _parse_preserve_multiqueue(
-                t.get("preserve_multiqueue")
-            )
+            if qdisc is not None:
+                _validate_tcp_qdisc(qdisc)
+                _parse_preserve_multiqueue(t.get("preserve_multiqueue"))
         except ValueError as exc:
             return {"host": h, "status": "error", "steps": [], "errors": [str(exc)]}
         steps = []
@@ -5259,19 +5276,26 @@ async def tune_hosts(targets: list[dict]) -> str:
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
-        if t.get("congestion_control") or t.get("qdisc"):
+        if t.get("congestion_control") or qdisc is not None:
             r = await _tune_tcp_one(
                 host=h,
                 interface=iface,
                 congestion_control=t.get("congestion_control"),
-                qdisc=t.get("qdisc"),
+                qdisc=qdisc,
                 rmem_max=t.get("rmem_max"),
                 wmem_max=t.get("wmem_max"),
-                preserve_multiqueue=preserve_multiqueue,
+                preserve_multiqueue=t.get("preserve_multiqueue"),
             )
             steps.append({"tune_tcp": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
+                if r["tc_qdisc"] and not r["tc_qdisc"]["ok"]:
+                    return {
+                        "host": h,
+                        "status": "error",
+                        "steps": steps,
+                        "errors": errors,
+                    }
 
         # Flow steering — must run after tune_nic, before pin_irq
         if t.get("flow_steering_rules"):

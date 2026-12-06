@@ -38,22 +38,28 @@ for per-flow pacing. Without `fq`, BBR cannot control its send rate properly
 and throughput suffers. `fq_codel` is a different algorithm focused on latency
 management and is NOT a substitute for `fq` with BBR.
 
-The default qdisc sysctl applies to newly created queues. To tune a live NIC,
+Every `tune_tcp` qdisc request must use `fq`, `fq_codel`, `pfifo`,
+`pfifo_fast`, `sfq`, or `cake`. Installing a classful root requires a future
+explicit mechanism. Without an interface, the qdisc setting only changes
+`net.core.default_qdisc`, which applies to newly created queues. To tune a live NIC,
 pass `interface` to `tune_tcp`. It inspects `tc qdisc show dev <interface>`
 first. For an `mq` root, the tool preserves the root and replaces the qdisc
 on each direct TX queue parent. It leaves ingress and clsact alone. It refuses
-visible nested hierarchies and known classful queue qdiscs. Supported
-replacement kinds are `fq`, `fq_codel`, `pfifo`, `pfifo_fast`, `sfq`, and
-`cake`. Any other request, including `htb`, fails before tuning begins.
+visible nested hierarchies and known classful queue qdiscs.
 
 The tool also protects `mqprio`, `multiq`, and `taprio` roots. It refuses
 to change them unless you explicitly opt into replacing the entire root with
-`preserve_multiqueue=False`. Use the same option to replace an `mq` root.
+`preserve_multiqueue=False`. On an `mq` device this discards the per-queue qdisc hierarchy.
 Manual `tc qdisc replace ... root` is unsupported. For other root kinds the
 tool replaces the root. With an interface specified, the tool verifies the
 live qdisc change before writing any requested sysctls. If a queue replacement fails,
 inspect `attempted_parents`, `changed_parents`, and the readback `leaves`.
 A null `leaves` means readback was unavailable.
+
+`tune_hosts` validates the requested kind before NIC tuning. It inspects the
+live queue layout after NIC tuning because a channel change can recreate the
+queues. If live qdisc tuning fails, the host result reports the steps already
+attempted and skips the remaining steps for that host.
 
 The `tune_tcp` tool schema takes a boolean `preserve_multiqueue` that defaults
 to true. Each `tune_hosts` target also accepts integer and string forms. An
@@ -171,8 +177,8 @@ Example (AMD R7725, ConnectX-7 NIC on NUMA node 1):
    get_irq_affinity(host, interface)           # NAME -> IRQ -> CPU table
 2. tune_nic(host, interface, channels=<from_ticket>,   # channel count first
             coalesce=<from_ticket>)                    # and coalescing
-3. tune_tcp(host, congestion_control="bbr",    # TCP stack (order vs nic doesn't matter,
-            qdisc="fq")                        # but must be before benchmark starts)
+3. tune_tcp(host, interface=<iface>,           # apply to the live queues after tune_nic
+            congestion_control="bbr", qdisc="fq")
 4. result = pin_irq(host, interface, cpus=[194],  # Pin after channel count is set
                      name_pattern=<optional>,      # or pin one named vector
                      irqbalance_mode="ban_irq")

@@ -309,6 +309,7 @@ class TestTuneTcp:
         "value,preserve",
         [
             (None, True),
+            (False, False),
             ("false", False),
             ("no", False),
             (0, False),
@@ -320,7 +321,11 @@ class TestTuneTcp:
         self, value: object, preserve: bool
     ) -> None:
         before = "qdisc mq 0: root\nqdisc pfifo_fast 0: parent :1"
-        after = before.replace("pfifo_fast", "fq") if preserve else "qdisc fq 0: root"
+        after = (
+            "qdisc mq 0: root\nqdisc fq 8001: parent :1"
+            if preserve
+            else "qdisc fq 8001: root"
+        )
         reads = iter([before, after])
         commands = []
 
@@ -354,6 +359,8 @@ class TestTuneTcp:
             "taprio",
             "skbprio",
             "dsmark",
+            "cbs",
+            "atm",
             "unknown_kind",
         ],
     )
@@ -364,9 +371,39 @@ class TestTuneTcp:
         )
         assert result["status"] == "error"
         assert f"unsupported requested qdisc {kind!r}" in result["tc_qdisc"]["error"]
-        assert [call["command"] for call in ssh.calls] == [
-            "tc qdisc show dev eth0 2>&1"
-        ]
+        assert not ssh.calls
+
+    @pytest.mark.parametrize(
+        ("interface", "root", "preserve", "kind"),
+        [
+            ("eth0", "fq", True, "prio"),
+            ("eth0", "mq", False, "htb"),
+            ("", "mq", True, "htb"),
+        ],
+    )
+    async def test_rejects_unsupported_qdisc_before_ssh(
+        self, interface: str, root: str, preserve: bool, kind: str
+    ) -> None:
+        ssh = MockSSHExecutor(
+            results={"tc qdisc show": SSHResult(stdout=f"qdisc {root} 0: root")}
+        )
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface=interface, qdisc=kind, preserve_multiqueue=preserve
+        )
+        assert result["status"] == "error"
+        assert f"unsupported requested qdisc {kind!r}" in result["errors"][0]
+        assert not ssh.calls
+
+    async def test_extra_default_qdisc_validated_before_live_change(self) -> None:
+        ssh = MockSSHExecutor()
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut",
+            interface="eth0",
+            qdisc="fq",
+            extra_sysctls={"net.core.default_qdisc": "htb"},
+        )
+        assert result["status"] == "error"
+        assert not ssh.calls
 
     def test_preserve_multiqueue_appended_to_signature(self) -> None:
         params = inspect.signature(tune_tcp).parameters
@@ -513,6 +550,8 @@ class TestTuneTcp:
                     "multiq",
                     "taprio",
                     "skbprio",
+                    "cbs",
+                    "atm",
                 )
             ],
             (SSHResult(stdout="device missing", exit_code=1), "device missing"),
@@ -530,6 +569,56 @@ class TestTuneTcp:
         assert [call["command"] for call in ssh.calls] == [
             "tc qdisc show dev eth0 2>&1"
         ]
+
+    async def test_tune_hosts_preflights_kind_before_tuning_nic(self) -> None:
+        ssh = MockSSHExecutor()
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[
+                {"host": "sut", "interface": "eth0", "channels": 2, "qdisc": "htb"}
+            ]
+        )
+        host = result["results"]["sut"]
+        assert host["status"] == "error"
+        assert "unsupported requested qdisc 'htb'" in host["errors"][0]
+        assert host["steps"] == []
+        assert not ssh.calls
+
+    async def test_tune_hosts_stops_target_after_qdisc_refusal(self) -> None:
+        ssh = MockSSHExecutor(
+            results={"tc qdisc show": SSHResult(stdout="qdisc taprio 8001: root")}
+        )
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[
+                {
+                    "host": "sut",
+                    "interface": "eth0",
+                    "qdisc": "fq",
+                    "irq_cpus": [1],
+                    "xps": [],
+                    "mtu": 9000,
+                    "disable_firewall": True,
+                },
+                {"host": "peer"},
+            ]
+        )
+        host = result["results"]["sut"]
+        assert result["results"]["peer"]["status"] == "ok"
+        assert host["status"] == "error"
+        assert "protected taprio root" in host["errors"][0]
+        assert [list(step) for step in host["steps"]] == [["tune_tcp"]]
+        assert [call["command"] for call in ssh.calls] == [
+            "tc qdisc show dev eth0 2>&1"
+        ]
+
+    @pytest.mark.parametrize("entry", ["tune_tcp", "tune_hosts"])
+    async def test_ignores_preserve_without_qdisc(self, entry: str) -> None:
+        ssh = MockSSHExecutor()
+        target = {"host": "sut", "preserve_multiqueue": "unused"}
+        args = {"targets": [target]} if entry == "tune_hosts" else target
+        result = await make_handlers(ssh)[entry](**args)
+        host = result["results"]["sut"] if entry == "tune_hosts" else result
+        assert host["status"] == "ok"
+        assert not ssh.calls
 
     @pytest.mark.parametrize("value", ["maybe", "", 0.0, 2, [], {}])
     async def test_tune_hosts_rejects_invalid_preserve_multiqueue(
@@ -721,7 +810,11 @@ class TestTuneTcp:
         ssh.run = tracking_run  # type: ignore[method-assign]
         handlers = make_handlers(ssh)
         result = await handlers["tune_tcp"](host="10.0.0.1", qdisc="fq")
-        assert not any("tc qdisc" in c for c in commands_run)
+        assert commands_run == [
+            "sysctl -n net.core.default_qdisc 2>&1",
+            "sysctl -w net.core.default_qdisc=fq 2>&1",
+            "sysctl -n net.core.default_qdisc 2>&1",
+        ]
         assert result["tc_qdisc"] == {}
 
     @pytest.mark.asyncio
