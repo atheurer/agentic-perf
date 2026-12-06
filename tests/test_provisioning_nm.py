@@ -528,7 +528,7 @@ class TestNmVerifyInterfaceDhcp:
                     "eno1",
                     stdout=(
                         "    inet 192.0.2.10/24 brd 192.0.2.255 scope global "
-                        "dynamic eno1\n       valid_lft 2334sec preferred_lft 2334sec\n"
+                        "dynamic eno1\n       valid_lft 60sec preferred_lft 60sec\n"
                     ),
                 ),
                 "command -v nmcli": SSHResult(
@@ -537,7 +537,7 @@ class TestNmVerifyInterfaceDhcp:
                         "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
                         "auto",
                         LEASE,
-                        address_record("2334sec"),
+                        address_record("60sec"),
                     )
                 ),
             }
@@ -613,7 +613,7 @@ class TestNmVerifyInterfaceDhcp:
                         "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
                         "manual",
                         LEASE,
-                        address_record("2334sec"),
+                        address_record("60sec"),
                     )
                 ),
             }
@@ -789,7 +789,10 @@ class TestNmVerifyInterfaceDhcp:
         assert result["checks"]["ip"]["ok"] is False
 
     @pytest.mark.asyncio
-    async def test_ip_check_labeled_not_requested_when_unasserted(self):
+    @pytest.mark.parametrize("addr_rc", [0, 1])
+    async def test_ip_check_labeled_not_requested_when_unasserted(
+        self, addr_rc: int
+    ) -> None:
         """Distinguish 'not requested' from a verified address so callers
         cannot accidentally treat an unasserted address as verified."""
         ssh = MockSSHExecutor(
@@ -797,7 +800,9 @@ class TestNmVerifyInterfaceDhcp:
                 "ip link show": SSHResult(
                     stdout="2: eno1: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9000 state UP"
                 ),
-                "ip addr show": addr_result("eno1", stdout=""),
+                "ip addr show": SSHResult(
+                    stdout=addr_result("eno1", "").stdout, exit_code=addr_rc
+                ),
             }
         )
         handlers = make_handlers(ssh)
@@ -807,6 +812,8 @@ class TestNmVerifyInterfaceDhcp:
             expected_mtu=9000,
         )
         assert result["all_ok"] is True
+        assert result["checks"]["mtu"]["ok"] is True
+        assert result["checks"]["ip"]["ok"] is True
         assert result["checks"]["ip"]["status"] == "not_requested"
         assert result["checks"]["ip"]["expected"] is None
         # No DHCP check is emitted when it was not requested.
@@ -1003,6 +1010,9 @@ class TestNmVerifyInterfaceDhcpFraming:
         ("lease", "records", "ok"),
         [
             (LEASE, address_record("60sec"), True),
+            (LEASE, address_record("59sec"), True),
+            (LEASE, address_record("61sec"), False),
+            (LEASE, address_record("86400sec"), False),
             (LEASE, address_record("60sec", "192.0.2.11"), False),
             (
                 LEASE,
@@ -1076,6 +1086,37 @@ class TestNmVerifyInterfaceDhcpFraming:
         )
         result = await handlers["nm_verify_interface"](
             host="10.0.0.1", interface="eno1", expected_dhcp=True
+        )
+        assert result["all_ok"] is ok
+        assert result["checks"]["dhcp"]["dynamic_address"] is ok
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("peer_prefix", "ok"), [(24, True), (32, False)])
+    async def test_point_to_point_dhcp_uses_local_ip_and_peer_prefix(
+        self, peer_prefix: int, ok: bool
+    ) -> None:
+        record = (
+            f"    inet 192.0.2.10 peer 192.0.2.11/{peer_prefix} scope global dynamic ptp0\n"
+            "       valid_lft 59sec preferred_lft 30sec\n"
+        )
+        ssh = MockSSHExecutor(
+            results={
+                "ip link show": addr_result("ptp0", ""),
+                "ip addr show": addr_result("ptp0", record),
+                "command -v nmcli": SSHResult(
+                    stdout=dhcp_stdout(
+                        "profile",
+                        "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+                        "auto",
+                        LEASE,
+                        record,
+                        device="ptp0",
+                    )
+                ),
+            }
+        )
+        result = await make_handlers(ssh)["nm_verify_interface"](
+            host="host", interface="ptp0", expected_dhcp=True
         )
         assert result["all_ok"] is ok
         assert result["checks"]["dhcp"]["dynamic_address"] is ok

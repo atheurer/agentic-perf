@@ -5069,11 +5069,13 @@ def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]
         raise ValueError("invalid DHCP4 subnet_mask")
 
     duration = options["dhcp_lease_time"].lower()
-    infinite = duration in {"infinite", "infinity", "4294967295", "0xffffffff"}
-    if not infinite and not (
-        re.fullmatch(r"[0-9]{1,10}", duration) and 0 < int(duration) < 0xFFFFFFFF
-    ):
-        raise ValueError("invalid DHCP4 dhcp_lease_time")
+    lease_seconds = None
+    if duration not in {"infinite", "infinity", "4294967295", "0xffffffff"}:
+        if not re.fullmatch(r"[0-9]{1,10}", duration):
+            raise ValueError("invalid DHCP4 dhcp_lease_time")
+        lease_seconds = int(duration)
+        if not 0 < lease_seconds < 0xFFFFFFFF:
+            raise ValueError("invalid DHCP4 dhcp_lease_time")
     lines = addresses.splitlines()
     for address, lifetime in zip(lines, lines[1:]):
         fields = address.split()
@@ -5082,7 +5084,12 @@ def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]
         # ip prints the optional address label after the flags.
         flags = fields[2:-1] if fields[-1] == device else fields[2:]
         try:
-            live_address = ipaddress.IPv4Interface(fields[1])
+            local = fields[1]
+            if "/" not in local and fields[2] == "peer" and len(fields) > 3:
+                # iproute2 puts the point-to-point prefix on the peer.
+                peer = ipaddress.IPv4Interface(fields[3])
+                local = f"{local}/{peer.network.prefixlen}"
+            live_address = ipaddress.IPv4Interface(local)
         except ValueError:
             continue
         tokens = lifetime.split()
@@ -5091,12 +5098,13 @@ def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]
             and tokens[:1] == ["valid_lft"]
             and len(tokens) >= 2
         ):
-            if infinite and tokens[1] == "forever":
+            if lease_seconds is None and tokens[1] == "forever":
                 return True, True
             if (
-                not infinite
+                lease_seconds is not None
                 and "dynamic" in flags
-                and re.fullmatch(r"[1-9][0-9]*sec", tokens[1])
+                and re.fullmatch(r"[1-9][0-9]{0,9}sec", tokens[1])
+                and int(tokens[1][:-3]) <= lease_seconds
             ):
                 return True, True
     return True, False
@@ -5198,7 +5206,7 @@ async def nm_verify_interface(
     user: str = "root",
     expected_dhcp: bool = False,
 ) -> str:
-    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a live IPv4 address matching its IP and subnet mask. A finite lease requires a dynamic address with positive finite valid_lft. An infinite lease requires valid_lft forever. When neither expected_ip nor expected_dhcp is given the ip check is reported with status="not_requested": all_ok then asserts nothing about addresses, so request the address or DHCP check you actually need."""
+    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a live IPv4 address matching its IP and subnet mask. A finite lease requires a dynamic address with a positive valid_lft no greater than the granted lease in seconds. An infinite lease requires valid_lft forever. When neither expected_ip nor expected_dhcp is given the ip check is reported with status="not_requested": all_ok then asserts nothing about addresses, so request the address or DHCP check you actually need."""
     await _ensure_init()
     checks: dict[str, dict] = {}
     all_ok = True
@@ -5261,7 +5269,6 @@ async def nm_verify_interface(
         # mistaken for a DHCP lease (#1375).
         ip_ok = True
         ip_status = "not_requested"
-    ip_ok = ip_ok and addr_ok
     all_ok = all_ok and ip_ok
     checks["ip"] = {
         "actual": actual_ips,

@@ -86,13 +86,17 @@ expected_dhcp=true)`. It requires an active NetworkManager connection
 (resolved by UUID) with `ipv4.method: auto`, an acquired DHCP4 lease
 (nmcli `DHCP4.OPTION`), and a live IPv4 address matching both the lease's
 `ip_address` and the prefix derived from its dotted-decimal `subnet_mask`.
-Each required option must occur once. A finite `dhcp_lease_time` requires the
-matching address record to carry the `dynamic` flag and have a positive finite
-`valid_lft`. Infinite leases (`infinite`, `infinity`, `4294967295`, or
-`0xffffffff`, case-insensitive) require `valid_lft forever` on that record.
+For a point-to-point record with a bare local IP, DHCP verification uses the
+local IP and the prefix printed on the peer. Each required option must occur once.
+A finite `dhcp_lease_time` requires the matching address record to carry the
+`dynamic` flag and have a remaining `valid_lft` of at least one second and at
+most the granted lease duration. Infinite leases (`infinite`, `infinity`,
+`4294967295`, or `0xffffffff`, case-insensitive) require `valid_lft forever`
+on that record.
 The kernel normally displays such addresses without `dynamic`. For a device
 displayed as `iface@peer`, verification probes the local `iface`. Include the
-verification result in the provisioning evidence.
+verification result in the provisioning evidence. When verifying MTU alone,
+the IP check reports `not_requested` even if the address probe fails.
 
 ### Private test network pattern
 
