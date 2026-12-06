@@ -31,3 +31,15 @@ original approval. After a failed automatic execution, passing its approval ID
 as `retry_after_approval_id` requests the next attempt. An ordinary reconnect
 returns the recorded result. The controller key and host-binding fence follow
 the execution intent through launch and reconciliation.
+
+The store upgrades legacy automatic approvals under the ticket lock. Attempt 1
+retains the validation's operation key and request hash. An explicit approval
+ID on a legacy terminal replay must match the ID in the operation's external
+IDs. Unbound terminal records reject explicit IDs.
+
+A successor checks its predecessor in the operation registry before claiming an
+operation or a launch fence. A running predecessor defers the launch even after
+the controller has returned a job ID and released the launch fence. Registry
+transport failures return a retryable `attempt_state_unavailable` response.
+The store emits the approval creation event when it confirms the ticket write,
+including when readback confirms a replacement after a persistence error.

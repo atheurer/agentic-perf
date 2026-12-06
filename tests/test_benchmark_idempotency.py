@@ -1251,6 +1251,70 @@ async def test_answered_request_is_not_remediated(monkeypatch):
     assert started == []
 
 
+@pytest.mark.parametrize(
+    ("state", "reason"),
+    [
+        (None, "attempt_not_found"),
+        ("pending", "attempt_in_progress"),
+        ("indeterminate_pending", "attempt_in_progress"),
+        ("different_hash", "attempt_request_hash_mismatch"),
+        ("terminal", "attempt_not_failed"),
+    ],
+)
+async def test_automatic_retry_classifies_predecessor(
+    tmp_path, monkeypatch, state, reason
+):
+    record, _ = _crucible_fixture(tmp_path, monkeypatch)
+    previous = {"approval_request_id": "apr-1"}
+
+    async def lookup(self) -> dict | None:
+        if state is None:
+            return None
+        return {
+            "state": state,
+            "request_hash": "other" if state == "different_hash" else self.request_hash,
+            "external_ids": previous,
+            "result_descriptor": {"benchmark_result": {"status": "completed"}},
+        }
+
+    monkeypatch.setattr(_BenchmarkOperation, "read_state", lookup)
+    payload = await benchmark_server._predecessor_rejection(
+        record, previous, "controller", "crucible", require_failure=True
+    )
+    assert json.loads(payload)["reason_code"] == reason
+
+
+@pytest.mark.parametrize("bound", [None, "apr-1"])
+async def test_explicit_legacy_replay_requires_bound_approval(
+    tmp_path, monkeypatch, bound
+):
+    record, calls = _crucible_fixture(tmp_path, monkeypatch)
+    key, digest, _ = benchmark_server._benchmark_intent_identity(
+        "T-788", "val-788", record, "controller", "crucible", "crucible run"
+    )
+    guard = _BenchmarkOperation(key, digest, "old-worker")
+    op, _ = await guard.acquire()
+    if bound:
+        await guard.transition(
+            "external-id", op, external_ids={"approval_request_id": bound}
+        )
+    await guard.terminalize(
+        op, "complete", {"benchmark_result": {"status": "completed"}}
+    )
+    await guard.close()
+    for approval_id in ("unknown", "apr-1"):
+        result = json.loads(
+            await benchmark_server.execute_benchmark(
+                "controller", validation_id="val-788", approval_request_id=approval_id
+            )
+        )
+        if approval_id == bound:
+            assert result["existing_operation"]
+        else:
+            assert result["reason_code"] == "approval_binding_mismatch"
+    assert not calls
+
+
 async def test_terminal_replay_requires_matching_request_hash(tmp_path, monkeypatch):
     """#1425: the read-only peek must enforce the request-hash binding the
     acquire path enforces — a different controller or command must not
@@ -1296,7 +1360,10 @@ async def test_terminal_replay_requires_matching_request_hash(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("automatic", [False, True])
-async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, automatic):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_failed_run_reauthorization_and_receipt(
+    tmp_path, monkeypatch, automatic, legacy
+):
     """Exercise the approval API, controller adapter, registry and comparison reader together."""
     from uuid import uuid4
 
@@ -1338,7 +1405,7 @@ async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, aut
     fields["execution_plan"] = comparison["execution_plan"]
     fields["directives"] = {"user_pre_run_approval": not automatic}
     record.update(
-        approval_scoped_attempts=True,
+        approval_scoped_attempts=not legacy,
         execution_intent_digest="e" * 64,
         execution_plan_step_id="0",
         execution_plan_fingerprint=benchmark_server._execution_plan_fingerprint(fields),
@@ -1454,7 +1521,76 @@ async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, aut
             )
         )
 
-    first = await execute(**({} if automatic else await authorize(1)))
+    def remove_attempt_fields() -> dict:
+        ticket_state = store.get_ticket(ticket.id)
+        (entry,) = ticket_state.custom_fields["approval_requests"].values()
+        for key in (
+            "automatic_attempt_no",
+            "attempt_id",
+            "attempt_no",
+            "execution_intent_id",
+            "previous_execution_intent_id",
+            "creation_request_hash",
+        ):
+            entry.pop(key, None)
+        store._persist_ticket(ticket_state)
+        return entry
+
+    first_args = {} if automatic else await authorize(1)
+    if legacy and not automatic:
+        remove_attempt_fields()
+    polling, finish = asyncio.Event(), asyncio.Event()
+    adapter = benchmark_server._crucible_mcp
+    call_tool = adapter.call_tool
+
+    async def hold_poll(name: str, arguments: dict) -> str:
+        if name == "get_run_status":
+            polling.set()
+            await finish.wait()
+        return await call_tool(name, arguments)
+
+    monkeypatch.setattr(adapter, "call_tool", hold_poll)
+    running = asyncio.create_task(execute(**first_args))
+    try:
+        await _wait_for_event_or_producer(
+            polling, running, operation="first status poll"
+        )
+        if legacy and automatic:
+            old = remove_attempt_fields()
+            upgraded = store.list_approval_requests(ticket.id)[0]
+            assert upgraded.approval_request_id == old["approval_request_id"]
+            assert upgraded.attempt_no == upgraded.automatic_attempt_no == 1
+            assert upgraded.previous_execution_intent_id is None
+            assert upgraded.execution_intent_id == record["execution_intent_id"]
+            assert upgraded.attempt_id == record["attempt_id"]
+            persisted = json.loads(
+                (tmp_path / "tickets" / f"{ticket.id}.json").read_text()
+            )
+            assert persisted["custom_fields"]["approval_requests"][
+                upgraded.approval_request_id
+            ] == {
+                **old,
+                "automatic_attempt_no": 1,
+                "attempt_no": 1,
+                "previous_execution_intent_id": None,
+                "attempt_id": record["attempt_id"],
+                "execution_intent_id": record["execution_intent_id"],
+            }
+        cf = store.get_ticket(ticket.id).custom_fields
+        assert not cf.get("host_bindings_launch_fence")
+        assert (await execute(**first_args))["reason_code"] == "existing_operation"
+        (first_id,) = cf["approval_requests"]
+        while_running = (
+            {"retry_after_approval_id": first_id} if automatic else await authorize(2)
+        )
+        assert (await execute(**while_running))["reason_code"] == "attempt_in_progress"
+        assert len(calls) == 1
+        assert not store.get_ticket(ticket.id).custom_fields.get(
+            "host_bindings_launch_fence"
+        )
+    finally:
+        finish.set()
+        first = await running
     assert first["status"] == "failed", first
     paused = True
     replay = await execute(approval_request_id=first["approval_request_id"])
@@ -1464,6 +1600,24 @@ async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, aut
         "reason_code"
     ] == "unknown_approval"
     paused = False
+    if automatic:
+        from providers.tracing.client import TraceClient
+
+        def timeout(self, key: str) -> dict:
+            raise httpx.ReadTimeout("registry timed out")
+
+        with monkeypatch.context() as patch:
+            patch.setenv("AGENTIC_PERF_API_TOKEN", "test")
+            patch.setattr(TraceClient, "operation_get", timeout)
+            unavailable = await execute(
+                retry_after_approval_id=first["approval_request_id"]
+            )
+            assert unavailable["reason_code"] == "attempt_state_unavailable"
+            assert (
+                unavailable["retryable"]
+                and "registry timed out" in unavailable["error"]
+            )
+            assert len(calls) == 1
     retry = (
         {"retry_after_approval_id": first["approval_request_id"]}
         if automatic
@@ -1488,8 +1642,7 @@ async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, aut
                 "host_bindings_launch_fence"
             ]
             blocked = await execute(**await authorize(3))
-            assert blocked["reason_code"] == "host_bindings_launch_fence_failed"
-            assert blocked["launch_fence_id"] != outstanding["launch_id"]
+            assert blocked["reason_code"] == "attempt_in_progress"
             assert (
                 store.get_ticket(ticket.id).custom_fields["host_bindings_launch_fence"]
                 == outstanding
@@ -1519,7 +1672,7 @@ async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, aut
     trace = TraceStore(tmp_path / "trace.db")
     try:
         attempts = list(_comparison_attempts(ticket.id, cf, identity))
-        for result in (second, first):
+        for number, result in ((2, second), (1, first)):
             key, digest, validation = next(
                 item
                 for item in attempts
@@ -1528,7 +1681,6 @@ async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, aut
             op = trace.get_operation(key).__dict__
             assert op["request_hash"] == digest
             ids = op["external_ids"]
-            number = result["attempt_no"]
             assert ids["crucible_mcp_job_id"] == f"mcp-job-{number}"
             assert ids["cdm_run_id"] == result["run_id"] == f"cdm-{number}"
             assert result["run_path"] == f"/runs/{number}"
@@ -1548,7 +1700,8 @@ async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, aut
             mint_actions.setdefault(event.action_id, []).append(
                 event.lifecycle.state.value
             )
-    assert mint_actions
+    if not (legacy and automatic):
+        assert mint_actions
     assert all(
         len(states) == 2
         and states[0] == "requested"

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from paths import TICKET_DIR as DEFAULT_PERSIST_DIR
+from providers.benchmark_identity import legacy_automatic_approval
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -158,7 +159,9 @@ class TicketStore:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._tickets: dict[str, Ticket] = {}
-        self._pending_iteration_writes: dict[str, Ticket] = {}
+        self._pending_iteration_writes: dict[
+            str, tuple[Ticket, Callable[[], None] | None]
+        ] = {}
         # Deferred ticket paths: closed tickets not yet loaded
         # into memory.  Loaded on demand by get_ticket().
         self._deferred_paths: dict[str, Path] = {}
@@ -890,6 +893,8 @@ class TicketStore:
             ticket = self._load_deferred(ticket_id)
         if ticket is None:
             raise TicketNotFound(f"Ticket {ticket_id} not found")
+        if ticket.custom_fields.get("approval_requests"):
+            return self._upgrade_legacy_automatic_approvals(ticket)
         return ticket
 
     def get_ticket(self, ticket_id: str) -> Ticket:
@@ -1430,7 +1435,7 @@ class TicketStore:
 
     def _reconcile_iteration_write(self, ticket_id: str) -> None:
         """Resolve an ambiguous replacement before any later ticket mutation."""
-        candidate = self._pending_iteration_writes[ticket_id]
+        candidate, on_commit = self._pending_iteration_writes[ticket_id]
         persisted = Ticket.model_validate_json(
             (self._persist_dir / f"{ticket_id}.json").read_text(encoding="utf-8")
         )
@@ -1439,11 +1444,15 @@ class TicketStore:
         elif persisted != self._tickets[ticket_id]:
             raise OSError("cannot verify an ambiguous iteration allowance write")
         del self._pending_iteration_writes[ticket_id]
+        if persisted == candidate and on_commit:
+            on_commit()
 
-    def _persist_iteration_ticket(self, ticket: Ticket) -> None:
+    def _persist_iteration_ticket(
+        self, ticket: Ticket, *, on_commit: Callable[[], None] | None = None
+    ) -> None:
         # A filesystem audit failure can happen after replacement. Verify disk
         # before allowing a later grant to overwrite a possibly committed one.
-        self._pending_iteration_writes[ticket.id] = ticket
+        self._pending_iteration_writes[ticket.id] = ticket, on_commit
         try:
             self._persist_ticket(ticket, require_durable=True)
         except Exception:
@@ -1456,6 +1465,8 @@ class TicketStore:
             raise
         self._tickets[ticket.id] = ticket
         del self._pending_iteration_writes[ticket.id]
+        if on_commit:
+            on_commit()
 
     def extend_iterations(
         self,
@@ -2520,7 +2531,14 @@ class TicketStore:
                         )
                     return existing
                 if (
-                    existing.status == "pending"
+                    (
+                        existing.status == "pending"
+                        or (
+                            request.automatic_attempt_no == 1
+                            and existing.creation_request_hash is None
+                            and existing.summary == request.summary
+                        )
+                    )
                     and existing.kind == request.kind
                     and existing.automatic_attempt_no == request.automatic_attempt_no
                     and existing.validation_id == request.validation_id
@@ -2652,21 +2670,30 @@ class TicketStore:
                 approval.model_dump(mode="json")
             )
             working.updated_at = datetime.now(timezone.utc)
-            self._persist_iteration_ticket(working)
-            self._audit_log(
-                "approval_requested",
-                ticket_id,
-                {
-                    "approval_request_id": approval_id,
-                    "validation_id": request.validation_id,
-                },
-            )
-            self._trace_mutation(
-                ticket_id,
-                "approval_requested",
-                attributes={"approval_request_id": approval_id},
+            self._persist_iteration_ticket(
+                working,
+                on_commit=lambda: self._record_approval_requested(
+                    ticket_id, approval_id, request.validation_id
+                ),
             )
             return approval
+
+    def _record_approval_requested(
+        self, ticket_id: str, approval_id: str, validation_id: str
+    ) -> None:
+        self._audit_log(
+            "approval_requested",
+            ticket_id,
+            {
+                "approval_request_id": approval_id,
+                "validation_id": validation_id,
+            },
+        )
+        self._trace_mutation(
+            ticket_id,
+            "approval_requested",
+            attributes={"approval_request_id": approval_id},
+        )
 
     def _cancel_pending_approvals_unlocked(
         self, ticket: Ticket, *, reason: str, validation_id: str | None = None
@@ -2854,6 +2881,40 @@ class TicketStore:
                 attributes={"approval_request_id": approval_request_id},
             )
             return consumed
+
+    def _upgrade_legacy_automatic_approvals(self, ticket: Ticket) -> Ticket:
+        """Backfill protected attempt fields under the ticket lock, retaining the operation key."""
+        fields = ticket.custom_fields
+        approvals = fields["approval_requests"]
+        if not isinstance(approvals, dict):
+            return ticket
+        working = None
+        for key, approval in approvals.items():
+            if not isinstance(approval, dict) or not legacy_automatic_approval(
+                approval
+            ):
+                continue
+            records = (fields.get("benchmark_validations") or {}).get("records") or {}
+            validation_id = approval["validation_id"]
+            validation = (
+                records.get(validation_id) or fields.get("validated_run_file") or {}
+            )
+            if validation.get("validation_id") != validation_id:
+                continue
+            if working is None:
+                working = ticket.model_copy(deep=True)
+            working.custom_fields["approval_requests"][key].update(
+                automatic_attempt_no=1,
+                attempt_no=1,
+                attempt_id=validation.get("attempt_id") or validation_id,
+                execution_intent_id=validation.get("execution_intent_id")
+                or validation_id,
+                previous_execution_intent_id=None,
+            )
+        if working is None:
+            return ticket
+        self._persist_iteration_ticket(working)
+        return working
 
     def list_approval_requests(self, ticket_id: str) -> list[ApprovalRequest]:
         with self._lock:

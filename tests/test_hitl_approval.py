@@ -176,9 +176,20 @@ def test_resuming_to_previous_status_preserves_pending_approval(tmp_path):
     assert store.list_approval_requests(ticket.id)[0].status == "pending"
 
 
-def test_approval_creation_is_idempotent_and_expiry_is_durable(tmp_path):
+@pytest.mark.parametrize("post_commit_failure", [False, True])
+def test_approval_creation_is_idempotent_and_expiry_is_durable(
+    tmp_path, monkeypatch, post_commit_failure, request
+):
+    from unittest.mock import Mock
+
+    from state_store.audit import AuditLog
+
     now = datetime.now(timezone.utc)
-    store = TicketStore(persist_dir=tmp_path, clock=lambda: now)
+    audit = AuditLog(path=tmp_path / "audit.jsonl")
+    request.addfinalizer(audit.close)
+    store = TicketStore(
+        persist_dir=tmp_path / "tickets", clock=lambda: now, audit_log=audit
+    )
     ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
     session_id = uuid4()
     store.acquire_orchestrator_lease(
@@ -200,9 +211,34 @@ def test_approval_creation_is_idempotent_and_expiry_is_durable(tmp_path):
         "execution_intent_digest": body.execution_intent_digest,
     }
     store._persist_ticket(ticket)
+    trace = Mock(wraps=store._trace_mutation)
+    monkeypatch.setattr(store, "_trace_mutation", trace)
+    if post_commit_failure:
+        persist = store._persist_ticket
+
+        def fail_after_replace(ticket, *, require_durable: bool = False) -> None:
+            persist(ticket, require_durable=require_durable)
+            raise OSError("audit emitter failed after durable replace")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_persist_ticket", fail_after_replace)
+            with pytest.raises(OSError, match="after durable replace"):
+                store.create_approval_request(ticket.id, body, created_by="benchmark")
     first = store.create_approval_request(ticket.id, body, created_by="benchmark")
     second = store.create_approval_request(ticket.id, body, created_by="benchmark")
     assert first.approval_request_id == second.approval_request_id
+    entries = [e["data"] for e in audit.read() if e["mutation"] == "approval_requested"]
+    assert entries == [
+        {
+            "approval_request_id": first.approval_request_id,
+            "validation_id": body.validation_id,
+        }
+    ]
+    trace.assert_called_once_with(
+        ticket.id,
+        "approval_requested",
+        attributes={"approval_request_id": first.approval_request_id},
+    )
     distinct_waiter = body.model_copy(update={"tool_call_id": "tool-call-2"})
     third = store.create_approval_request(
         ticket.id, distinct_waiter, created_by="benchmark"

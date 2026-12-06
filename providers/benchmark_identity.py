@@ -13,6 +13,21 @@ def _digest(value: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+AUTOMATIC_APPROVAL_SUMMARY = "Automatic run-file approval (user_pre_run_approval=false)"
+
+
+def legacy_automatic_approval(approval: dict) -> bool:
+    """Identify automatic approvals written before attempts were numbered."""
+    return (
+        approval.get("kind", "benchmark_run_file") == "benchmark_run_file"
+        and approval.get("summary") == AUTOMATIC_APPROVAL_SUMMARY
+        and all(
+            approval.get(key) is None
+            for key in ("automatic_attempt_no", "attempt_id", "execution_intent_id")
+        )
+    )
+
+
 def attempt_record(record: dict, approval: dict) -> dict:
     """Scope only the identity fields; execution inputs stay validation-owned."""
     if not approval.get("execution_intent_id"):

@@ -72,6 +72,7 @@ from agents.tool_ownership import (
     selected_harness_from_ticket,
 )
 from providers.benchmark_identity import (
+    AUTOMATIC_APPROVAL_SUMMARY,
     attempt_record,
     comparison_fingerprint,
     comparison_step_requested,
@@ -1308,15 +1309,8 @@ class _BenchmarkOperation:
             return (operation.__dict__ if operation else {}), "in_progress"
         return operation.__dict__, status
 
-    async def peek_terminal(self) -> dict[str, Any] | None:
-        """Read the operation without claiming it; return it if terminal.
-
-        Unlike ``acquire``, this never creates or leases the operation —
-        safe to call speculatively (e.g. the controller-MCP preflight,
-        #1425) without interfering with a subsequent real launch.
-        Best-effort: any read failure returns None so callers fall back
-        to their normal paths.
-        """
+    async def read_state(self) -> dict[str, Any] | None:
+        """Read without claiming. Only an absent operation returns None."""
         token = os.environ.get("AGENTIC_PERF_API_TOKEN", "")
         url = os.environ.get("STATE_STORE_URL", "http://localhost:8090")
         if token:
@@ -1325,9 +1319,15 @@ class _BenchmarkOperation:
             client = TraceClient(url, token)
             try:
                 result = await asyncio.to_thread(client.operation_get, self.key)
-                operation = result.get("operation", {})
-            except Exception:
-                return None
+                return result["operation"]
+            except Exception as exc:
+                cause = exc.__cause__ or exc
+                if (
+                    isinstance(cause, httpx.HTTPStatusError)
+                    and cause.response.status_code == 404
+                ):
+                    return None
+                raise
             finally:
                 await asyncio.to_thread(client.close)
         else:
@@ -1337,12 +1337,20 @@ class _BenchmarkOperation:
             store = TraceStore(TRACE_DB_PATH)
             try:
                 record = await asyncio.to_thread(store.get_operation, self.key)
-                operation = record.__dict__ if record else {}
+                return record.__dict__ if record else None
             finally:
                 await asyncio.to_thread(store.close)
-        if operation.get("state") != "terminal":
+
+    async def peek_terminal(self) -> dict[str, Any] | None:
+        """Best-effort replay before the fenced acquire path."""
+        try:
+            operation = await self.read_state()
+        except Exception:
+            logger.warning(
+                "Benchmark replay lookup failed for %s", self.key, exc_info=True
+            )
             return None
-        return operation
+        return operation if operation and operation.get("state") == "terminal" else None
 
     async def start_renewal(self, operation: dict[str, Any]) -> None:
         """Keep this fenced execution lease alive until terminalization.
@@ -1659,6 +1667,86 @@ def _cached_execution(ticket_id: str, cached: dict, key: str) -> dict:
     }
 
 
+def _replay_binding_error(
+    operation: dict, approval_id: str | None, execution: dict
+) -> str | None:
+    """Reject explicit IDs on unbound legacy records. Scoped intents bind their minting approval."""
+    if not approval_id:
+        return None
+    bound_id = (operation.get("external_ids") or {}).get("approval_request_id")
+    if (
+        not bound_id
+        and execution.get("execution_intent_id")
+        == f"{execution.get('validation_id')}:{approval_id}"
+    ):
+        return None
+    if bound_id != approval_id:
+        return json.dumps(
+            {"status": "rejected", "reason_code": "approval_binding_mismatch"}
+        )
+    return None
+
+
+async def _predecessor_rejection(
+    validation: dict,
+    previous: dict,
+    controller: str,
+    harness: str,
+    *,
+    require_failure: bool,
+) -> str | None:
+    """A new attempt can claim only after its predecessor reaches a durable terminal state."""
+    execution = attempt_record(validation, previous)
+    ticket_id = os.environ.get("TICKET_ID", "")
+    key, digest, _ = _benchmark_intent_identity(
+        ticket_id,
+        validation["validation_id"],
+        execution,
+        controller,
+        harness,
+        validation.get("run_command") or "crucible run",
+    )
+    guard = _BenchmarkOperation(
+        key, digest, os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname())
+    )
+    try:
+        operation = await guard.read_state()
+    except Exception as exc:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "attempt_state_unavailable",
+                "retryable": True,
+                "error": str(exc.__cause__ or exc),
+            }
+        )
+    if operation is None:
+        reason = "attempt_not_found"
+    elif operation.get("request_hash") != digest:
+        reason = "attempt_request_hash_mismatch"
+    elif operation.get("state") != "terminal":
+        reason = "attempt_in_progress"
+    elif require_failure:
+        binding_error = _replay_binding_error(
+            operation, previous["approval_request_id"], execution
+        )
+        if binding_error:
+            return binding_error
+        descriptor = operation.get("result_descriptor") or {}
+        result = descriptor.get("benchmark_result") or descriptor.get("result") or {}
+        if (
+            isinstance(result, dict)
+            and _replay_operation_result(ticket_id, result).get("status") == "failed"
+        ):
+            return None
+        reason = "attempt_not_failed"
+    else:
+        return None
+    return json.dumps(
+        {"status": "rejected", "reason_code": reason, "operation_id": key}
+    )
+
+
 async def _terminal_replay_payload(
     validation_id: str | None,
     controller: str,
@@ -1699,9 +1787,9 @@ async def _terminal_replay_payload(
     # different controller, harness, or command must not replay here.
     if str(replay_operation.get("request_hash", "")) != replay_hash:
         return None
-    bound_id = (replay_operation.get("external_ids") or {}).get("approval_request_id")
-    if approval_id and bound_id and approval_id != bound_id:
-        return None
+    binding_error = _replay_binding_error(replay_operation, approval_id, replay_record)
+    if binding_error:
+        return binding_error
     descriptor = replay_operation.get("result_descriptor") or {}
     cached = descriptor.get("benchmark_result") or descriptor.get("result")
     if isinstance(cached, dict):
@@ -3682,14 +3770,13 @@ async def _autoconsume_runfile_approval(
         or (cf.get("claim") or {}).get("claim_id")
         or ""
     )
-    automatic_summary = "Automatic run-file approval (user_pre_run_approval=false)"
     create_body = {
         "kind": "benchmark_run_file",
         "validation_id": validation_id,
         "presented_run_file_digest": record.get("runfile_fingerprint"),
         "execution_intent_digest": record.get("execution_intent_digest"),
         "automatic_attempt_no": automatic_attempt_no,
-        "summary": automatic_summary,
+        "summary": AUTOMATIC_APPROVAL_SUMMARY,
         "invocation_id": invocation_id or None,
         "tool_call_id": tool_call_id or None,
         "session_id": os.environ.get("AGENTIC_PERF_ORCHESTRATOR_SESSION_ID"),
@@ -4476,17 +4563,15 @@ async def execute_benchmark(
             return json.dumps(
                 {"status": "rejected", "reason_code": "invalid_retry_approval"}
             )
-        failed = await _terminal_replay_payload(
-            validation_id,
-            controller,
-            harness_name,
-            attempt_record(validation, previous),
-            retry_after_approval_id,
-        )
-        if not failed or json.loads(failed).get("status") != "failed":
+        if not validation:
             return json.dumps(
-                {"status": "rejected", "reason_code": "attempt_not_failed"}
+                {"status": "rejected", "reason_code": "unknown_validation"}
             )
+        rejection = await _predecessor_rejection(
+            validation, previous, controller, harness_name, require_failure=True
+        )
+        if rejection:
+            return rejection
         automatic_attempt_no = previous_no + 1
         approval = next(
             (
@@ -4879,6 +4964,34 @@ async def execute_benchmark(
             )
         approval = minted["approval"]
         execution = attempt_record(record, approval)
+    predecessor_id = approval.get("previous_execution_intent_id")
+    if predecessor_id:
+        predecessor = next(
+            (
+                item
+                for item in approvals.values()
+                if (
+                    item.get("execution_intent_id")
+                    or validation.get("execution_intent_id")
+                    or validation_id
+                )
+                == predecessor_id
+            ),
+            None,
+        )
+        if not predecessor:
+            return json.dumps(
+                {"status": "rejected", "reason_code": "unknown_predecessor"}
+            )
+        if (
+            not retry_after_approval_id
+            or predecessor["approval_request_id"] != retry_after_approval_id
+        ):
+            rejection = await _predecessor_rejection(
+                validation, predecessor, controller, harness_name, require_failure=False
+            )
+            if rejection:
+                return rejection
     if validation_id and (approval_request_id or autoapproval_eligible):
         ticket_id = os.environ.get("TICKET_ID", "")
         preclaim_record = execution or record
@@ -4901,17 +5014,12 @@ async def execute_benchmark(
                 "benchmark_result"
             )
             await operation_guard.close()
+            binding_error = _replay_binding_error(
+                operation_record, approval_request_id, preclaim_record
+            )
+            if binding_error:
+                return binding_error
             if isinstance(cached, dict):
-                bound_id = (operation_record.get("external_ids") or {}).get(
-                    "approval_request_id"
-                )
-                if approval_request_id and bound_id and bound_id != approval_request_id:
-                    return json.dumps(
-                        {
-                            "status": "rejected",
-                            "reason_code": "approval_binding_mismatch",
-                        }
-                    )
                 cached = _cached_execution(ticket_id, cached, intent_key)
                 _emit_context_audit_event(
                     ticket_id,
