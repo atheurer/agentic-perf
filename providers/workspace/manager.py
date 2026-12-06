@@ -15,7 +15,7 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
-from providers.skills.refs import SUBJECT_PATTERN, workspace_gateway_redirect
+from providers.skills.refs import workspace_gateway_redirect
 from providers.workspace.charts.models import ChartValidationError, validate_chart_spec
 
 logger = logging.getLogger(__name__)
@@ -239,24 +239,16 @@ class WorkspaceManager:
         provenance: dict[str, Any],
         files: dict[str, str],
         benchmark: str | None = None,
-        *,
-        subject: str | None = None,
     ) -> dict[str, Any]:
         """Persist an alternate source snapshot without selecting its authority."""
         if source not in {"github", "controller", "local"}:
             raise ValueError(f"unsupported context source: {source}")
-        context_root = "context"
-        if subject is not None:
-            if not SUBJECT_PATTERN.fullmatch(subject):
-                raise ValueError("invalid snapshot subject")
-            context_root += f"/subjects/{subject}"
-        root = f"{context_root}/sources/{source}"
+        root = f"context/sources/{source}"
         if benchmark:
             root += f"/benchmarks/{benchmark.replace('/', '_')}"
-        files_root = f"{root}/files" if subject is not None else root
         refs: dict[str, str] = {}
         for filename, content in files.items():
-            ref, _ = self.save_file(f"{files_root}/{filename.lstrip('/')}", content)
+            ref, _ = self.save_file(f"{root}/{filename.lstrip('/')}", content)
             refs[filename] = ref
             self._stamp(
                 str(self.resolve_path(ref).relative_to(self.workspace_dir)),
@@ -380,7 +372,7 @@ class WorkspaceManager:
         """Upsert logical context documents backed by workspace snapshots."""
         index = self._load_context_index()
         existing = {
-            (item.get("ref"), item.get("source"), self._document_subject(item)): item
+            (item.get("ref"), item.get("source")): item
             for item in index.get("documents", [])
             if isinstance(item, dict)
         }
@@ -402,7 +394,7 @@ class WorkspaceManager:
                     self._stamp(relative, source="workspace", authority="effective")
                 except (OSError, ValueError, WorkspaceSecurityError):
                     continue
-            existing[(ref, item.get("source"), self._document_subject(item))] = item
+            existing[(ref, item.get("source"))] = item
         payload = {
             "schema_version": 1,
             "phase": self.phase,
@@ -426,38 +418,22 @@ class WorkspaceManager:
                 return value[len(prefix) :]
         return value
 
-    @staticmethod
-    def _document_subject(item: dict[str, Any]) -> str | None:
-        provenance = item.get("provenance")
-        return item.get("subject") or (
-            provenance.get("subject") if isinstance(provenance, dict) else None
-        )
-
     def _context_document(
-        self, ref: str, *, include_alternates: bool = False, subject: str | None = None
+        self, ref: str, *, include_alternates: bool = False
     ) -> dict[str, Any] | None:
         requested = self._normalize_document_ref(ref)
         candidates = []
-        scoped_refs: set[str] = set()
-        scoped_alias = False
         for item in self._load_context_index().get("documents", []):
             if not isinstance(item, dict):
-                continue
-            item_subject = self._document_subject(item)
-            if subject is not None and item_subject != subject:
                 continue
             aliases = {
                 self._normalize_document_ref(str(item.get(key, "")))
                 for key in ("ref", "path", "uri", "workspace_ref")
             }
+            if requested not in aliases:
+                continue
             workspace_ref = item.get("workspace_ref")
             if not workspace_ref:
-                continue
-            if subject is None and item_subject is not None and ref != workspace_ref:
-                scoped_refs.add(workspace_ref)
-                scoped_alias = scoped_alias or requested in aliases
-                continue
-            if requested not in aliases:
                 continue
             try:
                 self._check_visible(workspace_ref, include_alternates)
@@ -465,17 +441,6 @@ class WorkspaceManager:
                 continue
             candidates.append(item)
         if not candidates:
-            if scoped_alias:
-                # A scoped alias must never fall back to a same-named scratch file.
-                raise FileNotFoundError(ref)
-            if scoped_refs:
-                # A relative filename can also address an indexed snapshot on disk.
-                try:
-                    relative = self.resolve_path(ref).relative_to(self.workspace_dir)
-                except (ValueError, OSError):
-                    return None
-                if f"workspace://{relative}" in scoped_refs:
-                    raise FileNotFoundError(ref)
             return None
         scoped_effective = [
             item
@@ -531,7 +496,6 @@ class WorkspaceManager:
                     "namespace": item.get("namespace"),
                     "uri": item.get("uri"),
                     "entrypoint": item.get("entrypoint", False),
-                    "subject": self._document_subject(item),
                     "subject_areas": item.get("subject_areas", []),
                     "size_bytes": size_bytes,
                 }
@@ -579,21 +543,12 @@ class WorkspaceManager:
         self,
         ref: str,
         *,
-        subject: str | None = None,
         include_alternates: bool = False,
         max_bytes: int = MAX_RESULT_BYTES,
         offset_bytes: int = 0,
     ) -> dict[str, Any]:
         """Read an indexed logical document from the ticket workspace."""
-        try:
-            item = self._context_document(
-                ref, include_alternates=include_alternates, subject=subject
-            )
-        except FileNotFoundError:
-            return {"status": "error", "error": "document_not_found", "ref": ref}
-        if item is None and subject is not None:
-            # A direct workspace file has no indexed subject to verify.
-            return {"status": "error", "error": "document_not_found", "ref": ref}
+        item = self._context_document(ref, include_alternates=include_alternates)
         if item is None:
             redirect = workspace_gateway_redirect(ref)
             if redirect is not None:
@@ -1116,18 +1071,11 @@ class WorkspaceManager:
         if start_line is not None and start_line < 1:
             return {"status": "error", "error": "start_line must be >= 1"}
         requested_ref = file_ref
-        try:
-            context_item = self._context_document(
-                file_ref, include_alternates=include_alternates
-            )
-        except FileNotFoundError:
-            return {"status": "error", "error": "document_not_found", "ref": file_ref}
-        subject_fields = {}
+        context_item = self._context_document(
+            file_ref, include_alternates=include_alternates
+        )
         if context_item and context_item.get("workspace_ref"):
             file_ref = str(context_item["workspace_ref"])
-            subject = self._document_subject(context_item)
-            if subject is not None:
-                subject_fields["subject"] = subject
         self._check_visible(file_ref, include_alternates)
         path = self.resolve_path(file_ref)
         if not path.is_file():
@@ -1165,7 +1113,6 @@ class WorkspaceManager:
             return {
                 "status": "ok",
                 "file_ref": requested_ref,
-                **subject_fields,
                 "content": page["content"],
                 "start_line": start_line,
                 "lines_returned": page["content"].count("\n")
@@ -1192,7 +1139,6 @@ class WorkspaceManager:
         return {
             "status": "ok",
             "file_ref": requested_ref,
-            **subject_fields,
             "content": page["content"],
             "offset_bytes": page["offset_bytes"],
             "bytes_returned": page["bytes_returned"],

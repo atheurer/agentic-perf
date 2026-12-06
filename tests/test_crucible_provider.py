@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -2317,12 +2316,10 @@ def installed_gateway(tmp_path, monkeypatch) -> dict:
     class InstalledControllerSSH:
         """Crucible is installed on the controller (probe exits 0)."""
 
-        content = "installed guidance"
-
         async def run(self, host, command, timeout=30):
             from types import SimpleNamespace
 
-            return SimpleNamespace(stdout=self.content, stderr="", exit_code=0)
+            return SimpleNamespace(stdout="installed guidance", stderr="", exit_code=0)
 
     class Provider:
         organization_resolver = OrganizationSkillResolver.from_instance_config({})
@@ -2375,10 +2372,7 @@ async def test_bootstrap_controller_and_configuration_read_actions(
         for doc in bootstrap["documents"]
         if doc["scope"] == "software" and doc["ref"] in bootstrap["entrypoints"]
     )
-    controller_read = AsyncMock(wraps=common["ssh"].run)
-    monkeypatch.setattr(common["ssh"], "run", controller_read)
     gateway_doc = (await read(entry["read_action"]))["document"]
-    controller_read.assert_not_awaited()
     assert gateway_doc["source"] == "controller"
     assert gateway_doc["content"] == "installed guidance"
     snapshot = entry["workspace_read_action"]
@@ -2435,113 +2429,35 @@ async def test_bootstrap_controller_and_configuration_read_actions(
     assert (await read(view["read_action"]))["reason"] == "configuration_view_denied"
 
 
-@pytest.mark.parametrize("beta_agent", ["benchmark-agent", "benchmark"])
 @pytest.mark.asyncio
-async def test_controller_actions_keep_subject_after_another_bootstrap(
-    installed_gateway: dict, monkeypatch: pytest.MonkeyPatch, beta_agent: str
+async def test_bootstrap_snapshot_action_reads_through_workspace_server(
+    installed_gateway, monkeypatch
 ) -> None:
     from agents.skill_gateway import skill_context_gateway
     from agents.workspace import server
 
     monkeypatch.setenv("TICKET_ID", installed_gateway["ticket_id"])
+    monkeypatch.setenv("AGENT_NAME", installed_gateway["agent_name"])
     monkeypatch.delenv("WORKSPACE_DIR", raising=False)
-    entries = []
-    for subject, agent in (
-        ("harness/beta", beta_agent),
-        ("harness/alpha", "benchmark-agent"),
-    ):
-        caller = {**installed_gateway, "agent_name": agent}
-        content = f"installed guidance for {subject}"
-        caller["ssh"].content = content
-        bootstrap = json.loads(
-            await skill_context_gateway(
-                **caller, subject=subject, operation="bootstrap"
-            )
+    monkeypatch.setattr(server, "_manager", None)
+
+    bootstrap = json.loads(
+        await skill_context_gateway(
+            **installed_gateway, subject="harness/example", operation="bootstrap"
         )
-        entry = next(
-            doc
-            for doc in bootstrap["documents"]
-            if doc["scope"] == "software" and doc["ref"] in bootstrap["entrypoints"]
-        )
-        entries.append((caller, subject, content, entry))
-
-    for caller, subject, content, entry in entries:
-        monkeypatch.setenv("AGENT_NAME", caller["agent_name"])
-        monkeypatch.setattr(server, "_manager", None)
-        bare_path = entry["path"]
-        assert bare_path == "docs/agentic-perf-workflow"
-        for response in (
-            await server.read_document_from_workspace(bare_path),
-            await server.read_file_from_workspace(bare_path),
-        ):
-            assert json.loads(response)["error"] == "document_not_found"
-
-        read = entry["read_action"]
-        assert read["tool"] == "get_skill_context"
-        result = json.loads(await skill_context_gateway(**caller, **read["arguments"]))
-        assert result["document"]["content"] == content
-        assert result["document"]["ref"] == entry["ref"]
-        assert f"/{subject}/" in entry["ref"]
-        snapshot = entry["workspace_read_action"]
-        assert snapshot["tool"] == "read_document_from_workspace"
-        page = json.loads(
-            await server.read_document_from_workspace(**snapshot["arguments"])
-        )
-        assert page["content"] == content
-        assert page["workspace_ref"] == snapshot["arguments"]["ref"]
-        assert f"/{subject}/" in page["workspace_ref"]
-        assert page["source"] == "controller"
-        assert page["provenance"] == {
-            "subject": subject,
-            "controller": caller["controller_host"],
-            "path": bare_path,
-        }
-        for max_lines in (None, 1):
-            sliced = json.loads(
-                await server.read_file_from_workspace(
-                    page["workspace_ref"], max_lines=max_lines
-                )
-            )
-            assert sliced["content"] == content
-            assert sliced["subject"] == subject
-
-
-@pytest.mark.asyncio
-async def test_scoped_controller_read_refreshes_legacy_snapshot_once(
-    installed_gateway: dict, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from agents.server_utils import BOOTSTRAP_LOGICAL_REF, controller_context_gateway
-    from providers.workspace.manager import WorkspaceManager
-
-    session = {
-        key: installed_gateway[key] for key in ("ticket_id", "agent_name", "phase")
-    }
-    manager = WorkspaceManager(**session)
-    connection = {key: installed_gateway[key] for key in ("ssh", "controller_host")}
-    args = {
-        **session,
-        **connection,
-        "install_root": "/opt/example",
-        "path": BOOTSTRAP_LOGICAL_REF,
-    }
-    legacy = json.loads(await controller_context_gateway(**args, operation="bootstrap"))
-    snapshot_ref = legacy["document"]["workspace_read_action"]["arguments"]["ref"]
-    subject = "harness/example"
-    assert manager.read_document(snapshot_ref)["content"] == "installed guidance"
-    assert (
-        manager.read_document(snapshot_ref, subject=subject)["error"]
-        == "document_not_found"
     )
-
-    ssh = connection["ssh"]
-    ssh.content = "current guidance"
-    controller_read = AsyncMock(wraps=ssh.run)
-    monkeypatch.setattr(ssh, "run", controller_read)
-    for _ in range(2):
-        result = json.loads(await controller_context_gateway(**args, subject=subject))
-        assert result["document"]["content"] == "current guidance"
-    controller_read.assert_awaited_once()
-    assert manager.read_document(snapshot_ref)["content"] == "installed guidance"
+    entry = next(
+        doc
+        for doc in bootstrap["documents"]
+        if doc["scope"] == "software" and doc["ref"] in bootstrap["entrypoints"]
+    )
+    action = entry["workspace_read_action"]
+    assert action["tool"] == "read_document_from_workspace"
+    page = json.loads(await server.read_document_from_workspace(**action["arguments"]))
+    assert page["workspace_ref"] == action["arguments"]["ref"]
+    assert page["source"] == "controller"
+    assert page["provenance"]["controller"] == installed_gateway["controller_host"]
+    assert page["content"] == "installed guidance"
 
 
 @pytest.mark.asyncio

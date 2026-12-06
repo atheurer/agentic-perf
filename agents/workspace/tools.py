@@ -87,7 +87,7 @@ WORKSPACE_TOOLS = [
             "properties": {
                 "file_ref": {
                     "type": "string",
-                    "description": "Workspace URI, relative filename, or legacy unscoped document alias. Subject-scoped snapshots require the exact ref from workspace_read_action.",
+                    "description": "workspace:// URI, relative filename, or indexed context ref (e.g. 'benchmark/fio/README.md')",
                 },
                 "offset_bytes": {
                     "type": "integer",
@@ -139,7 +139,7 @@ WORKSPACE_TOOLS = [
             "properties": {
                 "ref": {
                     "type": "string",
-                    "description": "Workspace file ref or legacy unscoped document alias. Subject-scoped snapshots require the exact ref from workspace_read_action.",
+                    "description": "Workspace file ref or indexed workspace document alias",
                 },
                 "include_alternates": {
                     "type": "boolean",
