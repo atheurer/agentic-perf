@@ -228,3 +228,30 @@ def test_integrity_check_can_be_enabled(
         pass
 
     assert statements.count("PRAGMA integrity_check") == 2
+
+
+def test_upgrade_reserves_released_attempt_until_original_key_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "released.db"
+    key = "benchmark-execution:T:legacy"
+    successor = "benchmark-execution:T:val:automatic:2"
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", 7)
+        with TraceStore(path) as old:
+            old._connection.execute(
+                "INSERT INTO operations(operation_key,request_hash,state,owner,fencing_generation) "
+                "VALUES (?, 'hash', 'released', '', 1)",
+                (key,),
+            )
+    with TraceStore(path) as registry:
+        blocker, status = registry.acquire_operation_result(
+            successor, "hash", "worker", 60, ("val", "legacy")
+        )
+        assert (blocker.operation_key, status) == (key, "attempt_in_progress")
+        assert registry.get_operation(successor) is None
+        resumed, status = registry.acquire_operation_result(
+            key, "hash", "worker", 60, ("val", "legacy")
+        )
+        assert status == "acquired"
+        assert resumed.fencing_generation == 2

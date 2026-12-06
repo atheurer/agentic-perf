@@ -416,6 +416,12 @@ def test_legacy_automatic_approvals_upgrade_in_creation_order(
         == records[second].attempt_id
         == "v:automatic:2"
     )
+    assert records[second].legacy_execution_intent_id == "legacy-key"
+    # An earlier version of the upgrade persisted the number without its alias.
+    ticket = store.get_ticket(ticket.id)
+    del ticket.custom_fields["approval_requests"][second]["legacy_execution_intent_id"]
+    store._persist_ticket(ticket)
+    assert store.list_approval_requests(ticket.id) == a
     assert records[second].previous_execution_intent_id == "legacy-key"
     assert (
         records[human].automatic_attempt_no
@@ -687,3 +693,32 @@ def test_resolve_replay_is_idempotent_over_http(tmp_path):
         json={"decision": "rejected"},
     )
     assert conflict.status_code == 409
+
+
+def test_mint_rejects_malformed_approval_entry(tmp_path) -> None:
+    store = TicketStore(persist_dir=tmp_path)
+    ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
+    session_id = uuid4()
+    store.acquire_orchestrator_lease(
+        AcquireOrchestratorLeaseRequest(
+            session_id=session_id,
+            instance_name="test",
+            host="localhost",
+            pid=1,
+            process_start_id="test",
+            ttl_seconds=60,
+        )
+    )
+    claim = store.claim_ticket(ticket.id, "benchmark", session_id=session_id, epoch=1)
+    body = _approval_request(session_id=str(session_id), claim_id=claim["claim_id"])
+    ticket.custom_fields.update(
+        validated_run_file={
+            "validation_id": body.validation_id,
+            "runfile_fingerprint": body.presented_run_file_digest,
+            "execution_intent_digest": body.execution_intent_digest,
+        },
+        approval_requests={"broken": None},
+    )
+    store._persist_ticket(ticket)
+    with pytest.raises(ValueError, match="approval request state is malformed"):
+        store.create_approval_request(ticket.id, body, created_by="benchmark")

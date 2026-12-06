@@ -35,9 +35,14 @@ the execution intent through launch and reconciliation.
 The store upgrades legacy deployment approvals carrying the automatic tool-call
 or resolution marker under the ticket lock. Creation time and approval ID
 order the attempts and each later attempt links to its predecessor. Attempt 1
-retains the validation's operation key and request hash. An explicit approval
-ID on a legacy terminal replay must match the ID in the operation's external
-IDs. Unbound terminal records reject explicit IDs.
+retains the validation's operation key and request hash. Later migrated approvals
+retain the legacy execution intent as an alias. Reconnect and retry check both
+keys and use the terminal result bound to that approval. Conflicting terminal
+results return `conflicting_terminal_operations` and require reconciliation.
+A no-argument reconnect that selects an unused migrated approval replays the
+completed legacy operation. An explicit approval ID on a legacy terminal replay
+must match the ID in the operation's external IDs. Unbound terminal records
+reject explicit IDs.
 
 A successor checks its predecessor in the operation registry before claiming an
 operation or a launch fence. An absent operation permits a new authorization.
@@ -48,9 +53,17 @@ released the launch fence. A released pre-launch predecessor also returns
 
 The operation registry reserves one execution per ticket and validation.
 Lease acquisition, preparation and launch all occupy the reservation, including
-after lease expiry. A competing approval receives `attempt_in_progress` and
-the occupying operation ID. Resume that attempt or reconcile it before starting
-another. Terminal failure permits an automatic retry, including when a completed
+after lease expiry or pre-launch release. A competing approval receives
+`attempt_in_progress` and the occupying operation ID. A same-key HTTP 409
+identifies the requested operation. Resume that attempt or reconcile it before
+starting another. The rejection trace records the attempted operation key alongside the
+occupying key. Concurrent retry mints read back the winning approval and check
+its intent and fence. A pre-launch automatic approval failure identifies the
+operation and its selected approval. Pass that approval ID as
+`retry_after_approval_id` to advance, including when the first legacy attempt
+failed before attaching its approval to the operation.
+
+Terminal failure permits an automatic retry, including when a completed
 Crucible job reports partial or unavailable results. A terminal success rejects
 a retry. An indeterminate or missing terminal outcome blocks both paths with `attempt_indeterminate`
 until the operator reconciles the launch. Registry transport failures return

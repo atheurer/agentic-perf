@@ -213,6 +213,7 @@ class ApprovalRequest(BaseModel):
     attempt_no: int | None = None
     attempt_id: str | None = None
     execution_intent_id: str | None = None
+    legacy_execution_intent_id: str | None = None
     previous_execution_intent_id: str | None = None
     automatic_attempt_no: int | None = None
     presented_run_file_digest: str = Field(pattern=r"^[a-f0-9]{64}$")

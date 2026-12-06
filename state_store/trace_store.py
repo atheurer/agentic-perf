@@ -1369,7 +1369,11 @@ class TraceStore:
         )
 
     def _audit(
-        self, connection: sqlite3.Connection, operation: OperationRecord, reason: str
+        self,
+        connection: sqlite3.Connection,
+        operation: OperationRecord,
+        reason: str,
+        **attributes: str,
     ) -> None:
         """Append operation history and its canonical trace envelope atomically."""
         self._history(connection, operation, reason)
@@ -1409,6 +1413,7 @@ class TraceStore:
             ),
             duration_ms=0 if rejected or terminal else None,
             attributes={
+                **attributes,
                 "operation_owner": operation.owner,
                 "operation_state": operation.state,
                 "reason": reason,
@@ -1595,12 +1600,17 @@ class TraceStore:
                 blocker = connection.execute(
                     "SELECT operations.* FROM benchmark_operation_scopes JOIN operations USING (operation_key) "
                     "WHERE validation_key IN (?, ?) AND operation_key != ? "
-                    "AND state IN ('lease_acquired','prepared','side_effect_started') LIMIT 1",
+                    "AND state IN ('lease_acquired','prepared','side_effect_started','released') LIMIT 1",
                     (validation_key, legacy_key, operation_key),
                 ).fetchone()
                 if blocker is not None:
                     active = self._from_operation_row(blocker)
-                    self._audit(connection, active, "rejected:attempt_in_progress")
+                    self._audit(
+                        connection,
+                        active,
+                        "rejected:attempt_in_progress",
+                        attempted_operation_key=operation_key,
+                    )
                     connection.commit()
                     return active, "attempt_in_progress"
             if found is None:

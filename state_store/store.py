@@ -2513,7 +2513,9 @@ class TicketStore:
                 # claim role semantics the JSON does not encode.
                 derived_roles = _derive_mv_params_roles(validation.get("run_file"))
             raw = ticket.custom_fields.setdefault("approval_requests", {})
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or any(
+                not isinstance(item, dict) for item in raw.values()
+            ):
                 raise ValueError("approval request state is malformed")
             self._expire_pending_approvals_unlocked(ticket)
             request_hash = hashlib.sha256(
@@ -2524,8 +2526,6 @@ class TicketStore:
                 ).encode()
             ).hexdigest()
             for value in raw.values():
-                if not isinstance(value, dict):
-                    continue
                 existing = ApprovalRequest.model_validate(value)
                 if (
                     existing.creation_request_hash
@@ -2943,7 +2943,16 @@ class TicketStore:
         legacy = [
             (key, approval)
             for key, approval in approvals.items()
-            if isinstance(approval, dict) and legacy_automatic_approval(approval)
+            if isinstance(approval, dict)
+            and (
+                legacy_automatic_approval(approval)
+                or (
+                    (approval.get("automatic_attempt_no") or 0) > 1
+                    and approval.get("execution_intent_id")
+                    == f"{approval.get('validation_id')}:automatic:{approval['automatic_attempt_no']}"
+                    and not approval.get("legacy_execution_intent_id")
+                )
+            )
         ]
         if not legacy:
             return ticket
@@ -2964,9 +2973,19 @@ class TicketStore:
             number += 1
             intent = validation.get("execution_intent_id") or validation_id
             attempt = validation.get("attempt_id") or validation_id
+            target = working.custom_fields["approval_requests"][key]
+            if approval.get("automatic_attempt_no"):
+                # Repair tickets already numbered by the original upgrade.
+                target["legacy_execution_intent_id"] = intent
+                previous[validation_id] = (
+                    approval["attempt_no"],
+                    approval["execution_intent_id"],
+                )
+                continue
             if number > 1:
+                target["legacy_execution_intent_id"] = intent
                 attempt = intent = f"{validation_id}:automatic:{number}"
-            working.custom_fields["approval_requests"][key].update(
+            target.update(
                 automatic_attempt_no=number,
                 attempt_no=number,
                 attempt_id=attempt,

@@ -1283,7 +1283,7 @@ class _BenchmarkOperation:
                     status_code = getattr(response, "status_code", None)
                     if status_code is not None:
                         if status_code == 409:
-                            return {}, "in_progress"
+                            return {}, "attempt_in_progress"
                         return {}, "unavailable"
                     cause = cause.__cause__
                 return {}, "unavailable"
@@ -1717,6 +1717,101 @@ def _attempt_in_progress(operation_key: str, *, released: bool = False) -> str:
     )
 
 
+async def _lookup_attempt_operation(
+    validation: dict,
+    approval: dict,
+    controller: str,
+    harness: str,
+    *,
+    replay: bool,
+    reconnect: bool = False,
+) -> tuple[str, dict | None, str | None]:
+    """Read both identities of a rewritten approval before permitting a new launch."""
+
+    def identity(record: dict) -> tuple[str, str]:
+        key, digest, _ = _benchmark_intent_identity(
+            os.environ.get("TICKET_ID", ""),
+            validation["validation_id"],
+            record,
+            controller,
+            harness,
+            validation.get("run_command") or "crucible run",
+        )
+        return key, digest
+
+    def reject(key: str, reason: str, **detail: object) -> tuple[str, None, str]:
+        return (
+            key,
+            None,
+            json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": reason,
+                    "operation_id": key,
+                    **detail,
+                }
+            ),
+        )
+
+    owner = os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname())
+    key, digest = identity(attempt_record(validation, approval))
+    guard = _BenchmarkOperation(key, digest, owner)
+    legacy = approval.get("legacy_execution_intent_id")
+    try:
+        # Only a single-key replay has a fenced acquire on that same key
+        # to catch a failed peek. Alias reads must fail closed.
+        operation = (
+            await guard.peek_terminal()
+            if replay and not legacy
+            else await guard.read_state()
+        )
+        if legacy:
+            old_key, old_digest = identity(
+                {**validation, "execution_intent_id": legacy}
+            )
+            old = await _BenchmarkOperation(old_key, old_digest, owner).read_state()
+    except Exception as exc:
+        return reject(
+            key,
+            "attempt_state_unavailable",
+            retryable=True,
+            error=str(exc.__cause__ or exc),
+        )
+    if legacy and old:
+        bound = (old.get("external_ids") or {}).get("approval_request_id")
+        if not bound:
+            return reject(old_key, "approval_binding_mismatch")
+        # The validation key was shared by several approvals.
+        # A no-argument reconnect can select an unused, migrated approval.
+        # Replay the completed legacy run instead of starting that approval.
+        unused_reconnect = (
+            reconnect
+            and not approval.get("consumed_at")
+            and not operation
+            and old.get("state") == "terminal"
+        )
+        if bound == approval["approval_request_id"] or unused_reconnect:
+            if operation and operation.get("state") == old.get("state") == "terminal":
+                fields = ("terminal_outcome", "external_ids", "result_descriptor")
+                if old.get("request_hash") != old_digest or any(
+                    operation.get(k) != old.get(k) for k in fields
+                ):
+                    return reject(
+                        key,
+                        "conflicting_terminal_operations",
+                        legacy_operation_id=old_key,
+                    )
+            elif not operation or old.get("state") == "terminal":
+                key, digest, operation = old_key, old_digest, old
+                if replay and old.get("state") != "terminal":
+                    return key, None, _attempt_in_progress(key)
+    if operation and operation.get("request_hash") != digest:
+        if replay and not legacy:
+            return key, None, None
+        return reject(key, "attempt_request_hash_mismatch")
+    return key, operation, None
+
+
 async def _predecessor_rejection(
     validation: dict,
     previous: dict,
@@ -1726,36 +1821,15 @@ async def _predecessor_rejection(
     require_failure: bool,
 ) -> str | None:
     """A released pre-launch lease is unfinished. Resume it with its original approval."""
-    execution = attempt_record(validation, previous)
-    ticket_id = os.environ.get("TICKET_ID", "")
-    key, digest, _ = _benchmark_intent_identity(
-        ticket_id,
-        validation["validation_id"],
-        execution,
-        controller,
-        harness,
-        validation.get("run_command") or "crucible run",
+    key, operation, rejection = await _lookup_attempt_operation(
+        validation, previous, controller, harness, replay=False
     )
-    guard = _BenchmarkOperation(
-        key, digest, os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname())
-    )
-    try:
-        operation = await guard.read_state()
-    except Exception as exc:
-        return json.dumps(
-            {
-                "status": "rejected",
-                "reason_code": "attempt_state_unavailable",
-                "retryable": True,
-                "error": str(exc.__cause__ or exc),
-            }
-        )
+    if rejection:
+        return rejection
     if operation is None:
         if not require_failure:
             return None
         reason = "attempt_not_started"
-    elif operation.get("request_hash") != digest:
-        reason = "attempt_request_hash_mismatch"
     elif operation.get("state") != "terminal":
         return _attempt_in_progress(key, released=operation.get("state") == "released")
     elif operation.get("terminal_outcome") not in {
@@ -1774,9 +1848,22 @@ async def _predecessor_rejection(
         )
     elif require_failure:
         binding_error = _replay_binding_error(
-            operation, previous["approval_request_id"], execution
+            operation,
+            previous["approval_request_id"],
+            attempt_record(validation, previous),
         )
-        if binding_error:
+        # Before approval consumption a legacy automatic attempt can fail
+        # without attaching its approval ID. Its verified request hash and
+        # approval_required descriptor identify this pre-launch failure.
+        unbound_prelaunch_failure = (
+            previous.get("automatic_attempt_no") == 1
+            and previous.get("execution_intent_id")
+            == (validation.get("execution_intent_id") or validation["validation_id"])
+            and not (operation.get("external_ids") or {}).get("approval_request_id")
+            and (operation.get("result_descriptor") or {}).get("outcome")
+            == "approval_required"
+        )
+        if binding_error and not unbound_prelaunch_failure:
             return binding_error
         if operation["terminal_outcome"] == "failure":
             return None
@@ -1792,8 +1879,11 @@ async def _terminal_replay_payload(
     validation_id: str | None,
     controller: str,
     harness_name: str,
-    replay_record: dict,
+    validation: dict,
+    approval: dict,
     approval_id: str | None,
+    *,
+    reconnect: bool,
 ) -> str | None:
     """Return the durable result of a terminal execution, if one exists.
 
@@ -1805,37 +1895,36 @@ async def _terminal_replay_payload(
     if not validation_id:
         return None
     ticket_id = os.environ.get("TICKET_ID", "")
-    if not replay_record:
+    if not validation:
         return None
-    replay_key, replay_hash, _ = _benchmark_intent_identity(
-        ticket_id,
-        validation_id,
-        replay_record,
-        controller,
-        harness_name,
-        replay_record.get("run_command", "crucible run"),
+    replay_key, replay_operation, rejection = await _lookup_attempt_operation(
+        validation, approval, controller, harness_name, replay=True, reconnect=reconnect
     )
-    replay_guard = _BenchmarkOperation(
-        replay_key,
-        replay_hash,
-        os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname()),
+    if rejection:
+        return rejection
+    if not replay_operation or (
+        approval.get("legacy_execution_intent_id")
+        and replay_operation.get("state") != "terminal"
+    ):
+        return None
+    binding_error = _replay_binding_error(
+        replay_operation, approval_id, attempt_record(validation, approval)
     )
-    replay_operation = await replay_guard.peek_terminal()
-    if replay_operation is None:
-        return None
-    # The peek is read-only, so the hash invariant the acquire path
-    # enforces must be checked explicitly: an operation recorded under a
-    # different controller, harness, or command must not replay here.
-    if str(replay_operation.get("request_hash", "")) != replay_hash:
-        return None
-    binding_error = _replay_binding_error(replay_operation, approval_id, replay_record)
     if binding_error:
         return binding_error
     descriptor = replay_operation.get("result_descriptor") or {}
     cached = descriptor.get("benchmark_result") or descriptor.get("result")
     if isinstance(cached, dict):
         return json.dumps(_cached_execution(ticket_id, cached, replay_key))
-    return None
+    if not approval.get("legacy_execution_intent_id"):
+        return None
+    return json.dumps(
+        {
+            "status": replay_operation.get("terminal_outcome") or "indeterminate",
+            "operation_id": replay_key,
+            "existing_operation": True,
+        }
+    )
 
 
 async def _ensure_crucible_mcp_available(*, allow_start: bool) -> str | None:
@@ -2175,7 +2264,7 @@ async def _resolve_legacy_crucible_validation(
     operation_record, acquisition = await operation_guard.acquire()
     if acquisition == "attempt_in_progress":
         await operation_guard.close()
-        return _attempt_in_progress(operation_record["operation_key"])
+        return _attempt_in_progress(operation_record.get("operation_key") or intent_key)
     if acquisition == "terminal":
         cached = (operation_record.get("result_descriptor") or {}).get(
             "benchmark_result"
@@ -3961,7 +4050,12 @@ async def _autoconsume_runfile_approval(
                     # Creation may have committed before its response was lost.
                     creation_error = f"approval creation response lost: {exc}"
                 else:
-                    if 300 <= created.status_code < 500:
+                    mint_race = (
+                        created.status_code == 409
+                        and "automatic approval attempt does not match ticket state"
+                        in created.text
+                    )
+                    if 300 <= created.status_code < 500 and not mint_race:
                         return {
                             "status": "rejected",
                             "detail": (
@@ -3969,7 +4063,7 @@ async def _autoconsume_runfile_approval(
                                 f"{created.text[:200]}"
                             ),
                         }
-                    if created.status_code >= 500:
+                    if created.status_code >= 500 or mint_race:
                         creation_error = (
                             f"approval creation failed ({created.status_code})"
                         )
@@ -4654,7 +4748,13 @@ async def execute_benchmark(
         # paused. Resolve it before enforcing the current execution status so
         # reconnects can retrieve the durable result without relaunching.
         replay_payload = await _terminal_replay_payload(
-            validation_id, controller, harness_name, execution, approval_request_id
+            validation_id,
+            controller,
+            harness_name,
+            {} if needs_mint else validation,
+            approval,
+            approval_request_id,
+            reconnect=not approval_request_id and not retry_after_approval_id,
         )
         if replay_payload is not None:
             return replay_payload
@@ -4696,7 +4796,13 @@ async def execute_benchmark(
     # no lease, no remediation).
     if harness_name == "crucible" and _crucible_mcp is not None:
         replay_payload = await _terminal_replay_payload(
-            validation_id, controller, harness_name, execution, approval_request_id
+            validation_id,
+            controller,
+            harness_name,
+            {} if needs_mint else validation,
+            approval,
+            approval_request_id,
+            reconnect=not approval_request_id and not retry_after_approval_id,
         )
         if replay_payload is not None:
             return replay_payload
@@ -5057,7 +5163,9 @@ async def execute_benchmark(
         operation_record, acquisition = await operation_guard.acquire()
         if acquisition == "attempt_in_progress":
             await operation_guard.close()
-            return _attempt_in_progress(operation_record["operation_key"])
+            return _attempt_in_progress(
+                operation_record.get("operation_key") or intent_key
+            )
         if acquisition == "terminal":
             cached = (operation_record.get("result_descriptor") or {}).get(
                 "benchmark_result"
@@ -5239,6 +5347,9 @@ async def execute_benchmark(
                 rejection["auto_approval_error"] = autoapproval["detail"]
                 rejection["message"] += "; automatic approval was attempted and failed"
             if operation_guard and operation_owned:
+                rejection["operation_id"] = intent_key
+                if approval.get("approval_request_id"):
+                    rejection["approval_request_id"] = approval["approval_request_id"]
                 if not autoapproval.get("retryable"):
                     await operation_guard.terminalize(
                         operation_record,
@@ -6572,7 +6683,9 @@ async def execute_benchmark(
         operation_record, acquisition = await operation_guard.acquire()
         if acquisition == "attempt_in_progress":
             await operation_guard.close()
-            return _attempt_in_progress(operation_record["operation_key"])
+            return _attempt_in_progress(
+                operation_record.get("operation_key") or intent_key
+            )
         if acquisition == "terminal":
             cached = operation_record.get("result_descriptor") or {}
             duplicate_result = (

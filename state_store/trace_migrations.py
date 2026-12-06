@@ -135,7 +135,7 @@ def _migration_8(connection: sqlite3.Connection) -> None:
     )
     active = connection.execute(
         "SELECT operation_key FROM operations WHERE operation_key GLOB 'benchmark-execution:*:*' "
-        "AND state IN ('lease_acquired','prepared','side_effect_started')"
+        "AND state IN ('lease_acquired','prepared','side_effect_started','released')"
     )
     # Pre-upgrade keys are namespace:ticket:validation with an optional attempt suffix.
     # A validation with a distinct legacy intent is also looked up by its legacy key.

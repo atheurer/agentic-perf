@@ -122,6 +122,14 @@ def test_trace_client_reserves_validation_and_reads_blocking_attempt(tmp_path) -
         blocked = client.operation_acquire(second, "hash-2", 60, aliases)
         assert blocked["status"] == "attempt_in_progress"
         assert blocked["operation"]["operation_key"] == first
+        from providers.tracing.query import TraceQuery
+
+        events = app.state.trace_store.query_events(TraceQuery(ticket_id=first))
+        assert [
+            e.attributes["attempted_operation_key"]
+            for e in events
+            if e.attributes.get("reason") == "rejected:attempt_in_progress"
+        ] == [second]
         for key, scope in [
             ("benchmark-execution:another-ticket:opaque", aliases),
             ("benchmark-execution:T:another-validation", ("other", "other")),
@@ -237,3 +245,51 @@ async def test_service_release_clears_lease_for_retry(tmp_path) -> None:
     )
     assert retry.json()["status"] == "acquired"
     assert retry.json()["operation"]["fencing_generation"] > token
+
+
+def test_validation_exclusivity_check_holds_write_transaction(tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from state_store.trace_store import TraceStore
+
+    ready = Barrier(2)
+
+    def acquire(worker: str) -> tuple[str, list[tuple[bool, bool]]]:
+        with TraceStore(
+            tmp_path / "race.db", trace_retention_days=0, busy_timeout_ms=3000
+        ) as store:
+            connection = store._connection
+            checks = []
+            immediate = False
+
+            def observe(sql: str) -> None:
+                nonlocal immediate
+                statement = " ".join(sql.upper().split())
+                if statement == "BEGIN IMMEDIATE":
+                    # Pause before SQLite obtains the writer lock. A mutant
+                    # that reads before BEGIN must finish both stale reads
+                    # before either worker can insert.
+                    ready.wait(timeout=5)
+                    immediate = True
+                elif statement.startswith(("COMMIT", "ROLLBACK", "BEGIN")):
+                    immediate = False
+                elif (
+                    statement.startswith("SELECT")
+                    and "BENCHMARK_OPERATION_SCOPES" in statement
+                ):
+                    checks.append((connection.in_transaction, immediate))
+
+            connection.set_trace_callback(observe)
+            _, status = store.acquire_operation_result(
+                f"benchmark-execution:T:{worker}", "hash", worker, 60, ("val", "legacy")
+            )
+            return status, checks
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(acquire, ("one", "two")))
+    assert [checks for _, checks in results] == [[(True, True)], [(True, True)]]
+    assert sorted(status for status, _ in results) == [
+        "acquired",
+        "attempt_in_progress",
+    ]
