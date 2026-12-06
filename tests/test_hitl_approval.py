@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
+from providers.benchmark_identity import (
+    MalformedApprovalEnvelopeError,
+    validation_approvals,
+)
+from providers.tracing import TraceEventV1
+from state_store.audit import AuditLog
 from state_store.models import (
     AcquireOrchestratorLeaseRequest,
     ApprovalRequest,
@@ -176,10 +185,208 @@ def test_resuming_to_previous_status_preserves_pending_approval(tmp_path):
     assert store.list_approval_requests(ticket.id)[0].status == "pending"
 
 
-def test_approval_creation_is_idempotent_and_expiry_is_durable(tmp_path):
+@pytest.fixture
+def pending_approval(
+    tmp_path: Path,
+) -> Iterator[tuple[TicketStore, AuditLog, ApprovalRequest, dict]]:
+    audit = AuditLog(path=tmp_path / "audit.jsonl")
+    try:
+        store = TicketStore(persist_dir=tmp_path, audit_log=audit)
+        ticket = store.create_ticket(
+            CreateTicketRequest(summary="repair", description="")
+        )
+        approval = ApprovalRequest(
+            approval_request_id="apr-" + "a" * 32,
+            ticket_id=ticket.id,
+            validation_id="val-1",
+            presented_run_file_digest="a" * 64,
+            execution_intent_digest="b" * 64,
+        )
+        event = audit.prepare_event(
+            "approval_requested",
+            ticket.id,
+            {"approval_request_id": approval.approval_request_id},
+        )
+        marker = {"audit": event.model_dump(mode="json")}
+        ticket.custom_fields["approval_requests"] = {
+            approval.approval_request_id: {
+                **approval.model_dump(mode="json"),
+                "audit_pending": marker,
+            }
+        }
+        store._persist_ticket(ticket)
+        yield store, audit, approval, marker
+    finally:
+        audit.close()
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_resolution_preserves_pending_approval_audit(
+    pending_approval: tuple[TicketStore, AuditLog, ApprovalRequest, dict],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    malformed: bool,
+) -> None:
+    store, audit, approval, marker = pending_approval
+    ticket_id, approval_id = approval.ticket_id, approval.approval_request_id
+    with monkeypatch.context() as patch:
+        if malformed:
+            store._tickets[ticket_id].custom_fields["approval_requests"][approval_id][
+                "audit_pending"
+            ] = "broken"
+        else:
+            # A normal lookup repairs valid markers before resolution sees them.
+            patch.setattr(store, "_record_approval_requested", lambda *_: None)
+        store.resolve_approval_request(
+            ticket_id,
+            approval_id,
+            ResolveApprovalRequest(decision="approved"),
+            resolved_by="alice",
+        )
+
+    stored = json.loads((tmp_path / f"{ticket_id}.json").read_text())["custom_fields"][
+        "approval_requests"
+    ][approval_id]
+    assert stored["status"] == "approved"
+    assert stored["audit_pending"] == ("broken" if malformed else marker)
+    assert not any(e["mutation"] == "approval_requested" for e in audit.read(ticket_id))
+    fields = store.get_ticket(ticket_id).custom_fields
+    if malformed:
+        assert fields["approval_requests"][approval_id]["audit_pending"] == "broken"
+        with pytest.raises(MalformedApprovalEnvelopeError):
+            validation_approvals(fields, approval.validation_id)
+    else:
+        assert "audit_pending" not in fields["approval_requests"][approval_id]
+        store.get_ticket(ticket_id)
+        assert [e["mutation"] for e in audit.read(ticket_id)].count(
+            "approval_requested"
+        ) == 1
+
+
+def test_get_ticket_propagates_approval_audit_write_failure(
+    pending_approval: tuple[TicketStore, AuditLog, ApprovalRequest, dict],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, audit, approval, marker = pending_approval
+    ticket_id, approval_id = approval.ticket_id, approval.approval_request_id
+
+    def fail_write(event: TraceEventV1) -> None:
+        raise OSError("approval audit unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "write_prepared", fail_write)
+        with pytest.raises(OSError, match="approval audit unavailable"):
+            store.get_ticket(ticket_id)
+
+    stored = json.loads((tmp_path / f"{ticket_id}.json").read_text())
+    assert (
+        stored["custom_fields"]["approval_requests"][approval_id]["audit_pending"]
+        == marker
+    )
+    assert not any(e["mutation"] == "approval_requested" for e in audit.read(ticket_id))
+    for _ in range(2):
+        fields = store.get_ticket(ticket_id).custom_fields
+        assert "audit_pending" not in fields["approval_requests"][approval_id]
+    assert [e["mutation"] for e in audit.read(ticket_id)].count(
+        "approval_requested"
+    ) == 1
+
+
+@pytest.mark.parametrize("kind", ["audit", "trace"])
+@pytest.mark.parametrize("field", ["ticket_id", "approval_request_id"])
+def test_approval_repair_rejects_misbound_envelopes(
+    tmp_path, monkeypatch, kind, field
+) -> None:
+    from providers.tracing import new_trace_context
+    from state_store.audit import AuditLog
+    from state_store.trace_store import TraceStore
+
+    with TraceStore(tmp_path / "trace.db") as traces:
+        audit = AuditLog(path=tmp_path / "audit.jsonl", trace_store=traces)
+        store = TicketStore(
+            persist_dir=tmp_path / "tickets", audit_log=audit, trace_store=traces
+        )
+        ticket = store.create_ticket(
+            CreateTicketRequest(summary="repair", description="")
+        )
+        context = new_trace_context(ticket_id=ticket.id)
+        monkeypatch.setattr("state_store.store.current_trace_context", lambda: context)
+        approval_id = "apr-test"
+        data = {"approval_request_id": approval_id}
+        pending = {
+            "audit": audit.prepare_event(
+                "approval_requested", ticket.id, data
+            ).model_dump(mode="json"),
+            "trace": store._mutation_event(
+                ticket.id, "approval_requested", attributes=data
+            ).model_dump(mode="json"),
+        }
+        envelope = pending[kind]
+        if field == "ticket_id":
+            envelope[field] = "other-ticket"
+        elif kind == "audit":
+            envelope["attributes"]["legacy_audit"]["data"][field] = "other-approval"
+        else:
+            envelope["attributes"][field] = "other-approval"
+        ticket.custom_fields["approval_requests"] = {
+            approval_id: {"audit_pending": pending}
+        }
+        store._persist_ticket(ticket)
+        with pytest.raises(
+            RuntimeError, match=f"pending {kind} envelope identity mismatch"
+        ):
+            store._record_approval_requested(ticket, approval_id)
+        persisted = json.loads((tmp_path / "tickets" / f"{ticket.id}.json").read_text())
+        assert (
+            persisted["custom_fields"]["approval_requests"][approval_id][
+                "audit_pending"
+            ]
+            == pending
+        )
+        for candidate in (ticket.id, "other-ticket"):
+            assert all(
+                e.action.target != "approval_requested"
+                and e.action.phase != "approval_requested"
+                for e in traces.list_events(candidate)
+            )
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "after_ticket_replace", "audit_write", "after_audit_insert"]
+)
+def test_approval_creation_repairs_committed_request_once(
+    tmp_path, monkeypatch, fault, request
+) -> None:
+    from providers.tracing import new_trace_context
+    from state_store.audit import AuditLog
+    from state_store.trace_store import TraceStore, TraceStoreWriteError
+
     now = datetime.now(timezone.utc)
-    store = TicketStore(persist_dir=tmp_path, clock=lambda: now)
+    traces = TraceStore(tmp_path / "trace.db")
+    request.addfinalizer(traces.close)
+    audit = AuditLog(path=tmp_path / "audit.jsonl", trace_store=traces)
+
+    def open_store() -> TicketStore:
+        return TicketStore(
+            persist_dir=tmp_path / "tickets",
+            clock=lambda: now,
+            audit_log=audit,
+            trace_store=traces,
+        )
+
+    store = open_store()
     ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
+    context = new_trace_context(ticket_id=ticket.id)
+    monkeypatch.setattr("state_store.store.current_trace_context", lambda: context)
+
+    def approval_traces() -> list:
+        return [
+            e.attributes
+            for e in traces.list_events(ticket.id)
+            if e.action.target == "approval_requested"
+        ]
+
     session_id = uuid4()
     store.acquire_orchestrator_lease(
         AcquireOrchestratorLeaseRequest(
@@ -200,9 +407,59 @@ def test_approval_creation_is_idempotent_and_expiry_is_durable(tmp_path):
         "execution_intent_digest": body.execution_intent_digest,
     }
     store._persist_ticket(ticket)
+    if fault == "after_ticket_replace":
+        persist = store._persist_ticket
+
+        def fail_after_replace(ticket, *, require_durable: bool = False) -> None:
+            persist(ticket, require_durable=require_durable)
+            raise OSError("ticket writer failed after durable replace")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_persist_ticket", fail_after_replace)
+            with pytest.raises(OSError, match="after durable replace"):
+                store.create_approval_request(ticket.id, body, created_by="benchmark")
+    elif fault in ("audit_write", "after_audit_insert"):
+        insert = traces.insert_event
+
+        def fail_audit(event):
+            persisted = json.loads(
+                (tmp_path / "tickets" / f"{ticket.id}.json").read_text()
+            )
+            (approval,) = persisted["custom_fields"]["approval_requests"].values()
+            assert approval["audit_pending"]
+            assert event.action.phase == "approval_requested"
+            if fault == "after_audit_insert":
+                insert(event)
+            raise TraceStoreWriteError("approval event store unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(traces, "insert_event", fail_audit)
+            with pytest.raises(TraceStoreWriteError, match="event store unavailable"):
+                store.create_approval_request(ticket.id, body, created_by="benchmark")
+        assert approval_traces() == []
+        assert len(
+            [e for e in audit.read() if e["mutation"] == "approval_requested"]
+        ) == (1 if fault == "after_audit_insert" else 0)
+        store = open_store()
+        monkeypatch.setattr("state_store.store.current_trace_context", lambda: None)
     first = store.create_approval_request(ticket.id, body, created_by="benchmark")
     second = store.create_approval_request(ticket.id, body, created_by="benchmark")
     assert first.approval_request_id == second.approval_request_id
+    entries = [e["data"] for e in audit.read() if e["mutation"] == "approval_requested"]
+    assert entries == [
+        {
+            "approval_request_id": first.approval_request_id,
+            "validation_id": body.validation_id,
+        }
+    ]
+    assert approval_traces() == [{"approval_request_id": first.approval_request_id}]
+    (emitted,) = [
+        e
+        for e in traces.list_events(ticket.id)
+        if e.action.target == "approval_requested"
+    ]
+    assert emitted.trace_id == context.trace_id
+    assert emitted.parent_action_id == context.action_id
     distinct_waiter = body.model_copy(update={"tool_call_id": "tool-call-2"})
     third = store.create_approval_request(
         ticket.id, distinct_waiter, created_by="benchmark"
@@ -210,6 +467,7 @@ def test_approval_creation_is_idempotent_and_expiry_is_durable(tmp_path):
     assert third.approval_request_id != first.approval_request_id
 
     expiring = body.model_copy(update={"expires_at": now + timedelta(seconds=1)})
+    ticket = store.get_ticket(ticket.id)
     ticket.custom_fields["validated_run_file"]["validation_id"] = "val-" + "b" * 32
     expiring = expiring.model_copy(update={"validation_id": "val-" + "b" * 32})
     store._persist_ticket(ticket)
@@ -217,6 +475,100 @@ def test_approval_creation_is_idempotent_and_expiry_is_durable(tmp_path):
     store._clock = lambda: now + timedelta(seconds=2)
     assert store.list_approval_requests(ticket.id)[-1].status == "expired"
     assert expired.approval_request_id != first.approval_request_id
+
+
+@pytest.mark.parametrize("same_time", [False, True])
+def test_legacy_automatic_approvals_upgrade_in_creation_order(
+    tmp_path, same_time
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from providers.benchmark_identity import AUTOMATIC_APPROVAL_SUMMARY
+
+    store = TicketStore(persist_dir=tmp_path)
+    ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
+    validation = {
+        "validation_id": "v",
+        "execution_intent_id": "legacy-key",
+        "attempt_id": "legacy-attempt",
+    }
+    ticket.custom_fields["validated_run_file"] = validation
+    now = datetime.now(timezone.utc)
+    ids = [f"apr-{n:032x}" for n in range(3)]
+
+    def entry(key, when, creator):
+        return ApprovalRequest(
+            approval_request_id=key,
+            ticket_id=ticket.id,
+            created_at=when,
+            created_by=creator,
+            tool_call_id="execute-benchmark-autoapproval",
+            summary=AUTOMATIC_APPROVAL_SUMMARY,
+            validation_id="v",
+            presented_run_file_digest="f" * 64,
+            execution_intent_digest="e" * 64,
+        ).model_dump(mode="json")
+
+    first, second, human = ids if same_time else [ids[1], ids[0], ids[2]]
+    ticket.custom_fields["approval_requests"] = {
+        second: entry(
+            second, now if same_time else now + timedelta(seconds=1), "deployment"
+        ),
+        human: entry(human, now, "alice"),
+        first: entry(first, now, "deployment"),
+    }
+    store._persist_ticket(ticket)
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(store.list_approval_requests, [ticket.id, ticket.id])
+    assert a == b == TicketStore(persist_dir=tmp_path).list_approval_requests(ticket.id)
+    records = {item.approval_request_id: item for item in a}
+    assert records[first].attempt_no == records[first].automatic_attempt_no == 1
+    assert records[first].execution_intent_id == "legacy-key"
+    assert records[first].attempt_id == "legacy-attempt"
+    assert records[first].previous_execution_intent_id is None
+    assert records[second].attempt_no == records[second].automatic_attempt_no == 2
+    assert (
+        records[second].execution_intent_id
+        == records[second].attempt_id
+        == "v:automatic:2"
+    )
+    assert records[second].legacy_execution_intent_id == "legacy-key"
+    # An earlier version of the upgrade persisted the number without its alias.
+    ticket = store.get_ticket(ticket.id)
+    del ticket.custom_fields["approval_requests"][second]["legacy_execution_intent_id"]
+    store._persist_ticket(ticket)
+    assert store.list_approval_requests(ticket.id) == a
+    assert records[second].previous_execution_intent_id == "legacy-key"
+    assert (
+        records[human].automatic_attempt_no
+        is records[human].execution_intent_id
+        is None
+    )
+
+
+@pytest.mark.parametrize("missing", ["attempt_no", "validation_id"])
+def test_upgrade_skips_malformed_automatic_approval(tmp_path, missing: str) -> None:
+    from providers.benchmark_identity import AUTOMATIC_APPROVAL_SUMMARY
+
+    store = TicketStore(persist_dir=tmp_path)
+    ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
+    key = "apr-" + "1" * 32
+    entry = {
+        "approval_request_id": key,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "validation_id": "v",
+        "created_by": "deployment",
+        "tool_call_id": "execute-benchmark-autoapproval",
+        "summary": AUTOMATIC_APPROVAL_SUMMARY,
+    }
+    if missing == "attempt_no":
+        entry.update(automatic_attempt_no=2, execution_intent_id="v:automatic:2")
+    else:
+        del entry[missing]
+    ticket.custom_fields["validated_run_file"] = {"validation_id": "v"}
+    ticket.custom_fields["approval_requests"] = {key: entry.copy()}
+    store._persist_ticket(ticket)
+    assert store.get_ticket(ticket.id).custom_fields["approval_requests"][key] == entry
 
 
 def test_approval_creation_rejects_missing_fence(tmp_path):
@@ -393,6 +745,7 @@ class TestApprovalResolutionIdempotency:
                 "resolved_at": datetime.now(timezone.utc),
             }
         )
+        ticket = store.get_ticket(ticket.id)
         raw = ticket.custom_fields.get("approval_requests", {})
         raw[approval.approval_request_id] = expired.model_dump(mode="json")
         store._persist_ticket(ticket)
@@ -481,3 +834,32 @@ def test_resolve_replay_is_idempotent_over_http(tmp_path):
         json={"decision": "rejected"},
     )
     assert conflict.status_code == 409
+
+
+def test_mint_rejects_malformed_approval_entry(tmp_path) -> None:
+    store = TicketStore(persist_dir=tmp_path)
+    ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
+    session_id = uuid4()
+    store.acquire_orchestrator_lease(
+        AcquireOrchestratorLeaseRequest(
+            session_id=session_id,
+            instance_name="test",
+            host="localhost",
+            pid=1,
+            process_start_id="test",
+            ttl_seconds=60,
+        )
+    )
+    claim = store.claim_ticket(ticket.id, "benchmark", session_id=session_id, epoch=1)
+    body = _approval_request(session_id=str(session_id), claim_id=claim["claim_id"])
+    ticket.custom_fields.update(
+        validated_run_file={
+            "validation_id": body.validation_id,
+            "runfile_fingerprint": body.presented_run_file_digest,
+            "execution_intent_digest": body.execution_intent_digest,
+        },
+        approval_requests={"broken": None},
+    )
+    store._persist_ticket(ticket)
+    with pytest.raises(ValueError, match="approval request state is malformed"):
+        store.create_approval_request(ticket.id, body, created_by="benchmark")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1251,6 +1252,91 @@ async def test_answered_request_is_not_remediated(monkeypatch):
     assert started == []
 
 
+@pytest.mark.parametrize(
+    ("state", "outcome", "status", "retry", "reason"),
+    [
+        (None, None, None, False, None),
+        (None, None, None, True, "attempt_not_started"),
+        ("pending", None, None, False, "attempt_in_progress"),
+        ("pending", None, None, True, "attempt_in_progress"),
+        ("released", None, None, False, "attempt_in_progress"),
+        ("indeterminate_pending", None, None, True, "attempt_in_progress"),
+        ("different_hash", None, None, True, "attempt_request_hash_mismatch"),
+        ("terminal", "indeterminate", "failed", False, "attempt_indeterminate"),
+        ("terminal", "indeterminate", "failed", True, "attempt_indeterminate"),
+        ("terminal", None, "failed", False, "attempt_indeterminate"),
+        ("terminal", None, "failed", True, "attempt_indeterminate"),
+        ("terminal", "success", "failed", True, "attempt_not_failed"),
+        ("terminal", "success", "completed", False, None),
+        *(
+            ("terminal", "failure", status, True, None)
+            for status in ("failed", "partial", "unavailable")
+        ),
+    ],
+)
+async def test_successor_classifies_predecessor(
+    tmp_path, monkeypatch, state, outcome, status, retry, reason
+) -> None:
+    record, _ = _crucible_fixture(tmp_path, monkeypatch)
+    previous = {"approval_request_id": "apr-1"}
+
+    async def lookup(self) -> dict | None:
+        if state is None:
+            return None
+        return {
+            "state": state,
+            "terminal_outcome": outcome,
+            "request_hash": "other" if state == "different_hash" else self.request_hash,
+            "external_ids": previous,
+            "result_descriptor": {"benchmark_result": {"status": status}},
+        }
+
+    monkeypatch.setattr(_BenchmarkOperation, "read_state", lookup)
+    payload = await benchmark_server._predecessor_rejection(
+        record, previous, "controller", "crucible", require_failure=retry
+    )
+    if reason is None:
+        assert payload is None
+    else:
+        rejection = json.loads(payload)
+        assert rejection["reason_code"] == reason
+        if state == "released":
+            assert "pre-launch lease was released" in rejection["message"]
+        if reason == "attempt_indeterminate":
+            assert "reconcile" in rejection["message"].lower()
+
+
+@pytest.mark.parametrize("bound", [None, "apr-1"])
+async def test_explicit_legacy_replay_requires_bound_approval(
+    tmp_path, monkeypatch, bound
+):
+    record, calls = _crucible_fixture(tmp_path, monkeypatch)
+    key, digest, _ = benchmark_server._benchmark_intent_identity(
+        "T-788", "val-788", record, "controller", "crucible", "crucible run"
+    )
+    guard = _BenchmarkOperation(key, digest, "old-worker")
+    op, _ = await guard.acquire()
+    if bound:
+        await guard.transition(
+            "external-id", op, external_ids={"approval_request_id": bound}
+        )
+    await guard.terminalize(
+        op, "complete", {"benchmark_result": {"status": "completed"}}
+    )
+    await guard.close()
+    for approval_id in ("unknown", "apr-1"):
+        result = json.loads(
+            await benchmark_server.execute_benchmark(
+                "controller", validation_id="val-788", approval_request_id=approval_id
+            )
+        )
+        if approval_id == bound:
+            assert result["existing_operation"]
+        else:
+            assert result["reason_code"] == "approval_binding_mismatch"
+    assert not calls
+
+
 async def test_terminal_replay_requires_matching_request_hash(tmp_path, monkeypatch):
     """#1425: the read-only peek must enforce the request-hash binding the
     acquire path enforces — a different controller or command must not
@@ -1293,3 +1379,1133 @@ async def test_terminal_replay_requires_matching_request_hash(tmp_path, monkeypa
     # No replay of the mismatched terminal record; execution continued
     # down its normal validation path (which rejects in the fixture).
     assert result.get("existing_operation") is not True
+
+
+async def _setup_retry_ticket(
+    tmp_path, monkeypatch, *, automatic: bool, legacy: bool
+) -> SimpleNamespace:
+    from uuid import uuid4
+
+    import httpx
+    from fastapi import Depends, FastAPI
+
+    from providers.execution.http import AuditedAsyncHTTPClient
+    from state_store.api.router import api_router
+    from state_store.auth import make_auth_dependency
+    from state_store.models import AcquireOrchestratorLeaseRequest, CreateTicketRequest
+    from state_store.store import TicketStore
+    from tests.test_benchmark_comparison_identity import _example
+
+    record, calls = _crucible_fixture(
+        tmp_path,
+        monkeypatch,
+        statuses=[
+            {
+                "state": state,
+                "result_status": "available",
+                "cdm_run_id": f"cdm-{number}",
+                "rickshaw_run_id": f"rickshaw-{number}",
+                "run_directory": f"/runs/{number}",
+            }
+            for number, state in enumerate(("failed", "completed"), 1)
+        ],
+    )
+    store = TicketStore(persist_dir=tmp_path / "tickets")
+    ticket = store.create_ticket(CreateTicketRequest(summary="Retry", description=""))
+    fields = ticket.custom_fields
+    fields.update(benchmark_server._ticket["custom_fields"])
+    comparison, _, _ = _example()
+    fields["execution_plan"] = comparison["execution_plan"]
+    fields["directives"] = {"user_pre_run_approval": not automatic}
+    record.update(
+        approval_scoped_attempts=not legacy,
+        execution_intent_digest="e" * 64,
+        execution_plan_step_id="0",
+        execution_plan_fingerprint=benchmark_server._execution_plan_fingerprint(fields),
+        crucible_idempotency_key=f"{ticket.id}:crucible:val-788",
+    )
+    session = uuid4()
+    store.acquire_orchestrator_lease(
+        AcquireOrchestratorLeaseRequest(
+            session_id=session,
+            instance_name="test",
+            host="localhost",
+            pid=1,
+            process_start_id="retry-test",
+            ttl_seconds=60,
+        )
+    )
+    claim = store.claim_ticket(ticket.id, "benchmark", session_id=session, epoch=1)[
+        "claim_id"
+    ]
+    for key, value in {
+        "TICKET_ID": ticket.id,
+        "AGENTIC_PERF_ORCHESTRATOR_SESSION_ID": str(session),
+        "AGENTIC_PERF_ORCHESTRATOR_EPOCH": "1",
+        "AGENTIC_PERF_CLAIM_ID": claim,
+        "AGENTIC_PERF_TRACE_ID": "a" * 32,
+        "AGENTIC_PERF_TRACE_INVOCATION_ID": "b" * 32,
+        "AGENTIC_PERF_TRACE_ACTION_ID": "c" * 16,
+    }.items():
+        monkeypatch.setenv(key, value)
+    app = FastAPI()
+    app.state.store = store
+    app.state.multi_user = False
+    app.include_router(
+        api_router, dependencies=[Depends(make_auth_dependency("service"))]
+    )
+
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    def client(**kwargs):
+        headers = {**kwargs.pop("headers", {}), "Authorization": "Bearer service"}
+        return AuditedAsyncHTTPClient(
+            emit=emit,
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://store",
+            headers=headers,
+            **kwargs,
+        )
+
+    monkeypatch.setattr("providers.execution.AuditedAsyncHTTPClient", client)
+    paused = asyncio.Event()
+
+    async def active(**kwargs):
+        data = store.get_ticket(ticket.id).model_dump(mode="json")
+        if (snapshot := kwargs.get("ticket_snapshot")) is not None:
+            snapshot.update(data)
+        return {"status": "rejected"} if paused.is_set() else data
+
+    monkeypatch.setattr(server_utils, "assert_ticket_active", active)
+    monkeypatch.setattr(benchmark_server, "_ticket", await active())
+
+    async def authorize(number):
+        from providers.tracing import current_trace_context
+
+        invocation = str(current_trace_context().invocation_id)
+        tool_id = f"tool-{number}"
+        async with client(
+            headers={
+                **server_utils.ticket_state_headers(),
+                "X-Agentic-Perf-Invocation-Id": invocation,
+                "X-Agentic-Perf-Tool-Call-Id": tool_id,
+            }
+        ) as api:
+            url = f"/api/v1/tickets/{ticket.id}/approvals"
+            body = dict(
+                validation_id="val-788",
+                presented_run_file_digest=record["runfile_fingerprint"],
+                execution_intent_digest="e" * 64,
+                invocation_id=invocation,
+                tool_call_id=tool_id,
+                session_id=str(session),
+                session_epoch="1",
+                waiter_owner=invocation,
+                claim_id=claim,
+                ticket_attempt=claim,
+                execution_intent_id="forged",
+            )
+            response = await api.post(url + "/mint", json=body)
+            assert response.status_code == 200, response.text
+            entry = response.json()
+            assert entry["execution_intent_id"] != "forged"
+            assert entry == (await api.post(url + "/mint", json=body)).json()
+            approval_id = entry["approval_request_id"]
+            (
+                await api.post(
+                    f"{url}/{approval_id}/resolve", json={"decision": "approved"}
+                )
+            ).raise_for_status()
+            again = await api.post(url + "/mint", json=body)
+            assert again.json()["approval_request_id"] == approval_id
+            conflict = await api.post(
+                url + "/mint", json={**body, "summary": "changed"}
+            )
+            assert conflict.status_code == 409
+            return {"approval_request_id": approval_id}
+
+    async def execute(**kwargs) -> dict:
+        # A broken gate can send a second caller into the held poll or launch.
+        async with asyncio.timeout(5):
+            return json.loads(
+                await benchmark_server.execute_benchmark(
+                    "controller", validation_id="val-788", **kwargs
+                )
+            )
+
+    return SimpleNamespace(
+        store=store,
+        ticket=ticket,
+        paused=paused,
+        active=active,
+        authorize=authorize,
+        execute=execute,
+        record=record,
+        calls=calls,
+        events=events,
+    )
+
+
+async def test_precreated_successors_race_one_job_then_retry(
+    tmp_path, monkeypatch
+) -> None:
+    from state_store.trace_store import TraceStore
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    approvals = []
+    for number in range(1, 4):
+        result = await benchmark_server._autoconsume_runfile_approval(
+            await case.active(),
+            "val-788",
+            automatic_attempt_no=number,
+        )
+        assert result["status"] == "ok", result
+        approvals.append(result["approval_request_id"])
+    entries = (await case.active())["custom_fields"]["approval_requests"]
+    for previous, current in zip(approvals, approvals[1:]):
+        assert (
+            entries[current]["previous_execution_intent_id"]
+            == entries[previous]["execution_intent_id"]
+        )
+
+    # Both predecessor reads must see no operation. Race independent SQLite
+    # connections at acquisition and keep the winner polling until the loser returns.
+    barrier = asyncio.Barrier(2)
+    acquire = _BenchmarkOperation.acquire
+
+    async def race(guard):
+        await barrier.wait()
+        return await acquire(guard)
+
+    polling, finish = asyncio.Event(), asyncio.Event()
+    adapter = benchmark_server._crucible_mcp
+    call_tool = adapter.call_tool
+
+    async def hold_poll(name: str, arguments: dict) -> str:
+        if name == "get_run_status":
+            polling.set()
+            await finish.wait()
+        return await call_tool(name, arguments)
+
+    # A completed controller job with partial results is a terminal failure
+    # and exercises the real producer mapping and retry_after_approval_id path.
+    adapter.statuses[0].update(state="completed", result_status="partial")
+    with monkeypatch.context() as patch:
+        patch.setattr(_BenchmarkOperation, "acquire", race)
+        patch.setattr(adapter, "call_tool", hold_poll)
+        tasks = [
+            asyncio.create_task(case.execute(approval_request_id=aid))
+            for aid in approvals[1:]
+        ]
+        try:
+            done, pending = await asyncio.wait(
+                tasks, timeout=4, return_when=asyncio.FIRST_COMPLETED
+            )
+            assert len(done) == len(pending) == 1
+            loser = done.pop()
+            rejected = await loser
+            assert rejected["status"] == "rejected"
+            assert rejected["reason_code"] == "attempt_in_progress"
+            assert "reconcile" in rejected["message"]
+            await _wait_for_event_or_producer(
+                polling, next(iter(pending)), operation="winner poll"
+            )
+            assert not (await case.active())["custom_fields"].get(
+                "host_bindings_launch_fence"
+            )
+            patch.setattr(_BenchmarkOperation, "acquire", acquire)
+            loser_id = approvals[1:][tasks.index(loser)]
+            assert await case.execute(approval_request_id=loser_id) == rejected
+        finally:
+            finish.set()
+            results = await asyncio.gather(*tasks)
+    (winner,) = [result for result in results if result["status"] == "partial"]
+    assert winner["crucible_mcp_job_id"] == "mcp-job-1"
+    assert len(case.calls) == len(adapter.jobs_by_key) == 1
+    with TraceStore(tmp_path / "trace.db") as registry:
+        op = registry.get_operation(rejected["operation_id"])
+        assert op.terminal_outcome == "failure"
+        assert op.external_ids["approval_request_id"] == winner["approval_request_id"]
+        for aid in set(approvals) - {winner["approval_request_id"]}:
+            assert (
+                registry.get_operation(
+                    f"benchmark-execution:{case.ticket.id}:{entries[aid]['execution_intent_id']}"
+                )
+                is None
+            )
+    retry = await case.execute(retry_after_approval_id=winner["approval_request_id"])
+    assert retry["status"] == "completed", retry
+    assert retry["crucible_mcp_job_id"] == "mcp-job-2"
+    assert len(case.calls) == len(adapter.jobs_by_key) == 2
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_failed_run_reauthorization_and_receipt(
+    tmp_path, monkeypatch, automatic, legacy
+):
+    """Exercise the approval API, controller adapter, registry and comparison reader together."""
+    import httpx
+
+    from orchestrator.main import (
+        _comparison_attempts,
+        _comparison_operation_identity,
+        _comparison_receipt,
+    )
+    from state_store.trace_store import TraceStore
+    from tests.test_benchmark_comparison_identity import _advance
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=automatic, legacy=legacy
+    )
+    store, ticket, execute, authorize = (
+        case.store,
+        case.ticket,
+        case.execute,
+        case.authorize,
+    )
+    record, calls, events, active = case.record, case.calls, case.events, case.active
+
+    def remove_attempt_fields() -> dict:
+        ticket_state = store.get_ticket(ticket.id)
+        (entry,) = ticket_state.custom_fields["approval_requests"].values()
+        for key in (
+            "automatic_attempt_no",
+            "attempt_id",
+            "attempt_no",
+            "execution_intent_id",
+            "previous_execution_intent_id",
+            "creation_request_hash",
+        ):
+            entry.pop(key, None)
+        store._persist_ticket(ticket_state)
+        return entry
+
+    first_args = {} if automatic else await authorize(1)
+    if legacy and not automatic:
+        remove_attempt_fields()
+    polling, finish = asyncio.Event(), asyncio.Event()
+    adapter = benchmark_server._crucible_mcp
+    call_tool = adapter.call_tool
+
+    async def hold_poll(name: str, arguments: dict) -> str:
+        if name == "get_run_status":
+            polling.set()
+            await finish.wait()
+        return await call_tool(name, arguments)
+
+    monkeypatch.setattr(adapter, "call_tool", hold_poll)
+    running = asyncio.create_task(execute(**first_args))
+    try:
+        await _wait_for_event_or_producer(
+            polling, running, operation="first status poll"
+        )
+        if legacy and automatic:
+            old = remove_attempt_fields()
+            upgraded = store.list_approval_requests(ticket.id)[0]
+            assert upgraded.approval_request_id == old["approval_request_id"]
+            assert upgraded.attempt_no == upgraded.automatic_attempt_no == 1
+            assert upgraded.previous_execution_intent_id is None
+            assert upgraded.execution_intent_id == record["execution_intent_id"]
+            assert upgraded.attempt_id == record["attempt_id"]
+            persisted = json.loads(
+                (tmp_path / "tickets" / f"{ticket.id}.json").read_text()
+            )
+            assert persisted["custom_fields"]["approval_requests"][
+                upgraded.approval_request_id
+            ] == {
+                **old,
+                "automatic_attempt_no": 1,
+                "attempt_no": 1,
+                "previous_execution_intent_id": None,
+                "attempt_id": record["attempt_id"],
+                "execution_intent_id": record["execution_intent_id"],
+            }
+        cf = store.get_ticket(ticket.id).custom_fields
+        assert not cf.get("host_bindings_launch_fence")
+        assert (await execute(**first_args))["reason_code"] == "existing_operation"
+        (first_id,) = cf["approval_requests"]
+        while_running = (
+            {"retry_after_approval_id": first_id} if automatic else await authorize(2)
+        )
+        assert (await execute(**while_running))["reason_code"] == "attempt_in_progress"
+        assert len(calls) == 1
+        assert not store.get_ticket(ticket.id).custom_fields.get(
+            "host_bindings_launch_fence"
+        )
+    finally:
+        finish.set()
+        first = await running
+    assert first["status"] == "failed", first
+    case.paused.set()
+    replay = await execute(approval_request_id=first["approval_request_id"])
+    assert replay["existing_operation"] and replay["run_id"] == "cdm-1"
+    assert replay["message"].startswith("Replayed")
+    assert (await execute(approval_request_id="unknown"))[
+        "reason_code"
+    ] == "unknown_approval"
+    case.paused.clear()
+    if automatic:
+        from providers.tracing.client import TraceClient
+
+        def timeout(self, key: str) -> dict:
+            raise httpx.ReadTimeout("registry timed out")
+
+        with monkeypatch.context() as patch:
+            patch.setenv("AGENTIC_PERF_API_TOKEN", "test")
+            patch.setattr(TraceClient, "operation_get", timeout)
+            unavailable = await execute(
+                retry_after_approval_id=first["approval_request_id"]
+            )
+            assert unavailable["reason_code"] == "attempt_state_unavailable"
+            assert (
+                unavailable["retryable"]
+                and "registry timed out" in unavailable["error"]
+            )
+            assert len(calls) == 1
+    retry = (
+        {"retry_after_approval_id": first["approval_request_id"]}
+        if automatic
+        else await authorize(2)
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_launch():
+        entered.set()
+        await release.wait()
+
+    benchmark_server._crucible_mcp.launch = hold_launch
+    launching = asyncio.create_task(execute(**retry))
+    try:
+        await _wait_for_event_or_producer(
+            entered, launching, operation="second attempt"
+        )
+        assert (await execute(**retry))["reason_code"] == "existing_operation"
+        if not automatic:
+            # A third authorization races the unresolved second start.
+            outstanding = store.get_ticket(ticket.id).custom_fields[
+                "host_bindings_launch_fence"
+            ]
+            blocked = await execute(**await authorize(3))
+            assert blocked["reason_code"] == "attempt_in_progress"
+            assert (
+                store.get_ticket(ticket.id).custom_fields["host_bindings_launch_fence"]
+                == outstanding
+            )
+    finally:
+        release.set()
+        second = await launching
+    assert second["status"] == "completed", second
+    assert second["attempt_no"] == 2
+    assert second["previous_execution_intent_id"] == first["execution_intent_id"]
+    duplicate = await execute(**retry)
+    assert duplicate["existing_operation"] and duplicate["run_id"] == "cdm-2"
+    assert (
+        len({args["idempotency_key"] for name, args in calls if name == "launch"}) == 2
+    )
+    assert len([name for name, args in calls if name == "launch"]) == 2
+
+    cf = (await active())["custom_fields"]
+    cf.update(
+        benchmark_execution_validation_id="val-788",
+        run_id="cdm-2",
+        benchmark_status="completed",
+    )
+    identity = _comparison_operation_identity(
+        ticket.id, cf["execution_plan"]["steps"][0], cf
+    )
+    trace = TraceStore(tmp_path / "trace.db")
+    try:
+        attempts = list(_comparison_attempts(ticket.id, cf, identity))
+        assert [candidate["execution_intent_id"] for _, _, candidate in attempts][
+            :2
+        ] == [second["execution_intent_id"], first["execution_intent_id"]]
+        for number, result in ((2, second), (1, first)):
+            key, digest, validation = next(
+                item
+                for item in attempts
+                if item[2]["execution_intent_id"] == result["execution_intent_id"]
+            )
+            op = trace.get_operation(key).__dict__
+            assert op["request_hash"] == digest
+            ids = op["external_ids"]
+            assert ids["crucible_mcp_job_id"] == f"mcp-job-{number}"
+            assert ids["cdm_run_id"] == result["run_id"] == f"cdm-{number}"
+            assert result["run_path"] == f"/runs/{number}"
+            if number == 2:
+                advanced = await _advance(monkeypatch, cf, op, ticket_id=ticket.id)
+                plan = advanced.patches[0][1]["json"]["fields"]["execution_plan"]
+                assert plan["steps"][0]["results"]["run_id"] == "cdm-2"
+            assert bool(_comparison_receipt(validation, cf, key, digest, op)) == (
+                number == 2
+            )
+    finally:
+        trace.close()
+
+    mint_actions = {}
+    for event in events:
+        if event.action.target.endswith("/approvals/mint"):
+            mint_actions.setdefault(event.action_id, []).append(
+                event.lifecycle.state.value
+            )
+    if not (legacy and automatic):
+        assert mint_actions
+    assert all(
+        len(states) == 2
+        and states[0] == "requested"
+        and states[1] in {"completed", "failed"}
+        for states in mint_actions.values()
+    )
+
+
+@pytest.mark.parametrize("site", ["preclaim", "late", "legacy"])
+async def test_execute_acquire_http_409_returns_attempt_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    import httpx
+
+    from providers.tracing import client as tracing
+
+    record, calls = _crucible_fixture(tmp_path, monkeypatch)
+    ticket_id = "external" if site == "late" else "T-788"
+    if site == "legacy":
+        record.pop("execution_transport")
+    if site == "late":
+        monkeypatch.delenv("TICKET_ID")
+        benchmark_server._ticket["id"] = ""
+        record["crucible_idempotency_key"] = "external:crucible:val-788"
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(404)
+        assert request.headers["Authorization"] == "Bearer test-token"
+        assert request.url.path.endswith("/operations/acquire")
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            409, json={"detail": "operation lease is held by another owner"}
+        )
+
+    client_class = tracing.TraceClient
+
+    def client(url: str, token: str) -> tracing.TraceClient:
+        return client_class(
+            url,
+            token,
+            spool_dir=tmp_path / "spool",
+            client=httpx.Client(transport=httpx.MockTransport(respond)),
+        )
+
+    monkeypatch.setattr(tracing, "TraceClient", client)
+    monkeypatch.setenv("AGENTIC_PERF_API_TOKEN", "test-token")
+    result = json.loads(
+        await benchmark_server.execute_benchmark(
+            "controller",
+            validation_id="val-788",
+            approval_request_id="approval-1" if site != "late" else None,
+        )
+    )
+    key = f"benchmark-execution:{ticket_id}:intent-1"
+    assert [r["operation_key"] for r in requests] == [key]
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "attempt_in_progress"
+    assert result["operation_id"] == key
+    assert (
+        "resume" in result["message"].lower()
+        and "reconcile" in result["message"].lower()
+    )
+    assert not calls
+
+
+async def _migrate_second_approval_with_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[SimpleNamespace, dict, str, str, str]:
+    from datetime import datetime, timedelta
+
+    from providers.benchmark_identity import attempt_record
+
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    failure = await case.execute()
+    assert failure["status"] == "failed"
+    ticket = case.store.get_ticket(case.ticket.id)
+    entries = ticket.custom_fields["approval_requests"]
+    (second,) = entries.values()
+    second_id = second["approval_request_id"]
+    for field in (
+        "automatic_attempt_no",
+        "attempt_no",
+        "attempt_id",
+        "execution_intent_id",
+        "previous_execution_intent_id",
+        "creation_request_hash",
+    ):
+        second.pop(field, None)
+    first_id = "apr-" + "0" * 32
+    entries[first_id] = {
+        **second,
+        "approval_request_id": first_id,
+        "created_at": (
+            datetime.fromisoformat(second["created_at"]) - timedelta(seconds=1)
+        ).isoformat(),
+    }
+    case.store._persist_ticket(ticket)
+    migrated = case.store.get_ticket(ticket.id).custom_fields["approval_requests"][
+        second_id
+    ]
+    assert migrated["automatic_attempt_no"] == 2
+    assert migrated["legacy_execution_intent_id"] == "intent-1"
+    new_key, digest, _ = _benchmark_intent_identity(
+        ticket.id,
+        "val-788",
+        attempt_record(case.record, migrated),
+        "controller",
+        "crucible",
+        "crucible run",
+    )
+    return case, failure, second_id, new_key, digest
+
+
+async def test_active_scoped_attempt_blocks_legacy_replay_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from state_store.trace_store import TraceStore
+
+    case, failure, second_id, key, digest = await _migrate_second_approval_with_failure(
+        tmp_path, monkeypatch
+    )
+    with TraceStore(tmp_path / "trace.db") as registry:
+        old = registry.get_operation(failure["operation_id"])
+        op, status = registry.acquire_operation_result(key, digest, "worker", 60)
+        assert status == "acquired"
+        token = op.fencing_generation
+        for transition in (
+            None,
+            registry.mark_prepared,
+            registry.mark_side_effect_started,
+        ):
+            if transition:
+                transition(key, "worker", token)
+            for args in (
+                {},
+                {"approval_request_id": second_id},
+                {"retry_after_approval_id": second_id},
+            ):
+                blocked = await case.execute(**args)
+                assert blocked["reason_code"] == "attempt_in_progress", blocked
+                assert blocked["operation_id"] == key
+            assert len(case.calls) == 1
+            assert len(case.store.list_approval_requests(case.ticket.id)) == 2
+        registry.attach_external_id(key, "worker", token, old.external_ids)
+        registry.fail(key, "worker", token, old.result_descriptor)
+    retry = await case.execute(retry_after_approval_id=second_id)
+    assert retry["status"] == "completed" and retry["attempt_no"] == 3
+    assert len(case.calls) == 2
+
+
+async def test_alias_without_approval_id_rejects_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case, _, second_id, _, _ = await _migrate_second_approval_with_failure(
+        tmp_path, monkeypatch
+    )
+    ticket = case.store.get_ticket(case.ticket.id)
+    del ticket.custom_fields["approval_requests"][second_id]["approval_request_id"]
+    case.store._persist_ticket(ticket)
+    result = await case.execute()
+    assert result == {"status": "rejected", "reason_code": "malformed_approval"}
+    assert len(case.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "conflict", [False, True], ids=["legacy", "conflicting-terminals"]
+)
+async def test_migrated_second_approval_replays_bound_failure_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: bool
+) -> None:
+    from state_store.trace_store import TraceStore
+
+    (
+        case,
+        failure,
+        second_id,
+        new_key,
+        digest,
+    ) = await _migrate_second_approval_with_failure(tmp_path, monkeypatch)
+    if conflict:
+        guard = _BenchmarkOperation(new_key, digest, "other")
+        op, _ = await guard.acquire()
+        await guard.transition(
+            "external-id", op, external_ids={"approval_request_id": second_id}
+        )
+        assert await guard.terminalize(
+            op, "complete", {"benchmark_result": {"status": "completed"}}
+        )
+        await guard.close()
+
+    for args in ({}, {"approval_request_id": second_id}):
+        replay = await case.execute(**args)
+        if conflict:
+            assert replay["reason_code"] == "conflicting_terminal_operations"
+        else:
+            assert (
+                replay["existing_operation"]
+                and replay["operation_id"] == failure["operation_id"]
+            )
+            assert (
+                replay["status"] == "failed" and replay["run_id"] == failure["run_id"]
+            )
+    assert len(case.calls) == 1
+    with TraceStore(tmp_path / "trace.db") as registry:
+        assert bool(registry.get_operation(new_key)) == conflict
+        history = registry.operation_history(failure["operation_id"])
+        assert [row["reason"] for row in history].count("terminal") == 1
+    retry = await case.execute(retry_after_approval_id=second_id)
+    if conflict:
+        assert retry["reason_code"] == "conflicting_terminal_operations"
+        assert len(case.calls) == 1
+    else:
+        assert retry["status"] == "completed"
+        assert retry["attempt_no"] == 3
+        assert retry["approval_request_id"] != second_id
+        assert len(case.calls) == 2
+
+
+async def test_legacy_prelaunch_approval_failure_identifies_retryable_successor(
+    tmp_path, monkeypatch
+) -> None:
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    approvals = []
+    for number in (1, 2):
+        minted = await benchmark_server._autoconsume_runfile_approval(
+            await case.active(), "val-788", automatic_attempt_no=number, mint_only=True
+        )
+        approval = minted["approval"]
+        approvals.append(approval["approval_request_id"])
+        ticket = case.store.get_ticket(case.ticket.id)
+        ticket.custom_fields["approval_requests"][approvals[-1]]["claim_id"] = "stale"
+        case.store._persist_ticket(ticket)
+        args = {} if number == 1 else {"retry_after_approval_id": approvals[0]}
+        failed = await case.execute(**args)
+        expected_key = (
+            f"benchmark-execution:{ticket.id}:{approval['execution_intent_id']}"
+        )
+        for result in (failed, await case.execute(), await case.execute(**args)):
+            assert result["reason_code"] == "approval_required", result
+            assert "stale" in result["auto_approval_error"]
+            assert result["approval_request_id"] == approvals[-1]
+            assert result["operation_id"] == expected_key
+    assert not case.calls
+    benchmark_server._crucible_mcp.statuses[0]["state"] = "completed"
+    final = await case.execute(retry_after_approval_id=approvals[-1])
+    assert final["status"] == "completed" and final["attempt_no"] == 3
+    assert len(case.calls) == 1
+
+
+async def test_unused_migrated_approval_reconnect_replays_completed_legacy_job(
+    tmp_path, monkeypatch
+) -> None:
+    from datetime import datetime, timedelta
+
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    benchmark_server._crucible_mcp.statuses[0]["state"] = "completed"
+    completed = await case.execute()
+    assert completed["status"] == "completed"
+    ticket = case.store.get_ticket(case.ticket.id)
+    entries = ticket.custom_fields["approval_requests"]
+    first = entries[completed["approval_request_id"]]
+    unused = "apr-" + "0" * 32
+    for field in (
+        "automatic_attempt_no",
+        "attempt_no",
+        "attempt_id",
+        "execution_intent_id",
+        "previous_execution_intent_id",
+        "creation_request_hash",
+    ):
+        first.pop(field, None)
+    entries[unused] = {
+        **first,
+        "approval_request_id": unused,
+        "consumed_at": None,
+        "created_at": (
+            datetime.fromisoformat(first["created_at"]) + timedelta(seconds=1)
+        ).isoformat(),
+    }
+    case.store._persist_ticket(ticket)
+    replay = await case.execute()
+    assert replay["existing_operation"] and replay["status"] == "completed"
+    assert replay["approval_request_id"] == completed["approval_request_id"]
+    assert replay["operation_id"] == completed["operation_id"]
+    assert len(case.calls) == 1
+
+
+async def test_retry_mint_loser_reads_winning_approval(tmp_path, monkeypatch) -> None:
+    import httpx
+
+    from providers.execution.http import AuditedAsyncHTTPClient
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    first = await case.execute()
+    assert first["status"] == "failed"
+    ticket = await case.active()
+    mint = benchmark_server._autoconsume_runfile_approval
+    winner = await mint(ticket, "val-788", automatic_attempt_no=2, mint_only=True)
+    assert winner["status"] == "ok"
+    # Another invocation listed approvals before the winner committed.
+    get = AuditedAsyncHTTPClient.get
+    reads = 0
+
+    async def stale_first_read(client, url, **kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return httpx.Response(200, json={"approvals": []})
+        return await get(client, url, **kwargs)
+
+    monkeypatch.setattr(AuditedAsyncHTTPClient, "get", stale_first_read)
+    monkeypatch.setenv("AGENTIC_PERF_TRACE_INVOCATION_ID", "d" * 32)
+    loser = await mint(ticket, "val-788", automatic_attempt_no=2, mint_only=True)
+    assert loser == winner
+    assert reads == 2
+    assert len(case.store.list_approval_requests(case.ticket.id)) == 2
+
+
+@pytest.mark.parametrize("evidence", ["unbound", "wrong-hash", "wrong-approval"])
+async def test_old_numbered_prelaunch_failure_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str
+) -> None:
+    from providers.benchmark_identity import attempt_record
+
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    first = await case.execute()
+    assert first["status"] == "failed"
+    minted = await benchmark_server._autoconsume_runfile_approval(
+        await case.active(), "val-788", automatic_attempt_no=2, mint_only=True
+    )
+    second_id = minted["approval"]["approval_request_id"]
+    ticket = case.store.get_ticket(case.ticket.id)
+    second = ticket.custom_fields["approval_requests"][second_id]
+    intent = "val-788:automatic:2"
+    second.update(attempt_id=intent, execution_intent_id=intent)
+    assert second["automatic_attempt_no"] == second["attempt_no"] == 2
+    assert second["previous_execution_intent_id"] == "intent-1"
+    assert not second.get("legacy_execution_intent_id")
+    case.store._persist_ticket(ticket)
+    second = case.store.get_ticket(ticket.id).custom_fields["approval_requests"][
+        second_id
+    ]
+    assert second["legacy_execution_intent_id"] == "intent-1"
+
+    key, digest, _ = _benchmark_intent_identity(
+        ticket.id,
+        "val-788",
+        attempt_record(case.record, second),
+        "controller",
+        "crucible",
+        "crucible run",
+    )
+    assert key == f"benchmark-execution:{ticket.id}:{intent}"
+    guard = _BenchmarkOperation(
+        key, "0" * 64 if evidence == "wrong-hash" else digest, "test"
+    )
+    try:
+        op, _ = await guard.acquire()
+        if evidence == "wrong-approval":
+            await guard.transition(
+                "external-id",
+                op,
+                external_ids={"approval_request_id": first["approval_request_id"]},
+            )
+        await guard.transition(
+            "fail",
+            op,
+            descriptor={
+                "outcome": "approval_required",
+                "benchmark_result": {
+                    "status": "rejected",
+                    "reason_code": "approval_required",
+                    "approval_request_id": second_id,
+                    "operation_id": key,
+                },
+            },
+        )
+    finally:
+        await guard.close()
+
+    retry = await case.execute(retry_after_approval_id=second_id)
+    if evidence != "unbound":
+        expected = (
+            "attempt_request_hash_mismatch"
+            if evidence == "wrong-hash"
+            else "approval_binding_mismatch"
+        )
+        assert retry["status"] == "rejected" and retry["reason_code"] == expected, retry
+        assert len(case.store.list_approval_requests(ticket.id)) == 2
+        assert len(case.calls) == 1
+        return
+
+    assert retry["status"] == "completed", retry
+    assert retry["attempt_no"] == 3 and retry["previous_execution_intent_id"] == intent
+    replay = await case.execute(retry_after_approval_id=second_id)
+    assert (
+        replay["existing_operation"] and replay["operation_id"] == retry["operation_id"]
+    )
+    assert replay["approval_request_id"] == retry["approval_request_id"]
+    assert len(case.store.list_approval_requests(ticket.id)) == 3
+    assert len(case.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [
+        {"approval_request_id": None},
+        {"approval_request_id": ""},
+        {"approval_request_id": 42},
+        {"attempt_no": None, "attempt_id": None},
+        {"attempt_no": True},
+        {"automatic_attempt_no": "2"},
+        {"attempt_id": 42},
+        {"execution_intent_id": ""},
+    ],
+)
+async def test_malformed_persisted_approval_rejected_before_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_fields: dict
+) -> None:
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    minted = await benchmark_server._autoconsume_runfile_approval(
+        await case.active(), "val-788", automatic_attempt_no=1, mint_only=True
+    )
+    ticket = case.store.get_ticket(case.ticket.id)
+    approval_id = minted["approval"]["approval_request_id"]
+    approval = ticket.custom_fields["approval_requests"][approval_id]
+    for field, value in invalid_fields.items():
+        if value is None:
+            del approval[field]
+        else:
+            approval[field] = value
+    case.store._persist_ticket(ticket)
+    stored = case.store.get_ticket(ticket.id).custom_fields["approval_requests"][
+        approval_id
+    ]
+    assert stored == approval
+    _, operation, rejection = await benchmark_server._lookup_attempt_operation(
+        case.record, stored, "controller", "crucible", replay=True
+    )
+    assert operation is None
+    assert json.loads(rejection)["reason_code"] == "malformed_approval"
+    assert await case.execute(approval_request_id=approval_id) == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    assert not case.calls
+
+
+@pytest.mark.parametrize("invalid_id", [None, "apr-other"])
+async def test_retry_rejects_malformed_predecessor_before_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_id: str | None
+) -> None:
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    first = await case.execute()
+    assert first["status"] == "failed"
+    first_id = first["approval_request_id"]
+    minted = await benchmark_server._autoconsume_runfile_approval(
+        await case.active(), "val-788", automatic_attempt_no=2, mint_only=True
+    )
+    assert minted["status"] == "ok"
+    ticket = case.store.get_ticket(case.ticket.id)
+    previous = ticket.custom_fields["approval_requests"][first_id]
+    if invalid_id is None:
+        del previous["approval_request_id"]
+    else:
+        previous["approval_request_id"] = invalid_id
+    case.store._persist_ticket(ticket)
+
+    async def unexpected_lookup(*args, **kwargs) -> None:
+        pytest.fail("malformed predecessor reached operation lookup")
+
+    monkeypatch.setattr(
+        benchmark_server, "_lookup_attempt_operation", unexpected_lookup
+    )
+    assert await case.execute(retry_after_approval_id=first_id) == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    assert len(case.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("timestamp_fields", "consumed"),
+    [
+        ({"created_at": "not-a-date"}, True),
+        ({"created_at": "2026-01-01T12:00:00"}, True),
+        ({"created_at": 42}, True),
+        ({}, True),
+        ({"created_at": "not-a-date"}, False),
+    ],
+    ids=["invalid", "no-offset", "non-string", "missing", "unconsumed"],
+)
+async def test_legacy_timestamp_rejects_execution_and_comparison(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timestamp_fields: dict,
+    consumed: bool,
+) -> None:
+    from state_store.trace_store import TraceStore
+    from tests.test_benchmark_comparison_identity import _advance
+
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    benchmark_server._crucible_mcp.statuses[0]["state"] = "completed"
+    result = await case.execute()
+    assert result["status"] == "completed"
+    ticket = case.store.get_ticket(case.ticket.id)
+    fields = ticket.custom_fields
+    first_id = result["approval_request_id"]
+    first = fields["approval_requests"][first_id]
+    for field in (
+        "automatic_attempt_no",
+        "attempt_no",
+        "attempt_id",
+        "execution_intent_id",
+        "previous_execution_intent_id",
+        "creation_request_hash",
+        "created_at",
+    ):
+        first.pop(field, None)
+    bad_id = "apr-" + "1" * 32
+    bad = {**first, "approval_request_id": bad_id, **timestamp_fields}
+    if not consumed:
+        bad["consumed_at"] = None
+    second_id = "apr-" + "0" * 32
+    # Insert the later instant first. Its local clock time also sorts first.
+    fields["approval_requests"] = {
+        second_id: {
+            **first,
+            "approval_request_id": second_id,
+            "created_at": "2026-01-01T09:30:00Z",
+            "consumed_at": None,
+        },
+        bad_id: bad.copy(),
+        first_id: {**first, "created_at": "2026-01-01T10:00:00+01:00"},
+    }
+    fields.update(
+        benchmark_execution_validation_id="val-788",
+        run_id=result["run_id"],
+        benchmark_status="completed",
+    )
+    case.store._persist_ticket(ticket)
+
+    fields = case.store.get_ticket(ticket.id).custom_fields
+    approvals = fields["approval_requests"]
+    assert approvals[bad_id] == bad
+    assert approvals[first_id]["attempt_no"] == 1
+    assert approvals[second_id]["attempt_no"] == 2
+    assert (
+        approvals[second_id]["previous_execution_intent_id"]
+        == approvals[first_id]["execution_intent_id"]
+    )
+    _, operation, rejection = await benchmark_server._lookup_attempt_operation(
+        case.record, approvals[bad_id], "controller", "crucible", replay=True
+    )
+    assert operation is None
+    assert json.loads(rejection)["reason_code"] == "malformed_approval"
+    assert await case.execute(approval_request_id=first_id) == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    assert len(case.calls) == 1
+
+    trace = TraceStore(tmp_path / "trace.db")
+    try:
+        older = trace.get_operation(result["operation_id"]).__dict__
+    finally:
+        trace.close()
+    comparison = await _advance(monkeypatch, fields, older, ticket_id=ticket.id)
+    assert comparison.operation_reads == 0
+    assert not comparison.patch_attempts
+    pause = comparison.posts[0][1]["json"]
+    assert pause["status"] == "awaiting_customer_guidance"
+    assert "malformed_approval" in pause["comment"]
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        {"audit_pending": "broken"},
+        {"audit_pending": []},
+        {"audit_pending": 1},
+        {"audit_pending": None},
+        {"audit_pending": {"audit": "broken"}},
+        {"audit_pending": {"trace": 5}},
+        {"audit_pending": {"audit": None}},
+        {"audit_pending": {"trace": {}}},
+        None,
+        "x",
+    ],
+)
+async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corruption: dict | str | None
+) -> None:
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    first = await case.execute()
+    assert first["status"] == "failed"
+    ticket = case.store.get_ticket(case.ticket.id)
+    approval_id = first["approval_request_id"]
+    if isinstance(corruption, dict):
+        entry = {**ticket.custom_fields["approval_requests"][approval_id], **corruption}
+    else:
+        approval_id, entry = "apr-newest", corruption
+    ticket.custom_fields["approval_requests"] = {approval_id: entry}
+    case.store._persist_ticket(ticket)
+
+    def unexpected_operation(*args, **kwargs) -> None:
+        pytest.fail("corrupt approval reached the operation registry")
+
+    monkeypatch.setattr(benchmark_server, "_BenchmarkOperation", unexpected_operation)
+    assert await case.execute(approval_request_id=approval_id) == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    stored = case.store.get_ticket(ticket.id).custom_fields["approval_requests"]
+    assert stored == {approval_id: entry}
+    if entry is not None:  # None is also the direct lookup's legacy replay sentinel.
+        _, operation, rejection = await benchmark_server._lookup_attempt_operation(
+            case.record, stored[approval_id], "controller", "crucible", replay=True
+        )
+        assert operation is None
+        assert json.loads(rejection)["reason_code"] == "malformed_approval"
+    assert len(case.calls) == 1
+
+
+async def test_execute_uses_typed_approval_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from providers.benchmark_identity import MalformedApprovalEnvelopeError
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    error = MalformedApprovalEnvelopeError()
+    error.args = ("internal decoder detail",)
+
+    def fail_validation(fields: dict, validation_id: str) -> dict:
+        raise error
+
+    monkeypatch.setattr(benchmark_server, "validation_approvals", fail_validation)
+    assert await case.execute() == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    error = ValueError("unrelated validation failure")
+    with pytest.raises(ValueError, match="unrelated validation failure"):
+        await case.execute()

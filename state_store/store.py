@@ -13,6 +13,12 @@ from pathlib import Path
 from typing import Callable
 
 from paths import TICKET_DIR as DEFAULT_PERSIST_DIR
+from providers.benchmark_identity import (
+    MalformedApprovalEnvelopeError,
+    approval_audit_envelopes,
+    approval_creation_time,
+    needs_automatic_approval_upgrade,
+)
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -112,6 +118,13 @@ class TicketDispatchBlocked(Exception):
     pass
 
 
+def _updated_approval_entry(previous: dict, approval: ApprovalRequest) -> dict:
+    entry = approval.model_dump(mode="json")
+    if "audit_pending" in previous:
+        entry["audit_pending"] = previous["audit_pending"]
+    return entry
+
+
 def _derive_mv_params_roles(run_file: object) -> dict[str, list[str]]:
     """Derive the multiplex role map of a validated run file (#1385).
 
@@ -158,7 +171,9 @@ class TicketStore:
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._tickets: dict[str, Ticket] = {}
-        self._pending_iteration_writes: dict[str, Ticket] = {}
+        self._pending_iteration_writes: dict[
+            str, tuple[Ticket, Callable[[], None] | None]
+        ] = {}
         # Deferred ticket paths: closed tickets not yet loaded
         # into memory.  Loaded on demand by get_ticket().
         self._deferred_paths: dict[str, Path] = {}
@@ -376,7 +391,7 @@ class TicketStore:
                 and current.expires_at is not None
                 and current.expires_at <= now
             ):
-                raw[approval_id] = current.model_copy(
+                expired = current.model_copy(
                     update={
                         "status": "expired",
                         "resolved_at": now,
@@ -384,7 +399,8 @@ class TicketStore:
                         "resolution_reason": "approval request expired",
                         "record_version": current.record_version + 1,
                     }
-                ).model_dump(mode="json")
+                )
+                raw[approval_id] = _updated_approval_entry(value, expired)
                 self._audit_log(
                     "approval_expired",
                     ticket.id,
@@ -505,6 +521,34 @@ class TicketStore:
             critical=True,
         )
 
+    def _mutation_event(
+        self,
+        ticket_id: str,
+        mutation: str,
+        *,
+        rejected: bool = False,
+        attributes: dict | None = None,
+    ) -> TraceEventV1 | None:
+        context = current_trace_context()
+        if self._trace_store is None or context is None:
+            return None
+        child = child_context(context)
+        return TraceEventV1(
+            ticket_id=ticket_id,
+            agent_id=context.agent_id,
+            invocation_id=context.invocation_id,
+            trace_id=child.trace_id,
+            action_id=child.action_id,
+            parent_action_id=child.parent_action_id,
+            action=ActionDescriptor(type=ActionType.STATE, target=mutation),
+            lifecycle=LifecycleDescriptor(
+                state=LifecycleState.REJECTED if rejected else LifecycleState.COMPLETED
+            ),
+            duration_ms=0,
+            outcome=OperationOutcome.REJECTED if rejected else OperationOutcome.SUCCESS,
+            attributes=attributes,
+        )
+
     def _trace_mutation(
         self,
         ticket_id: str,
@@ -514,32 +558,12 @@ class TicketStore:
         attributes: dict | None = None,
     ) -> None:
         """Persist a state outcome under the request context when available."""
-        context = current_trace_context()
-        if self._trace_store is None or context is None:
-            return
-        child = child_context(context)
         try:
-            self._trace_store.insert_event_result(
-                TraceEventV1(
-                    ticket_id=ticket_id,
-                    agent_id=context.agent_id,
-                    invocation_id=context.invocation_id,
-                    trace_id=child.trace_id,
-                    action_id=child.action_id,
-                    parent_action_id=child.parent_action_id,
-                    action=ActionDescriptor(type=ActionType.STATE, target=mutation),
-                    lifecycle=LifecycleDescriptor(
-                        state=LifecycleState.REJECTED
-                        if rejected
-                        else LifecycleState.COMPLETED
-                    ),
-                    duration_ms=0,
-                    outcome=OperationOutcome.REJECTED
-                    if rejected
-                    else OperationOutcome.SUCCESS,
-                    attributes=attributes,
-                )
+            event = self._mutation_event(
+                ticket_id, mutation, rejected=rejected, attributes=attributes
             )
+            if event is not None:
+                self._trace_store.insert_event_result(event)
         except Exception:
             logger.exception("failed to persist state mutation trace")
 
@@ -890,6 +914,16 @@ class TicketStore:
             ticket = self._load_deferred(ticket_id)
         if ticket is None:
             raise TicketNotFound(f"Ticket {ticket_id} not found")
+        if isinstance(ticket.custom_fields.get("approval_requests"), dict):
+            for key, entry in ticket.custom_fields["approval_requests"].items():
+                if isinstance(entry, dict) and "audit_pending" in entry:
+                    try:
+                        self._record_approval_requested(ticket, key)
+                    except MalformedApprovalEnvelopeError:
+                        # Keep the marker readable for inspection and rejection by consumers.
+                        continue
+                    ticket = self._tickets[ticket_id]
+            return self._upgrade_legacy_automatic_approvals(ticket)
         return ticket
 
     def get_ticket(self, ticket_id: str) -> Ticket:
@@ -1430,7 +1464,7 @@ class TicketStore:
 
     def _reconcile_iteration_write(self, ticket_id: str) -> None:
         """Resolve an ambiguous replacement before any later ticket mutation."""
-        candidate = self._pending_iteration_writes[ticket_id]
+        candidate, on_commit = self._pending_iteration_writes[ticket_id]
         persisted = Ticket.model_validate_json(
             (self._persist_dir / f"{ticket_id}.json").read_text(encoding="utf-8")
         )
@@ -1439,11 +1473,15 @@ class TicketStore:
         elif persisted != self._tickets[ticket_id]:
             raise OSError("cannot verify an ambiguous iteration allowance write")
         del self._pending_iteration_writes[ticket_id]
+        if persisted == candidate and on_commit:
+            on_commit()
 
-    def _persist_iteration_ticket(self, ticket: Ticket) -> None:
+    def _persist_iteration_ticket(
+        self, ticket: Ticket, *, on_commit: Callable[[], None] | None = None
+    ) -> None:
         # A filesystem audit failure can happen after replacement. Verify disk
         # before allowing a later grant to overwrite a possibly committed one.
-        self._pending_iteration_writes[ticket.id] = ticket
+        self._pending_iteration_writes[ticket.id] = ticket, on_commit
         try:
             self._persist_ticket(ticket, require_durable=True)
         except Exception:
@@ -1456,6 +1494,8 @@ class TicketStore:
             raise
         self._tickets[ticket.id] = ticket
         del self._pending_iteration_writes[ticket.id]
+        if on_commit:
+            on_commit()
 
     def extend_iterations(
         self,
@@ -2409,6 +2449,10 @@ class TicketStore:
             fields = ticket.custom_fields
             derived_roles: dict[str, list[str]] | None = None
             if request.kind == "kernel_change":
+                if request.automatic_attempt_no is not None:
+                    raise ValueError(
+                        "automatic benchmark attempts require a run-file approval"
+                    )
                 # A kernel change binds to the immutable intent record the
                 # provisioning server persisted; both digests carry the
                 # intent digest so the shared resolve/consume paths work
@@ -2486,16 +2530,46 @@ class TicketStore:
                 # claim role semantics the JSON does not encode.
                 derived_roles = _derive_mv_params_roles(validation.get("run_file"))
             raw = ticket.custom_fields.setdefault("approval_requests", {})
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or any(
+                not isinstance(item, dict) for item in raw.values()
+            ):
                 raise ValueError("approval request state is malformed")
             self._expire_pending_approvals_unlocked(ticket)
+            request_hash = hashlib.sha256(
+                json.dumps(
+                    request.model_dump(mode="json"),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
             for value in raw.values():
-                if not isinstance(value, dict):
-                    continue
                 existing = ApprovalRequest.model_validate(value)
                 if (
-                    existing.status == "pending"
+                    existing.creation_request_hash
+                    and request.invocation_id
+                    and request.tool_call_id
+                    and existing.validation_id == request.validation_id
+                    and existing.invocation_id == request.invocation_id
+                    and existing.tool_call_id == request.tool_call_id
+                    and existing.claim_id == request.claim_id
+                    and existing.automatic_attempt_no == request.automatic_attempt_no
+                ):
+                    if existing.creation_request_hash != request_hash:
+                        raise ValueError(
+                            "approval delivery has different request content"
+                        )
+                    return existing
+                if (
+                    (
+                        existing.status == "pending"
+                        or (
+                            request.automatic_attempt_no == 1
+                            and existing.creation_request_hash is None
+                            and existing.summary == request.summary
+                        )
+                    )
                     and existing.kind == request.kind
+                    and existing.automatic_attempt_no == request.automatic_attempt_no
                     and existing.validation_id == request.validation_id
                     and existing.presented_run_file_digest
                     == request.presented_run_file_digest
@@ -2544,7 +2618,57 @@ class TicketStore:
             else:
                 bound_session_id = request.session_id
                 bound_session_epoch = request.session_epoch
+            attempt = {}
+            if request.kind == "benchmark_run_file":
+                previous = [
+                    item
+                    for item in raw.values()
+                    if item.get("validation_id") == request.validation_id
+                    and item.get("kind", "benchmark_run_file") == request.kind
+                ]
+                number = len(previous) + 1
+                intent_id = f"{request.validation_id}:{approval_id}"
+                attempt_id = intent_id
+                if request.automatic_attempt_no is not None:
+                    auto_count = sum(
+                        item.get("automatic_attempt_no") is not None
+                        for item in previous
+                    )
+                    if (ticket.custom_fields.get("directives") or {}).get(
+                        "user_pre_run_approval"
+                    ) is not False or request.automatic_attempt_no != auto_count + 1:
+                        raise ValueError(
+                            "automatic approval attempt does not match ticket state"
+                        )
+                    if request.automatic_attempt_no == 1 and not validation.get(
+                        "approval_scoped_attempts"
+                    ):
+                        # An in-flight automatic operation may already own this legacy key.
+                        intent_id = (
+                            validation.get("execution_intent_id")
+                            or request.validation_id
+                        )
+                        attempt_id = (
+                            validation.get("attempt_id") or request.validation_id
+                        )
+                attempt = {
+                    "creation_request_hash": request_hash,
+                    "attempt_no": number,
+                    "attempt_id": attempt_id,
+                    "execution_intent_id": intent_id,
+                    "previous_execution_intent_id": (
+                        max(
+                            reversed(previous),
+                            key=lambda item: item.get("attempt_no") or 0,
+                        ).get("execution_intent_id")
+                        or validation.get("execution_intent_id")
+                        or request.validation_id
+                    )
+                    if previous
+                    else None,
+                }
             approval = ApprovalRequest(
+                **attempt,
                 approval_request_id=approval_id,
                 ticket_id=ticket_id,
                 created_by=created_by,
@@ -2573,23 +2697,68 @@ class TicketStore:
                     or (claim.get("claim_id") if isinstance(claim, dict) else None)
                 ),
             )
-            raw[approval_id] = approval.model_dump(mode="json")
-            ticket.updated_at = datetime.now(timezone.utc)
-            self._persist_ticket(ticket)
-            self._audit_log(
-                "approval_requested",
-                ticket_id,
-                {
-                    "approval_request_id": approval_id,
-                    "validation_id": request.validation_id,
-                },
-            )
-            self._trace_mutation(
+            working = ticket.model_copy(deep=True)
+            entry = approval.model_dump(mode="json")
+            pending = {}
+            if self._audit is not None:
+                audit = self._audit.prepare_event(
+                    "approval_requested",
+                    ticket_id,
+                    {
+                        "approval_request_id": approval_id,
+                        "validation_id": request.validation_id,
+                    },
+                )
+                pending["audit"] = audit.model_dump(mode="json")
+            trace = self._mutation_event(
                 ticket_id,
                 "approval_requested",
                 attributes={"approval_request_id": approval_id},
             )
+            if trace is not None:
+                pending["trace"] = trace.model_dump(mode="json")
+            if pending:
+                entry["audit_pending"] = pending
+            working.custom_fields["approval_requests"][approval_id] = entry
+            working.updated_at = datetime.now(timezone.utc)
+            self._persist_iteration_ticket(
+                working,
+                on_commit=lambda: self._record_approval_requested(working, approval_id),
+            )
             return approval
+
+    def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
+        # Resubmit the exact committed envelopes. Either insert and the final
+        # ticket replacement may have succeeded before reporting an error.
+        events = approval_audit_envelopes(
+            ticket.custom_fields["approval_requests"][approval_id]
+        )
+        if not events:
+            return
+        for kind, event in events.items():
+            attributes = event.attributes or {}
+            if kind == "audit":
+                audit = attributes.get("legacy_audit")
+                attributes = audit.get("data") if isinstance(audit, dict) else None
+            if (
+                event.ticket_id != ticket.id
+                or not isinstance(attributes, dict)
+                or attributes.get("approval_request_id") != approval_id
+            ):
+                raise RuntimeError(
+                    f"Cannot repair approval {approval_id} on {ticket.id}: pending {kind} envelope identity mismatch"
+                )
+        if "audit" in events:
+            if self._audit is None:
+                raise RuntimeError("Approval audit store is unavailable")
+            self._audit.write_prepared(events["audit"])
+        if "trace" in events:
+            if self._trace_store is None:
+                raise RuntimeError("Approval trace store is unavailable")
+            self._trace_store.insert_event_result(events["trace"])
+        cleared = ticket.model_copy(deep=True)
+        del cleared.custom_fields["approval_requests"][approval_id]["audit_pending"]
+        self._persist_iteration_ticket(cleared)
 
     def _cancel_pending_approvals_unlocked(
         self, ticket: Ticket, *, reason: str, validation_id: str | None = None
@@ -2604,7 +2773,7 @@ class TicketStore:
             current = ApprovalRequest.model_validate(value)
             if validation_id is not None and current.validation_id != validation_id:
                 continue
-            raw[approval_id] = current.model_copy(
+            cancelled = current.model_copy(
                 update={
                     "status": "cancelled",
                     "resolved_at": now,
@@ -2612,7 +2781,8 @@ class TicketStore:
                     "resolution_reason": reason,
                     "record_version": current.record_version + 1,
                 }
-            ).model_dump(mode="json")
+            )
+            raw[approval_id] = _updated_approval_entry(value, cancelled)
             # Keep cancellation causal and durable; approval data remains
             # queryable without relying on comment ordering.
             self._audit_log(
@@ -2755,7 +2925,7 @@ class TicketStore:
                     "record_version": current.record_version + 1,
                 }
             )
-            raw[approval_request_id] = consumed.model_dump(mode="json")
+            raw[approval_request_id] = _updated_approval_entry(value, consumed)
             ticket.updated_at = datetime.now(timezone.utc)
             if is_kernel:
                 # Reuse the protected ticket writer: it reconciles replacement
@@ -2777,6 +2947,67 @@ class TicketStore:
                 attributes={"approval_request_id": approval_request_id},
             )
             return consumed
+
+    def _upgrade_legacy_automatic_approvals(self, ticket: Ticket) -> Ticket:
+        """Backfill protected attempt fields under the ticket lock, retaining the operation key."""
+        fields = ticket.custom_fields
+        approvals = fields["approval_requests"]
+        if not isinstance(approvals, dict):
+            return ticket
+        legacy = [
+            (created, key, approval)
+            for key, approval in approvals.items()
+            if isinstance(approval, dict)
+            and isinstance(approval.get("validation_id"), str)
+            and approval.get("approval_request_id") == key
+            and needs_automatic_approval_upgrade(approval)
+            and (created := approval_creation_time(approval)) is not None
+        ]
+        if not legacy:
+            return ticket
+        validations = fields.get("benchmark_validations")
+        records = validations.get("records") if isinstance(validations, dict) else None
+        previous: dict[str, tuple[int, str]] = {}
+        working = ticket.model_copy(deep=True)
+        for _, key, approval in sorted(legacy):
+            validation_id = approval["validation_id"]
+            validation = (
+                records.get(validation_id) if isinstance(records, dict) else None
+            )
+            validation = validation or fields.get("validated_run_file")
+            if (
+                not isinstance(validation, dict)
+                or validation.get("validation_id") != validation_id
+            ):
+                continue
+            number, predecessor = previous.get(validation_id, (0, None))
+            number += 1
+            intent = validation.get("execution_intent_id") or validation_id
+            attempt = validation.get("attempt_id") or validation_id
+            target = working.custom_fields["approval_requests"][key]
+            if approval.get("automatic_attempt_no"):
+                # Repair tickets already numbered by the original upgrade.
+                target["legacy_execution_intent_id"] = intent
+                previous[validation_id] = (
+                    approval["attempt_no"],
+                    approval["execution_intent_id"],
+                )
+                continue
+            if number > 1:
+                target["legacy_execution_intent_id"] = intent
+                attempt = intent = f"{validation_id}:automatic:{number}"
+            target.update(
+                automatic_attempt_no=number,
+                attempt_no=number,
+                attempt_id=attempt,
+                execution_intent_id=intent,
+                previous_execution_intent_id=predecessor,
+            )
+            previous[validation_id] = (number, intent)
+        if not previous:
+            return ticket
+        self._persist_iteration_ticket(working)
+        return working
 
     def list_approval_requests(self, ticket_id: str) -> list[ApprovalRequest]:
         with self._lock:
@@ -2893,7 +3124,7 @@ class TicketStore:
                     "record_version": current.record_version + 1,
                 }
             )
-            raw[approval_request_id] = resolved.model_dump(mode="json")
+            raw[approval_request_id] = _updated_approval_entry(current_raw, resolved)
             ticket.updated_at = datetime.now(timezone.utc)
             self._persist_ticket(ticket)
             self._audit_log(

@@ -119,6 +119,52 @@ def test_version_six_upgrade_indexes_the_ordered_causal_scan(
         assert "TEMP B-TREE" not in plan
 
 
+@pytest.mark.parametrize(
+    ("state", "intent"),
+    [
+        ("lease_acquired", "legacy-intent"),
+        ("prepared", "val:automatic:2"),
+        ("side_effect_started", "val:apr-old"),
+    ],
+)
+def test_upgrade_reserves_validation_until_preexisting_attempt_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, intent: str
+) -> None:
+    path = tmp_path / "upgrade.db"
+    key = f"benchmark-execution:T:{intent}"
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", 7)
+        with TraceStore(path) as old:
+            old._connection.execute(
+                "INSERT INTO operations(operation_key,request_hash,state,owner,fencing_generation) "
+                "VALUES (?, 'hash', ?, 'old', 1)",
+                (key, state),
+            )
+
+    def acquire(registry: TraceStore, intent: str):
+        return registry.acquire_operation_result(
+            f"benchmark-execution:T:{intent}",
+            "hash",
+            "worker",
+            60,
+            ("val", "legacy-intent"),
+        )
+
+    with TraceStore(path) as registry:
+        blocker, status = acquire(registry, "opaque-1")
+        assert (blocker.operation_key, status) == (key, "attempt_in_progress")
+        registry.reconcile(key, "old", 1, {}, outcome="failure")
+        first, status = acquire(registry, "opaque-1")
+        assert status == "acquired"
+    with TraceStore(path) as registry:
+        second, status = acquire(registry, "opaque-2")
+        assert (second.operation_key, status) == (
+            first.operation_key,
+            "attempt_in_progress",
+        )
+        assert registry.get_operation("benchmark-execution:T:opaque-2") is None
+
+
 def test_failed_migration_is_wrapped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -182,3 +228,108 @@ def test_integrity_check_can_be_enabled(
         pass
 
     assert statements.count("PRAGMA integrity_check") == 2
+
+
+def test_upgrade_reserves_released_attempt_until_original_key_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "released.db"
+    key = "benchmark-execution:T:legacy"
+    successor = "benchmark-execution:T:val:automatic:2"
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", 7)
+        with TraceStore(path) as old:
+            old._connection.execute(
+                "INSERT INTO operations(operation_key,request_hash,state,owner,fencing_generation) "
+                "VALUES (?, 'hash', 'released', '', 1)",
+                (key,),
+            )
+    with TraceStore(path) as registry:
+        blocker, status = registry.acquire_operation_result(
+            successor, "hash", "worker", 60, ("val", "legacy")
+        )
+        assert (blocker.operation_key, status) == (key, "attempt_in_progress")
+        assert registry.get_operation(successor) is None
+        resumed, status = registry.acquire_operation_result(
+            key, "hash", "worker", 60, ("val", "legacy")
+        )
+        assert status == "acquired"
+        assert resumed.fencing_generation == 2
+        registry.fail(key, "worker", resumed.fencing_generation, {})
+        acquired, status = registry.acquire_operation_result(
+            successor, "hash", "worker", 60, ("val", "legacy")
+        )
+        assert (acquired.operation_key, status) == (successor, "acquired")
+
+
+@pytest.mark.parametrize("version", [7, 8])
+def test_upgrade_reserves_full_legacy_intent_and_both_supplied_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int
+) -> None:
+    path = tmp_path / "aliases.db"
+    prefix = "benchmark-execution:T:"
+    key = prefix + "legacy:foo"
+    aliases = ("val", "legacy:foo")
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", version)
+        with TraceStore(path, trace_retention_days=0) as old:
+            old._connection.execute(
+                "INSERT INTO operations(operation_key,request_hash,state) VALUES (?, 'hash', 'released')",
+                (key,),
+            )
+            if version == 8:
+                old._connection.execute(
+                    "INSERT INTO benchmark_operation_scopes VALUES (?, ?)",
+                    (key, prefix + "legacy"),
+                )
+    for _ in range(2):
+        with TraceStore(path, trace_retention_days=0) as registry:
+            occupant, status = registry.acquire_operation_result(
+                prefix + "successor", "hash", "worker", 60, aliases
+            )
+            assert (occupant.operation_key, status) == (key, "attempt_in_progress")
+    with TraceStore(path, trace_retention_days=0) as registry:
+        original, status = registry.acquire_operation_result(
+            key, "hash", "worker", 60, aliases
+        )
+        assert status == "acquired"
+        registry.fail(key, "worker", original.fencing_generation, {})
+        successor, status = registry.acquire_operation_result(
+            prefix + "successor", "hash", "worker", 60, aliases
+        )
+        assert status == "acquired"
+    with TraceStore(path, trace_retention_days=0) as registry:
+        for alias in aliases:
+            occupant, status = registry.acquire_operation_result(
+                prefix + "third", "hash", "worker", 60, (alias, alias)
+            )
+            assert (occupant.operation_key, status) == (
+                successor.operation_key,
+                "attempt_in_progress",
+            )
+
+
+def test_scope_blocker_prefers_advanced_state_then_operation_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "occupants.db"
+    prefix = "benchmark-execution:T:val:"
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", 7)
+        with TraceStore(path, trace_retention_days=0) as old:
+            old._connection.executemany(
+                "INSERT INTO operations(operation_key,request_hash,state) VALUES (?, 'hash', ?)",
+                [
+                    (prefix + "apr-a", "released"),
+                    (prefix + "apr-c", "prepared"),
+                    (prefix + "apr-b", "prepared"),
+                ],
+            )
+    with TraceStore(path, trace_retention_days=0) as registry:
+        occupant, status = registry.acquire_operation_result(
+            prefix + "apr-new", "hash", "worker", 60, ("val", "val")
+        )
+        assert (occupant.operation_key, status) == (
+            prefix + "apr-b",
+            "attempt_in_progress",
+        )

@@ -34,6 +34,7 @@ def list_approvals(ticket_id: str, request: Request):
     }
 
 
+@router.post("/mint")
 @router.post("")
 def create_approval(ticket_id: str, body: CreateApprovalRequest, request: Request):
     ticket = _ticket(request, ticket_id)

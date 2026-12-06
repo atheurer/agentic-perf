@@ -950,6 +950,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/workspace/manager.py", "_slice_file", "filesystem"),
     ("providers/workspace/manager.py", "save_source_snapshot", "filesystem"),
     ("state_store/api/approvals.py", "consume_approval", "mutating_http_state"),
+    # Both POST /approvals and /approvals/mint enter this fenced writer.
     ("state_store/api/approvals.py", "create_approval", "mutating_http_state"),
     ("state_store/api/approvals.py", "resolve_approval", "mutating_http_state"),
     ("state_store/api/artifacts.py", "download_archive", "filesystem"),

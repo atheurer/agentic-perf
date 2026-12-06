@@ -390,12 +390,11 @@ class BenchmarkMCP:
                 )
             key = arguments["idempotency_key"]
             job = self.jobs_by_key.get(key)
-            if job is None:
-                job = {"mcp_job_id": "mcp-job-1"}
+            created = job is None
+            if created:
+                job = {"mcp_job_id": f"mcp-job-{len(self.jobs_by_key) + 1}"}
                 self.jobs_by_key[key] = job
-            return json.dumps(
-                {"created": job is not self.jobs_by_key.get(key), "job": job}
-            )
+            return json.dumps({"created": created, "job": job})
         if name == "get_run_status":
             index = min(
                 sum(1 for tool, _ in self.calls if tool == "get_run_status") - 1,

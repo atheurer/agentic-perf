@@ -13,7 +13,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -24,9 +24,12 @@ from agents.base import AgentAbortedError, HITLDriftError
 from agents.server_utils import build_skill_provider_async
 from paths import AGENTIC_PERF_HOME, LOCK_FILE, TRACE_SPOOL_DIR, resolve_state_store
 from providers.benchmark_identity import (
+    MalformedApprovalEnvelopeError,
+    attempt_record,
     benchmark_intent_identity,
     comparison_fingerprint,
     comparison_step_requested,
+    validation_approvals,
 )
 from providers.events import EventBus
 from providers.execution import (
@@ -723,14 +726,41 @@ def _comparison_operation_identity(
         "execution_plan_fingerprint"
     ):
         return None
+    return _validated_operation_identity(ticket_id, record)
+
+
+def _validated_operation_identity(
+    ticket_id: str, record: dict
+) -> tuple[str, str, dict]:
     return benchmark_intent_identity(
         ticket_id,
-        validation_id,
+        record["validation_id"],
         record,
         record["controller"],
         record["harness"],
         record.get("run_command") or "crucible run",
     )[:2] + (record,)
+
+
+def _comparison_attempts(
+    ticket_id: str, fields: dict, legacy_identity: tuple[str, str, dict]
+) -> Iterator[tuple[str, str, dict]]:
+    """Check consumed approvals newest first, including pre-upgrade executions."""
+    _, _, record = legacy_identity
+    approvals = validation_approvals(fields, record["validation_id"]).values()
+    seen = set()
+    for approval in sorted(
+        (item for item in approvals if item.get("consumed_at")),
+        key=lambda item: item.get("attempt_no") or 0,
+        reverse=True,
+    ):
+        execution = attempt_record(record, approval)
+        identity = _validated_operation_identity(ticket_id, execution)
+        if identity[0] not in seen:
+            seen.add(identity[0])
+            yield identity
+    if legacy_identity[0] not in seen:
+        yield legacy_identity
 
 
 def _comparison_receipt(
@@ -759,6 +789,11 @@ def _comparison_receipt(
     ):
         return None
     return {
+        **(
+            {"execution_intent_id": validation["execution_intent_id"]}
+            if validation.get("execution_intent_id")
+            else {}
+        ),
         "runfile_fingerprint": comparison_fingerprint(validation),
         "runfile": validation["run_file"],
         "validation_id": validation["validation_id"],
@@ -787,6 +822,11 @@ def _capture_step_results(
             else None
         )
         return {
+            **(
+                {"execution_intent_id": comparison_receipt["execution_intent_id"]}
+                if comparison_receipt and comparison_receipt.get("execution_intent_id")
+                else {}
+            ),
             "run_id": cf.get("run_id", ""),
             "benchmark_status": cf.get("benchmark_status", ""),
             "benchmark_duration": cf.get("benchmark_duration"),
@@ -1129,30 +1169,50 @@ async def _advance_plan(
                 if workload_group
                 else None
             )
+            blocker = "No matching successful durable execution receipt for this step and run."
             if identity is not None:
-                key, request_hash, validation = identity
                 try:
-                    op_response = await client.get(
-                        f"{store_url}/api/v1/traces/operations",
-                        params={"operation_key": key},
-                    )
-                    if op_response.status_code == 200:
-                        operation = op_response.json().get("operation") or {}
-                        comparison_receipt = _comparison_receipt(
-                            validation, cf, key, request_hash, operation
+                    for key, request_hash, validation in _comparison_attempts(
+                        ticket_id, cf, identity
+                    ):
+                        op_response = await client.get(
+                            f"{store_url}/api/v1/traces/operations",
+                            params={"operation_key": key},
                         )
-                except (httpx.HTTPError, ValueError, TypeError):
-                    logger.warning(
-                        "Could not verify benchmark operation for %s", ticket_id
+                        if op_response.status_code == 404:
+                            continue
+                        if op_response.status_code != 200:
+                            blocker = f"Lookup of {key} returned HTTP {op_response.status_code}."
+                            break
+                        payload = op_response.json()
+                        operation = (
+                            payload.get("operation")
+                            if isinstance(payload, dict)
+                            else None
+                        )
+                        if isinstance(operation, dict):
+                            comparison_receipt = _comparison_receipt(
+                                validation, cf, key, request_hash, operation
+                            )
+                        blocker = (
+                            f"Operation {key} has no matching successful completion."
+                        )
+                        break
+                except httpx.HTTPError as exc:
+                    blocker = (
+                        f"Benchmark operation lookup failed ({type(exc).__name__})."
                     )
+                except MalformedApprovalEnvelopeError:
+                    blocker = "Invalid benchmark attempt evidence (malformed_approval)."
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    blocker = "Invalid benchmark operation response."
             if comparison_receipt is None:
                 response = await client.post(
                     f"{store_url}/api/v1/tickets/{ticket_id}/transition",
                     json={
                         "status": "awaiting_customer_guidance",
                         "comment": (
-                            "The comparison benchmark has no matching successful "
-                            "durable execution receipt for this step and run. "
+                            f"{blocker} "
                             "Reconcile the run before resuming the comparison."
                         ),
                     },

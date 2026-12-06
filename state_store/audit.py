@@ -9,6 +9,7 @@ from typing import Any
 
 from paths import AUDIT_LOG
 from providers.event_projection import audit_to_trace, trace_to_audit
+from providers.tracing import TraceEventV1
 
 from .trace_store import TraceStore, TraceStoreWriteError
 
@@ -86,15 +87,24 @@ class AuditLog:
         ticket_id: str,
         data: dict[str, Any],
     ) -> None:
+        self.write_prepared(self.prepare_event(mutation, ticket_id, data))
+
+    def prepare_event(
+        self, mutation: str, ticket_id: str, data: dict[str, Any]
+    ) -> TraceEventV1:
+        """Capture the redacted event and original actor before a durable mutation."""
         with self._lock:
             if self._redactor:
                 data = self._redactor.redact(ticket_id, data)
             if self._process_identity:
                 data = {**data, "state_store": self._process_identity}
+            return audit_to_trace(ticket_id, mutation, get_actor(), data)
+
+    def write_prepared(self, event: TraceEventV1) -> None:
+        """Propagate write failures. Exact replay uses the original event ID."""
+        with self._lock:
             with self._trace_lock:
-                stored = self._trace_store.insert_event(
-                    audit_to_trace(ticket_id, mutation, get_actor(), data)
-                )
+                stored = self._trace_store.insert_event(event)
             self._seq = max(self._seq, stored.global_seq or 0)
 
     def read(
