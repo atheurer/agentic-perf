@@ -40,7 +40,7 @@ def dhcp_stdout(
     uuid: str,
     method: str,
     lease: str,
-    life: str,
+    life: str | None,
     *,
     device: str = "eno1",
     conn_rc: int = 0,
@@ -50,12 +50,13 @@ def dhcp_stdout(
     life_rc: int = 0,
 ) -> str:
     """Build the base64-framed DHCP probe output the tool parses."""
+    life_text = "" if life is None else addr_result(device, life).stdout
     return (
         f"CONN {conn_rc} 0 {_b64(conn)}\n"
         f"UUID {uuid_rc} 0 {_b64(uuid)}\n"
         f"METHOD {method_rc} 0 {_b64(method)}\n"
         f"LEASE {lease_rc} 0 {_b64(lease)}\n"
-        f"LIFE {life_rc} 0 {_b64(addr_result(device, life).stdout)}\n"
+        f"LIFE {life_rc} 0 {_b64(life_text)}\n"
         "DONE\n"
     )
 
@@ -639,6 +640,7 @@ class TestNmVerifyInterfaceDhcp:
         )
         assert result["all_ok"] is False
         assert result["checks"]["dhcp"]["ipv4_method"] == "manual"
+        assert result["checks"]["dhcp"]["error"] == "ipv4.method is manual, not auto"
         assert result["checks"]["dhcp"]["ok"] is False
 
     @pytest.mark.asyncio
@@ -915,8 +917,28 @@ class TestNmVerifyInterfaceDhcpFraming:
         assert result["all_ok"] is False
         assert result["checks"]["dhcp"]["ok"] is False
         assert result["checks"]["dhcp"]["ipv4_method"] == "manual"
+        assert result["checks"]["dhcp"]["error"] == "ipv4.method is manual, not auto"
         assert result["checks"]["dhcp"]["dhcp4_lease"] is False
         assert result["checks"]["dhcp"]["dynamic_address"] is False
+
+    @pytest.mark.asyncio
+    async def test_empty_life_payload_preserves_lease(self) -> None:
+        handlers = self._handlers(
+            dhcp_stdout(
+                "profile", "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d", "auto", LEASE, None
+            )
+        )
+        result = await handlers["nm_verify_interface"](
+            host="host", interface="eno1", expected_dhcp=True
+        )
+        dhcp = result["checks"]["dhcp"]
+        assert dhcp["error"] == "no live IPv4 address"
+        assert dhcp["dhcp4_lease"] is True
+        assert dhcp["lease_details"]["ip_address"] == "192.0.2.10"
+        assert dhcp["dynamic_address"] is False
+        assert dhcp["matched_live_address"] is None
+        assert dhcp["ok"] is False
+        assert result["all_ok"] is False
 
     @pytest.mark.asyncio
     async def test_probe_failures_are_reported_not_read_as_no_lease(self):
@@ -1162,6 +1184,7 @@ class TestNmVerifyInterfaceDhcpFraming:
             ("192.0.2.10", 32, True),
             ("192.0.2.10", 25, False),
             ("192.0.2.12", 32, False),
+            ("192.0.2.10/24", 25, True),
             ("192.0.2.10/24", 32, True),
             ("192.0.2.10/32", 24, True),
             ("192.0.2.10/25", 32, False),

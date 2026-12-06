@@ -5196,17 +5196,23 @@ def _nm_dhcp_check(result: SSHResult, interface: str) -> dict:
                 error = f"DHCP4 lease probe failed (exit {lease_rc})"
             elif life_rc:
                 error = f"address lifetime probe failed (exit {life_rc})"
+            elif method and method != "auto":
+                error = f"ipv4.method is {method}, not auto"
             else:
-                device = _ip_device_name(life_text, interface)
+                device = (
+                    _ip_device_name(life_text, interface) if life_text else interface
+                )
                 if device is None:
                     error = "address lifetime probe returned unexpected device"
                 else:
+                    if not life_text:
+                        error = "no live IPv4 address"
                     try:
                         lease_details, matched_address = _nm_live_lease(
                             lease_text, life_text, device
                         )
                     except ValueError as exc:
-                        error = str(exc)
+                        error = error or str(exc)
     return {
         "connection": conn_name,
         "connection_uuid": conn_uuid,
@@ -5239,12 +5245,16 @@ async def nm_verify_interface(
 
     expected_dhcp=True requires an active NetworkManager connection resolved by
     UUID, ipv4.method auto, and a live IPv4 address matching the DHCP4.OPTION
-    lease IP and prefix. A bare point-to-point local IP uses the peer prefix,
-    or the lease mask for a /32 peer. Finite leases require a dynamic address
-    with positive valid_lft bounded by the granted duration. Infinite leases
+    lease IP and prefix. For point-to-point addresses the local IP must match.
+    Either an explicit local prefix or the peer prefix may match the lease mask.
+    A bare local IP with a /32 peer may also use the lease mask. Finite leases
+    require a dynamic address with positive valid_lft bounded by the granted
+    duration. Infinite leases
     (including legacy duration 0) require valid_lft forever and may appear
     permanent. checks["dhcp"]["ok"] is the DHCP verdict and all_ok combines
-    all checks. dhcp4_lease and dynamic_address describe partial evidence.
+    all checks. dhcp4_lease means the lease options were parsed. dynamic_address
+    means a lease-matching live IPv4 address was found. For an infinite lease
+    it can be true while matched_live_address.dynamic (the kernel flag) is false.
 
     When neither address assertion is requested, the IP status is
     "not_requested" and all_ok asserts nothing about addresses.
