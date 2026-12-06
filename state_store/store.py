@@ -118,6 +118,13 @@ class TicketDispatchBlocked(Exception):
     pass
 
 
+def _updated_approval_entry(previous: dict, approval: ApprovalRequest) -> dict:
+    entry = approval.model_dump(mode="json")
+    if "audit_pending" in previous:
+        entry["audit_pending"] = previous["audit_pending"]
+    return entry
+
+
 def _derive_mv_params_roles(run_file: object) -> dict[str, list[str]]:
     """Derive the multiplex role map of a validated run file (#1385).
 
@@ -384,7 +391,7 @@ class TicketStore:
                 and current.expires_at is not None
                 and current.expires_at <= now
             ):
-                raw[approval_id] = current.model_copy(
+                expired = current.model_copy(
                     update={
                         "status": "expired",
                         "resolved_at": now,
@@ -392,7 +399,8 @@ class TicketStore:
                         "resolution_reason": "approval request expired",
                         "record_version": current.record_version + 1,
                     }
-                ).model_dump(mode="json")
+                )
+                raw[approval_id] = _updated_approval_entry(value, expired)
                 self._audit_log(
                     "approval_expired",
                     ticket.id,
@@ -2765,7 +2773,7 @@ class TicketStore:
             current = ApprovalRequest.model_validate(value)
             if validation_id is not None and current.validation_id != validation_id:
                 continue
-            raw[approval_id] = current.model_copy(
+            cancelled = current.model_copy(
                 update={
                     "status": "cancelled",
                     "resolved_at": now,
@@ -2773,7 +2781,8 @@ class TicketStore:
                     "resolution_reason": reason,
                     "record_version": current.record_version + 1,
                 }
-            ).model_dump(mode="json")
+            )
+            raw[approval_id] = _updated_approval_entry(value, cancelled)
             # Keep cancellation causal and durable; approval data remains
             # queryable without relying on comment ordering.
             self._audit_log(
@@ -2916,7 +2925,7 @@ class TicketStore:
                     "record_version": current.record_version + 1,
                 }
             )
-            raw[approval_request_id] = consumed.model_dump(mode="json")
+            raw[approval_request_id] = _updated_approval_entry(value, consumed)
             ticket.updated_at = datetime.now(timezone.utc)
             if is_kernel:
                 # Reuse the protected ticket writer: it reconciles replacement
@@ -3115,7 +3124,7 @@ class TicketStore:
                     "record_version": current.record_version + 1,
                 }
             )
-            raw[approval_request_id] = resolved.model_dump(mode="json")
+            raw[approval_request_id] = _updated_approval_entry(current_raw, resolved)
             ticket.updated_at = datetime.now(timezone.utc)
             self._persist_ticket(ticket)
             self._audit_log(

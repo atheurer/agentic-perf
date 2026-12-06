@@ -24,6 +24,7 @@ from agents.base import AgentAbortedError, HITLDriftError
 from agents.server_utils import build_skill_provider_async
 from paths import AGENTIC_PERF_HOME, LOCK_FILE, TRACE_SPOOL_DIR, resolve_state_store
 from providers.benchmark_identity import (
+    MalformedApprovalEnvelopeError,
     attempt_record,
     benchmark_intent_identity,
     comparison_fingerprint,
@@ -1201,8 +1202,10 @@ async def _advance_plan(
                     blocker = (
                         f"Benchmark operation lookup failed ({type(exc).__name__})."
                     )
-                except (TypeError, ValueError) as exc:
-                    blocker = f"Invalid benchmark attempt evidence ({exc})."
+                except MalformedApprovalEnvelopeError:
+                    blocker = "Invalid benchmark attempt evidence (malformed_approval)."
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    blocker = "Invalid benchmark operation response."
             if comparison_receipt is None:
                 response = await client.post(
                     f"{store_url}/api/v1/tickets/{ticket_id}/transition",

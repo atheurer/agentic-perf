@@ -65,7 +65,7 @@ def approval_creation_time(approval: dict) -> datetime | None:
 
 
 class MalformedApprovalEnvelopeError(ValueError):
-    """A persisted approval audit marker cannot be decoded for repair."""
+    """A persisted approval entry or its audit marker is malformed."""
 
     def __init__(self) -> None:
         super().__init__("malformed_approval")
@@ -140,18 +140,18 @@ def validation_approvals(fields: dict, validation_id: str | None) -> dict[str, d
     """Validate the approvals for this run file before selecting any attempt."""
     requests = fields.get("approval_requests", {})
     if not isinstance(requests, dict):
-        raise ValueError("malformed_approval")
+        raise MalformedApprovalEnvelopeError()
     approvals = {}
     for key, item in requests.items():
         if not isinstance(key, str) or not isinstance(item, dict):
-            raise ValueError("malformed_approval")
+            raise MalformedApprovalEnvelopeError()
         approval_audit_envelopes(item)
         if (
             item.get("validation_id") == validation_id
             and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
         ):
             if not _valid_attempt_identity(item, key):
-                raise ValueError("malformed_approval")
+                raise MalformedApprovalEnvelopeError()
             approvals[key] = item
     return approvals
 

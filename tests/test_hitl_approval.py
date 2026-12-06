@@ -2,11 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
+from providers.benchmark_identity import (
+    MalformedApprovalEnvelopeError,
+    validation_approvals,
+)
+from providers.tracing import TraceEventV1
+from state_store.audit import AuditLog
 from state_store.models import (
     AcquireOrchestratorLeaseRequest,
     ApprovalRequest,
@@ -175,6 +183,114 @@ def test_resuming_to_previous_status_preserves_pending_approval(tmp_path):
     )
 
     assert store.list_approval_requests(ticket.id)[0].status == "pending"
+
+
+@pytest.fixture
+def pending_approval(
+    tmp_path: Path,
+) -> Iterator[tuple[TicketStore, AuditLog, ApprovalRequest, dict]]:
+    audit = AuditLog(path=tmp_path / "audit.jsonl")
+    try:
+        store = TicketStore(persist_dir=tmp_path, audit_log=audit)
+        ticket = store.create_ticket(
+            CreateTicketRequest(summary="repair", description="")
+        )
+        approval = ApprovalRequest(
+            approval_request_id="apr-" + "a" * 32,
+            ticket_id=ticket.id,
+            validation_id="val-1",
+            presented_run_file_digest="a" * 64,
+            execution_intent_digest="b" * 64,
+        )
+        event = audit.prepare_event(
+            "approval_requested",
+            ticket.id,
+            {"approval_request_id": approval.approval_request_id},
+        )
+        marker = {"audit": event.model_dump(mode="json")}
+        ticket.custom_fields["approval_requests"] = {
+            approval.approval_request_id: {
+                **approval.model_dump(mode="json"),
+                "audit_pending": marker,
+            }
+        }
+        store._persist_ticket(ticket)
+        yield store, audit, approval, marker
+    finally:
+        audit.close()
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_resolution_preserves_pending_approval_audit(
+    pending_approval: tuple[TicketStore, AuditLog, ApprovalRequest, dict],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    malformed: bool,
+) -> None:
+    store, audit, approval, marker = pending_approval
+    ticket_id, approval_id = approval.ticket_id, approval.approval_request_id
+    with monkeypatch.context() as patch:
+        if malformed:
+            store._tickets[ticket_id].custom_fields["approval_requests"][approval_id][
+                "audit_pending"
+            ] = "broken"
+        else:
+            # A normal lookup repairs valid markers before resolution sees them.
+            patch.setattr(store, "_record_approval_requested", lambda *_: None)
+        store.resolve_approval_request(
+            ticket_id,
+            approval_id,
+            ResolveApprovalRequest(decision="approved"),
+            resolved_by="alice",
+        )
+
+    stored = json.loads((tmp_path / f"{ticket_id}.json").read_text())["custom_fields"][
+        "approval_requests"
+    ][approval_id]
+    assert stored["status"] == "approved"
+    assert stored["audit_pending"] == ("broken" if malformed else marker)
+    assert not any(e["mutation"] == "approval_requested" for e in audit.read(ticket_id))
+    fields = store.get_ticket(ticket_id).custom_fields
+    if malformed:
+        assert fields["approval_requests"][approval_id]["audit_pending"] == "broken"
+        with pytest.raises(MalformedApprovalEnvelopeError):
+            validation_approvals(fields, approval.validation_id)
+    else:
+        assert "audit_pending" not in fields["approval_requests"][approval_id]
+        store.get_ticket(ticket_id)
+        assert [e["mutation"] for e in audit.read(ticket_id)].count(
+            "approval_requested"
+        ) == 1
+
+
+def test_get_ticket_propagates_approval_audit_write_failure(
+    pending_approval: tuple[TicketStore, AuditLog, ApprovalRequest, dict],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, audit, approval, marker = pending_approval
+    ticket_id, approval_id = approval.ticket_id, approval.approval_request_id
+
+    def fail_write(event: TraceEventV1) -> None:
+        raise OSError("approval audit unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "write_prepared", fail_write)
+        with pytest.raises(OSError, match="approval audit unavailable"):
+            store.get_ticket(ticket_id)
+
+    stored = json.loads((tmp_path / f"{ticket_id}.json").read_text())
+    assert (
+        stored["custom_fields"]["approval_requests"][approval_id]["audit_pending"]
+        == marker
+    )
+    assert not any(e["mutation"] == "approval_requested" for e in audit.read(ticket_id))
+    for _ in range(2):
+        fields = store.get_ticket(ticket_id).custom_fields
+        assert "audit_pending" not in fields["approval_requests"][approval_id]
+    assert [e["mutation"] for e in audit.read(ticket_id)].count(
+        "approval_requested"
+    ) == 1
 
 
 @pytest.mark.parametrize("kind", ["audit", "trace"])

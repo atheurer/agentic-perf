@@ -73,6 +73,7 @@ from agents.tool_ownership import (
 )
 from providers.benchmark_identity import (
     AUTOMATIC_APPROVAL_SUMMARY,
+    MalformedApprovalEnvelopeError,
     attempt_record,
     comparison_fingerprint,
     comparison_step_requested,
@@ -4696,8 +4697,8 @@ async def execute_benchmark(
         validation = _validation_records.get(validation_id, {})
     try:
         approvals = validation_approvals(fields, validation_id)
-    except ValueError as exc:
-        return json.dumps({"status": "rejected", "reason_code": str(exc)})
+    except MalformedApprovalEnvelopeError:
+        return json.dumps({"status": "rejected", "reason_code": "malformed_approval"})
     automatic = (fields.get("directives") or {}).get("user_pre_run_approval") is False
     automatic_attempt_no = 1
     if approval_request_id:

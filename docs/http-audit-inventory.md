@@ -101,7 +101,9 @@ IDs on both envelopes before writing either. An identity mismatch leaves the
 marker in place and reports which envelope needs repair.
 
 A ticket with a malformed pending audit envelope remains readable with the
-marker intact. Execution and comparison validate the stored envelopes and
-approval entries before looking up any operation. A malformed envelope or
+marker intact. Resolving, consuming, expiring, or cancelling the approval
+preserves any pending marker until repair succeeds. Execution and comparison
+validate the stored envelopes and approval entries before looking up any
+operation. A malformed envelope or
 non-object approval entry rejects execution with `malformed_approval` and
 pauses comparison for customer guidance.

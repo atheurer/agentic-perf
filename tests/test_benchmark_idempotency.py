@@ -2485,3 +2485,27 @@ async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
         assert operation is None
         assert json.loads(rejection)["reason_code"] == "malformed_approval"
     assert len(case.calls) == 1
+
+
+async def test_execute_uses_typed_approval_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from providers.benchmark_identity import MalformedApprovalEnvelopeError
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    error = MalformedApprovalEnvelopeError()
+    error.args = ("internal decoder detail",)
+
+    def fail_validation(fields: dict, validation_id: str) -> dict:
+        raise error
+
+    monkeypatch.setattr(benchmark_server, "validation_approvals", fail_validation)
+    assert await case.execute() == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    error = ValueError("unrelated validation failure")
+    with pytest.raises(ValueError, match="unrelated validation failure"):
+        await case.execute()
