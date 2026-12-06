@@ -460,6 +460,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("cli.py", "cmd_archive", "mutating_http_state"),
     ("cli.py", "cmd_claim_ticket", "mutating_http_state"),
     ("cli.py", "cmd_cleanup", "cloud_resource"),
+    ("cli.py", "cmd_correct_hosts", "mutating_http_state"),
     ("cli.py", "cmd_deny", "mutating_http_state"),
     ("cli.py", "cmd_group", "mutating_http_state"),
     ("cli.py", "cmd_handoff", "mutating_http_state"),
@@ -3119,6 +3120,12 @@ INVENTORY_DISPOSITIONS = {
         "system_only",
         "orchestration-maintainers",
         "cli.py:cmd_cleanup",
+        "2027-12-31",
+    ),
+    ("cli.py", "cmd_correct_hosts", "mutating_http_state"): (
+        "system_only",
+        "orchestration-maintainers",
+        "cli.py:cmd_correct_hosts",
         "2027-12-31",
     ),
     ("cli.py", "cmd_deny", "mutating_http_state"): (

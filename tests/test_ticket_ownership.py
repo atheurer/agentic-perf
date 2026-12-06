@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from uuid import uuid4
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -632,6 +635,109 @@ class TestLegacyMode:
 
 
 class TestHostBindingsRegistry:
+    def test_operator_correction_stamps_only_changes_and_obeys_fences(self):
+        from providers.host_identity import host_bindings_fingerprint
+
+        app = create_app(initialize_immediately=True)
+        client = _user_client(app, app.state.api_token)
+        ticket_id = _create_ticket(client)
+        path = f"/api/v1/tickets/{ticket_id}/host-bindings"
+        initial = {
+            "H1": {"host": "keep.test", "provenance": {"source": "allocation"}},
+            "H2": {"host": "old.test"},
+        }
+        source = "authorized_operator_correction"
+        bindings = {
+            **initial,
+            "H2": {"host": "new.test", "provenance": {"actor": "forged"}},
+            "H3": {"host": "extra.test"},
+        }
+        body = {"source": source, "bindings": bindings, "expected_bindings": initial}
+        assert (
+            client.patch(
+                path, json={"source": source, "bindings": bindings}
+            ).status_code
+            == 422
+        )
+        client.patch(
+            path,
+            json={
+                "source": "ticket_allocation",
+                "bindings": initial,
+                "expected_bindings": {},
+            },
+        ).raise_for_status()
+        assert (
+            client.patch(path, json={**body, "expected_bindings": {}}).status_code
+            == 409
+        )
+        stale_claim = client.patch(
+            path,
+            json=body,
+            headers={
+                "X-Agentic-Perf-Orchestrator-Session": str(uuid4()),
+                "X-Agentic-Perf-Orchestrator-Epoch": "1",
+                "X-Agentic-Perf-Claim-Id": "stale",
+            },
+        )
+        assert stale_claim.status_code == 409
+        assert stale_claim.json()["detail"]["reason"] == "not_leader"
+
+        client.post(
+            f"{path}/launch-fence",
+            json={
+                "launch_id": "launch-1",
+                "validation_id": "val-1",
+                "host_bindings_fingerprint": host_bindings_fingerprint(initial),
+            },
+        ).raise_for_status()
+        blocked = client.patch(path, json=body)
+        assert blocked.status_code == 409
+        assert "fenced" in blocked.text
+        assert (
+            app.state.store.get_ticket(ticket_id).custom_fields["host_bindings"]
+            == initial
+        )
+        client.delete(f"{path}/launch-fence/launch-1").raise_for_status()
+
+        response = client.patch(path, json=body)
+        response.raise_for_status()
+        stored = response.json()["custom_fields"]["host_bindings"]
+        assert stored["H1"] == initial["H1"]
+        for ref in ("H2", "H3"):
+            assert stored[ref]["host"] == bindings[ref]["host"]
+            provenance = stored[ref]["provenance"]
+            assert provenance["actor"] == "deployment"
+            assert provenance["source"] == source
+            assert datetime.fromisoformat(provenance["recorded_at"]).tzinfo is not None
+
+        records = [
+            entry["data"]
+            for entry in app.state.audit_log.read(ticket_id)
+            if entry["mutation"] == "host_bindings_updated"
+            and entry["data"]["source"] == source
+        ]
+        assert len(records) == 1
+        assert records[0]["actor"] == "deployment"
+        assert records[0]["references"] == ["H1", "H2", "H3"]
+
+    def test_operator_correction_forbidden_in_multi_user_mode(self, admin_client, app):
+        owner = _user_client(app, _create_user(admin_client, "operator-test-owner"))
+        ticket_id = _create_ticket(owner)
+        for client in (admin_client, owner):
+            result = client.patch(
+                f"/api/v1/tickets/{ticket_id}/host-bindings",
+                json={
+                    "source": "authorized_operator_correction",
+                    "bindings": {"H1": {"host": "new.test"}},
+                    "expected_bindings": {},
+                },
+            )
+            assert result.status_code == 403
+        assert (
+            "host_bindings" not in app.state.store.get_ticket(ticket_id).custom_fields
+        )
+
     def test_registry_requires_conditional_writer_and_is_ticket_scoped(
         self, admin_client
     ):

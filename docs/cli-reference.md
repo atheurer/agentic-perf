@@ -121,6 +121,22 @@ python3 cli.py list -s executing_benchmark   # Only running benchmarks
 python3 cli.py list -s closed                # Completed tickets
 ```
 
+## correct-hosts
+
+Use the configured deployment credential to correct a single-user ticket's host
+registry. Read `custom_fields.host_bindings` from `GET /api/v1/tickets/{id}`.
+Pass that exact JSON object to `--expected` (use `{}` for an empty registry).
+Start the replacement from the same snapshot, keeping every entry you intend
+to retain. Omitting a reference from the replacement removes it.
+
+```bash
+agentic-perf correct-hosts PERF-EXAMPLE --expected '{}' \
+  --bindings-json '{"H1":{"host":"lab-client","roles":["client"]}}'
+```
+
+HTTP 409 means the snapshot changed or a fence prevented the write. Check the
+ticket and review the current snapshot before retrying.
+
 ## show
 
 Display full ticket details including custom fields and comments.
@@ -423,7 +439,7 @@ after parser changes (the command set is coordinated with issue #651):
 
 ```bash
 python3 cli.py --help
-for command in submit list show watch reply approve deny abort stop stop-all \
+for command in submit list show correct-hosts watch reply approve deny abort stop stop-all \
   transcript health user group whoami handoff claim archive cleanup; do
   python3 cli.py "$command" --help >/dev/null || exit 1
 done

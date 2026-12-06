@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -223,3 +225,31 @@ class _ResourceSSH:
         else:
             stdout = ""
         return SimpleNamespace(exit_code=0, stdout=stdout, stderr="")
+
+
+def test_agent_registry_writers_have_fixed_application_sources() -> None:
+    writers = {}
+    for path in (Path(__file__).parents[1] / "agents").rglob("*.py"):
+        code = path.read_text()
+        assert "authorized_operator_correction" not in code
+        if "/host-bindings" not in code:
+            continue
+        for call in ast.walk(ast.parse(code)):
+            if not isinstance(call, ast.Call) or not isinstance(
+                call.func, ast.Attribute
+            ):
+                continue
+            if call.func.attr != "patch" or "/host-bindings" not in ast.unparse(
+                call.args[0]
+            ):
+                continue
+            payload = next(kw.value for kw in call.keywords if kw.arg == "json")
+            assert isinstance(payload, ast.Dict)
+            keys = [ast.literal_eval(key) for key in payload.keys]
+            source = ast.literal_eval(payload.values[keys.index("source")])
+            writers.setdefault(path.parent.name, []).append(source)
+    assert writers == {
+        "benchmark": ["crucible_run_config"],
+        "triage": ["ticket_allocation"],
+        "resource": ["resource_allocation"],
+    }
