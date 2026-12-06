@@ -28,7 +28,7 @@ def test_fragment_uses_served_context_refs() -> None:
     assert "docs/run-files" in prompt
     assert "docs/endpoints" in prompt
     assert "docs/tool-collection" in prompt
-    assert "benchmark/<name>" in prompt
+    assert "skill://software/controller/harness/crucible/benchmark/<name>" in prompt
     assert "parameter_validation" in prompt
     assert "runfile_contract" in prompt
 
@@ -86,7 +86,7 @@ def test_crucible_system_prompt_includes_mcp_context_guidance() -> None:
     prompt = agent._system_prompt(ticket)
 
     assert "docs/run-files" in prompt
-    assert "benchmark/<name>" in prompt
+    assert "skill://software/controller/harness/crucible/benchmark/<name>" in prompt
 
 
 def test_fragment_removes_legacy_controller_ssh_instructions() -> None:

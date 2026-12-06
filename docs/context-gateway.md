@@ -120,6 +120,15 @@ read an entrypoint. The gateway refreshes a controller snapshot when its stored
 subject differs from the requested subject, including a legacy snapshot with
 no subject when the request names one.
 
+Reading a bare Crucible metadata selector such as `benchmark/iperf` returns
+`selector_not_a_document` without contacting the controller. Bootstrap
+`harness/crucible` and follow the `read_action` for the relevant inventory
+(`benchmarks`, `tools`, or `endpoints`). If `benchmarks` lists `iperf`, call
+`get_skill_context(subject="harness/crucible", operation="read", ref="skill://software/controller/harness/crucible/benchmark/iperf")`
+for its `describe_benchmark` metadata, including `parameter_validation`. For a
+name listed in `tools`, read `skill://software/controller/harness/crucible/tools/<name>`
+with the same subject.
+
 Controller snapshot provenance records the effective source, subject, controller,
 and requested path. Host document snapshots also record the resolved path.
 MCP metadata snapshots record the tool, contract version, revision, and capture

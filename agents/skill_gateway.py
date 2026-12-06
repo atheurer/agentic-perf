@@ -49,6 +49,10 @@ SKILL_GATEWAY_TOOL_DESCRIPTION = """Retrieve subject guidance and software refer
 Bootstrap returns applicable bundled project and organization entrypoints,
 phase-compatible software entrypoints, and approved configuration-view refs.
 Follow each document or view's read_action using its tool and arguments.
+For installed metadata, follow the returned tools, benchmarks, or endpoints
+inventory read_action. For a name in the matching inventory, read
+skill://software/controller/<subject>/benchmark/<name> or
+skill://software/controller/<subject>/tools/<name> with the same subject.
 Project entries come from the explicit project manifest and are filtered by
 the server-owned phase and agent. Read a returned file ref; use
 operation='list' with a directory ref to see its immediate children. List results
@@ -270,7 +274,10 @@ def _software_path(ref: str, subject: str) -> str:
         # Older bootstrap responses used the Crucible prefix for every harness.
         prefix = _software_ref("")
     if not ref.startswith(prefix):
-        raise SkillGatewayError("invalid_ref", "Use a returned software document ref")
+        raise SkillGatewayError(
+            "invalid_ref",
+            "Use a canonical software document ref for this subject",
+        )
     relative = unquote(ref.removeprefix(prefix))
     from agents.server_utils import _controller_relative_path
 
@@ -3493,6 +3500,30 @@ async def skill_context_gateway(
                 return json.dumps({"found": True, "document": document})
             if not software_allowed:
                 raise SkillGatewayError("invalid_ref", "Source unavailable in phase")
+            if (
+                subject == "harness/crucible"
+                and not (path or from_ref)
+                and re.fullmatch(
+                    r"(?:tools|benchmark)/[A-Za-z0-9][A-Za-z0-9._-]{0,127}", ref
+                )
+            ):
+                return json.dumps(
+                    {
+                        "found": False,
+                        "subject": subject,
+                        "operation": operation,
+                        "ref": ref,
+                        "reason": "selector_not_a_document",
+                        "message": (
+                            "This is a metadata selector, not a document ref. "
+                            "Call get_skill_context(operation='bootstrap') for this subject and follow the "
+                            "returned inventory document read_actions for tools, benchmarks, or endpoints. "
+                            "For a name listed in the matching inventory, read "
+                            "skill://software/controller/<subject>/benchmark/<name> or "
+                            "skill://software/controller/<subject>/tools/<name> with the same subject."
+                        ),
+                    }
+                )
             if path:
                 if ref or not from_ref:
                     raise SkillGatewayError(

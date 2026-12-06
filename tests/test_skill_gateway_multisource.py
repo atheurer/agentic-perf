@@ -325,6 +325,17 @@ def test_gateway_surfaces_conflicts_and_agents_can_raise_hitl(tmp_path: Path) ->
     assert "does not break ties between peer sources" in REVIEW_SYSTEM_PROMPT
 
 
+def test_shared_gateway_description_is_harness_neutral(tmp_path: Path) -> None:
+    from agents.server_utils import build_skill_provider
+
+    provider = build_skill_provider(
+        catalog_only=True, resolve_source=False, zathras_home=str(tmp_path)
+    )
+    description = SKILL_GATEWAY_TOOL_DESCRIPTION.casefold()
+    for harness in provider.list_harnesses():
+        assert harness.casefold() not in description
+
+
 def test_resource_aws_guidance_is_retrieved_through_local_gateway(
     tmp_path: Path,
 ) -> None:

@@ -1106,19 +1106,9 @@ _CONTROLLER_METADATA_SELECTORS: tuple[dict[str, str], ...] = (
         "mcp_tool": "list_tools",
     },
     {
-        "ref": "tools/<name>",
-        "description": "One Crucible tool's metadata",
-        "mcp_tool": "list_tools",
-    },
-    {
         "ref": "benchmarks",
         "description": "Installed benchmark inventory",
         "mcp_tool": "list_benchmarks",
-    },
-    {
-        "ref": "benchmark/<name>",
-        "description": "Benchmark metadata and validation rules",
-        "mcp_tool": "describe_benchmark",
     },
 )
 
@@ -1591,8 +1581,8 @@ async def controller_context_gateway(
         if selectors:
             metadata_action = (
                 "Installed benchmark metadata is available through the advertised "
-                "selectors; read 'benchmarks' to enumerate installed benchmarks, "
-                "then 'benchmark/<name>' for parameters and validation rules."
+                "selectors. Use the benchmarks document's returned read_action "
+                "to enumerate installed benchmarks."
             )
         else:
             metadata_action = (

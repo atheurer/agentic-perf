@@ -2642,7 +2642,7 @@ async def get_runfile_schema(harness: str = "crucible") -> str:
 
 @mcp.tool()
 async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str:
-    """Get the parameter definitions for a specific benchmark. For Crucible, use the gateway ref `benchmark/<name>`, which returns parameter validation rules, CDM/output metadata, and the benchmark description."""
+    """Get the parameter definitions for a specific benchmark. For Crucible, bootstrap harness/crucible, follow the benchmarks inventory read_action, then read skill://software/controller/harness/crucible/benchmark/<name> for a listed name."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
@@ -2653,8 +2653,10 @@ async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str
                 "harness": "crucible",
                 "message": (
                     "Crucible benchmark metadata is controller-sourced context. "
-                    "Read get_skill_context(subject='harness/crucible', "
-                    "operation='read', ref='benchmark/<name>') for the description, "
+                    "Call get_skill_context(subject='harness/crucible', "
+                    "operation='bootstrap') and follow the benchmarks inventory read_action. "
+                    "For a listed name, read skill://software/controller/harness/crucible/benchmark/<name> "
+                    "with the same subject for the benchmark description, "
                     "CDM/output metadata, and parameter_validation rules. Named "
                     "presets are not exposed; parameters that are omitted keep "
                     "their preset defaults automatically."
@@ -2751,6 +2753,8 @@ def _with_crucible_runfile_contract(
     result = json.loads(response)
     if not isinstance(result, dict):
         raise ValueError("Crucible context response must be a JSON object")
+    if result.get("reason") == "selector_not_a_document":
+        return response
     result["runfile_contract"] = (
         runfile_contract
         if runfile_contract is not None
@@ -3492,9 +3496,11 @@ async def get_tool_params(tool: str, harness: str = "crucible") -> str:
                 "harness": "crucible",
                 "message": (
                     "Crucible tool metadata is controller-sourced context. "
-                    "Read get_skill_context(subject='harness/crucible', "
-                    "operation='read', ref='tools/<tool>') for the tool metadata, "
-                    "and docs/tool-collection for the default tools and their "
+                    "Call get_skill_context(subject='harness/crucible', "
+                    "operation='bootstrap') and follow the tools inventory read_action. "
+                    "For a listed name, read skill://software/controller/harness/crucible/tools/<name> "
+                    "with the same subject for that tool's metadata. "
+                    "Consult docs/tool-collection for the default tools and their "
                     "common arguments."
                 ),
             }
