@@ -642,6 +642,7 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
     root: str | None = None
     root_handle: str | None = None
     handles: set[str] = set()
+    hooks: set[str] = set()
     leaves: list[dict[str, str]] = []
     for raw in output.splitlines():
         line = raw.strip()
@@ -658,14 +659,15 @@ def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
                 raise ValueError("multiple root qdiscs")
             root = kind
             root_handle = match["handle"]
-        elif kind not in {"clsact", "ingress"}:
-            # Ingress and classifier hooks are independent of TX queues.
+        elif kind in {"clsact", "ingress"}:
+            hooks.add(kind)
+        else:
             leaves.append({"kind": kind, "parent": match["parent"]})
     kinds = sorted({leaf["kind"] for leaf in leaves})
     return {
         "root": root,
         "root_handle": root_handle,
-        **({"handles": sorted(handles)} if strict else {}),
+        **({"handles": sorted(handles), "hooks": sorted(hooks)} if strict else {}),
         "leaves": leaves,
         "leaf_kinds": kinds,
         "uniform_leaf": kinds[0] if len(kinds) == 1 else None,

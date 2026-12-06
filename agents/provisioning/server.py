@@ -3542,6 +3542,7 @@ def _parse_preserve_multiqueue(value: object) -> bool:
 
 
 _SUPPORTED_TCP_QDISCS = {"fq", "fq_codel", "pfifo", "pfifo_fast", "sfq", "cake"}
+_KNOWN_CLASSLESS_QDISCS = _SUPPORTED_TCP_QDISCS | {"bfifo", "noqueue"}
 _CLASSFUL_QDISCS = {
     "mqprio",
     "multiq",
@@ -3698,6 +3699,35 @@ def _qdisc_replace_targets(
     return targets
 
 
+def _check_unknown_qdisc_classes(
+    output: str, visible: set[str], unknown: set[str]
+) -> None:
+    # tc names each class's owning qdisc kind. An mq parent's own classes
+    # are normal; a class owned by a would-be replacement is not.
+    classid = r"(?:[0-9a-fA-F]{1,4}:[0-9a-fA-F]{0,4}|:[0-9a-fA-F]{1,4})"
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(
+            rf"class\s+(\S+)\s+({classid})\s+(?:root|parent\s+{classid})(?:\s+.*)?",
+            line.strip(),
+        )
+        if not match or match[1] not in visible:
+            raise ValueError(f"unrecognized tc class output: {line}")
+        if match[1] in unknown:
+            raise _ProtectedQueueError(
+                f"{match[1]} owns class {match[2]}; refusing to flatten"
+            )
+
+
+def _check_qdisc_hooks(result: dict, snapshot: dict) -> None:
+    result["hooks"] = snapshot["hooks"]
+    if result["hooks"] != result["before_hooks"]:
+        raise ValueError(
+            f"expected hooks {result['before_hooks']}, saw {result['hooks']}"
+        )
+
+
 def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
     return [
         {
@@ -3716,6 +3746,7 @@ def _initial_tc_qdisc_result(interface: str | None, qdisc: str | None) -> dict:
         "leaves": None,
         "attempted_parents": [],
         "changed_parents": [],
+        "root_recreation_state": "not_attempted",
     }
 
 
@@ -3753,6 +3784,22 @@ async def _inspect_qdisc_targets(
                 raise ValueError(
                     f"expected mq root with {expected_queues} TX queues, saw {before['root']}"
                 )
+            # An unrecognized qdisc can expose classes without child qdiscs.
+            # Probe only when preservation depends on its classless status.
+            if preserve:
+                visible = {before["root"], *before["leaf_kinds"]}
+                unknown = visible - _KNOWN_CLASSLESS_QDISCS - {"mq"}
+                if unknown:
+                    classes = await _ssh.run(
+                        host,
+                        f"tc class show dev {shlex.quote(interface)} 2>&1",
+                        mutating=False,
+                    )
+                    if classes.exit_code:
+                        raise ValueError(
+                            f"tc class show: {_qdisc_command_error(classes)}"
+                        )
+                    _check_unknown_qdisc_classes(classes.stdout, visible, unknown)
             return before, targets, expected_queues
         except _IncompleteQdiscError:
             attempts -= 1
@@ -3780,6 +3827,7 @@ async def _apply_interface_qdisc(
             preserve_multiqueue,
             expected_queues=expected_queues,
         )
+        result["before_hooks"] = before["hooks"]
         if targets != ["root"]:
             result["before_leaves"] = _qdisc_result_leaves(before)
             # qdisc_lookup(0) returns NULL before mq_find can resolve a queue.
@@ -3787,9 +3835,13 @@ async def _apply_interface_qdisc(
             if int(before["root_handle"][:-1], 16) == 0:
                 handle = _free_mq_handle(before["handles"])
                 operation = f"tc qdisc replace dev {iface} root handle {handle} mq"
+                result["root_recreation_state"] = "unknown"
                 recreated = await _ssh.run(host, f"{operation} 2>&1")
                 if recreated.exit_code:
+                    if 0 < recreated.exit_code < 255:
+                        result["root_recreation_state"] = "failed"
                     raise ValueError(_qdisc_command_error(recreated))
+                result["root_recreation_state"] = "recreated"
                 result["recreated_root_handle"] = handle
                 operation = f"tc qdisc inspection after recreating mq {handle}"
                 before, targets, expected_queues = await _inspect_qdisc_targets(
@@ -3799,10 +3851,25 @@ async def _apply_interface_qdisc(
                     expected_queues=expected_queues,
                     expected_handle=handle,
                 )
+                _check_qdisc_hooks(result, before)
     except Exception as exc:
         result["error"] = _qdisc_diagnostic(
             f"{operation}: {str(exc) or type(exc).__name__}"
         )
+        if result["root_recreation_state"] == "unknown":
+            # A transport failure can follow a successful remote mutation.
+            # A snapshot aids recovery but cannot prove who changed the root.
+            try:
+                snapshot = await _ssh.run(host, show, timeout=10, mutating=False)
+                result["root_recreation_readback"] = (
+                    _qdisc_command_error(snapshot)
+                    if snapshot.exit_code
+                    else _qdisc_diagnostic(snapshot.stdout.strip())
+                )
+            except Exception as read_error:
+                result["root_recreation_readback"] = _qdisc_diagnostic(
+                    f"tc qdisc readback failed: {str(read_error) or type(read_error).__name__}"
+                )
         return result
 
     errors = []
@@ -3838,6 +3905,7 @@ async def _apply_interface_qdisc(
                 _qdisc_diagnostic(kind) for kind in effective_qdisc_kinds(after)
             ],
         )
+        _check_qdisc_hooks(result, after)
         if targets == ["root"]:
             if after["root"] != qdisc or effective_qdisc_kinds(after) != [qdisc]:
                 raise ValueError(

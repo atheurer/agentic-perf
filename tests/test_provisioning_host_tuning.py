@@ -652,22 +652,79 @@ class TestTuneTcp:
         assert result["tc_qdisc"]["leaves"] == []
         assert commands[:3] == [show, "tc qdisc replace dev eth0 root fq 2>&1", show]
 
-    @pytest.mark.parametrize("transport_error", [False, True])
-    async def test_mq_recreation_failure_has_no_grafts(
-        self, transport_error: bool
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            "qdisc custom_classful 10: root",
+            "qdisc mq 8001: root\nqdisc custom_classful 10: parent 8001:1",
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("class_dump", "code", "error"),
+        [
+            ("class custom_classful 10:1 root", 0, "owns class 10:1"),
+            ("unparseable", 0, "unrecognized tc class output"),
+            ("permission denied", 2, "permission denied"),
+            ("", 0, None),
+        ],
+    )
+    async def test_unknown_qdisc_requires_class_inspection(
+        self, layout: str, class_dump: str, code: int, error: str | None
     ) -> None:
-        commands = []
-        recreate = "tc qdisc replace dev eth0 root handle 8002: mq"
+        mq = "qdisc mq" in layout
+        shows = iter([layout, layout.replace("custom_classful", "fq")])
+        replacements = []
+        probes = []
 
         async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if command.startswith("tc qdisc show"):
+                return SSHResult(stdout=next(shows))
             if command.startswith("set -- /sys/class/net/"):
                 return SSHResult(stdout="1")
-            commands.append(command)
+            if command.startswith("tc class show"):
+                probes.append((command, kwargs.get("mutating")))
+                lines = ["class mq 8001:1 root leaf 10:"] if mq else []
+                return SSHResult(stdout="\n".join([*lines, class_dump]), exit_code=code)
+            if command.startswith("tc qdisc replace"):
+                replacements.append(command)
+            return SSHResult(stdout="fq")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        assert probes == [("tc class show dev eth0 2>&1", False)]
+        if error:
+            assert result["status"] == "error" and error in result["tc_qdisc"]["error"]
+            assert not replacements
+        else:
+            assert result["status"] == "ok", result["errors"]
+            target = "parent 8001:1" if mq else "root"
+            assert replacements == [f"tc qdisc replace dev eth0 {target} fq 2>&1"]
+
+    @pytest.mark.parametrize("drop_at", ["recreation", "readback"])
+    async def test_readback_requires_original_clsact_after_mq_recreation(
+        self, drop_at: str
+    ) -> None:
+        original = "qdisc mq 0: root\nqdisc fq 0: parent :1\nqdisc clsact ffff: parent ffff:fff1"
+        recreated = "qdisc mq 8001: root\nqdisc fq 0: parent 8001:1"
+        # Compare with the original hooks even if the new root's dump already lost one.
+        hooks = original.splitlines()[-1]
+        reads = iter(
+            [
+                original,
+                recreated if drop_at == "recreation" else recreated + "\n" + hooks,
+                recreated,
+            ]
+        )
+
+        async def run(host: str, command: str, **kwargs: object) -> SSHResult:
             if command.startswith("tc qdisc show"):
-                return SSHResult(stdout="qdisc mq 0: root\nqdisc fq 8001: parent :a")
-            if transport_error:
-                raise ConnectionError("connection lost")
-            return SSHResult(exit_code=2, stderr="device busy")
+                return SSHResult(stdout=next(reads))
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="1")
+            return SSHResult(stdout="fq")
 
         ssh = MockSSHExecutor()
         ssh.run = run
@@ -675,10 +732,60 @@ class TestTuneTcp:
             host="sut", interface="eth0", qdisc="fq"
         )
         tc = result["tc_qdisc"]
-        assert commands == ["tc qdisc show dev eth0 2>&1", recreate + " 2>&1"]
+        assert result["status"] == "error" and not tc["ok"]
+        assert tc["changed_parents"] == ([] if drop_at == "recreation" else ["8001:1"])
+        assert tc["root_recreation_state"] == "recreated"
+        assert tc["before_hooks"] == ["clsact"] and tc["hooks"] == []
+        assert "expected hooks" in tc["error"]
+
+    @pytest.mark.parametrize(
+        "failure", ["rejected", "exception", "disconnected", "timeout"]
+    )
+    async def test_mq_recreation_failure_has_no_grafts(self, failure: str) -> None:
+        commands = []
+        recreate = "tc qdisc replace dev eth0 root handle 8002: mq"
+        show = "tc qdisc show dev eth0 2>&1"
+        snapshot = "qdisc mq 8002: root " + "x" * 700
+
+        async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="1")
+            commands.append(command)
+            if command == show:
+                assert kwargs["mutating"] is False
+                return SSHResult(
+                    stdout="qdisc mq 0: root\nqdisc fq 8001: parent :a"
+                    if len(commands) == 1
+                    else snapshot
+                )
+            if failure == "exception":
+                raise ConnectionError("connection lost")
+            code = {"rejected": 2, "disconnected": 255, "timeout": -1}[failure]
+            return SSHResult(
+                exit_code=code,
+                stderr="device busy" if code == 2 else "transport failure",
+            )
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        tc = result["tc_qdisc"]
         assert not tc["ok"] and recreate in tc["error"]
-        assert ("connection lost" if transport_error else "device busy") in tc["error"]
         assert tc["attempted_parents"] == tc["changed_parents"] == []
+        if failure == "rejected":
+            assert (
+                tc["root_recreation_state"] == "failed" and "device busy" in tc["error"]
+            )
+            assert commands == [show, recreate + " 2>&1"]
+        else:
+            assert tc["root_recreation_state"] == "unknown"
+            assert tc["root_recreation_readback"] == snapshot[:500]
+            assert (
+                "connection lost" if failure == "exception" else "transport failure"
+            ) in tc["error"]
+            assert commands == [show, recreate + " 2>&1", show]
 
     @pytest.mark.parametrize(
         ("snapshot", "error"),

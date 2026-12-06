@@ -57,15 +57,27 @@ queue count, extra parents, or a count mismatch after the retries stops tuning.
 Readback checks the original parent set and queue count. Final host verification
 checks the leaves against the live TX queue count.
 
-An existing nonzero mq handle can be used directly. It leaves ingress and clsact alone. It refuses
-visible nested hierarchies and queue qdiscs of protected kinds.
+An existing nonzero mq handle can be used directly. The tool records the
+ingress and clsact hooks before mutation and checks them after root recreation
+and after grafting. A changed hook set fails verification. The result reports
+`before_hooks` and the last observed `hooks`.
+
+A root recreation with an ambiguous SSH outcome reports
+`root_recreation_state="unknown"` and attempts one read-only snapshot for
+`root_recreation_readback`. Inspect the interface before retrying. A confirmed
+replacement reports `recreated`, a command rejection reports `failed`, and an
+operation that skipped root recreation reports `not_attempted`.
 
 With preservation enabled, any visible child qdisc prevents replacement of
 a non-`mq` root. Even without a visible child, the guard protects known
 classful or graft-capable kinds at the root and at direct `mq` queue parents.
 These include `mqprio`, `multiq`, `taprio`, `cbs`, `prio`, `htb`, `netem`,
 `red`, `gred`, `choke`, `tbf`, and `sfb`. An unprotected non-`mq` root with no visible
-children can be replaced. Setting `preserve_multiqueue=False` explicitly
+children can be replaced. For an unfamiliar root or direct queue kind, the
+tool first runs `tc class show dev <interface>`. It permits replacement only
+when the class dump is readable and shows no classes owned by the unfamiliar
+kind. Classes of the surrounding `mq` root are expected. Known classless
+kinds such as `fq_codel` and `noqueue` skip this probe. Setting `preserve_multiqueue=False` explicitly
 replaces the whole root and discards its hierarchy.
 Use `tune_tcp` or `tune_hosts` with `interface` for both `mq` and plain roots.
 Do not run `tc qdisc replace` manually. The tools verify the live qdisc change
