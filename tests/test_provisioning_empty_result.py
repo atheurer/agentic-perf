@@ -215,8 +215,112 @@ class TestProvisioningSubmitValidation:
         assert "not allocated to this ticket" in error
         assert agent._update_fields.await_count == 2
 
+    @pytest.mark.asyncio
+    async def test_registered_host_refs_resolve_only_to_allocated_hosts(self):
+        agent = _make_agent()
+        agent._update_fields = AsyncMock()
+        agent._get_ticket = AsyncMock(
+            return_value={
+                "custom_fields": {
+                    "assigned_hardware_ips": {"controller": "ctrl", "targets": ["sut"]},
+                    "host_bindings": {
+                        "H1": {"host": "ctrl"},
+                        "H2": {"host": "sut"},
+                        "H3": {"host": "other"},
+                    },
+                }
+            }
+        )
+        response = _make_response(
+            _valid_complete_result(hosts_provisioned=["host_ref:H1", "host_ref:H2"])
+        )
+        assert (
+            await agent._validate_submit_call("TICKET", response.tool_calls[0]) is None
+        )
+        assert response.tool_calls[0].input["hosts_provisioned"] == [
+            "host_ref:H1",
+            "host_ref:H2",
+        ]
+        for host in ("host_ref:H3", "host_ref:H99", "host_ref:H0", "s"):
+            rejected = _make_response(_valid_complete_result(hosts_provisioned=[host]))
+            error = await agent._validate_submit_call("TICKET", rejected.tool_calls[0])
+            assert error is not None and "not allocated to this ticket" in error
+
 
 class TestProvisioningCompletion:
+    @pytest.mark.asyncio
+    async def test_host_ref_result_resolves_before_persistence_and_ssh_projection(self):
+        agent = _make_agent()
+        response = _make_response(
+            _valid_complete_result(hosts_provisioned=["host_ref:H1", "host_ref:H2"])
+        )
+        ticket = {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "ctrl", "targets": ["sut"]},
+                "ssh_hardware_ips": {"controller": "ctrl-ssh", "targets": ["sut-ssh"]},
+                "host_bindings": {"H1": {"host": "ctrl"}, "H2": {"host": "sut"}},
+            }
+        }
+        with (
+            patch.object(agent, "_update_fields", new_callable=AsyncMock) as fields,
+            patch.object(agent, "_add_comment", new_callable=AsyncMock),
+            patch.object(agent, "_transition_ticket", new_callable=AsyncMock),
+            patch.object(
+                agent, "_get_ticket", new_callable=AsyncMock, return_value=ticket
+            ),
+            patch.object(
+                agent,
+                "_plan_controls_next_transition",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            patch("providers.workspace.manager.WorkspaceManager"),
+        ):
+            await agent._handle_completion("TICKET", response)
+        stored = fields.await_args.args[1]
+        assert stored["provisioning_complete"] is True
+        assert stored["hosts_provisioned"] == ["ctrl", "sut"]
+        assert stored["ssh_hardware_ips"] == {
+            "controller": "ctrl-ssh",
+            "targets": ["sut-ssh"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_revoked_host_ref_cannot_complete_or_replace_hosts(self):
+        agent = _make_agent()
+        response = _make_response(
+            _valid_complete_result(hosts_provisioned=["host_ref:H1"])
+        )
+        ticket = {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "ctrl", "targets": []},
+                "host_bindings": {"H1": {"host": "other"}},
+            }
+        }
+        with (
+            patch.object(agent, "_update_fields", new_callable=AsyncMock) as fields,
+            patch.object(agent, "_add_comment", new_callable=AsyncMock),
+            patch.object(
+                agent, "_transition_ticket", new_callable=AsyncMock
+            ) as transition,
+            patch.object(
+                agent, "_get_ticket", new_callable=AsyncMock, return_value=ticket
+            ),
+            patch.object(
+                agent,
+                "_plan_controls_next_transition",
+                new_callable=AsyncMock,
+                return_value=False,
+            ),
+            patch("providers.workspace.manager.WorkspaceManager"),
+        ):
+            await agent._handle_completion("TICKET", response)
+        stored = fields.await_args.args[1]
+        assert stored["provisioning_complete"] is False
+        assert "hosts_provisioned" not in stored
+        assert "ssh_hardware_ips" not in stored
+        assert transition.await_args.args[1] == "awaiting_customer_guidance"
+
     @pytest.mark.asyncio
     async def test_jumpstarter_auto_completion_records_verification(self):
         agent = _make_agent()

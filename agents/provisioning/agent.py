@@ -12,11 +12,57 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
 from providers.events import EventBus
+from providers.host_identity import parse_host_ref_argument, resolve_app_host_reference
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
 
 from .prompts import PROVISIONING_BASE_PROMPT
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_provisioned_hosts(
+    hosts: list[str], custom_fields: dict[str, Any]
+) -> tuple[list[str], list[str]]:
+    """Resolve submitted handles at the boundary, then require allocation membership."""
+    allocation = custom_fields.get("assigned_hardware_ips", {})
+    assigned: set[str] = set()
+    if isinstance(allocation, dict):
+        controller = allocation.get("controller")
+        targets = allocation.get("targets", [])
+        if isinstance(controller, str) and controller.strip():
+            assigned.add(controller)
+        if isinstance(targets, list):
+            assigned.update(t for t in targets if isinstance(t, str) and t.strip())
+    if not assigned:
+        return [], [
+            "the ticket has no assigned_hardware_ips host identities; "
+            "request a resource or platform allocation before completing"
+        ]
+    resolved: list[str] = []
+    rejected: list[str] = []
+    for host in hosts:
+        ref = parse_host_ref_argument(host)
+        if ref:
+            identity, error = resolve_app_host_reference(
+                ref, custom_fields.get("host_bindings")
+            )
+            if error or identity is None:
+                rejected.append(host)
+                continue
+        else:
+            identity = host
+        if identity not in assigned:
+            rejected.append(host)
+        else:
+            resolved.append(identity)
+    if rejected:
+        return [], [
+            "hosts_provisioned contains hosts not allocated to this ticket: "
+            + ", ".join(sorted(set(rejected)))
+            + ". Use only assigned host identities or registered host references"
+        ]
+    return resolved, []
+
 
 # The only two tools NOT served by the provisioning MCP server (server.py) —
 # everything else the agent can call comes from that live connection.
@@ -1826,7 +1872,6 @@ class ProvisioningAgent(AgentBase):
             try:
                 ticket = await self._get_ticket(ticket_id)
                 custom_fields = ticket.get("custom_fields", {})
-                allocation = custom_fields.get("assigned_hardware_ips", {})
             except Exception as exc:
                 logger.warning(
                     "[provisioning] %s: unable to verify submitted hosts against "
@@ -1838,32 +1883,8 @@ class ProvisioningAgent(AgentBase):
                     "could not verify hosts_provisioned against the ticket allocation"
                 )
             else:
-                allocated_hosts: set[str] = set()
-                if isinstance(allocation, dict):
-                    controller = allocation.get("controller")
-                    targets = allocation.get("targets", [])
-                    if isinstance(controller, str) and controller.strip():
-                        allocated_hosts.add(controller)
-                    if isinstance(targets, list):
-                        allocated_hosts.update(
-                            target
-                            for target in targets
-                            if isinstance(target, str) and target.strip()
-                        )
-                if not allocated_hosts:
-                    errors.append(
-                        "the ticket has no assigned_hardware_ips host identities; "
-                        "request a resource or platform allocation before completing"
-                    )
-                else:
-                    unallocated_hosts = sorted(set(hosts) - allocated_hosts)
-                    if unallocated_hosts:
-                        errors.append(
-                            "hosts_provisioned contains hosts not allocated to this "
-                            "ticket: "
-                            + ", ".join(unallocated_hosts)
-                            + ". Use only assigned_hardware_ips identities"
-                        )
+                _, host_errors = _resolve_provisioned_hosts(hosts, custom_fields)
+                errors.extend(host_errors)
 
         if not errors and complete is True:
             (
@@ -2580,6 +2601,23 @@ class ProvisioningAgent(AgentBase):
                 ticket_cache,
                 refresh=not any(tc is checked_submit for tc in response.tool_calls),
             )
+        # Resolve handles again against current ticket state before persisting
+        # allocation identities or projecting resource-owned SSH endpoints.
+        reported_hosts = result.get("hosts_provisioned")
+        if reported_hosts and any(parse_host_ref_argument(h) for h in reported_hosts):
+            custom_fields = (ticket_cache or {}).get("custom_fields", {})
+            resolved_hosts, host_errors = _resolve_provisioned_hosts(
+                reported_hosts, custom_fields
+            )
+            if host_errors:
+                result = {**result, "hosts_provisioned": []}
+                prov_complete = False
+                verification = {
+                    "status": "not_verified",
+                    "details": "; ".join(host_errors),
+                }
+            else:
+                result = {**result, "hosts_provisioned": resolved_hosts}
         if is_kernel_step:
             # Code decides whether a kernel step is complete: the checkpoint,
             # not the model's summary, is the evidence.
