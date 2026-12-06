@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -236,6 +237,7 @@ class TestNmVerifyInterface:
             ("down", "down", "down"),
             ("type", "type", "type"),
             ("eth0.100", "eth0.100@eth0", "eth0.100"),
+            ("eno1@if3", "eno1@if3", "eno1"),
             ("enp5s0", "eno1@if3", "eno1"),
         ],
     )
@@ -243,11 +245,12 @@ class TestNmVerifyInterface:
         self, interface: str, header: str, primary: str
     ) -> None:
         link = f"2: {header}: <UP> mtu 1500 state UP\n"
-        if interface != primary:
-            link += f"    altname {interface}\n"
+        selector = interface.partition("@")[0]
+        if selector != primary:
+            link += f"    altname {selector}\n"
         ssh = MockSSHExecutor(
             results={
-                f"ip link show dev {interface} ": SSHResult(stdout=link),
+                f"ip link show dev {selector} ": SSHResult(stdout=link),
                 f"ip addr show dev {primary} ": addr_result(
                     primary, address_record("60sec")
                 ),
@@ -553,7 +556,7 @@ class TestNmVerifyInterfaceDhcp:
             "dhcp4_lease": True,
             "dynamic_address": True,
             "error": None,
-            "expected": "auto method with acquired DHCP4 lease and dynamic address",
+            "expected": "auto method with acquired DHCP4 lease and matching live address",
             "ok": True,
         }
         assert result["checks"]["ip"]["status"] == "checked"
@@ -738,7 +741,7 @@ class TestNmVerifyInterfaceDhcp:
                         "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
                         "auto",
                         LEASE,
-                        address_record("forever"),
+                        address_record("forever", flags=""),
                     )
                 ),
             }
@@ -831,7 +834,18 @@ class TestNmVerifyInterfaceDhcp:
         assert result["checks"]["ip"]["status"] == "checked"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("interface", ["eth0; reboot", "-brief", "", "eth0\n"])
+    @pytest.mark.parametrize(
+        "interface",
+        [
+            "eth0; reboot",
+            "-brief",
+            "",
+            "eth0\n",
+            "eno1@if3;bad",
+            "-brief@if3",
+            "eno1@-brief",
+        ],
+    )
     async def test_invalid_interface_rejected_before_ssh(self, interface: str) -> None:
         ssh = MockSSHExecutor()
         result = await make_handlers(ssh)["nm_verify_interface"](
@@ -888,9 +902,10 @@ class TestNmVerifyInterfaceDhcpFraming:
     async def test_probe_failures_are_reported_not_read_as_no_lease(self):
         uuid = "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d"
         for kwargs, expected in (
-            ({"method_rc": 1}, "ipv4.method probe failed"),
-            ({"lease_rc": 1}, "DHCP4 lease probe failed"),
-            ({"life_rc": 1}, "address lifetime probe failed"),
+            ({"conn_rc": 3}, "connection name probe failed (exit 3)"),
+            ({"method_rc": 5}, "ipv4.method probe failed (exit 5)"),
+            ({"lease_rc": 7}, "DHCP4 lease probe failed (exit 7)"),
+            ({"life_rc": 9}, "address lifetime probe failed (exit 9)"),
         ):
             handlers = self._handlers(
                 dhcp_stdout(
@@ -907,6 +922,7 @@ class TestNmVerifyInterfaceDhcpFraming:
             )
             assert result["all_ok"] is False
             assert result["checks"]["dhcp"]["error"] == expected
+            assert result["checks"]["dhcp"]["connection_uuid"] == uuid
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1006,13 +1022,44 @@ class TestNmVerifyInterfaceDhcpFraming:
                 "    inet6 2001:db8::1/64 scope global dynamic\n       valid_lft 60sec",
                 False,
             ),
-            (LEASE.replace("60", "infinite"), address_record("forever"), True),
-            (LEASE.replace("60", "4294967295"), address_record("forever"), True),
+            (LEASE, address_record("60sec").replace("/24", "/32"), False),
             (
-                LEASE.replace("60", "infinite"),
-                address_record("forever", flags=""),
+                LEASE,
+                address_record("60sec").replace("/24", "/32")
+                + address_record("60sec", "192.0.2.11", "secondary dynamic").replace(
+                    " eno1", " eno1:1"
+                ),
                 False,
             ),
+            (
+                LEASE,
+                address_record("60sec", "192.0.2.11")
+                + address_record("60sec", flags="secondary dynamic").replace(
+                    " eno1", " eno1:1"
+                ),
+                True,
+            ),
+            (
+                LEASE.replace("60", "INFINITE"),
+                address_record("forever", flags=""),
+                True,
+            ),
+            (
+                LEASE.replace("60", "4294967295"),
+                address_record("forever", flags=""),
+                True,
+            ),
+            (
+                LEASE.replace("60", "0XFFFFFFFF"),
+                address_record("forever", flags=""),
+                True,
+            ),
+            (
+                LEASE.replace("60", "Infinity"),
+                address_record("forever", flags=""),
+                True,
+            ),
+            (LEASE.replace("60", "infinite"), address_record("60sec"), False),
         ],
     )
     async def test_lease_matches_live_address(
@@ -1032,6 +1079,38 @@ class TestNmVerifyInterfaceDhcpFraming:
         )
         assert result["all_ok"] is ok
         assert result["checks"]["dhcp"]["dynamic_address"] is ok
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("lease", "error"),
+        [
+            (LEASE.split(" | subnet_mask")[0], "missing DHCP4 subnet_mask"),
+            *[
+                (LEASE.replace("255.255.255.0", mask), "invalid DHCP4 subnet_mask")
+                for mask in ("garbage", "255.0.255.0", "0.0.0.255", "24")
+            ],
+            *[
+                (LEASE + " | subnet_mask = " + mask, "duplicate DHCP4 subnet_mask")
+                for mask in ("255.255.255.0", "255.255.0.0")
+            ],
+            (LEASE.split(" | ", 1)[1], "missing DHCP4 dhcp_lease_time"),
+            *[
+                (LEASE.replace("60", value), "invalid DHCP4 dhcp_lease_time")
+                for value in ("0", "-1", "never", "0xff", "4294967296")
+            ],
+        ],
+    )
+    async def test_invalid_lease_options(self, lease: str, error: str) -> None:
+        uuid = "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d"
+        handlers = self._handlers(
+            dhcp_stdout("profile", uuid, "auto", lease, address_record("60sec"))
+        )
+        result = await handlers["nm_verify_interface"](
+            host="host", interface="eno1", expected_dhcp=True
+        )
+        assert result["all_ok"] is False
+        assert result["checks"]["dhcp"]["error"] == error
+        assert result["checks"]["dhcp"]["connection_uuid"] == uuid
 
     @pytest.mark.asyncio
     async def test_probe_command_uses_uuid_and_lease_fields(self):
@@ -1058,21 +1137,26 @@ class TestNmVerifyInterfaceDhcpFraming:
     ("scenario", "error"),
     [
         ("valid", None),
-        ("no_lease", None),
+        ("no_lease", "missing DHCP4 ip_address"),
         ("missing_nmcli", "nmcli is not available on the host"),
         ("inactive", "no active NetworkManager connection"),
         ("missing_base64", "base64 is not available on the host"),
         ("bad_uuid", "connection UUID probe failed (exit 5)"),
-        ("bad_ip", "address lifetime probe failed"),
+        ("bad_ip", "address lifetime probe failed (exit 4)"),
         ("bad_base64", "CONN base64 encoding failed (exit 6)"),
     ],
 )
 async def test_dhcp_generated_shell(
     tmp_path: Path, scenario: str, error: str | None
 ) -> None:
+    bash = shutil.which("bash")
+    base64 = shutil.which("base64")
+    assert bash and base64
+    (tmp_path / "bash").symlink_to(bash)
+
     def stub(name: str, body: str) -> None:
         path = tmp_path / name
-        path.write_text("#!/bin/bash\n" + body)
+        path.write_text(f"#!{bash}\n" + body)
         path.chmod(0o755)
 
     uuid = "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d"
@@ -1089,7 +1173,7 @@ case "$*" in
         if [[ $SCENARIO == bad_uuid ]]; then exit 5; fi ;;
     "-g ipv4.method connection show uuid $UUID") echo auto ;;
     '-g DHCP4.OPTION device show eno1')
-        if [[ $SCENARIO != no_lease ]]; then echo 'dhcp_lease_time = 60 | ip_address = 192.0.2.2'; fi ;;
+        if [[ $SCENARIO != no_lease ]]; then echo 'dhcp_lease_time = 60 | ip_address = 192.0.2.2 | subnet_mask = 255.255.255.0'; fi ;;
     *) exit 99 ;;
 esac
 """,
@@ -1110,15 +1194,14 @@ case "$*" in
 esac
 """,
     )
-    if scenario != "missing_base64":
-        stub(
-            "base64",
-            'if [[ $SCENARIO == bad_base64 ]]; then exit 6; fi\nexec /usr/bin/base64 "$@"',
-        )
+    if scenario == "bad_base64":
+        stub("base64", "exit 6")
+    elif scenario != "missing_base64":
+        (tmp_path / "base64").symlink_to(base64)
 
     async def run(host: str, command: str) -> SSHResult:
         proc = subprocess.run(
-            ["/bin/bash", "-c", command],
+            ["bash", "-c", command],
             env={
                 **os.environ,
                 "PATH": str(tmp_path),

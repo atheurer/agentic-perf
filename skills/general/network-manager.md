@@ -84,12 +84,15 @@ nm_set_dhcp(host, interface="eno16695np0")
 Then verify the lease with `nm_verify_interface(host, interface=...,
 expected_dhcp=true)`. It requires an active NetworkManager connection
 (resolved by UUID) with `ipv4.method: auto`, an acquired DHCP4 lease
-(nmcli `DHCP4.OPTION`), and a live IPv4 address matching the lease's
-`ip_address`. On an interface with multiple addresses, any matching address
-qualifies if it carries the `dynamic` flag and its own `valid_lft` is positive
-and finite. An infinite lease (`dhcp_lease_time = infinite` or `4294967295`)
-also permits `valid_lft forever`. Include the verification result in the
-provisioning evidence.
+(nmcli `DHCP4.OPTION`), and a live IPv4 address matching both the lease's
+`ip_address` and the prefix derived from its dotted-decimal `subnet_mask`.
+Each required option must occur once. A finite `dhcp_lease_time` requires the
+matching address record to carry the `dynamic` flag and have a positive finite
+`valid_lft`. Infinite leases (`infinite`, `infinity`, `4294967295`, or
+`0xffffffff`, case-insensitive) require `valid_lft forever` on that record.
+The kernel normally displays such addresses without `dynamic`. For a device
+displayed as `iface@peer`, verification probes the local `iface`. Include the
+verification result in the provisioning evidence.
 
 ### Private test network pattern
 

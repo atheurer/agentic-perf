@@ -5041,20 +5041,39 @@ def _ip_device_name(output: str, interface: str) -> str | None:
 
 
 def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]:
+    required = ("ip_address", "subnet_mask", "dhcp_lease_time")
     options: dict[str, str] = {}
     for option in re.split(r"[|\n]", lease):
         key, sep, value = option.partition("=")
         key = key.strip()
-        if sep and key in {"ip_address", "dhcp_lease_time"}:
+        if key in required:
             if key in options:
-                return False, False
+                raise ValueError(f"duplicate DHCP4 {key}")
+            if not sep:
+                raise ValueError(f"malformed DHCP4 {key}")
             options[key] = value.strip()
+    for key in required:
+        if key not in options:
+            raise ValueError(f"missing DHCP4 {key}")
     try:
-        leased_ip = ipaddress.IPv4Address(options.get("ip_address", ""))
-    except ValueError:
-        return False, False
+        leased_ip = ipaddress.IPv4Address(options["ip_address"])
+    except ValueError as exc:
+        raise ValueError("invalid DHCP4 ip_address") from exc
+    try:
+        mask = ipaddress.IPv4Address(options["subnet_mask"])
+        leased_address = ipaddress.IPv4Interface((leased_ip, str(mask)))
+    except ValueError as exc:
+        raise ValueError("invalid DHCP4 subnet_mask") from exc
+    # IPv4Interface also accepts inverse masks. DHCP supplies a netmask.
+    if leased_address.netmask != mask:
+        raise ValueError("invalid DHCP4 subnet_mask")
 
-    infinite = options.get("dhcp_lease_time") in {"infinite", "4294967295"}
+    duration = options["dhcp_lease_time"].lower()
+    infinite = duration in {"infinite", "infinity", "4294967295", "0xffffffff"}
+    if not infinite and not (
+        re.fullmatch(r"[0-9]{1,10}", duration) and 0 < int(duration) < 0xFFFFFFFF
+    ):
+        raise ValueError("invalid DHCP4 dhcp_lease_time")
     lines = addresses.splitlines()
     for address, lifetime in zip(lines, lines[1:]):
         fields = address.split()
@@ -5062,16 +5081,22 @@ def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]
             continue
         # ip prints the optional address label after the flags.
         flags = fields[2:-1] if fields[-1] == device else fields[2:]
-        if "dynamic" not in flags:
-            continue
         try:
-            live_ip = ipaddress.IPv4Interface(fields[1]).ip
+            live_address = ipaddress.IPv4Interface(fields[1])
         except ValueError:
             continue
         tokens = lifetime.split()
-        if live_ip == leased_ip and tokens[:1] == ["valid_lft"] and len(tokens) >= 2:
-            if re.fullmatch(r"[1-9][0-9]*sec", tokens[1]) or (
-                infinite and tokens[1] == "forever"
+        if (
+            live_address == leased_address
+            and tokens[:1] == ["valid_lft"]
+            and len(tokens) >= 2
+        ):
+            if infinite and tokens[1] == "forever":
+                return True, True
+            if (
+                not infinite
+                and "dynamic" in flags
+                and re.fullmatch(r"[1-9][0-9]*sec", tokens[1])
             ):
                 return True, True
     return True, False
@@ -5118,42 +5143,47 @@ def _nm_dhcp_check(result: SSHResult, interface: str) -> dict:
             error = str(exc)
         else:
             conn_rc, conn_name = records["CONN"]
-            uuid_rc, conn_uuid = records["UUID"]
+            uuid_rc, raw_uuid = records["UUID"]
+            if not uuid_rc and re.fullmatch(
+                r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", raw_uuid
+            ):
+                conn_uuid = raw_uuid
             method_rc, method = records["METHOD"]
             lease_rc, lease_text = records["LEASE"]
             life_rc, life_text = records["LIFE"]
             if uuid_rc:
                 error = f"connection UUID probe failed (exit {uuid_rc})"
             elif conn_rc:
-                error = "connection name probe failed"
-            elif not conn_name and not conn_uuid:
+                error = f"connection name probe failed (exit {conn_rc})"
+            elif not conn_name and not raw_uuid:
                 error = "no active NetworkManager connection"
-            elif not re.fullmatch(
-                r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", conn_uuid
-            ):
-                error = f"connection UUID could not be resolved: {conn_uuid[:200]}"
+            elif not conn_uuid:
+                error = f"connection UUID could not be resolved: {raw_uuid[:200]}"
             elif method_rc:
-                error = "ipv4.method probe failed"
+                error = f"ipv4.method probe failed (exit {method_rc})"
             elif lease_rc:
-                error = "DHCP4 lease probe failed"
+                error = f"DHCP4 lease probe failed (exit {lease_rc})"
             elif life_rc:
-                error = "address lifetime probe failed"
+                error = f"address lifetime probe failed (exit {life_rc})"
             else:
                 device = _ip_device_name(life_text, interface)
                 if device is None:
                     error = "address lifetime probe returned unexpected device"
                 else:
-                    has_lease, has_dynamic_address = _nm_live_lease(
-                        lease_text, life_text, device
-                    )
+                    try:
+                        has_lease, has_dynamic_address = _nm_live_lease(
+                            lease_text, life_text, device
+                        )
+                    except ValueError as exc:
+                        error = str(exc)
     return {
         "connection": conn_name,
-        "connection_uuid": conn_uuid if error is None else "",
+        "connection_uuid": conn_uuid,
         "ipv4_method": method,
         "dhcp4_lease": has_lease,
         "dynamic_address": has_dynamic_address,
         "error": error,
-        "expected": "auto method with acquired DHCP4 lease and dynamic address",
+        "expected": "auto method with acquired DHCP4 lease and matching live address",
         "ok": error is None and method == "auto" and has_lease and has_dynamic_address,
     }
 
@@ -5168,12 +5198,14 @@ async def nm_verify_interface(
     user: str = "root",
     expected_dhcp: bool = False,
 ) -> str:
-    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a matching dynamic IPv4 address with positive finite valid_lft (forever is also valid for an infinite lease). When neither expected_ip nor expected_dhcp is given the ip check is reported with status="not_requested": all_ok then asserts nothing about addresses, so request the address or DHCP check you actually need."""
+    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a live IPv4 address matching its IP and subnet mask. A finite lease requires a dynamic address with positive finite valid_lft. An infinite lease requires valid_lft forever. When neither expected_ip nor expected_dhcp is given the ip check is reported with status="not_requested": all_ok then asserts nothing about addresses, so request the address or DHCP check you actually need."""
     await _ensure_init()
     checks: dict[str, dict] = {}
     all_ok = True
 
-    if interface.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.:-]+", interface):
+    if not re.fullmatch(
+        r"[A-Za-z0-9_.:][A-Za-z0-9_.:-]*(?:@[A-Za-z0-9_.:][A-Za-z0-9_.:-]*)?", interface
+    ):
         return json.dumps(
             {
                 "host": host,
@@ -5183,15 +5215,16 @@ async def nm_verify_interface(
                 "error": "invalid interface name (use letters, digits, _, ., :, or -; no leading -)",
             }
         )
-    q_interface = shlex.quote(interface)
+    local_name = interface.partition("@")[0]
+    q_interface = shlex.quote(local_name)
 
     r_link = await _ssh.run(host, f"ip link show dev {q_interface} 2>/dev/null")
     device = (
-        _ip_device_name(r_link.stdout, interface) if r_link.exit_code == 0 else None
+        _ip_device_name(r_link.stdout, local_name) if r_link.exit_code == 0 else None
     )
     link_output = r_link.stdout if device else ""
     # nmcli device lookups use the primary name even when ip accepted an altname.
-    probe_interface = device or interface
+    probe_interface = device or local_name
     q_interface = shlex.quote(probe_interface)
 
     m = re.search(r"mtu (\d+)", link_output)
