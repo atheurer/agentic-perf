@@ -15,6 +15,7 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
+from providers.skills.gateway import workspace_gateway_redirect
 from providers.workspace.charts.models import ChartValidationError, validate_chart_spec
 
 logger = logging.getLogger(__name__)
@@ -549,6 +550,9 @@ class WorkspaceManager:
         """Read an indexed logical document from the ticket workspace."""
         item = self._context_document(ref, include_alternates=include_alternates)
         if item is None:
+            redirect = workspace_gateway_redirect(ref)
+            if redirect is not None:
+                return redirect
             try:
                 direct_path = self.resolve_path(ref)
                 direct_ref = (

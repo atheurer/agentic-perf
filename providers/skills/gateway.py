@@ -76,6 +76,48 @@ def _relative(path: str) -> str:
     return normalized
 
 
+def gateway_read_action(subject: str, ref: str) -> dict[str, Any]:
+    return {
+        "tool": "get_skill_context",
+        "arguments": {"subject": subject, "operation": "read", "ref": ref},
+    }
+
+
+def workspace_gateway_redirect(ref: str) -> dict[str, Any] | None:
+    """Guide a misplaced gateway read without looking outside the workspace."""
+    if not ref.startswith("skill://"):
+        return None
+    kind, _, location = ref.removeprefix("skill://").partition("/")
+    if kind not in {
+        "project",
+        "software",
+        "local",
+        "upstream",
+        "organization",
+        "configuration",
+    }:
+        return None
+    result: dict[str, Any] = {
+        "status": "error",
+        "error": "gateway_read_required",
+        "ref": ref,
+        "message": "Use the document's read_action from get_skill_context bootstrap for the originating subject.",
+    }
+    # Project refs have no subject component. The bootstrap action retains it.
+    if kind == "project":
+        return result
+    if kind == "software" and not location.startswith("controller/"):
+        return None
+    if kind in {"configuration", "organization", "software"}:
+        _, _, location = location.partition("/")
+    parts = location.split("/", 2)
+    if len(parts) == 3 and parts[2]:
+        subject = "/".join(parts[:2])
+        if SUBJECT_PATTERN.fullmatch(subject):
+            result["read_action"] = gateway_read_action(subject, ref)
+    return result
+
+
 def is_organization_ref(ref: str) -> bool:
     return isinstance(ref, str) and ref.startswith("skill://organization/")
 

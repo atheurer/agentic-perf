@@ -103,6 +103,22 @@ where a registered schema and allowlisted view exist. The gateway keeps raw
 service configuration and resolved secrets out of model-readable documents;
 runtime consumers continue to use validated service-side configuration.
 
+## Reading a bootstrap entrypoint
+
+Match a ref in `entrypoints` to its record in `documents`. Each document and
+configuration view includes a `read_action`. Call the named tool with the
+returned arguments, for example:
+
+```json
+{"tool": "get_skill_context", "arguments": {"subject": "harness/crucible", "operation": "read", "ref": "skill://project/skills/crucible/benchmark-discovery.md"}}
+```
+
+Keep the originating subject even when the ref omits it. Continue a bounded
+read with the same arguments and `offset_bytes=document.next_offset_bytes`
+until the offset is null. When a document also has a `workspace_read_action`,
+its arguments identify a visible indexed snapshot in the current ticket.
+Workspace reads return content and continuation fields at the top level.
+
 ## Current source paths
 
 Context currently reaches agents through several mechanisms. They serve

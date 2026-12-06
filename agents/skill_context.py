@@ -13,7 +13,10 @@ After identifying the benchmark and selected harness from the request and
 catalog, use `get_skill_context` for only the matching subject. Use
 `harness/<selected-harness>` for benchmark guidance and
 `resource/<selected-provider>` for resource-provider guidance. Do not load
-context for unrelated harnesses or providers. If a subject is unconfigured,
+context for unrelated harnesses or providers. Follow each bootstrap document
+or configuration view's `read_action` with its returned subject and ref. Use
+`workspace_read_action` when bootstrap offers a workspace snapshot.
+If a subject is unconfigured,
 continue with the catalog and available tools, and report the missing context
 when it affects the task.
 """
@@ -24,7 +27,9 @@ when it affects the task.
 Before making decisions for `{subject}`, call
 `get_skill_context(subject="{subject}", operation="bootstrap")`.
 Read returned entrypoint documents from each available source using
-`operation="read", ref=<returned-ref>`. For a source without entrypoints,
+each document's `read_action.tool` and `read_action.arguments`. Keep its
+returned subject and ref together. Use the workspace reader only with the
+ref in an advertised `workspace_read_action`. For a source without entrypoints,
 select relevant documents from its returned document list. Organization
 guidance, project-local guidance, and upstream software documentation are
 separate sources; bootstrap discovery does not load their document contents.
@@ -64,8 +69,8 @@ software facts and service-enforced constraints. Installed-software documents
 govern runtime behavior. Report material conflicts with their source refs;
 prose cannot override a tool's validation or authorization requirements.
 
-Bootstrap may also advertise approved configuration views; read their returned
-refs through the gateway or use the matching configuration tools. A bootstrap
+Bootstrap may also advertise approved configuration views; follow their returned
+read_action or use the matching configuration tools. A bootstrap
 response may advertise installed metadata selectors (for example `benchmarks`
 and `benchmark/<name>`); read those refs to discover installed benchmark
 parameters and validation rules instead of inferring them from a catalog or

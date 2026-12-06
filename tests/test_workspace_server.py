@@ -384,3 +384,60 @@ async def test_mcp_read_and_search_indexed_documents(ws_env):
     assert manifest_resp["workspace_ref"] == (
         "workspace://context/effective-context.json"
     )
+
+
+@pytest.mark.parametrize(
+    ("ref", "subject"),
+    [
+        (
+            "skill://configuration/legacy/harness/crucible/execution.json",
+            "harness/crucible",
+        ),
+        (
+            "skill://software/controller/harness/crucible/docs/workflow",
+            "harness/crucible",
+        ),
+        ("skill://local/resource/aws/README.md", "resource/aws"),
+        ("skill://project/skills/common/README.md", None),
+    ],
+)
+async def test_workspace_reader_redirects_gateway_refs(
+    ws_env, ref: str, subject: str | None
+) -> None:
+    result = json.loads(await ws_server.read_document_from_workspace(ref))
+    assert result["error"] == "gateway_read_required"
+    assert result["ref"] == ref
+    if subject:
+        assert result["read_action"] == {
+            "tool": "get_skill_context",
+            "arguments": {"subject": subject, "operation": "read", "ref": ref},
+        }
+    else:
+        assert "read_action" not in result
+        assert "get_skill_context bootstrap" in result["message"]
+
+
+async def test_workspace_reader_preserves_alternate_visibility(ws_env) -> None:
+    snapshot = ws_env.save_source_snapshot(
+        "github", {"commit": "alternate-revision"}, {"README.md": "alternate"}
+    )
+    ref = snapshot["files"]["README.md"]
+    ws_env.index_context_documents(
+        [
+            {
+                "ref": "guide",
+                "workspace_ref": ref,
+                "source": "github",
+                "authority": "alternate",
+            }
+        ]
+    )
+    assert (
+        json.loads(await ws_server.read_document_from_workspace(ref))["error"]
+        == "document_not_found"
+    )
+    allowed = json.loads(
+        await ws_server.read_document_from_workspace(ref, include_alternates=True)
+    )
+    assert allowed["source"] == "github"
+    assert allowed["content"] == "alternate"

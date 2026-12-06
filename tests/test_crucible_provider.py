@@ -2305,13 +2305,9 @@ async def test_software_mcp_refs_are_reusable_and_directory_reads_explain_list(
     assert ("search_documentation", {"query": "device", "limit": 20}) in adapter.calls
 
 
-@pytest.mark.asyncio
-async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(
-    tmp_path, monkeypatch
-):
-    import agents.skill_gateway as skill_gateway
+@pytest.fixture
+def installed_gateway(tmp_path, monkeypatch) -> dict:
     import paths
-    from agents.skill_gateway import skill_context_gateway
     from providers.skills.gateway import OrganizationSkillResolver
 
     monkeypatch.setattr(paths, "TICKET_DIR", tmp_path / "tickets")
@@ -2323,16 +2319,19 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(
         async def run(self, host, command, timeout=30):
             from types import SimpleNamespace
 
-            return SimpleNamespace(stdout="", stderr="", exit_code=0)
+            return SimpleNamespace(stdout="installed guidance", stderr="", exit_code=0)
 
     class Provider:
         organization_resolver = OrganizationSkillResolver.from_instance_config({})
 
         async def get_all_private_config(self, harness: str) -> dict:
-            return {}
+            return {
+                "execution": {"endpoint_type": "remotehosts"},
+                "provisioning": {"install_target_path": "/opt/example"},
+            }
 
     provider = Provider()
-    common = {
+    return {
         "provider": provider,
         "ticket_id": "PERF-MCP-METADATA-REFS",
         "agent_name": "benchmark-agent",
@@ -2340,9 +2339,134 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(
         "ssh": InstalledControllerSSH(),
         "controller_host": "controller.example.test",
         "mcp_adapter": adapter,
-        "subject": "harness/crucible",
     }
 
+
+@pytest.mark.asyncio
+async def test_bootstrap_controller_and_configuration_read_actions(
+    installed_gateway, monkeypatch
+) -> None:
+    from agents.skill_gateway import skill_context_gateway
+    from providers.workspace.manager import WorkspaceManager
+
+    common = installed_gateway
+    bootstrap = json.loads(
+        await skill_context_gateway(
+            **common, subject="harness/crucible", operation="bootstrap"
+        )
+    )
+    manager = WorkspaceManager(
+        ticket_id=common["ticket_id"],
+        agent_name=common["agent_name"],
+        phase=common["phase"],
+    )
+
+    async def read(action: dict, **paging: int) -> dict:
+        assert action["tool"] == "get_skill_context"
+        return json.loads(
+            await skill_context_gateway(**common, **action["arguments"], **paging)
+        )
+
+    entry = next(
+        doc
+        for doc in bootstrap["documents"]
+        if doc["scope"] == "software" and doc["ref"] in bootstrap["entrypoints"]
+    )
+    gateway_doc = (await read(entry["read_action"]))["document"]
+    assert gateway_doc["source"] == "controller"
+    assert gateway_doc["content"] == "installed guidance"
+    snapshot = entry["workspace_read_action"]
+    assert snapshot["tool"] == "read_document_from_workspace"
+    args = snapshot["arguments"]
+    assert args["ref"].startswith("workspace://")
+    page = manager.read_document(**args, max_bytes=9)
+    assert page["source"] == "controller"
+    assert page["provenance"]["controller"] == common["controller_host"]
+    end = manager.read_document(
+        **args, offset_bytes=page["next_offset_bytes"], max_bytes=9
+    )
+    assert page["content"] + end["content"] == gateway_doc["content"]
+    assert end["next_offset_bytes"] is None
+    assert not any(
+        "workspace_read_action" in doc for doc in bootstrap["documents"] if doc != entry
+    )
+    triage = WorkspaceManager(
+        ticket_id=common["ticket_id"], agent_name="triage-agent", phase="triage"
+    )
+    assert triage.read_document(**args)["error"] == "document_not_found"
+    other = WorkspaceManager(
+        ticket_id="PERF-OTHER", agent_name=common["agent_name"], phase=common["phase"]
+    )
+    assert other.read_document(**args)["error"] == "document_not_found"
+
+    view = next(
+        view for view in bootstrap["configuration_views"] if view["name"] == "execution"
+    )
+    redirect = manager.read_document(view["ref"])
+    assert redirect["read_action"] == view["read_action"]
+    page = (await read(redirect["read_action"], max_bytes=20))["document"]
+    assert page["role"] == "configuration-view"
+    assert page["revision"] in view["ref"]
+    end = (
+        await read(
+            view["read_action"], offset_bytes=page["next_offset_bytes"], max_bytes=20
+        )
+    )["document"]
+    assert json.loads(page["content"] + end["content"]) == {
+        "endpoint_type": "remotehosts"
+    }
+    assert end["next_offset_bytes"] is None
+    assert "workspace_read_action" not in view
+
+    bootstrap_org = common["provider"].organization_resolver.bootstrap
+    monkeypatch.setattr(
+        common["provider"].organization_resolver,
+        "bootstrap",
+        lambda subject: {**bootstrap_org(subject), "runtime_config_conflict": True},
+    )
+    conflict = json.loads(await skill_context_gateway(**common, operation="bootstrap"))
+    assert conflict["configuration_views"] == []
+    assert (await read(view["read_action"]))["reason"] == "configuration_view_denied"
+
+
+@pytest.mark.asyncio
+async def test_installed_document_redirect_retains_non_crucible_subject(
+    installed_gateway,
+) -> None:
+    from agents.skill_gateway import skill_context_gateway
+    from providers.workspace.manager import WorkspaceManager
+
+    subject = "harness/example"
+    bootstrap = json.loads(
+        await skill_context_gateway(
+            **installed_gateway, subject=subject, operation="bootstrap"
+        )
+    )
+    entry = next(
+        doc for doc in bootstrap["documents"] if doc["ref"] in bootstrap["entrypoints"]
+    )
+    manager = WorkspaceManager(
+        ticket_id=installed_gateway["ticket_id"],
+        agent_name=installed_gateway["agent_name"],
+        phase=installed_gateway["phase"],
+    )
+    redirect = manager.read_document(entry["ref"])
+    action = redirect["read_action"]
+    assert action == entry["read_action"]
+    assert action["arguments"]["subject"] == subject
+    read = json.loads(
+        await skill_context_gateway(**installed_gateway, **action["arguments"])
+    )
+    assert read["document"]["content"] == "installed guidance"
+
+
+@pytest.mark.asyncio
+async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(installed_gateway):
+    import agents.skill_gateway as skill_gateway
+    from agents.skill_gateway import skill_context_gateway
+
+    common = {**installed_gateway, "subject": "harness/crucible"}
+    adapter = common["mcp_adapter"]
     bootstrap = json.loads(await skill_context_gateway(**common, operation="bootstrap"))
     software_source = next(
         source for source in bootstrap["sources"] if source["scope"] == "software"
