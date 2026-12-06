@@ -3657,6 +3657,14 @@ def _check_mq_parents(parsed: dict, live: int | None, expected: int | None) -> N
         raise ValueError(f"mq queue parents do not match TX queue minors 1..{live:x}")
 
 
+def _check_mq_leaf_kinds(parsed: dict, expected: str) -> None:
+    for leaf in parsed["leaves"]:
+        if leaf["kind"] != expected:
+            raise ValueError(
+                f"parent {leaf['parent']}: expected {expected}, saw {leaf['kind']}"
+            )
+
+
 def _validate_tcp_qdisc(qdisc: object) -> None:
     if not isinstance(qdisc, str) or qdisc not in _SUPPORTED_TCP_QDISCS:
         raise ValueError(
@@ -3952,14 +3960,8 @@ async def _apply_interface_qdisc(
                     f"saw {len(actual)} mq parents, expected {expected_queues} TX queues. "
                     f"missing parents {sorted(expected - actual)}, unexpected parents {sorted(actual - expected)}"
                 )
-            if len(actual) != len(after["leaves"]):
-                raise ValueError("duplicate mq queue parent")
             _check_mq_parents(after, live, expected_queues)
-            for leaf in after["leaves"]:
-                if leaf["kind"] != qdisc:
-                    raise ValueError(
-                        f"parent {leaf['parent']}: expected {qdisc}, saw {leaf['kind']}"
-                    )
+            _check_mq_leaf_kinds(after, qdisc)
     except Exception as exc:
         errors.append(
             f"tc qdisc readback {interface}: {str(exc) or type(exc).__name__}"
@@ -5155,26 +5157,43 @@ async def _verify_host_tuning_one(
     # Qdisc: check via tc on the interface (authoritative) not sysctl
     # (sysctl net.core.default_qdisc only affects new interfaces)
     expected_qdisc = exp.get("qdisc")
-    r_tc = await _ssh.run(
-        host, f"tc qdisc show dev {shlex.quote(interface)} 2>&1", mutating=False
-    )
+    mq_root = exp.get("mq_root")
+    qdisc_parsed = parse_tc_qdisc("", strict=True)
+    tc_output = ""
     expected_tx_queues = None
     error = None
     try:
-        qdisc_parsed = parse_tc_qdisc(r_tc.stdout, strict=True)
-    except ValueError as exc:
-        qdisc_parsed = parse_tc_qdisc("", strict=True)
-        error = _qdisc_diagnostic(str(exc))
-    if r_tc.exit_code:
-        error = _qdisc_command_error(r_tc)
-    if qdisc_parsed["root"] == "mq":
-        expected_tx_queues = await _tx_queue_count(host, interface)
-        try:
-            _check_mq_parents(qdisc_parsed, expected_tx_queues, expected_tx_queues)
+        r_tc = await _ssh.run(
+            host, f"tc qdisc show dev {shlex.quote(interface)} 2>&1", mutating=False
+        )
+        tc_output = r_tc.stdout.strip()
+        if r_tc.exit_code:
+            raise ValueError(f"tc qdisc show failed: {_qdisc_command_error(r_tc)}")
+        qdisc_parsed = parse_tc_qdisc(tc_output, strict=True)
+        if mq_root is not None:
+            if not isinstance(mq_root, dict):
+                raise ValueError("expected mq_root to contain the applied leaf_count")
+            expected_tx_queues = mq_root.get("leaf_count")
+            if type(expected_tx_queues) is not int or expected_tx_queues < 1:
+                raise ValueError("expected mq_root.leaf_count to be a positive integer")
+            if qdisc_parsed["root"] != "mq":
+                raise ValueError(f"expected mq root, saw {qdisc_parsed['root']}")
+            handle = mq_root.get("root_handle")
+            if handle is not None and qdisc_parsed["root_handle"] != handle:
+                raise ValueError(
+                    f"expected mq {handle}, saw mq {qdisc_parsed['root_handle']}"
+                )
+        if qdisc_parsed["root"] == "mq":
+            live = await _tx_queue_count(host, interface)
+            if expected_tx_queues is None:
+                expected_tx_queues = live
+            _check_mq_parents(qdisc_parsed, live, expected_tx_queues)
             if qdisc_parsed["leaf_count"] != expected_tx_queues:
                 raise ValueError("unexpected descendants under mq queue parents")
-        except ValueError as exc:
-            error = _qdisc_diagnostic(str(exc))
+            if expected_qdisc is not None:
+                _check_mq_leaf_kinds(qdisc_parsed, expected_qdisc)
+    except Exception as exc:
+        error = _qdisc_diagnostic(str(exc) or type(exc).__name__)
     kinds = effective_qdisc_kinds(qdisc_parsed)
     qdisc_ok = error is None and (expected_qdisc is None or kinds == [expected_qdisc])
     summary = _qdisc_result(qdisc_parsed)
@@ -5188,7 +5207,7 @@ async def _verify_host_tuning_one(
         "expected_tx_queues": expected_tx_queues,
         "expected": expected_qdisc,
         "ok": qdisc_ok,
-        "tc_output": _qdisc_diagnostic(r_tc.stdout.strip()),
+        "tc_output": _qdisc_diagnostic(tc_output),
         **({"error": error} if error else {}),
     }
 
@@ -5564,6 +5583,9 @@ async def verify_host_tuning(
     async/eq or allocated-but-idle vectors outside the declared CPU range will
     fail.
 
+    To verify a preserved mq root, pass `expected["mq_root"]` with the applied
+    leaf_count and optional root_handle, alongside the requested qdisc.
+
     Also supported: `expected["coalesce"]` (snake_case key -> value; fields the
     driver reports as n/a are listed as not_applicable, not failed),
     `expected["xps"]` ([{"queue": N, "cpus": [...]}] or {queue: cpus}),
@@ -5628,6 +5650,7 @@ async def tune_hosts(targets: list[dict]) -> str:
                 "steps": [],
                 "errors": [error],
             }
+        expected = {}
         steps = []
         errors = []
 
@@ -5665,6 +5688,15 @@ async def tune_hosts(targets: list[dict]) -> str:
                         "status": "error",
                         "steps": steps,
                         "errors": errors,
+                    }
+
+            if qdisc is not None:
+                expected["qdisc"] = qdisc
+                tc = r["tc_qdisc"]
+                if tc["root"] == "mq":
+                    expected["mq_root"] = {
+                        "root_handle": tc["root_handle"],
+                        "leaf_count": tc["leaf_count"],
                     }
 
         # Flow steering — must run after tune_nic, before pin_irq
@@ -5726,11 +5758,8 @@ async def tune_hosts(targets: list[dict]) -> str:
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
-        expected = {}
         if t.get("congestion_control"):
             expected["congestion_control"] = t["congestion_control"]
-        if t.get("qdisc"):
-            expected["qdisc"] = t["qdisc"]
         if t.get("channels") is not None:
             expected["channels"] = t["channels"]
         if t.get("coalesce") is not None:

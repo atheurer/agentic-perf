@@ -287,7 +287,97 @@ qdisc fq_codel 0: parent 8001:2
 """
 
 
+TC_MQ_FQ = TC_MQ_HANDLES.replace("fq_codel", "fq")
+
+
 class TestTuneTcp:
+    @pytest.mark.parametrize(
+        ("snapshot", "live_count", "exit_code", "error"),
+        [
+            pytest.param(
+                "qdisc fq 8001: root", 2, 0, "expected mq root, saw fq", id="flattened"
+            ),
+            pytest.param(
+                TC_MQ_FQ.replace("qdisc fq 0: parent 8001:2", ""),
+                1,
+                0,
+                "saw 1 mq leaves, expected 2",
+                id="lost-queue",
+            ),
+            pytest.param(
+                TC_MQ_FQ + "qdisc fq 0: parent 8001:3",
+                3,
+                0,
+                "saw 3 mq leaves, expected 2",
+                id="extra-queue",
+            ),
+            pytest.param(
+                TC_MQ_FQ.replace("8001:2", "8001:3"),
+                2,
+                0,
+                "queue minors 1..2",
+                id="wrong-parent",
+            ),
+            pytest.param(
+                TC_MQ_FQ.replace("8001:", "8002:"),
+                2,
+                0,
+                "expected mq 8001:, saw mq 8002:",
+                id="wrong-handle",
+            ),
+            pytest.param(
+                TC_MQ_FQ.replace("fq ", "fq_codel ", 1),
+                2,
+                0,
+                "parent 8001:1: expected fq, saw fq_codel",
+                id="wrong-kind",
+            ),
+            pytest.param(
+                "unreadable", 2, 0, "unrecognized tc qdisc line", id="malformed"
+            ),
+            pytest.param(TC_MQ_FQ, 2, 1, "tc qdisc show failed", id="read-error"),
+            pytest.param(
+                TC_MQ_FQ, None, 0, "TX queue count unavailable", id="missing-live-count"
+            ),
+            pytest.param(TC_MQ_FQ, 2, 0, None, id="preserved"),
+        ],
+    )
+    async def test_tune_hosts_verifies_applied_mq_topology(
+        self, snapshot: str, live_count: int | None, exit_code: int, error: str | None
+    ) -> None:
+        reads = iter(
+            [
+                SSHResult(stdout=TC_MQ_HANDLES),
+                SSHResult(stdout=TC_MQ_FQ),
+                SSHResult(stdout=snapshot, exit_code=exit_code),
+            ]
+        )
+        counts = iter([2, 2, live_count])
+
+        async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if command.startswith("tc qdisc show"):
+                return next(reads)
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout=str(next(counts)))
+            return SSHResult(stdout="fq")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[{"host": "sut", "interface": "eth0", "qdisc": "fq"}]
+        )
+        host = result["results"]["sut"]
+        assert host["steps"][0]["tune_tcp"]["tc_qdisc"]["ok"]
+        verify = host["steps"][1]["verify"]
+        assert verify["all_ok"] is (error is None)
+        assert verify["checks"]["qdisc"]["ok"] is (error is None)
+        if error is None:
+            assert host["status"] == "ok"
+        else:
+            assert host["status"] == "error"
+            assert error in verify["checks"]["qdisc"]["error"]
+            assert error in host["errors"][0]
+
     def test_free_mq_handle_collisions_and_exhaustion(self) -> None:
         assert _free_mq_handle(["8001:", "8002:"]) == "8003:"
         high = [f"{n:x}:" for n in range(0x8001, 0xFFFF)]
@@ -3462,6 +3552,21 @@ class TestConfigureXps:
 
 
 class TestGetNicState:
+    async def test_get_nic_state_reports_duplicate_mq_parent(self) -> None:
+        ssh = MockSSHExecutor(
+            results={
+                "tc qdisc show": SSHResult(
+                    stdout=TC_MQ_HANDLES + "qdisc fq 0: parent 8001:1"
+                ),
+                "queues/tx-*": SSHResult(stdout="2"),
+            }
+        )
+        result = await make_handlers(ssh)["get_nic_state"](host="sut", interface="eth0")
+        assert result["status"] == "error"
+        assert any(
+            "duplicate mq queue parent 8001:1" in error for error in result["errors"]
+        )
+
     @pytest.mark.asyncio
     async def test_records_baseline(self):
         ssh = MockSSHExecutor(
@@ -3561,6 +3666,20 @@ class TestGetNicState:
 
 
 class TestVerifyExtended:
+    @pytest.mark.parametrize("require_mq", [False, True])
+    async def test_plain_root_requires_explicit_mq_expectation_to_fail(
+        self, require_mq: bool
+    ) -> None:
+        expected = {"qdisc": "fq"}
+        if require_mq:
+            expected["mq_root"] = {"leaf_count": 2}
+        result = await make_handlers(self._base())["verify_host_tuning"](
+            host="sut", interface="eth0", expected=expected
+        )
+        assert result["all_ok"] is (not require_mq)
+        if require_mq:
+            assert "expected mq root, saw fq" in result["checks"]["qdisc"]["error"]
+
     def _base(self, extra=None):
         results = {
             "net.ipv4.tcp_congestion_control": SSHResult(stdout="bbr"),
