@@ -113,6 +113,7 @@ mcp = create_ticket_mcp("benchmark-agent")
 _CRUCIBLE_TOOL_OWNER = "crucible"
 _BOOT_TIME_TOOL_OWNER = "boot-time"
 
+_CRUCIBLE_MCP_START_INTENT = "crucible_mcp:start_run"
 _CRUCIBLE_ROOT = "/opt/crucible"
 _OPERATION_INLINE_RESULT_BYTES = 3000
 _OPERATION_RESULT_BLOB_MAX_BYTES = 1_048_576
@@ -4558,6 +4559,30 @@ async def _add_execution_note(ticket_id: str, body: str) -> None:
         response.raise_for_status()
 
 
+def _execution_intent_mismatch(
+    validation_id: str | None, harness: str, validation: dict[str, Any]
+) -> str:
+    message = "run_command differs from approved execution intent"
+    if (
+        harness == validation.get("harness") == "crucible"
+        and validation.get("execution_transport") == "crucible_mcp"
+        and validation.get("run_command") == _CRUCIBLE_MCP_START_INTENT
+    ):
+        message += (
+            ". To launch the stored action, omit run_command and retry with the "
+            "same validation_id and approval_request_id (if provided). A different "
+            "action requires fresh validation and authorization."
+        )
+    return json.dumps(
+        {
+            "status": "rejected",
+            "validation_id": validation_id,
+            "reason_code": "execution_intent_mismatch",
+            "message": message,
+        }
+    )
+
+
 @mcp.tool()
 async def execute_benchmark(
     controller: str | None = None,
@@ -4576,6 +4601,9 @@ async def execute_benchmark(
     loaded from that ticket-bound record, so a caller cannot substitute a
     different runfile between validation and execution.  Other harnesses keep
     the legacy runfile argument until they gain the same validation contract.
+    For Crucible MCP, omit run_command to launch the stored approved intent.
+    Use run_command only for a non-Crucible harness. A genuinely different
+    action requires fresh validation and authorization before launch.
     To retry a failed automatic run, pass its approval_request_id as
     retry_after_approval_id. Re-delivering that retry resumes the same attempt.
     A new authorization may follow an unstarted predecessor. A retry requires
@@ -4754,14 +4782,7 @@ async def execute_benchmark(
         and validation
         and run_command != validation.get("run_command")
     ):
-        return json.dumps(
-            {
-                "status": "rejected",
-                "validation_id": validation_id,
-                "reason_code": "execution_intent_mismatch",
-                "message": "run_command differs from approved execution intent",
-            }
-        )
+        return _execution_intent_mismatch(validation_id, harness_name, validation)
     needs_mint = (
         not approval
         and not approval_request_id
@@ -4987,14 +5008,7 @@ async def execute_benchmark(
         )
         stored_command = record.get("run_command")
         if run_command is not None and run_command != stored_command:
-            return json.dumps(
-                {
-                    "status": "rejected",
-                    "validation_id": validation_id,
-                    "reason_code": "execution_intent_mismatch",
-                    "message": "run_command differs from approved execution intent",
-                }
-            )
+            return _execution_intent_mismatch(validation_id, harness_name, record)
         run_command = stored_command
         ticket_id = str(active_check.get("id") or os.environ.get("TICKET_ID", ""))
         if record.get("execution_transport") != "crucible_mcp":
@@ -7894,7 +7908,7 @@ async def validate_benchmark(
                 controller,
                 params_fingerprint,
                 execution_plan_fingerprint,
-                "crucible_mcp:start_run",
+                _CRUCIBLE_MCP_START_INTENT,
                 "crucible_mcp:validate_run",
                 output,
                 str(

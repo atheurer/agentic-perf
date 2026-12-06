@@ -127,9 +127,10 @@ to construct the run file.
   `validation_id`.
 
 - **Execute:** Call `execute_benchmark(controller_ref="H1",
-  validation_id=validation_id, harness="crucible",
-  run_command="crucible run")`. Include `approval_request_id` when the approval
-  flow returned one. Use the same listed controller handle. Do not pass a
+  validation_id=validation_id, approval_request_id=approval_request_id)`
+  with the same listed controller handle. Include the returned
+  `approval_request_id` only when the approval flow provides one. Omit
+  `run_command` to launch the stored execution intent. Do not pass a
   run-file: execution accepts only the exact document saved by successful
   validation, and refuses to launch if the ticket host registry changed after
   validation.
