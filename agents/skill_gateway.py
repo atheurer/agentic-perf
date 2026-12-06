@@ -16,11 +16,12 @@ from urllib.parse import quote, unquote, urlsplit
 from providers.skills.gateway import (
     OrganizationSkillResolver,
     SkillGatewayError,
+    gateway_read_action,
     is_organization_ref,
 )
 from providers.skills.local_context import LocalContextSnapshot, LocalContextSource
 
-_SOFTWARE_PREFIX = "skill://software/controller/harness/crucible/"
+_SOFTWARE_PREFIX = "skill://software/controller/"
 _PROJECT_PREFIX = "skill://project/"
 _LOCAL_PREFIX = "skill://local/"
 _UPSTREAM_PREFIX = "skill://upstream/"
@@ -47,6 +48,7 @@ SKILL_GATEWAY_TOOL_DESCRIPTION = """Retrieve subject guidance and software refer
 
 Bootstrap returns applicable bundled project and organization entrypoints,
 phase-compatible software entrypoints, and approved configuration-view refs.
+Follow each document or view's read_action using its tool and arguments.
 Project entries come from the explicit project manifest and are filtered by
 the server-owned phase and agent. Read a returned file ref; use
 operation='list' with a directory ref to see its immediate children. List results
@@ -258,14 +260,18 @@ async def skill_config_view(
     return result
 
 
-def _software_ref(path: str) -> str:
-    return _SOFTWARE_PREFIX + quote(path, safe="/")
+def _software_ref(path: str, subject: str = "harness/crucible") -> str:
+    return f"{_SOFTWARE_PREFIX}{subject}/" + quote(path, safe="/")
 
 
-def _software_path(ref: str) -> str:
-    if not ref.startswith(_SOFTWARE_PREFIX):
+def _software_path(ref: str, subject: str) -> str:
+    prefix = _software_ref("", subject)
+    if not ref.startswith(prefix):
+        # Older bootstrap responses used the Crucible prefix for every harness.
+        prefix = _software_ref("")
+    if not ref.startswith(prefix):
         raise SkillGatewayError("invalid_ref", "Use a returned software document ref")
-    relative = unquote(ref.removeprefix(_SOFTWARE_PREFIX))
+    relative = unquote(ref.removeprefix(prefix))
     from agents.server_utils import _controller_relative_path
 
     checked = _controller_relative_path(relative)
@@ -274,14 +280,14 @@ def _software_path(ref: str) -> str:
     return checked
 
 
-def _software_document(document: dict[str, Any]) -> dict[str, Any]:
+def _software_document(document: dict[str, Any], subject: str) -> dict[str, Any]:
     path = str(
         document.get("source_path") or document.get("path") or document.get("ref") or ""
     )
     return {
         **document,
-        "ref": _software_ref(path),
-        "uri": _software_ref(path),
+        "ref": _software_ref(path, subject),
+        "uri": _software_ref(path, subject),
         "source": "controller",
         "scope": "software",
         "role": "software-reference",
@@ -2321,7 +2327,7 @@ async def _skill_context_list_search(
                     "source_unavailable", "Software source is unavailable in this phase"
                 )
             if from_ref:
-                controller_origin = _software_path(from_ref)
+                controller_origin = _software_path(from_ref, subject)
                 software = json.loads(
                     await controller_context_gateway(
                         ssh=ssh,
@@ -2337,7 +2343,7 @@ async def _skill_context_list_search(
                     )
                 )
             else:
-                controller_path = _software_path(ref)
+                controller_path = _software_path(ref, subject)
                 software = json.loads(
                     await controller_context_gateway(
                         ssh=ssh,
@@ -2365,7 +2371,10 @@ async def _skill_context_list_search(
                     }
                 )
                 continue
-            items = [_software_document(item) for item in software.get("results", [])]
+            items = [
+                _software_document(item, subject)
+                for item in software.get("results", [])
+            ]
             source_scope = software.get("resolved_ref", "")
             binding.update({"scope": source_scope})
             _append_source_page(
@@ -2379,7 +2388,9 @@ async def _skill_context_list_search(
                 metadata={
                     "source": "controller",
                     "scope": "software",
-                    "scope_ref": _software_ref(source_scope) if source_scope else "",
+                    "scope_ref": _software_ref(source_scope, subject)
+                    if source_scope
+                    else "",
                     "scope_kind": "immediate_children",
                     "recursive": False,
                     "total_entries": software.get("total_entries", len(items)),
@@ -2656,7 +2667,7 @@ async def _skill_context_list_search(
                     "source_unavailable", "Software source is unavailable in this phase"
                 )
             if from_ref:
-                controller_origin = _software_path(from_ref)
+                controller_origin = _software_path(from_ref, subject)
                 software = json.loads(
                     await controller_context_gateway(
                         ssh=ssh,
@@ -2700,7 +2711,10 @@ async def _skill_context_list_search(
                     }
                 )
                 continue
-            items = [_software_document(item) for item in software.get("results", [])]
+            items = [
+                _software_document(item, subject)
+                for item in software.get("results", [])
+            ]
             source_scope = software.get("scan_scope", ".")
             binding.update({"scope": source_scope})
             total = software.get("total_files", len(items))
@@ -2715,7 +2729,7 @@ async def _skill_context_list_search(
                 metadata={
                     "source": "controller",
                     "scope": "software",
-                    "scope_ref": _software_ref(source_scope)
+                    "scope_ref": _software_ref(source_scope, subject)
                     if source_scope != "."
                     else None,
                     "total_files": total,
@@ -2990,12 +3004,18 @@ async def skill_context_gateway(
         )
         from agents.server_utils import controller_context_gateway
 
+        config_available = (
+            subject == "harness/crucible"
+            and organization.get("status") != "unavailable"
+            and not organization.get("runtime_config_conflict")
+        )
         if operation == "bootstrap":
-            sources = [organization]
-            documents = [
+            organization_documents = [
                 {**item, "scope": "organization", "role": "operational-guidance"}
                 for item in organization.get("documents", [])
             ]
+            sources = [{**organization, "documents": organization_documents}]
+            documents = organization_documents.copy()
             entrypoints = list(organization.get("entrypoints", []))
             if project_source is not None:
                 project_revision = getattr(project_source, "revision", None)
@@ -3197,7 +3217,7 @@ async def skill_context_gateway(
                     for software_document_value in software.get("documents", []):
                         if not isinstance(software_document_value, dict):
                             continue
-                        document = _software_document(software_document_value)
+                        document = _software_document(software_document_value, subject)
                         document.pop("content", None)
                         documents.append(document)
                         if document.get("entrypoint"):
@@ -3216,16 +3236,14 @@ async def skill_context_gateway(
                     }
                 )
             views = []
-            if (
-                subject == "harness/crucible"
-                and organization.get("status") != "unavailable"
-                and not organization.get("runtime_config_conflict")
-            ):
+            if config_available:
                 for view in _CONFIG_VIEWS.get(phase, ()):
                     if await skill_config_view(provider, "crucible", view, phase):
                         views.append(
                             {"name": view, "ref": _config_ref(revision, subject, view)}
                         )
+            for item in [*documents, *views]:
+                item["read_action"] = gateway_read_action(subject, item["ref"])
             return json.dumps(
                 {
                     "found": bool(documents or views),
@@ -3319,7 +3337,7 @@ async def skill_context_gateway(
                         _config_ref(revision, subject, view): view
                         for view in _CONFIG_VIEWS.get(phase, ())
                     }
-                    if subject == "harness/crucible"
+                    if config_available
                     else {}
                 )
                 if ref not in expected or path or from_ref:
@@ -3479,11 +3497,11 @@ async def skill_context_gateway(
                     raise SkillGatewayError(
                         "invalid_document", "Use a software origin and relative pointer"
                     )
-                origin = _software_path(from_ref)
+                origin = _software_path(from_ref, subject)
                 relative = ""
             else:
                 origin = ""
-                relative = _software_path(ref)
+                relative = _software_path(ref, subject)
             result = json.loads(
                 await controller_context_gateway(
                     ssh=ssh,
@@ -3501,7 +3519,7 @@ async def skill_context_gateway(
                 )
             )
             if isinstance(result.get("document"), dict):
-                result["document"] = _software_document(result["document"])
+                result["document"] = _software_document(result["document"], subject)
                 result["documents"] = [result["document"]]
             return json.dumps(result)
         if operation in {"list", "search"}:

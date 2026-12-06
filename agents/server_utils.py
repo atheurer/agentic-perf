@@ -2058,6 +2058,15 @@ async def controller_context_gateway(
                 requested_ref=relative,
                 next_action="Retry the document read to refresh its ticket snapshot.",
             )
+        if (
+            operation == "bootstrap"
+            and not include_alternates
+            and page["workspace_ref"] == document["workspace_ref"]
+        ):
+            document["workspace_read_action"] = {
+                "tool": "read_document_from_workspace",
+                "arguments": {"ref": page["workspace_ref"]},
+            }
         document_result["document"] = {**document, **page}
         document_result["requested_ref"] = relative
         document_result["resolved_ref"] = resolved_relative
