@@ -1258,6 +1258,7 @@ async def test_answered_request_is_not_remediated(monkeypatch):
         (None, None, None, True, "attempt_not_started"),
         ("pending", None, None, False, "attempt_in_progress"),
         ("pending", None, None, True, "attempt_in_progress"),
+        ("released", None, None, False, "attempt_in_progress"),
         ("indeterminate_pending", None, None, True, "attempt_in_progress"),
         ("different_hash", None, None, True, "attempt_request_hash_mismatch"),
         ("terminal", "indeterminate", "failed", False, "attempt_indeterminate"),
@@ -1268,7 +1269,7 @@ async def test_answered_request_is_not_remediated(monkeypatch):
         ("terminal", "success", "completed", False, None),
         *(
             ("terminal", "failure", status, True, None)
-            for status in ("failed", "partial", "unavailable", "rejected")
+            for status in ("failed", "partial", "unavailable")
         ),
     ],
 )
@@ -1298,6 +1299,8 @@ async def test_successor_classifies_predecessor(
     else:
         rejection = json.loads(payload)
         assert rejection["reason_code"] == reason
+        if state == "released":
+            assert "original approval" in rejection["message"]
         if reason == "attempt_indeterminate":
             assert "reconcile" in rejection["message"].lower()
 
@@ -1377,29 +1380,20 @@ async def test_terminal_replay_requires_matching_request_hash(tmp_path, monkeypa
     assert result.get("existing_operation") is not True
 
 
-@pytest.mark.parametrize("automatic", [False, True])
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_failed_run_reauthorization_and_receipt(
-    tmp_path, monkeypatch, automatic, legacy
-):
-    """Exercise the approval API, controller adapter, registry and comparison reader together."""
+async def _setup_retry_ticket(
+    tmp_path, monkeypatch, *, automatic: bool, legacy: bool
+) -> SimpleNamespace:
     from uuid import uuid4
 
     import httpx
     from fastapi import Depends, FastAPI
 
-    from orchestrator.main import (
-        _comparison_attempts,
-        _comparison_operation_identity,
-        _comparison_receipt,
-    )
     from providers.execution.http import AuditedAsyncHTTPClient
     from state_store.api.router import api_router
     from state_store.auth import make_auth_dependency
     from state_store.models import AcquireOrchestratorLeaseRequest, CreateTicketRequest
     from state_store.store import TicketStore
-    from state_store.trace_store import TraceStore
-    from tests.test_benchmark_comparison_identity import _advance, _example
+    from tests.test_benchmark_comparison_identity import _example
 
     record, calls = _crucible_fixture(
         tmp_path,
@@ -1476,13 +1470,13 @@ async def test_failed_run_reauthorization_and_receipt(
         )
 
     monkeypatch.setattr("providers.execution.AuditedAsyncHTTPClient", client)
-    paused = False
+    paused = asyncio.Event()
 
     async def active(**kwargs):
         data = store.get_ticket(ticket.id).model_dump(mode="json")
         if (snapshot := kwargs.get("ticket_snapshot")) is not None:
             snapshot.update(data)
-        return {"status": "rejected"} if paused else data
+        return {"status": "rejected"} if paused.is_set() else data
 
     monkeypatch.setattr(server_utils, "assert_ticket_active", active)
     monkeypatch.setattr(benchmark_server, "_ticket", await active())
@@ -1540,6 +1534,141 @@ async def test_failed_run_reauthorization_and_receipt(
                     "controller", validation_id="val-788", **kwargs
                 )
             )
+
+    return SimpleNamespace(
+        store=store,
+        ticket=ticket,
+        paused=paused,
+        active=active,
+        authorize=authorize,
+        execute=execute,
+        record=record,
+        calls=calls,
+        events=events,
+    )
+
+
+async def test_precreated_successors_race_one_job_then_retry(
+    tmp_path, monkeypatch
+) -> None:
+    from state_store.trace_store import TraceStore
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    approvals = []
+    for number in range(1, 4):
+        result = await benchmark_server._autoconsume_runfile_approval(
+            await case.active(),
+            "val-788",
+            automatic_attempt_no=number,
+        )
+        assert result["status"] == "ok", result
+        approvals.append(result["approval_request_id"])
+    entries = (await case.active())["custom_fields"]["approval_requests"]
+    for previous, current in zip(approvals, approvals[1:]):
+        assert (
+            entries[current]["previous_execution_intent_id"]
+            == entries[previous]["execution_intent_id"]
+        )
+
+    # Both predecessor reads must see no operation. Race independent SQLite
+    # connections at acquisition and keep the winner polling until the loser returns.
+    barrier = asyncio.Barrier(2)
+    acquire = _BenchmarkOperation.acquire
+
+    async def race(guard):
+        await barrier.wait()
+        return await acquire(guard)
+
+    polling, finish = asyncio.Event(), asyncio.Event()
+    adapter = benchmark_server._crucible_mcp
+    call_tool = adapter.call_tool
+
+    async def hold_poll(name: str, arguments: dict) -> str:
+        if name == "get_run_status":
+            polling.set()
+            await finish.wait()
+        return await call_tool(name, arguments)
+
+    # A completed controller job with partial results is a terminal failure
+    # and exercises the real producer mapping and retry_after_approval_id path.
+    adapter.statuses[0].update(state="completed", result_status="partial")
+    with monkeypatch.context() as patch:
+        patch.setattr(_BenchmarkOperation, "acquire", race)
+        patch.setattr(adapter, "call_tool", hold_poll)
+        tasks = [
+            asyncio.create_task(case.execute(approval_request_id=aid))
+            for aid in approvals[1:]
+        ]
+        try:
+            done, pending = await asyncio.wait(
+                tasks, timeout=4, return_when=asyncio.FIRST_COMPLETED
+            )
+            assert len(done) == len(pending) == 1
+            loser = done.pop()
+            rejected = await loser
+            assert rejected["status"] == "rejected"
+            assert rejected["reason_code"] == "attempt_in_progress"
+            assert "reconcile" in rejected["message"]
+            await _wait_for_event_or_producer(
+                polling, next(iter(pending)), operation="winner poll"
+            )
+            assert not (await case.active())["custom_fields"].get(
+                "host_bindings_launch_fence"
+            )
+            patch.setattr(_BenchmarkOperation, "acquire", acquire)
+            loser_id = approvals[1:][tasks.index(loser)]
+            assert await case.execute(approval_request_id=loser_id) == rejected
+        finally:
+            finish.set()
+            results = await asyncio.gather(*tasks)
+    (winner,) = [result for result in results if result["status"] == "partial"]
+    assert winner["crucible_mcp_job_id"] == "mcp-job-1"
+    assert len(case.calls) == len(adapter.jobs_by_key) == 1
+    with TraceStore(tmp_path / "trace.db") as registry:
+        op = registry.get_operation(rejected["operation_id"])
+        assert op.terminal_outcome == "failure"
+        assert op.external_ids["approval_request_id"] == winner["approval_request_id"]
+        for aid in set(approvals) - {winner["approval_request_id"]}:
+            assert (
+                registry.get_operation(
+                    f"benchmark-execution:{case.ticket.id}:{entries[aid]['execution_intent_id']}"
+                )
+                is None
+            )
+    retry = await case.execute(retry_after_approval_id=winner["approval_request_id"])
+    assert retry["status"] == "completed", retry
+    assert retry["crucible_mcp_job_id"] == "mcp-job-2"
+    assert len(case.calls) == len(adapter.jobs_by_key) == 2
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_failed_run_reauthorization_and_receipt(
+    tmp_path, monkeypatch, automatic, legacy
+):
+    """Exercise the approval API, controller adapter, registry and comparison reader together."""
+    import httpx
+
+    from orchestrator.main import (
+        _comparison_attempts,
+        _comparison_operation_identity,
+        _comparison_receipt,
+    )
+    from state_store.trace_store import TraceStore
+    from tests.test_benchmark_comparison_identity import _advance
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=automatic, legacy=legacy
+    )
+    store, ticket, execute, authorize = (
+        case.store,
+        case.ticket,
+        case.execute,
+        case.authorize,
+    )
+    record, calls, events, active = case.record, case.calls, case.events, case.active
 
     def remove_attempt_fields() -> dict:
         ticket_state = store.get_ticket(ticket.id)
@@ -1612,14 +1741,14 @@ async def test_failed_run_reauthorization_and_receipt(
         finish.set()
         first = await running
     assert first["status"] == "failed", first
-    paused = True
+    case.paused.set()
     replay = await execute(approval_request_id=first["approval_request_id"])
     assert replay["existing_operation"] and replay["run_id"] == "cdm-1"
     assert replay["message"].startswith("Replayed")
     assert (await execute(approval_request_id="unknown"))[
         "reason_code"
     ] == "unknown_approval"
-    paused = False
+    case.paused.clear()
     if automatic:
         from providers.tracing.client import TraceClient
 

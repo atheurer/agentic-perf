@@ -119,6 +119,52 @@ def test_version_six_upgrade_indexes_the_ordered_causal_scan(
         assert "TEMP B-TREE" not in plan
 
 
+@pytest.mark.parametrize(
+    ("state", "intent"),
+    [
+        ("lease_acquired", "legacy-intent"),
+        ("prepared", "val:automatic:2"),
+        ("side_effect_started", "val:apr-old"),
+    ],
+)
+def test_upgrade_reserves_validation_until_preexisting_attempt_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, intent: str
+) -> None:
+    path = tmp_path / "upgrade.db"
+    key = f"benchmark-execution:T:{intent}"
+    with monkeypatch.context() as patch:
+        patch.setattr(trace_migrations, "LATEST_SCHEMA_VERSION", 7)
+        with TraceStore(path) as old:
+            old._connection.execute(
+                "INSERT INTO operations(operation_key,request_hash,state,owner,fencing_generation) "
+                "VALUES (?, 'hash', ?, 'old', 1)",
+                (key, state),
+            )
+
+    def acquire(registry: TraceStore, intent: str):
+        return registry.acquire_operation_result(
+            f"benchmark-execution:T:{intent}",
+            "hash",
+            "worker",
+            60,
+            ("val", "legacy-intent"),
+        )
+
+    with TraceStore(path) as registry:
+        blocker, status = acquire(registry, "opaque-1")
+        assert (blocker.operation_key, status) == (key, "attempt_in_progress")
+        registry.reconcile(key, "old", 1, {}, outcome="failure")
+        first, status = acquire(registry, "opaque-1")
+        assert status == "acquired"
+    with TraceStore(path) as registry:
+        second, status = acquire(registry, "opaque-2")
+        assert (second.operation_key, status) == (
+            first.operation_key,
+            "attempt_in_progress",
+        )
+        assert registry.get_operation("benchmark-execution:T:opaque-2") is None
+
+
 def test_failed_migration_is_wrapped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

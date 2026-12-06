@@ -1244,6 +1244,7 @@ class _BenchmarkOperation:
         self.owner = owner
         self._client = None
         self._local = None
+        self.benchmark_aliases: tuple[str, str] | None = None
         self._renewal_stop: asyncio.Event | None = None
         self._renewal_task: asyncio.Task[BaseException | None] | None = None
         self._renewal_failure: BaseException | None = None
@@ -1271,6 +1272,7 @@ class _BenchmarkOperation:
                     self.key,
                     self.request_hash,
                     _BENCHMARK_OPERATION_LEASE_TTL_SECONDS,
+                    self.benchmark_aliases,
                 )
             except Exception as exc:
                 # Only a conflict proves that another worker owns the intent.
@@ -1304,6 +1306,7 @@ class _BenchmarkOperation:
                 self.request_hash,
                 self.owner,
                 _BENCHMARK_OPERATION_LEASE_TTL_SECONDS,
+                self.benchmark_aliases,
             )
         except (OperationLeaseError, OperationTransitionError):
             operation = self._local.get_operation(self.key)
@@ -1688,6 +1691,32 @@ def _replay_binding_error(
     return None
 
 
+def _validation_operation(
+    key: str, digest: str, validation_id: str, record: dict
+) -> _BenchmarkOperation:
+    guard = _BenchmarkOperation(
+        key, digest, os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname())
+    )
+    legacy_intent = record.get("execution_intent_id") or validation_id
+    guard.benchmark_aliases = (validation_id, legacy_intent)
+    return guard
+
+
+def _attempt_in_progress(operation_key: str, *, released: bool = False) -> str:
+    return json.dumps(
+        {
+            "status": "rejected",
+            "reason_code": "attempt_in_progress",
+            "operation_id": operation_key,
+            "message": (
+                "The pre-launch lease was released. Resume the unfinished attempt with its original approval."
+                if released
+                else "Resume the attempt with its original approval or reconcile its operation before retrying."
+            ),
+        }
+    )
+
+
 async def _predecessor_rejection(
     validation: dict,
     previous: dict,
@@ -1696,7 +1725,7 @@ async def _predecessor_rejection(
     *,
     require_failure: bool,
 ) -> str | None:
-    """Gate successors on the durable launch state of their predecessor."""
+    """A released pre-launch lease is unfinished. Resume it with its original approval."""
     execution = attempt_record(validation, previous)
     ticket_id = os.environ.get("TICKET_ID", "")
     key, digest, _ = _benchmark_intent_identity(
@@ -1728,7 +1757,7 @@ async def _predecessor_rejection(
     elif operation.get("request_hash") != digest:
         reason = "attempt_request_hash_mismatch"
     elif operation.get("state") != "terminal":
-        reason = "attempt_in_progress"
+        return _attempt_in_progress(key, released=operation.get("state") == "released")
     elif operation.get("terminal_outcome") not in {
         "success",
         "failure",
@@ -2140,12 +2169,13 @@ async def _resolve_legacy_crucible_validation(
         harness,
         record.get("run_command", "crucible run"),
     )
-    operation_guard = _BenchmarkOperation(
-        intent_key,
-        intent_hash,
-        os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname()),
+    operation_guard = _validation_operation(
+        intent_key, intent_hash, validation_id, record
     )
     operation_record, acquisition = await operation_guard.acquire()
+    if acquisition == "attempt_in_progress":
+        await operation_guard.close()
+        return _attempt_in_progress(operation_record["operation_key"])
     if acquisition == "terminal":
         cached = (operation_record.get("result_descriptor") or {}).get(
             "benchmark_result"
@@ -5021,12 +5051,13 @@ async def execute_benchmark(
             harness_name,
             run_command or "crucible run",
         )
-        operation_guard = _BenchmarkOperation(
-            intent_key,
-            intent_hash,
-            os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname()),
+        operation_guard = _validation_operation(
+            intent_key, intent_hash, validation_id, record
         )
         operation_record, acquisition = await operation_guard.acquire()
+        if acquisition == "attempt_in_progress":
+            await operation_guard.close()
+            return _attempt_in_progress(operation_record["operation_key"])
         if acquisition == "terminal":
             cached = (operation_record.get("result_descriptor") or {}).get(
                 "benchmark_result"
@@ -6535,12 +6566,13 @@ async def execute_benchmark(
             harness_name,
             run_command or "crucible run",
         )
-        operation_guard = _BenchmarkOperation(
-            intent_key,
-            intent_hash,
-            os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname()),
+        operation_guard = _validation_operation(
+            intent_key, intent_hash, validation_id, record
         )
         operation_record, acquisition = await operation_guard.acquire()
+        if acquisition == "attempt_in_progress":
+            await operation_guard.close()
+            return _attempt_in_progress(operation_record["operation_key"])
         if acquisition == "terminal":
             cached = operation_record.get("result_descriptor") or {}
             duplicate_result = (

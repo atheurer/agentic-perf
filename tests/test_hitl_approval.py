@@ -177,6 +177,65 @@ def test_resuming_to_previous_status_preserves_pending_approval(tmp_path):
     assert store.list_approval_requests(ticket.id)[0].status == "pending"
 
 
+@pytest.mark.parametrize("kind", ["audit", "trace"])
+@pytest.mark.parametrize("field", ["ticket_id", "approval_request_id"])
+def test_approval_repair_rejects_misbound_envelopes(
+    tmp_path, monkeypatch, kind, field
+) -> None:
+    from providers.tracing import new_trace_context
+    from state_store.audit import AuditLog
+    from state_store.trace_store import TraceStore
+
+    with TraceStore(tmp_path / "trace.db") as traces:
+        audit = AuditLog(path=tmp_path / "audit.jsonl", trace_store=traces)
+        store = TicketStore(
+            persist_dir=tmp_path / "tickets", audit_log=audit, trace_store=traces
+        )
+        ticket = store.create_ticket(
+            CreateTicketRequest(summary="repair", description="")
+        )
+        context = new_trace_context(ticket_id=ticket.id)
+        monkeypatch.setattr("state_store.store.current_trace_context", lambda: context)
+        approval_id = "apr-test"
+        data = {"approval_request_id": approval_id}
+        pending = {
+            "audit": audit.prepare_event(
+                "approval_requested", ticket.id, data
+            ).model_dump(mode="json"),
+            "trace": store._mutation_event(
+                ticket.id, "approval_requested", attributes=data
+            ).model_dump(mode="json"),
+        }
+        envelope = pending[kind]
+        if field == "ticket_id":
+            envelope[field] = "other-ticket"
+        elif kind == "audit":
+            envelope["attributes"]["legacy_audit"]["data"][field] = "other-approval"
+        else:
+            envelope["attributes"][field] = "other-approval"
+        ticket.custom_fields["approval_requests"] = {
+            approval_id: {"audit_pending": pending}
+        }
+        store._persist_ticket(ticket)
+        with pytest.raises(
+            RuntimeError, match=f"pending {kind} envelope identity mismatch"
+        ):
+            store._record_approval_requested(ticket, approval_id)
+        persisted = json.loads((tmp_path / "tickets" / f"{ticket.id}.json").read_text())
+        assert (
+            persisted["custom_fields"]["approval_requests"][approval_id][
+                "audit_pending"
+            ]
+            == pending
+        )
+        for candidate in (ticket.id, "other-ticket"):
+            assert all(
+                e.action.target != "approval_requested"
+                and e.action.phase != "approval_requested"
+                for e in traces.list_events(candidate)
+            )
+
+
 @pytest.mark.parametrize(
     "fault", [None, "after_ticket_replace", "audit_write", "after_audit_insert"]
 )

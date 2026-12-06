@@ -2718,16 +2718,31 @@ class TicketStore:
             return
         # Resubmit the exact committed envelopes. Either insert and the final
         # ticket replacement may have succeeded before reporting an error.
-        if "audit" in pending:
+        events = {
+            kind: TraceEventV1.model_validate(raw) for kind, raw in pending.items()
+        }
+        for kind, event in events.items():
+            attributes = event.attributes or {}
+            if kind == "audit":
+                audit = attributes.get("legacy_audit")
+                attributes = audit.get("data") if isinstance(audit, dict) else None
+            if (
+                kind not in {"audit", "trace"}
+                or event.ticket_id != ticket.id
+                or not isinstance(attributes, dict)
+                or attributes.get("approval_request_id") != approval_id
+            ):
+                raise RuntimeError(
+                    f"Cannot repair approval {approval_id} on {ticket.id}: pending {kind} envelope identity mismatch"
+                )
+        if "audit" in events:
             if self._audit is None:
                 raise RuntimeError("Approval audit store is unavailable")
-            self._audit.write_prepared(TraceEventV1.model_validate(pending["audit"]))
-        if "trace" in pending:
+            self._audit.write_prepared(events["audit"])
+        if "trace" in events:
             if self._trace_store is None:
                 raise RuntimeError("Approval trace store is unavailable")
-            self._trace_store.insert_event_result(
-                TraceEventV1.model_validate(pending["trace"])
-            )
+            self._trace_store.insert_event_result(events["trace"])
         cleared = ticket.model_copy(deep=True)
         del cleared.custom_fields["approval_requests"][approval_id]["audit_pending"]
         self._persist_iteration_ticket(cleared)

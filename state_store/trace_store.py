@@ -1448,38 +1448,16 @@ class TraceStore:
         try:
             connection = self._open_connection()
             connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT * FROM operations WHERE operation_key=?",
-                (operation.operation_key,),
-            ).fetchone()
-            if row is not None:
-                found = self._from_operation_row(row)
-                if found.request_hash != operation.request_hash:
-                    self._audit(connection, found, "rejected:request_hash_conflict")
-                    connection.commit()
-                    raise OperationConflictError(
-                        "operation key is already bound to different input"
-                    )
+            found = self._find_operation_tx(
+                connection, operation.operation_key, operation.request_hash
+            )
+            if found is not None:
                 connection.rollback()
                 return found, True
             registered = OperationRecord(
                 operation.operation_key, operation.request_hash, "registered"
             )
-            connection.execute(
-                "INSERT INTO operations(operation_key,request_hash,state,owner,lease_expires_at,fencing_generation,result_descriptor,external_ids,terminal_outcome) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    registered.operation_key,
-                    registered.request_hash,
-                    registered.state,
-                    None,
-                    None,
-                    0,
-                    None,
-                    None,
-                    None,
-                ),
-            )
-            self._audit(connection, registered, "registered")
+            self._insert_registered_tx(connection, registered)
             connection.commit()
             return registered, False
         except (OperationConflictError, OperationTransitionError):
@@ -1489,29 +1467,63 @@ class TraceStore:
                 self._connection.rollback()
             raise TraceStoreWriteError("could not register operation") from exc
 
+    def _find_operation_tx(
+        self, connection: sqlite3.Connection, operation_key: str, request_hash: str
+    ) -> OperationRecord | None:
+        row = connection.execute(
+            "SELECT * FROM operations WHERE operation_key=?",
+            (operation_key,),
+        ).fetchone()
+        if row is not None:
+            found = self._from_operation_row(row)
+            if found.request_hash != request_hash:
+                self._audit(connection, found, "rejected:request_hash_conflict")
+                connection.commit()
+                raise OperationConflictError(
+                    "operation key is already bound to different input"
+                )
+            return found
+        return None
+
+    def _insert_registered_tx(
+        self, connection: sqlite3.Connection, registered: OperationRecord
+    ) -> None:
+        connection.execute(
+            "INSERT INTO operations(operation_key,request_hash,state) VALUES (?, ?, ?)",
+            (registered.operation_key, registered.request_hash, registered.state),
+        )
+        self._audit(connection, registered, "registered")
+
     def acquire_operation(
         self, operation_key: str, request_hash: str, owner: str, ttl_seconds: float
     ) -> OperationRecord:
         """Claim and return a record; use ``acquire_operation_result`` for launch policy."""
-        return self._acquire_operation(operation_key, request_hash, owner, ttl_seconds)[
-            0
-        ]
+        record, status = self.acquire_operation_result(
+            operation_key, request_hash, owner, ttl_seconds
+        )
+        if status == "attempt_in_progress":
+            raise OperationLeaseError(f"Resume or reconcile {record.operation_key}")
+        return record
 
-    def _acquire_operation(
-        self, operation_key: str, request_hash: str, owner: str, ttl_seconds: float
+    def acquire_operation_result(
+        self,
+        operation_key: str,
+        request_hash: str,
+        owner: str,
+        ttl_seconds: float,
+        benchmark_aliases: tuple[str, str] | None = None,
     ) -> tuple[OperationRecord, str]:
-        """Claim an unleased/expired pre-launch operation with a new fence."""
+        """Only an acquired lease permits launch.
+
+        Benchmark callers pass (validation_id, legacy_execution_intent_id) from
+        the immutable validation. Older clients use the scope encoded in the key.
+        An attempt_in_progress disposition identifies the occupying operation.
+        """
         if not owner or ttl_seconds <= 0:
             raise OperationTransitionError("owner and positive lease TTL are required")
         with self._lock:
-            record, _ = self._register_or_get_locked(
-                OperationRecord(operation_key, request_hash, "registered")
-            )
             return self._acquire_operation_locked(
-                operation_key,
-                request_hash,
-                owner,
-                ttl_seconds,
+                operation_key, request_hash, owner, ttl_seconds, benchmark_aliases
             )
 
     def _acquire_operation_locked(
@@ -1520,14 +1532,14 @@ class TraceStore:
         request_hash: str,
         owner: str,
         ttl_seconds: float,
+        benchmark_aliases: tuple[str, str] | None,
     ) -> tuple[OperationRecord, str]:
         try:
             connection = self._open_connection()
             connection.execute("BEGIN IMMEDIATE")
-            current = self._from_operation_row(
-                connection.execute(
-                    "SELECT * FROM operations WHERE operation_key=?", (operation_key,)
-                ).fetchone()
+            found = self._find_operation_tx(connection, operation_key, request_hash)
+            current = found or OperationRecord(
+                operation_key, request_hash, "registered"
             )
             now = datetime.now(timezone.utc)
             expired = (
@@ -1552,6 +1564,53 @@ class TraceStore:
                 raise OperationLeaseError("operation lease is held by another owner")
             if current.fencing_generation >= 2**63 - 1:
                 raise OperationTransitionError("fencing generation exhausted")
+            validation_key = None
+            if operation_key.startswith("benchmark-execution:"):
+                # Minted intents are validation[:approval] (or validation:automatic:N).
+                # Older validations can also name a distinct, unscoped intent.
+                namespace, ticket, intent = operation_key.split(":", 2)
+                validation = legacy = intent.partition(":")[0]
+                if benchmark_aliases is not None:
+                    validation, legacy = benchmark_aliases
+                validation_key = f"{namespace}:{ticket}:{validation}"
+                legacy_key = f"{namespace}:{ticket}:{legacy}"
+                if found is not None:
+                    bound = connection.execute(
+                        "SELECT validation_key FROM benchmark_operation_scopes WHERE operation_key=?",
+                        (operation_key,),
+                    ).fetchone()
+                    if bound is not None:
+                        if benchmark_aliases is None:
+                            validation_key = bound[0]
+                        elif bound[0] not in {validation_key, legacy_key}:
+                            self._audit(
+                                connection,
+                                current,
+                                "rejected:validation_scope_conflict",
+                            )
+                            connection.commit()
+                            raise OperationConflictError(
+                                "operation is bound to a different validation"
+                            )
+                blocker = connection.execute(
+                    "SELECT operations.* FROM benchmark_operation_scopes JOIN operations USING (operation_key) "
+                    "WHERE validation_key IN (?, ?) AND operation_key != ? "
+                    "AND state IN ('lease_acquired','prepared','side_effect_started') LIMIT 1",
+                    (validation_key, legacy_key, operation_key),
+                ).fetchone()
+                if blocker is not None:
+                    active = self._from_operation_row(blocker)
+                    self._audit(connection, active, "rejected:attempt_in_progress")
+                    connection.commit()
+                    return active, "attempt_in_progress"
+            if found is None:
+                self._insert_registered_tx(connection, current)
+            if validation_key is not None:
+                connection.execute(
+                    "INSERT INTO benchmark_operation_scopes(operation_key, validation_key) VALUES (?, ?) "
+                    "ON CONFLICT(operation_key) DO UPDATE SET validation_key=excluded.validation_key",
+                    (operation_key, validation_key),
+                )
             updated = OperationRecord(
                 operation_key,
                 current.request_hash,
@@ -1568,19 +1627,13 @@ class TraceStore:
             self._audit(connection, updated, "lease_acquired")
             connection.commit()
             return updated, "acquired"
-        except (OperationLeaseError, OperationTransitionError):
+        except TraceStoreError:
             self._rollback_if_open()
             raise
-        except (sqlite3.Error, ValueError, OSError) as exc:
+        except (sqlite3.Error, TypeError, ValueError, OSError) as exc:
             if self._connection is not None and self._connection.in_transaction:
                 self._connection.rollback()
             raise TraceStoreWriteError("could not acquire operation lease") from exc
-
-    def acquire_operation_result(
-        self, operation_key: str, request_hash: str, owner: str, ttl_seconds: float
-    ) -> tuple[OperationRecord, str]:
-        """Return explicit claim disposition; callers must launch only ``acquired``."""
-        return self._acquire_operation(operation_key, request_hash, owner, ttl_seconds)
 
     def _update_operation_tx(
         self, connection: sqlite3.Connection, operation: OperationRecord

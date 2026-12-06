@@ -27,6 +27,7 @@ class RegisterRequest(BaseModel):
 
 
 class LeaseRequest(RegisterRequest):
+    benchmark_aliases: tuple[str, str] | None = None
     ttl_seconds: float = Field(gt=0, le=86_400)
 
 
@@ -177,6 +178,7 @@ async def acquire(
             body.request_hash,
             principal.username,
             body.ttl_seconds,
+            body.benchmark_aliases,
         )
         return {"operation": record.__dict__, "status": status}
     except (

@@ -6,7 +6,7 @@ import sqlite3
 from collections.abc import Callable
 
 Migration = Callable[[sqlite3.Connection], None]
-LATEST_SCHEMA_VERSION = 7
+LATEST_SCHEMA_VERSION = 8
 
 
 def _migration_1(connection: sqlite3.Connection) -> None:
@@ -123,6 +123,28 @@ def _migration_7(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migration_8(connection: sqlite3.Connection) -> None:
+    """Bind outstanding benchmark operations to their pre-upgrade validation keys."""
+    connection.execute(
+        "CREATE TABLE benchmark_operation_scopes ("
+        "operation_key TEXT PRIMARY KEY REFERENCES operations(operation_key) ON DELETE CASCADE, "
+        "validation_key TEXT NOT NULL)"
+    )
+    connection.execute(
+        "CREATE INDEX benchmark_validation_key_idx ON benchmark_operation_scopes(validation_key)"
+    )
+    active = connection.execute(
+        "SELECT operation_key FROM operations WHERE operation_key GLOB 'benchmark-execution:*:*' "
+        "AND state IN ('lease_acquired','prepared','side_effect_started')"
+    )
+    # Pre-upgrade keys are namespace:ticket:validation with an optional attempt suffix.
+    # A validation with a distinct legacy intent is also looked up by its legacy key.
+    connection.executemany(
+        "INSERT INTO benchmark_operation_scopes VALUES (?, ?)",
+        ((key, ":".join(key.split(":", 3)[:3])) for (key,) in active),
+    )
+
+
 MIGRATIONS: dict[int, Migration] = {
     1: _migration_1,
     2: _migration_2,
@@ -131,6 +153,7 @@ MIGRATIONS: dict[int, Migration] = {
     5: _migration_5,
     6: _migration_6,
     7: _migration_7,
+    8: _migration_8,
 }
 
 

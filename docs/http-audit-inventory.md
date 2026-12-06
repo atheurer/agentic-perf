@@ -43,13 +43,22 @@ A successor checks its predecessor in the operation registry before claiming an
 operation or a launch fence. An absent operation permits a new authorization.
 An explicit retry returns `attempt_not_started` in that case. A running
 predecessor returns `attempt_in_progress` even after the controller has
-released the launch fence. A terminal failure permits a retry for every
-embedded result status. A terminal success rejects a retry. An indeterminate
-or missing terminal outcome blocks both paths with `attempt_indeterminate`
+released the launch fence. A released pre-launch predecessor also returns
+`attempt_in_progress`. Resume it with the approval that owns it.
+
+The operation registry reserves one execution per ticket and validation.
+Lease acquisition, preparation and launch all occupy the reservation, including
+after lease expiry. A competing approval receives `attempt_in_progress` and
+the occupying operation ID. Resume that attempt or reconcile it before starting
+another. Terminal failure permits an automatic retry, including when a completed
+Crucible job reports partial or unavailable results. A terminal success rejects
+a retry. An indeterminate or missing terminal outcome blocks both paths with `attempt_indeterminate`
 until the operator reconciles the launch. Registry transport failures return
 a retryable `attempt_state_unavailable` response.
 
 The ticket commit records a pending approval audit. The store clears the
 marker after emission. If an event write fails, the next ticket lookup
 (including a mint retry or approval list) repairs missing evidence under the
-ticket lock before returning the approval.
+ticket lock before returning the approval. Repair validates the ticket and approval
+IDs on both envelopes before writing either. An identity mismatch leaves the
+marker in place and reports which envelope needs repair.

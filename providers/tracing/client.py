@@ -435,7 +435,11 @@ class TraceClient:
         )
 
     def operation_acquire(
-        self, operation_key: str, request_hash: str, ttl_seconds: float
+        self,
+        operation_key: str,
+        request_hash: str,
+        ttl_seconds: float,
+        benchmark_aliases: tuple[str, str] | None = None,
     ) -> dict:
         return self._operation_post(
             "/operations/acquire",
@@ -443,6 +447,11 @@ class TraceClient:
                 "operation_key": operation_key,
                 "request_hash": request_hash,
                 "ttl_seconds": ttl_seconds,
+                **(
+                    {"benchmark_aliases": benchmark_aliases}
+                    if benchmark_aliases
+                    else {}
+                ),
             },
         )
 
@@ -452,7 +461,7 @@ class TraceClient:
             raise TraceDeliveryError("trace client is closed")
         try:
             response = self._client.get(
-                self.url.removesuffix("/events") + "/traces/operations",
+                self.url.removesuffix("/events") + "/operations",
                 headers=self._headers,
                 params={"operation_key": operation_key},
             )
