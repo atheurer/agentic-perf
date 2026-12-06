@@ -3187,6 +3187,7 @@ async def skill_context_gateway(
                             ticket_id=ticket_id,
                             agent_name=agent_name,
                             phase=phase,
+                            subject=subject,
                             operation="bootstrap",
                             max_bytes=max_bytes,
                         )
@@ -3511,6 +3512,7 @@ async def skill_context_gateway(
                     ticket_id=ticket_id,
                     agent_name=agent_name,
                     phase=phase,
+                    subject=subject,
                     operation="read",
                     from_ref=origin,
                     path=path if origin else relative,

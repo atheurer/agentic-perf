@@ -111,7 +111,6 @@ async def test_gateway_pins_real_project_context_for_ticket(
         "operation": "read",
         "ref": project_doc["ref"],
     }
-    assert "workspace_read_action" not in project_doc
     args = action["arguments"]
     original = (await invoke(**args, max_bytes=16))["document"]
     assert original["source"] == "agentic-perf"

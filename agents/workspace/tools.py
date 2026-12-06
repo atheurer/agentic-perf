@@ -129,8 +129,7 @@ WORKSPACE_TOOLS = [
     ToolDefinition(
         name="read_document_from_workspace",
         description=(
-            "Read an indexed context document or a ticket workspace file. Use the ref "
-            "in workspace_read_action for a bootstrap snapshot. For skill:// refs, "
+            "Read an indexed context document or a ticket workspace file. For skill:// refs, "
             "follow the document or configuration view's get_skill_context read_action. "
             "Reads are capped at 16384 bytes and return next_offset_bytes for continuation."
         ),

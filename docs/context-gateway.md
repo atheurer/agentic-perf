@@ -115,9 +115,10 @@ returned arguments, for example:
 
 Keep the originating subject even when the ref omits it. Continue a bounded
 read with the same arguments and `offset_bytes=document.next_offset_bytes`
-until the offset is null. When a document also has a `workspace_read_action`,
-its arguments identify a visible indexed snapshot in the current ticket.
-Workspace reads return content and continuation fields at the top level.
+until the offset is null. The returned `read_action` is the supported way to
+read an entrypoint. The gateway refreshes a controller snapshot when its stored
+subject differs from the requested subject, including a legacy snapshot with
+no subject when the request names one.
 
 If you pass a configuration, local, upstream, or organization skill ref to
 the workspace reader, its redirect includes the subject-scoped `read_action`.

@@ -1471,6 +1471,7 @@ async def controller_context_gateway(
     agent_name: str,
     phase: str,
     benchmark: str = "",
+    subject: str = "",
     operation: str = "read",
     path: str = "",
     from_ref: str = "",
@@ -1612,7 +1613,10 @@ async def controller_context_gateway(
             max_bytes=max_bytes,
             offset_bytes=offset_bytes,
         )
-        if cached.get("status") == "ok":
+        if (
+            cached.get("status") == "ok"
+            and cached.get("provenance", {}).get("subject", "") == subject
+        ):
             return finish(
                 {
                     "found": True,
@@ -1753,6 +1757,11 @@ async def controller_context_gateway(
                 path_type="invalid_pointer" if from_ref and path else "invalid_path",
                 next_action="Use a returned controller ref or a documented relative path.",
             )
+        provenance = {
+            "subject": subject,
+            "controller": controller_host,
+            "path": relative,
+        }
         metadata_target = _controller_metadata_target(relative)
         if operation == "read" and metadata_target is not None:
             try:
@@ -1765,15 +1774,6 @@ async def controller_context_gateway(
                     path_type="metadata",
                     next_action="Retry after controller connectivity is restored.",
                 )
-            provenance = {
-                "effective_source": "controller",
-                "controller": controller_host,
-                "path": relative,
-                "mcp_tool": metadata["tool_name"],
-                "mcp_contract_version": "3",
-                "revision": metadata["revision"],
-                "captured_at": metadata["captured_at"],
-            }
             snapshot_path = _controller_metadata_snapshot_path(relative)
             if snapshot_path is None:
                 return failure(
@@ -1971,12 +1971,6 @@ async def controller_context_gateway(
                         resolved_relative = candidate
                     break
         content = result.stdout
-        provenance = {
-            "effective_source": "controller",
-            "controller": controller_host,
-            "path": relative,
-            "resolved_path": resolved_relative,
-        }
         saved = manager.save_source_snapshot(
             "controller", provenance, {relative: content}
         )
@@ -2058,15 +2052,6 @@ async def controller_context_gateway(
                 requested_ref=relative,
                 next_action="Retry the document read to refresh its ticket snapshot.",
             )
-        if (
-            operation == "bootstrap"
-            and not include_alternates
-            and page["workspace_ref"] == document["workspace_ref"]
-        ):
-            document["workspace_read_action"] = {
-                "tool": "read_document_from_workspace",
-                "arguments": {"ref": page["workspace_ref"]},
-            }
         document_result["document"] = {**document, **page}
         document_result["requested_ref"] = relative
         document_result["resolved_ref"] = resolved_relative

@@ -14,11 +14,9 @@ catalog, use `get_skill_context` for only the matching subject. Use
 `harness/<selected-harness>` for benchmark guidance and
 `resource/<selected-provider>` for resource-provider guidance. Do not load
 context for unrelated harnesses or providers. Follow each bootstrap document
-or configuration view's `read_action` with its returned subject and ref. Use
-`workspace_read_action` when bootstrap offers a workspace snapshot.
-If a subject is unconfigured,
-continue with the catalog and available tools, and report the missing context
-when it affects the task.
+or configuration view's `read_action` with its returned subject and ref.
+If a subject is unconfigured, continue with the catalog and available tools, and
+report the missing context when it affects the task.
 """
 
     return f"""\
@@ -28,8 +26,7 @@ Before making decisions for `{subject}`, call
 `get_skill_context(subject="{subject}", operation="bootstrap")`.
 Read returned entrypoint documents from each available source using
 each document's `read_action.tool` and `read_action.arguments`. Keep its
-returned subject and ref together. Use the workspace reader only with the
-ref in an advertised `workspace_read_action`. For a source without entrypoints,
+returned subject and ref together. For a source without entrypoints,
 select relevant documents from its returned document list. Organization
 guidance, project-local guidance, and upstream software documentation are
 separate sources; bootstrap discovery does not load their document contents.
