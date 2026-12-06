@@ -527,7 +527,7 @@ class TestTuneTcp:
                     SSHResult(stdout=f"qdisc {kind} 8001: root"),
                     f"protected {kind} root; replacing it requires preserve_multiqueue=False",
                 )
-                for kind in ("mqprio", "multiq", "taprio")
+                for kind in ("mqprio", "multiq", "taprio", "cbs", "prio")
             ],
             (SSHResult(stdout=""), "could not identify the root"),
             (SSHResult(stdout="unknown"), "unrecognized tc qdisc line"),
@@ -565,10 +565,27 @@ class TestTuneTcp:
             host="sut", interface="eth0", qdisc="fq"
         )
         assert result["status"] == "error"
-        assert error in result["tc_qdisc"]["error"]
+        tc = result["tc_qdisc"]
+        assert error in tc["error"]
+        assert tc["leaves"] is None
+        assert tc["attempted_parents"] == []
+        assert tc["changed_parents"] == []
         assert [call["command"] for call in ssh.calls] == [
             "tc qdisc show dev eth0 2>&1"
         ]
+
+    async def test_tune_hosts_requires_interface_for_qdisc_before_mutation(
+        self,
+    ) -> None:
+        ssh = MockSSHExecutor()
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[{"host": "sut", "qdisc": "fq", "channels": 2}]
+        )
+        host = result["results"]["sut"]
+        assert host["status"] == "error"
+        assert host["errors"] == ["host-level qdisc verification requires an interface"]
+        assert host["steps"] == []
+        assert not ssh.calls
 
     async def test_tune_hosts_preflights_kind_before_tuning_nic(self) -> None:
         ssh = MockSSHExecutor()
@@ -804,12 +821,13 @@ class TestTuneTcp:
 
         async def tracking_run(host, command, timeout=300):
             commands_run.append(command)
-            return SSHResult(stdout="ok")
+            return SSHResult(stdout="fq")
 
         ssh = MockSSHExecutor()
         ssh.run = tracking_run  # type: ignore[method-assign]
         handlers = make_handlers(ssh)
         result = await handlers["tune_tcp"](host="10.0.0.1", qdisc="fq")
+        assert result["status"] == "ok"
         assert commands_run == [
             "sysctl -n net.core.default_qdisc 2>&1",
             "sysctl -w net.core.default_qdisc=fq 2>&1",
@@ -834,6 +852,52 @@ class TestTuneTcp:
         )
         assert any("rmem_max=134217728" in c for c in applied)
         assert any("wmem_max=134217728" in c for c in applied)
+
+    @pytest.mark.parametrize(
+        ("entry", "interface"),
+        [("tune_tcp", None), ("tune_tcp", "eth0"), ("tune_hosts", "eth0")],
+    )
+    @pytest.mark.parametrize(
+        ("after", "rc", "error"),
+        [
+            ("fq_codel", 0, "expected 'fq', read back 'fq_codel'"),
+            ("fq", 1, "readback exited 1"),
+        ],
+    )
+    async def test_sysctl_readback_failure(
+        self, entry: str, interface: str | None, after: str, rc: int, error: str
+    ) -> None:
+        key = "net.core.default_qdisc"
+        reads = iter(
+            [SSHResult(stdout="fq_codel"), SSHResult(stdout=after, exit_code=rc)]
+        )
+        commands = []
+
+        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+            commands.append(command)
+            if command.startswith(f"sysctl -n {key} "):
+                return next(reads)
+            if command.startswith("tc qdisc show"):
+                return SSHResult(stdout="qdisc fq 0: root")
+            return SSHResult(stdout="ok")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        target = {"host": "sut", "interface": interface, "qdisc": "fq"}
+        args = {"targets": [target]} if entry == "tune_hosts" else target
+        result = await make_handlers(ssh)[entry](**args)
+        host = result["results"]["sut"] if entry == "tune_hosts" else result
+        tcp = host["steps"][0]["tune_tcp"] if entry == "tune_hosts" else host
+        assert f"sysctl -w {key}=fq 2>&1" in commands
+        assert host["status"] == tcp["status"] == "error"
+        assert f"{key}: {error}" in host["errors"][0]
+        assert tcp["sysctls"][key] == {
+            "before": "fq_codel",
+            "after": after,
+            "ok": False,
+        }
+        if interface:
+            assert tcp["tc_qdisc"]["ok"]
 
     @pytest.mark.asyncio
     async def test_sysctl_write_failure_reported(self):

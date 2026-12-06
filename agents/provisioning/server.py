@@ -3533,9 +3533,11 @@ def _parse_preserve_multiqueue(value: object) -> bool:
     raise ValueError(f"invalid preserve_multiqueue value {value!r}")
 
 
-_MULTIQUEUE_CLASS_ROOTS = {"mqprio", "multiq", "taprio"}
 _SUPPORTED_TCP_QDISCS = {"fq", "fq_codel", "pfifo", "pfifo_fast", "sfq", "cake"}
-_CLASSFUL_QDISCS = _MULTIQUEUE_CLASS_ROOTS | {
+_CLASSFUL_QDISCS = {
+    "mqprio",
+    "multiq",
+    "taprio",
     "htb",
     "prio",
     "ets",
@@ -3561,7 +3563,7 @@ def _validate_tcp_qdisc(qdisc: object) -> None:
 def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]:
     if not parsed["root"]:
         raise ValueError("could not identify the root qdisc")
-    if preserve_multiqueue and parsed["root"] in _MULTIQUEUE_CLASS_ROOTS:
+    if preserve_multiqueue and parsed["root"] in _CLASSFUL_QDISCS:
         raise ValueError(
             f"protected {parsed['root']} root; replacing it requires preserve_multiqueue=False"
         )
@@ -3593,12 +3595,23 @@ def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]
     return targets
 
 
+def _initial_tc_qdisc_result(interface: str | None, qdisc: str | None) -> dict:
+    return {
+        "interface": interface,
+        "qdisc": qdisc,
+        "ok": False,
+        "leaves": None,
+        "attempted_parents": [],
+        "changed_parents": [],
+    }
+
+
 async def _apply_interface_qdisc(
     host: str, interface: str, qdisc: str, preserve_multiqueue: bool
 ) -> dict:
     iface = shlex.quote(interface)
     show = f"tc qdisc show dev {iface} 2>&1"
-    result = {"interface": interface, "qdisc": qdisc, "ok": False}
+    result = _initial_tc_qdisc_result(interface, qdisc)
     try:
         inspection = await _ssh.run(host, show)
         if inspection.exit_code:
@@ -3613,12 +3626,7 @@ async def _apply_interface_qdisc(
 
     errors = []
     if targets != ["root"]:
-        result.update(
-            attempted_parents=[],
-            changed_parents=[],
-            before_leaves=before["leaves"],
-            leaves=None,
-        )
+        result["before_leaves"] = before["leaves"]
     for target in targets:
         parent = target.removeprefix("parent ")
         if target != "root":
@@ -3710,12 +3718,8 @@ async def _tune_tcp_one(
                     host, interface, qdisc, preserve
                 )
     except ValueError as exc:
-        tc_result = {
-            "interface": interface,
-            "qdisc": qdisc,
-            "ok": False,
-            "error": str(exc),
-        }
+        tc_result = _initial_tc_qdisc_result(interface, qdisc)
+        tc_result["error"] = str(exc)
 
     if tc_result and not tc_result["ok"]:
         return {
@@ -3746,6 +3750,10 @@ async def _tune_tcp_one(
         quoted_key = shlex.quote(key)
         rb = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1")
         before = rb.stdout.strip()
+        if rb.exit_code:
+            errors.append(f"{key}: initial read exited {rb.exit_code}: {before}")
+            results[key] = {"before": before, "requested": value, "ok": False}
+            continue
         rw = await _ssh.run(host, f"sysctl -w {shlex.quote(f'{key}={value}')} 2>&1")
         if rw.exit_code != 0:
             errors.append(f"{key}: {rw.stdout.strip()}")
@@ -3753,7 +3761,15 @@ async def _tune_tcp_one(
             continue
         rv = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1")
         after = rv.stdout.strip()
-        results[key] = {"before": before, "after": after, "ok": after == value}
+        if rv.exit_code:
+            errors.append(f"{key}: readback exited {rv.exit_code}: {after}")
+        elif after != value:
+            errors.append(f"{key}: expected {value!r}, read back {after!r}")
+        results[key] = {
+            "before": before,
+            "after": after,
+            "ok": rv.exit_code == 0 and after == value,
+        }
 
     return {
         "host": host,
@@ -3784,7 +3800,7 @@ async def tune_tcp(
     Without an interface the qdisc setting only changes net.core.default_qdisc.
     With an interface, verify the live change before writing sysctls. The default
     preserve_multiqueue=True preserves an mq root by rewriting each queue leaf
-    and protects mqprio, multiq and taprio roots. Use False only to intentionally
+    and protects other known classful roots. Use False only to intentionally
     replace the whole root, discarding its queue hierarchy. Installing a classful
     root requires a future explicit mechanism. Pair BBR with fq for per-flow pacing.
     """
@@ -5240,7 +5256,8 @@ async def tune_hosts(targets: list[dict]) -> str:
     """Apply tuning to multiple hosts in one call. Runs tune_nic → tune_tcp → pin_irq → configure_xps (if requested) → disable_firewall (if requested) → verify_host_tuning for each host concurrently. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, preserve_multiqueue, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address.
 
     preserve_multiqueue is a boolean that defaults to true, including when null.
-    Replacing a multiqueue root requires false, 0, or "false", "0", "no", "off".
+    A qdisc target requires an interface for live verification.
+    Replacing an mq or other known classful root requires false, 0, or "false", "0", "no", "off".
     True forms include true, 1, "true", "1", "yes", "on".
     String values are case-insensitive.
     """
@@ -5254,6 +5271,10 @@ async def tune_hosts(targets: list[dict]) -> str:
             if qdisc is not None:
                 _validate_tcp_qdisc(qdisc)
                 _parse_preserve_multiqueue(t.get("preserve_multiqueue"))
+                if not iface:
+                    raise ValueError(
+                        "host-level qdisc verification requires an interface"
+                    )
         except ValueError as exc:
             return {"host": h, "status": "error", "steps": [], "errors": [str(exc)]}
         steps = []

@@ -39,24 +39,26 @@ and throughput suffers. `fq_codel` is a different algorithm focused on latency
 management and is NOT a substitute for `fq` with BBR.
 
 Every `tune_tcp` qdisc request must use `fq`, `fq_codel`, `pfifo`,
-`pfifo_fast`, `sfq`, or `cake`. Installing a classful root requires a future
-explicit mechanism. Without an interface, the qdisc setting only changes
+`pfifo_fast`, `sfq`, or `cake`. The allowlist also excludes other classless qdiscs such as
+`netem` and `red`. There is currently no override. Without an interface, the qdisc setting only changes
 `net.core.default_qdisc`, which applies to newly created queues. To tune a live NIC,
 pass `interface` to `tune_tcp`. It inspects `tc qdisc show dev <interface>`
 first. For an `mq` root, the tool preserves the root and replaces the qdisc
 on each direct TX queue parent. It leaves ingress and clsact alone. It refuses
 visible nested hierarchies and known classful queue qdiscs.
 
-The tool also protects `mqprio`, `multiq`, and `taprio` roots. It refuses
-to change them unless you explicitly opt into replacing the entire root with
-`preserve_multiqueue=False`. On an `mq` device this discards the per-queue qdisc hierarchy.
-Manual `tc qdisc replace ... root` is unsupported. For other root kinds the
+With preservation enabled, the tool refuses to replace other live roots
+whose kind it recognizes as classful, including `mqprio`, `multiq`, `taprio`,
+`cbs`, `prio`, and `htb`. Setting `preserve_multiqueue=False` reproduces
+a single shared root and discards the existing hierarchy.
+Manual `tc qdisc replace ... root` is unsupported. For unprotected root kinds the
 tool replaces the root. With an interface specified, the tool verifies the
 live qdisc change before writing any requested sysctls. If a queue replacement fails,
 inspect `attempted_parents`, `changed_parents`, and the readback `leaves`.
 A null `leaves` means readback was unavailable.
 
-`tune_hosts` validates the requested kind before NIC tuning. It inspects the
+`tune_hosts` requires an interface for host-level qdisc verification and
+validates the requested kind before NIC tuning. It inspects the
 live queue layout after NIC tuning because a channel change can recreate the
 queues. If live qdisc tuning fails, the host result reports the steps already
 attempted and skips the remaining steps for that host.
