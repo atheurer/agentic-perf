@@ -42,8 +42,16 @@ The default qdisc sysctl applies to newly created queues. To tune a live NIC,
 pass `interface` to `tune_tcp`. It inspects `tc qdisc show dev <interface>`
 first. For an `mq` root, keep the root and use
 `tc qdisc replace dev <interface> parent <queue-parent> fq` for each direct
-TX queue parent shown. Leave ingress and clsact alone. Stop if a queue has a
-nested hierarchy. Only use root replacement for a non-mq root.
+TX queue parent shown. Leave ingress and clsact alone. The tool refuses visible nested
+hierarchies and known classful queue qdiscs (htb, prio, ets, cbq, hfsc, drr,
+qfq), even when no children are visible.
+
+`preserve_multiqueue` is a boolean on `tune_tcp` and each `tune_hosts`
+target. It defaults to true. Only explicit false opts into replacing an
+`mq` root. Batch targets also accept `0`, `"false"`, `"0"`, and `"no"` for
+false, and `"true"`, `"yes"`, `"1"`, and `"on"` for true. Strings are
+case-insensitive. A null batch value uses the default. On a non-mq device,
+the tool replaces the root.
 
 Always set both together, with the interface:
 ```python

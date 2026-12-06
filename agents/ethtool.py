@@ -632,7 +632,7 @@ _QDISC_LINE = re.compile(
 )
 
 
-def parse_tc_qdisc(output: str) -> dict[str, Any]:
+def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
     """Parse ``tc qdisc show dev IFACE`` into the root and per-queue leaves.
 
     On a multiqueue device the root is ``mq`` and the interface's effective
@@ -646,9 +646,13 @@ def parse_tc_qdisc(output: str) -> dict[str, Any]:
         line = raw.strip()
         match = _QDISC_LINE.match(line)
         if not match:
+            if strict and line:
+                raise ValueError(f"unrecognized tc qdisc line: {line}")
             continue
         kind = match["kind"]
         if match["parent"] is None:
+            if strict and root is not None:
+                raise ValueError("multiple root qdiscs")
             root = kind
             root_handle = match["handle"]
         elif kind not in {"clsact", "ingress"}:

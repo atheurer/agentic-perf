@@ -228,6 +228,7 @@ INVENTORIED_SIDE_EFFECTS = (
         "_record_harness_install_provenance",
         "mutating_http_state",
     ),
+    ("agents/provisioning/server.py", "_apply_interface_qdisc", "ssh"),
     ("agents/provisioning/server.py", "_check_host_prerequisites_one", "ssh"),
     ("agents/provisioning/server.py", "_configure_flow_steering_one", "ssh"),
     ("agents/provisioning/server.py", "_discover_crucible_token_files", "ssh"),
@@ -2017,6 +2018,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/provisioning/server.py:_record_harness_install_provenance",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_apply_interface_qdisc", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_apply_interface_qdisc",
         "2027-12-31",
     ),
     ("agents/provisioning/server.py", "_check_host_prerequisites_one", "ssh"): (

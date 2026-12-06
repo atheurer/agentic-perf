@@ -3520,6 +3520,19 @@ async def reset_flow_steering(
     return json.dumps(await _reset_flow_steering_one(host, interface))
 
 
+def _parse_preserve_multiqueue(value: object) -> bool:
+    if value is None or isinstance(value, bool):
+        return value is not False
+    if isinstance(value, int) and value == 0:
+        return False
+    if isinstance(value, str):
+        if value.lower() in {"false", "0", "no"}:
+            return False
+        if value.lower() in {"true", "1", "yes", "on"}:
+            return True
+    raise ValueError("invalid preserve_multiqueue value")
+
+
 def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]:
     if not parsed["root"]:
         raise ValueError("could not identify the root qdisc")
@@ -3539,10 +3552,92 @@ def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]
             raise ValueError(
                 f"hierarchical mq leaves at parent {parent}; refusing to flatten"
             )
+        if leaf["kind"] in {"htb", "prio", "ets", "cbq", "hfsc", "drr", "qfq"}:
+            raise ValueError(
+                f"classful {leaf['kind']} at parent {parent}; refusing to flatten"
+            )
+        if f"parent {parent}" in targets:
+            raise ValueError(f"duplicate mq queue parent {parent}")
         targets.append(f"parent {parent}")
     if not targets:
         raise ValueError("could not identify any mq queue leaves")
     return targets
+
+
+async def _apply_interface_qdisc(
+    host: str, interface: str, qdisc: str, preserve_multiqueue: bool
+) -> dict:
+    iface = shlex.quote(interface)
+    show = f"tc qdisc show dev {iface} 2>&1"
+    result = {"interface": interface, "qdisc": qdisc, "ok": False}
+    inspection = await _ssh.run(host, show)
+    try:
+        if inspection.exit_code:
+            raise ValueError(inspection.stdout.strip())
+        before = parse_tc_qdisc(inspection.stdout, strict=True)
+        targets = _qdisc_replace_targets(before, preserve_multiqueue)
+    except ValueError as exc:
+        result["error"] = f"tc qdisc inspection {interface}: {exc}"
+        return result
+
+    errors = []
+    changed_parents = []
+    for target in targets:
+        replaced = await _ssh.run(
+            host, f"tc qdisc replace dev {iface} {target} {shlex.quote(qdisc)} 2>&1"
+        )
+        if replaced.exit_code:
+            errors.append(
+                f"tc qdisc replace {interface} {target}: {replaced.stdout.strip()}"
+            )
+            break
+        if target != "root":
+            changed_parents.append(target.removeprefix("parent "))
+
+    if targets != ["root"]:
+        result["changed_parents"] = changed_parents
+    readback = await _ssh.run(host, show)
+    result["output"] = readback.stdout.strip()
+    try:
+        if readback.exit_code:
+            raise ValueError(f"exit {readback.exit_code}: {result['output']}")
+        after = parse_tc_qdisc(readback.stdout, strict=True)
+        result.update(
+            root=after["root"],
+            root_handle=after["root_handle"],
+            leaves=after["leaves"],
+            effective=effective_qdisc_kinds(after),
+        )
+        if targets == ["root"]:
+            if after["root"] != qdisc or result["effective"] != [qdisc]:
+                raise ValueError(
+                    f"expected root {qdisc}, saw {after['root']} with effective {result['effective']}"
+                )
+        else:
+            if after["root"] != "mq" or after["root_handle"] != before["root_handle"]:
+                raise ValueError(
+                    f"expected mq {before['root_handle']}, saw {after['root']} {after['root_handle']}"
+                )
+            expected = {leaf["parent"] for leaf in before["leaves"]}
+            actual = {leaf["parent"] for leaf in after["leaves"]}
+            if actual != expected:
+                raise ValueError(
+                    f"missing parents {sorted(expected - actual)}, unexpected parents {sorted(actual - expected)}"
+                )
+            if len(actual) != len(after["leaves"]):
+                raise ValueError("duplicate mq queue parent")
+            for leaf in after["leaves"]:
+                if leaf["kind"] != qdisc:
+                    raise ValueError(
+                        f"parent {leaf['parent']}: expected {qdisc}, saw {leaf['kind']}"
+                    )
+    except ValueError as exc:
+        errors.append(f"tc qdisc readback {interface}: {exc}")
+    if errors:
+        result["error"] = "; ".join(errors)
+    else:
+        result["ok"] = True
+    return result
 
 
 async def _tune_tcp_one(
@@ -3592,48 +3687,11 @@ async def _tune_tcp_one(
     # tc qdisc is required to change the qdisc on an interface already up.
     tc_result: dict = {}
     if qdisc and interface:
-        quoted_iface = shlex.quote(interface)
-        show_cmd = f"tc qdisc show dev {quoted_iface} 2>&1"
-        inspection = await _ssh.run(host, show_cmd)
-        error = ""
-        if inspection.exit_code:
-            error = f"tc qdisc show {interface}: {inspection.stdout.strip()}"
-        else:
-            try:
-                targets = _qdisc_replace_targets(
-                    parse_tc_qdisc(inspection.stdout), preserve_multiqueue
-                )
-            except ValueError as exc:
-                error = f"tc qdisc {interface}: {exc}"
-            else:
-                for target in targets:
-                    rt = await _ssh.run(
-                        host,
-                        f"tc qdisc replace dev {quoted_iface} {target} {shlex.quote(qdisc)} 2>&1",
-                    )
-                    if rt.exit_code:
-                        error = f"tc qdisc replace {interface} {target}: {rt.stdout.strip()}"
-                        break
-        if not error:
-            rv2 = await _ssh.run(host, show_cmd)
-            qdisc_parsed = parse_tc_qdisc(rv2.stdout)
-            qdisc_effective = effective_qdisc_kinds(qdisc_parsed)
-            tc_result = {
-                "interface": interface,
-                "qdisc": qdisc,
-                "ok": bool(qdisc_effective)
-                and all(kind == qdisc for kind in qdisc_effective),
-                "effective": qdisc_effective,
-                "output": rv2.stdout.strip(),
-            }
-        else:
-            errors.append(error)
-            tc_result = {
-                "interface": interface,
-                "qdisc": qdisc,
-                "ok": False,
-                "error": error,
-            }
+        tc_result = await _apply_interface_qdisc(
+            host, interface, qdisc, preserve_multiqueue
+        )
+        if not tc_result["ok"]:
+            errors.append(tc_result["error"])
 
     return {
         "host": host,
@@ -5108,12 +5166,19 @@ async def verify_host_tuning(
 @mcp.tool()
 @_resolve_host_references
 async def tune_hosts(targets: list[dict]) -> str:
-    """Apply tuning to multiple hosts in one call. Runs tune_nic → tune_tcp → pin_irq → configure_xps (if requested) → disable_firewall (if requested) → verify_host_tuning for each host concurrently. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, preserve_multiqueue, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address."""
+    """Apply tuning to multiple hosts in one call. Runs tune_nic → tune_tcp → pin_irq → configure_xps (if requested) → disable_firewall (if requested) → verify_host_tuning for each host concurrently. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, preserve_multiqueue, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address.
+
+    preserve_multiqueue is a boolean that defaults to true, including when null.
+    Only explicit false opts into replacing an mq root (false, 0, or the
+    strings "false", "0", "no"). True strings are "true", "yes", "1", "on".
+    String values are case-insensitive.
+    """
     await _ensure_init()
 
     async def _tune_one(t: dict) -> dict:
         h = t.get("host", "")
         iface = t.get("interface", "")
+        preserve_multiqueue = _parse_preserve_multiqueue(t.get("preserve_multiqueue"))
         steps = []
         errors = []
 
@@ -5142,7 +5207,7 @@ async def tune_hosts(targets: list[dict]) -> str:
                 qdisc=t.get("qdisc"),
                 rmem_max=t.get("rmem_max"),
                 wmem_max=t.get("wmem_max"),
-                preserve_multiqueue=t.get("preserve_multiqueue", True),
+                preserve_multiqueue=preserve_multiqueue,
             )
             steps.append({"tune_tcp": r})
             if r.get("status") == "error":
