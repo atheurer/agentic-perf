@@ -7070,6 +7070,7 @@ async def tune_hosts(
             r = await _verify_host_tuning_one(
                 host=h, interface=iface, expected=expected
             )
+            qdisc_verified = qdisc is not None and r.get("all_ok")
             if pin_irq_result and pin_irq_result.get("status") == "error":
                 r["all_ok"] = False
                 r.setdefault("checks", {})["pin_irq"] = {
@@ -7080,9 +7081,7 @@ async def tune_hosts(
             await _record_tuning_verification(
                 r,
                 expected,
-                applied_revisions=saved_revisions
-                if qdisc is not None and r.get("all_ok")
-                else None,
+                applied_revisions=saved_revisions if qdisc_verified else None,
             )
             if not r.get("all_ok"):
                 errors.append(f"Verification failed: {r.get('checks', {})}")

@@ -5883,13 +5883,19 @@ async def test_bulk_interfaces_preserve_shared_bans(mode, tuning_ticket):
         )
 
 
-async def test_pin_failure_overrides_passing_live_affinity(tuning_ticket):
-    from agents.provisioning.host_state import evidence_field
-    from tests.fake_rhel import FakeKernelStore
+async def test_pin_failure_preserves_verified_qdisc_topology_for_reboot_gate(
+    qdisc_ticket: tuple,
+) -> None:
+    from agents.provisioning.host_state import (
+        contract_field,
+        evidence_field,
+        gate_for_ticket,
+    )
 
-    host = "10.0.0.1"
-    ssh = MockSSHExecutor(
-        results={
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    ssh._results.update(
+        {
             "msi_irqs": SSHResult(stdout="42"),
             "is-active irqbalance": SSHResult(stdout="inactive", exit_code=3),
             "base64": SSHResult(stdout="socket failed", exit_code=1),
@@ -5897,14 +5903,29 @@ async def test_pin_failure_overrides_passing_live_affinity(tuning_ticket):
             "smp_affinity_list": SSHResult(stdout="2"),
         }
     )
-    result = await make_handlers(ssh)["tune_hosts"](
-        targets=[{"host": host, "interface": "eno1", "irq_cpus": [2]}]
+    result = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "irq_cpus": [2]}]
     )
-    verify = result["results"][host]["steps"][-1]["verify"]
+    tuned = result["results"][host]
+    assert tuned["status"] == "error"
+    verify = tuned["steps"][-1]["verify"]
     assert verify["checks"]["irq"]["ok"] and verify["checks"]["irqbalance"]["ok"]
+    assert verify["checks"]["qdisc"]["ok"] and verify["evidence_recorded"]
     assert not verify["all_ok"] and not verify["checks"]["pin_irq"]["ok"]
-    rec = FakeKernelStore.custom_fields()[evidence_field(host, "eno1")]["records"][-1]
-    assert not rec["ok"] and "pin_irq" in rec["failed"]
+    rec = cf[evidence_field(host, iface)]["records"][-1]
+    assert not rec["ok"] and rec["failed"] == ["pin_irq"]
+    elements = cf[contract_field(host)]["interfaces"][iface]["elements"]
+    assert {"hooks", "hook_records", "mq_root"} <= elements.keys()
+
+    boot = "22222222-2222-2222-2222-222222222222"
+    cf["kernel_transitions"] = {"1": {"hosts": {host: {"post_boot_id": boot}}}}
+    ssh._results["/proc/sys/kernel/random/boot_id"] = SSHResult(stdout=boot)
+    ssh._results["tc qdisc show"] = SSHResult(
+        stdout=TC_MQ_FQ + "qdisc clsact ffff: parent ffff:fff2"
+    )
+    checked = await handlers["verify_host_tuning"](**pair, expected=elements)
+    assert checked["evidence_recorded"] and not checked["checks"]["qdisc"]["ok"]
+    assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
 
 
 @pytest.mark.parametrize(
