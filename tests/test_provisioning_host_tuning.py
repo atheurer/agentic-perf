@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
+from typing import get_type_hints
 
 import pytest
 
@@ -299,10 +301,78 @@ class TestTuneTcp:
         assert "tc qdisc replace dev eno16695np0 root fq 2>&1" in commands_run
         assert result["tc_qdisc"]["ok"] is True
 
+        assert commands_run.index(
+            "tc qdisc show dev eno16695np0 2>&1"
+        ) < commands_run.index("sysctl -w net.core.default_qdisc=fq 2>&1")
+
+    @pytest.mark.parametrize(
+        "value,preserve",
+        [
+            (None, True),
+            ("false", False),
+            ("no", False),
+            (0, False),
+            (1, True),
+            ("off", False),
+        ],
+    )
+    async def test_direct_preserve_multiqueue(
+        self, value: object, preserve: bool
+    ) -> None:
+        before = "qdisc mq 0: root\nqdisc pfifo_fast 0: parent :1"
+        after = before.replace("pfifo_fast", "fq") if preserve else "qdisc fq 0: root"
+        reads = iter([before, after])
+        commands = []
+
+        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+            commands.append(command)
+            return SSHResult(
+                stdout=next(reads) if command.startswith("tc qdisc show") else "fq"
+            )
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq", preserve_multiqueue=value
+        )
+        assert result["status"] == "ok", result["errors"]
+        target = "parent :1" if preserve else "root"
+        assert f"tc qdisc replace dev eth0 {target} fq 2>&1" in commands
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "htb",
+            "prio",
+            "ets",
+            "cbq",
+            "hfsc",
+            "drr",
+            "qfq",
+            "mqprio",
+            "multiq",
+            "taprio",
+            "skbprio",
+            "dsmark",
+            "unknown_kind",
+        ],
+    )
+    async def test_refuses_unsupported_requested_qdisc_on_mq(self, kind: str) -> None:
+        ssh = MockSSHExecutor(results={"tc qdisc show": SSHResult(stdout=TC_MQ_LEAVES)})
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", congestion_control="bbr", qdisc=kind
+        )
+        assert result["status"] == "error"
+        assert f"unsupported requested qdisc {kind!r}" in result["tc_qdisc"]["error"]
+        assert [call["command"] for call in ssh.calls] == [
+            "tc qdisc show dev eth0 2>&1"
+        ]
+
     def test_preserve_multiqueue_appended_to_signature(self) -> None:
         params = inspect.signature(tune_tcp).parameters
         assert list(params)[-3:] == ["user", "ssh_key_path", "preserve_multiqueue"]
         assert params["preserve_multiqueue"].default is True
+        assert get_type_hints(tune_tcp)["preserve_multiqueue"] is bool
 
     @pytest.mark.parametrize(
         ("root_handle", "parents", "hook", "options", "preserve"),
@@ -320,6 +390,7 @@ class TestTuneTcp:
                 for value, preserve in [
                     (None, True),
                     (True, True),
+                    (1, True),
                     ("TRUE", True),
                     ("Yes", True),
                     ("1", True),
@@ -329,6 +400,7 @@ class TestTuneTcp:
                     ("FaLsE", False),
                     ("0", False),
                     ("NO", False),
+                    ("OFF", False),
                 ]
             ],
         ],
@@ -403,6 +475,23 @@ class TestTuneTcp:
                 SSHResult(stdout="qdisc mq 0: root"),
                 "could not identify any mq queue leaves",
             ),
+            (
+                SSHResult(
+                    stdout="qdisc mq 0: root\nqdisc fq 0: parent :1\nqdisc fq 0: parent :1"
+                ),
+                "duplicate mq queue parent :1",
+            ),
+            (
+                SSHResult(stdout="qdisc mq 0: root\nqdisc fq 1: root"),
+                "multiple root qdiscs",
+            ),
+            *[
+                (
+                    SSHResult(stdout=f"qdisc {kind} 8001: root"),
+                    f"protected {kind} root; replacing it requires preserve_multiqueue=False",
+                )
+                for kind in ("mqprio", "multiq", "taprio")
+            ],
             (SSHResult(stdout=""), "could not identify the root"),
             (SSHResult(stdout="unknown"), "unrecognized tc qdisc line"),
             *[
@@ -412,7 +501,19 @@ class TestTuneTcp:
                     ),
                     f"classful {kind} at parent :2",
                 )
-                for kind in ("htb", "prio", "ets", "cbq", "hfsc", "drr", "qfq")
+                for kind in (
+                    "htb",
+                    "prio",
+                    "ets",
+                    "cbq",
+                    "hfsc",
+                    "drr",
+                    "qfq",
+                    "mqprio",
+                    "multiq",
+                    "taprio",
+                    "skbprio",
+                )
             ],
             (SSHResult(stdout="device missing", exit_code=1), "device missing"),
         ],
@@ -426,9 +527,11 @@ class TestTuneTcp:
         )
         assert result["status"] == "error"
         assert error in result["tc_qdisc"]["error"]
-        assert not any("tc qdisc replace" in call["command"] for call in ssh.calls)
+        assert [call["command"] for call in ssh.calls] == [
+            "tc qdisc show dev eth0 2>&1"
+        ]
 
-    @pytest.mark.parametrize("value", ["off", "", 0.0, 2, [], {}])
+    @pytest.mark.parametrize("value", ["maybe", "", 0.0, 2, [], {}])
     async def test_tune_hosts_rejects_invalid_preserve_multiqueue(
         self, value: object
     ) -> None:
@@ -445,7 +548,9 @@ class TestTuneTcp:
         )
         host = result["results"]["sut"]
         assert host["status"] == "error"
-        assert "preserve_multiqueue" in host["errors"][0]
+        assert host["host"] == "sut"
+        assert host["steps"] == []
+        assert f"preserve_multiqueue value {value!r}" in host["errors"][0]
         assert not ssh.calls
 
     @pytest.mark.parametrize(
@@ -533,6 +638,76 @@ class TestTuneTcp:
             {"kind": "fq_codel", "parent": ":2"},
             {"kind": "pfifo_fast", "parent": ":3"},
         ]
+
+    @pytest.mark.parametrize("readback_fails", [False, True])
+    async def test_mq_transport_failure_reports_partial_state(
+        self, readback_fails: bool
+    ) -> None:
+        show_count = 0
+        commands = []
+
+        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+            nonlocal show_count
+            commands.append(command)
+            if command.startswith("tc qdisc show"):
+                show_count += 1
+                if show_count == 1:
+                    return SSHResult(stdout=TC_MQ_LEAVES)
+                if readback_fails:
+                    raise TimeoutError()
+                return SSHResult(stdout=TC_MQ_LEAVES.replace("fq_codel", "fq", 1))
+            if "parent :2 " in command:
+                raise ConnectionError("connection lost")
+            return SSHResult(stdout="")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        assert result["status"] == "error"
+        assert result["sysctls"] == {}
+        assert commands == [
+            "tc qdisc show dev eth0 2>&1",
+            "tc qdisc replace dev eth0 parent :1 fq 2>&1",
+            "tc qdisc replace dev eth0 parent :2 fq 2>&1",
+            "tc qdisc show dev eth0 2>&1",
+        ]
+        tc = result["tc_qdisc"]
+        assert not tc["ok"]
+        assert "parent :2: connection lost" in tc["error"]
+        assert tc["attempted_parents"] == [":1", ":2"]
+        assert tc["changed_parents"] == [":1"]
+        assert tc["before_leaves"][0] == {"kind": "fq_codel", "parent": ":1"}
+        if readback_fails:
+            assert tc["leaves"] is None
+            assert "readback eth0: TimeoutError" in tc["error"]
+        else:
+            assert tc["leaves"] == [
+                {"kind": "fq", "parent": ":1"},
+                *tc["before_leaves"][1:],
+            ]
+
+    @pytest.mark.parametrize("entry", ["tune_tcp", "tune_hosts"])
+    @pytest.mark.parametrize("cancel_at", ["replace", "readback"])
+    async def test_mq_cancellation_propagates(self, entry: str, cancel_at: str) -> None:
+        commands = []
+
+        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+            commands.append(command)
+            if len(commands) == 1:
+                return SSHResult(stdout=TC_MQ_LEAVES)
+            if cancel_at == "replace" or command.startswith("tc qdisc show"):
+                raise asyncio.CancelledError()
+            return SSHResult(stdout="")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        target = {"host": "sut", "interface": "eth0", "qdisc": "fq"}
+        kwargs = {"targets": [target]} if entry == "tune_hosts" else target
+        with pytest.raises(asyncio.CancelledError):
+            await make_handlers(ssh)[entry](**kwargs)
+        assert len(commands) == (2 if cancel_at == "replace" else 5)
 
     @pytest.mark.asyncio
     async def test_qdisc_without_interface_skips_tc(self):
@@ -1920,9 +2095,9 @@ CQE mode TX: off
 
 TC_MQ_LEAVES = """\
 qdisc mq 0: root
-qdisc fq_codel 0: parent :1
-qdisc fq_codel 0: parent :2
-qdisc pfifo_fast 0: parent :3
+qdisc fq_codel 0: parent :1 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms ecn
+qdisc fq_codel 0: parent :2 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms ecn
+qdisc pfifo_fast 0: parent :3 bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1
 """
 
 TC_MQ_HANDLES = """\

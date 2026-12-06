@@ -40,18 +40,26 @@ management and is NOT a substitute for `fq` with BBR.
 
 The default qdisc sysctl applies to newly created queues. To tune a live NIC,
 pass `interface` to `tune_tcp`. It inspects `tc qdisc show dev <interface>`
-first. For an `mq` root, keep the root and use
-`tc qdisc replace dev <interface> parent <queue-parent> fq` for each direct
-TX queue parent shown. Leave ingress and clsact alone. The tool refuses visible nested
-hierarchies and known classful queue qdiscs (htb, prio, ets, cbq, hfsc, drr,
-qfq), even when no children are visible.
+first. For an `mq` root, the tool preserves the root and replaces the qdisc
+on each direct TX queue parent. It leaves ingress and clsact alone. It refuses
+visible nested hierarchies and known classful queue qdiscs. Supported
+replacement kinds are `fq`, `fq_codel`, `pfifo`, `pfifo_fast`, `sfq`, and
+`cake`. Any other request, including `htb`, fails before tuning begins.
 
-`preserve_multiqueue` is a boolean on `tune_tcp` and each `tune_hosts`
-target. It defaults to true. Only explicit false opts into replacing an
-`mq` root. Batch targets also accept `0`, `"false"`, `"0"`, and `"no"` for
-false, and `"true"`, `"yes"`, `"1"`, and `"on"` for true. Strings are
-case-insensitive. A null batch value uses the default. On a non-mq device,
-the tool replaces the root.
+The tool also protects `mqprio`, `multiq`, and `taprio` roots. It refuses
+to change them unless you explicitly opt into replacing the entire root with
+`preserve_multiqueue=False`. Use the same option to replace an `mq` root.
+Manual `tc qdisc replace ... root` is unsupported. For other root kinds the
+tool replaces the root. With an interface specified, the tool verifies the
+live qdisc change before writing any requested sysctls. If a queue replacement fails,
+inspect `attempted_parents`, `changed_parents`, and the readback `leaves`.
+A null `leaves` means readback was unavailable.
+
+The `tune_tcp` tool schema takes a boolean `preserve_multiqueue` that defaults
+to true. Each `tune_hosts` target also accepts integer and string forms. An
+omitted or null target value defaults to true. True forms are `True`, `1`,
+`"true"`, `"1"`, `"yes"`, and `"on"`. False forms are `False`, `0`,
+`"false"`, `"0"`, `"no"`, and `"off"`. Strings are case-insensitive.
 
 Always set both together, with the interface:
 ```python
