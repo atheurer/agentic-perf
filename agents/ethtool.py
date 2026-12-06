@@ -626,11 +626,13 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
 
 
 _QDISC_LINE = re.compile(
-    r"^qdisc\s+(\S+)\s+[0-9a-fA-F]+:\s+(root|parent\s+(\S+))", re.IGNORECASE
+    r"^qdisc\s+(?P<kind>\S+)\s+(?P<handle>[0-9a-fA-F]{1,4}:[0-9a-fA-F]{0,4})\s+"
+    r"(root\b|parent\s+(?P<parent>\S+))",
+    re.IGNORECASE,
 )
 
 
-def parse_tc_qdisc(output: str) -> dict[str, Any]:
+def parse_tc_qdisc(output: str, *, strict: bool = False) -> dict[str, Any]:
     """Parse ``tc qdisc show dev IFACE`` into the root and per-queue leaves.
 
     On a multiqueue device the root is ``mq`` and the interface's effective
@@ -638,20 +640,55 @@ def parse_tc_qdisc(output: str) -> dict[str, Any]:
     root token hides leaves created by a runtime channel change (#1371).
     """
     root: str | None = None
+    root_handle: str | None = None
+    handles: set[str] = set()
+    hook_records: dict[str, tuple[str, str, str]] = {}
     leaves: list[dict[str, str]] = []
     for raw in output.splitlines():
         line = raw.strip()
         match = _QDISC_LINE.match(line)
-        if not match:
+        if not match or (
+            match["kind"] not in {"clsact", "ingress"}
+            and not match["handle"].endswith(":")
+        ):
+            if strict and line:
+                raise ValueError(f"unrecognized tc qdisc line: {line}")
             continue
-        kind = match.group(1)
-        if match.group(2).lower() == "root":
+        if strict:
+            handles.add(match["handle"])
+        kind = match["kind"]
+        if kind in {"clsact", "ingress"}:
+            if strict:
+                parent = match["parent"]
+                if not parent or not re.fullmatch(
+                    r"[0-9a-fA-F]{1,4}:[0-9a-fA-F]{1,4}", parent
+                ):
+                    raise ValueError(f"invalid hook parent: {line}")
+                if kind in hook_records:
+                    raise ValueError(f"duplicate hook: {line}")
+                hook_records[kind] = (kind, match["handle"].lower(), parent.lower())
+        elif match["parent"] is None:
+            if strict and root is not None:
+                raise ValueError("multiple root qdiscs")
             root = kind
+            root_handle = match["handle"]
         else:
-            leaves.append({"kind": kind, "parent": match.group(3)})
+            leaves.append({"kind": kind, "parent": match["parent"]})
     kinds = sorted({leaf["kind"] for leaf in leaves})
     return {
         "root": root,
+        "root_handle": root_handle,
+        **(
+            {
+                "handles": sorted(handles),
+                "hooks": sorted(hook_records),
+                "hook_records": [
+                    list(record) for record in sorted(hook_records.values())
+                ],
+            }
+            if strict
+            else {}
+        ),
         "leaves": leaves,
         "leaf_kinds": kinds,
         "uniform_leaf": kinds[0] if len(kinds) == 1 else None,

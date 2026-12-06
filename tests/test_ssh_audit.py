@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -388,17 +389,53 @@ async def test_ssh_run_is_detached_from_callers_terminal(
     assert captured["input"] is None
 
 
-async def test_explicit_ticket_read_only_records_resolved_classification(
+@pytest.mark.parametrize("failure", ["preflight", "readback"])
+async def test_qdisc_inspections_record_read_only_and_redact_errors(
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
+    from agents.provisioning import server
+    from providers.redaction import Redactor
+
+    secret = "secret-for-preflight-test"
+    redactor = Redactor()
+    redactor.register("PERF-SSH", "ssh.password", secret)
+    monkeypatch.setattr(server, "get_shared_redactor", lambda: redactor)
+    ticket = {
+        "id": "PERF-SSH",
+        "custom_fields": {"host_bindings": {"H1": {"ssh_host": "host"}}},
+    }
+
+    async def active_ticket(ticket_id: str) -> dict:
+        return ticket
+
+    monkeypatch.setattr(server, "assert_ticket_active", active_ticket)
+    monkeypatch.setattr(server, "_ticket", ticket)
     events: list[object] = []
+
+    failure_output = (
+        255,
+        b"remote output",
+        f"Connection lost {secret} {'x' * 800}tail".encode(),
+    )
+    responses = iter(
+        [failure_output]
+        if failure == "preflight"
+        else [
+            (0, b"qdisc fq_codel 0: root", b""),
+            (0, b"", b""),
+            (255, f"{secret} remote output {'x' * 800}tail".encode(), b""),
+        ]
+    )
 
     class Process:
         pid = 23
-        returncode = 0
+
+        def __init__(self) -> None:
+            self.returncode, self.stdout, self.stderr = next(responses)
 
         async def communicate(self, input=None):
-            return b"ok", b""
+            return self.stdout, self.stderr
 
     async def spawn(*_args: object, **_kwargs: object) -> Process:
         return Process()
@@ -410,8 +447,102 @@ async def test_explicit_ticket_read_only_records_resolved_classification(
             "Recorder", (), {"record_critical": lambda _, event: events.append(event)}
         )(),
     )
-    await executor.run("host", "echo ok", mutating=False)
-    assert events[0].attributes["resolved_mutating"] is False
+    monkeypatch.setattr(server, "_initialized", True)
+    monkeypatch.setattr(server, "_ssh", executor)
+    target = {"host": "host", "interface": "eth0", "qdisc": "fq"}
+    if failure == "preflight":
+        target["channels"] = 2
+    result = json.loads(await server.tune_hosts(targets=[target]))["results"]["host"]
+    assert result["status"] == "error"
+    requested = [
+        event.attributes["resolved_mutating"]
+        for event in events
+        if event.lifecycle.state == LifecycleState.REQUESTED
+    ]
+    if failure == "preflight":
+        assert result["steps"] == [] and requested == [False]
+        assert "Connection lost" in result["errors"][0]
+    else:
+        assert requested == [False, True, False]
+        tc = result["steps"][0]["tune_tcp"]["tc_qdisc"]
+        assert len(tc["output"]) <= 500
+    (message,) = result["errors"]
+    assert "remote output" in message and len(message) <= 500
+    assert secret not in str(result) and "tail" not in str(result)
+
+
+async def test_sysctl_and_final_verification_reads_are_audited_and_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from agents.provisioning import server
+    from providers.redaction import Redactor
+    from tests.conftest import MockSSHExecutor, SSHResult
+
+    secret = "ticket-test-secret"
+    redactor = Redactor()
+    redactor.register("PERF-SSH", "ssh.password", secret)
+    monkeypatch.setattr(server, "get_shared_redactor", lambda: redactor)
+    monkeypatch.setattr(server, "_ticket", {"id": "PERF-SSH"})
+    remote = secret + "x" * 600
+    snapshot = "qdisc mq 8001: root\n" + "\n".join(
+        f"qdisc {i}-{remote} 0: parent 8001:{i:x}" for i in range(1, 70)
+    )
+    ssh = MockSSHExecutor(
+        results={
+            "sysctl -n": SSHResult(stdout=remote),
+            "tc qdisc show": SSHResult(stdout=snapshot),
+            "queues/tx-*": SSHResult(stdout="69"),
+            "tc class show": SSHResult(stdout=""),
+            "msi_irqs/": SSHResult(stdout="42"),
+            "ls /proc/irq/": SSHResult(stdout="42"),
+        }
+    )
+    run = AsyncMock(wraps=ssh.run)
+    monkeypatch.setattr(ssh, "run", run)
+    monkeypatch.setattr(server, "_ssh", ssh)
+    tuned = await server._tune_tcp_one("host", congestion_control="bbr")
+    await server._tune_nic_one("host", "eth0", channels=4, coalesce={"rx_usecs": 1})
+    # Keep the tuning before/after reads successful, then exercise an error in verification.
+    ssh._results["ethtool -c"] = SSHResult(exit_code=1, stdout=remote)
+    verified = await server._verify_host_tuning_one(
+        "host",
+        "eth0",
+        {"coalesce": {}, "mtu": 1500, "ip": "192.0.2.1", "require_address": True},
+    )
+    nic = await server._get_nic_state_one("host", "eth0")
+    applied = await server._apply_interface_qdisc("host", "eth0", "fq", True)
+    assert secret not in str((tuned, verified, nic, applied))
+    assert len(tuned["errors"][0]) <= 500
+    values = tuned["sysctls"]["net.ipv4.tcp_congestion_control"]
+    assert len(values["before"]) <= 500 and len(values["after"]) <= 500
+    check = verified["checks"]["qdisc"]
+    assert check["ok"] and len(check["tc_output"]) <= 500
+    # The unchanged mock readback fails verification, but every parent was targeted.
+    assert not applied["ok"] and len(applied["changed_parents"]) == 69
+    assert len(applied["before_leaves"]) == 64 and applied["before_leaf_count"] == 69
+    for snapshot in (check, nic["qdisc"], applied):
+        assert len(snapshot["leaves"]) == 64 and snapshot["leaf_count"] == 69
+        assert len(snapshot["effective"]) == 64 and snapshot["effective_count"] == 69
+        assert all(len(kind) <= 500 for kind in snapshot["effective"])
+    commands = []
+    for call in run.await_args_list:
+        command = call.args[1]
+        commands.append(command)
+        if not command.startswith(
+            ("sysctl -w ", "ethtool -L ", "ethtool -C ", "tc qdisc replace ")
+        ):
+            assert call.kwargs.get("mutating") is False, command
+    assert commands.count("ethtool -c eth0 2>&1") == 4
+    assert commands.count("ethtool -l eth0 2>&1") == 3
+    assert commands.count("ip -o addr show dev eth0 2>/dev/null") == 2
+    assert {
+        "ip link show dev eth0 2>/dev/null",
+        "ip addr show dev eth0 2>/dev/null | grep 'inet '",
+        "cat /proc/irq/42/smp_affinity_list 2>&1",
+        "systemctl is-active irqbalance 2>&1",
+    } <= set(commands)
 
 
 @pytest.mark.parametrize("exit_code", [0, 1, 255])

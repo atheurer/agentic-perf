@@ -38,11 +38,77 @@ for per-flow pacing. Without `fq`, BBR cannot control its send rate properly
 and throughput suffers. `fq_codel` is a different algorithm focused on latency
 management and is NOT a substitute for `fq` with BBR.
 
-**Critical gotcha:** `sysctl -w net.core.default_qdisc=fq` only affects
-interfaces created AFTER the change. For a NIC that is already up (e.g.
-`eno16695np0`), you must also run `tc qdisc replace dev <interface> root fq`
-to change the qdisc on the live interface. Always pass `interface` to
-`tune_tcp` — it handles both the sysctl and the `tc` command.
+Every `tune_tcp` qdisc request must use `fq`, `fq_codel`, `pfifo`,
+`pfifo_fast`, `sfq`, or `cake`, regardless of the preservation setting.
+Without an interface, the qdisc setting only changes
+`net.core.default_qdisc`, which applies to newly created queues. To tune a live NIC,
+pass `interface` to `tune_tcp`. It inspects `tc qdisc show dev <interface>`
+first. For an `mq` root, the tool preserves the root and replaces the qdisc
+on each direct TX queue parent. For an `mq 0:` root, the kernel's
+`qdisc_lookup(0)` returns NULL before it can resolve a queue class ID.
+The tool recreates the root as `mq` with a free explicit handle, preserving
+the multiqueue layout. Recreation resets the leaves to their defaults.
+The tool reads the new parents before applying the requested qdisc to each.
+The tools read the TX queue directories under `/sys/class/net/<interface>/queues/`.
+Queue indices `tx-0` through `tx-(N-1)` correspond to parent minors 1 through N
+under the mq root major. Inspection, recreation readback, and final verification
+require each parent exactly once. Before grafting, an incomplete snapshot gets
+up to three reads. If sysfs cannot establish the queue indices, tuning stops.
+The channels reported by `ethtool -l` are IRQ/queue groups and may each serve
+multiple TX queues. After NIC tuning, the tool reads sysfs again to determine
+how many parents the current hierarchy must contain.
+
+An existing nonzero mq handle can be used directly. The tool records the
+ingress and clsact hooks before mutation and checks them after root recreation
+and after grafting. The result reports the original and observed hook kinds
+in `before_hooks` and `hooks`, and the corresponding `[kind, handle, parent]`
+records in `before_hook_records` and `hook_records`. A changed record or a
+second hook of the same kind fails verification.
+
+A root recreation with an ambiguous SSH outcome reports
+`root_recreation_state="unknown"` and attempts one read-only snapshot for
+`root_recreation_readback`. Inspect the interface before retrying. A confirmed
+replacement reports `recreated`, a command rejection reports `failed`, and an
+operation that skipped root recreation reports `not_attempted`.
+
+With preservation enabled, any visible child qdisc prevents replacement of
+a non-`mq` root. Even without a visible child, the guard protects known
+classful or graft-capable kinds at the root and at direct `mq` queue parents.
+These include `mqprio`, `multiq`, `taprio`, `cbs`, `prio`, `htb`, `netem`,
+`red`, `gred`, `choke`, `tbf`, and `sfb`. An unprotected non-`mq` root with no visible
+children can be replaced. For an unfamiliar root or direct queue kind, the
+tool first runs `tc class show dev <interface>`. It permits replacement only
+when the class dump is readable and shows no classes owned by the unfamiliar
+kind. Classes of the surrounding `mq` root are expected. Known classless
+kinds such as `fq_codel` and `noqueue` skip this probe. Setting `preserve_multiqueue=False` explicitly
+replaces the whole root and discards its hierarchy.
+Use `tune_tcp` or `tune_hosts` with `interface` for both `mq` and plain roots.
+Do not run `tc qdisc replace` manually. The tools verify the live qdisc change
+before writing any requested sysctls. If a queue replacement fails,
+inspect `attempted_parents`, `changed_parents`, and the readback `leaves`.
+A null `leaves` means readback was unavailable. NIC state, apply, and verification
+results report up to 64 leaves and effective kinds. `leaf_count` and
+`effective_count` give the full totals. On apply, `before_leaf_count` gives the
+full size of the pre-change leaf list. Validation covers every parent.
+
+If the initial `sysctl -n` read fails, the tool skips the write for that key.
+Its result contains `before` (the read diagnostic), `requested`, and `ok=False`.
+A failed write also returns `before`, `requested`, and `ok=False`. After a
+successful write the result contains `before`, `after` (the readback output),
+and `ok`.
+
+`tune_hosts` requires an interface for host-level qdisc verification and
+checks the requested kind and live hierarchy before NIC tuning. To drop an unsafe
+queue, shrink channels in a separate call first, then apply the qdisc. It inspects the
+layout again at qdisc application because a channel change can recreate the
+queues. Preserving `mq` costs one SSH replacement per TX queue. If live qdisc tuning fails, the host result reports the steps already
+attempted and skips the remaining steps for that host.
+
+The `tune_tcp` tool schema takes a boolean `preserve_multiqueue` that defaults
+to true. Each `tune_hosts` target also accepts integer and string forms. An
+omitted or null target value defaults to true. True forms are `True`, `1`,
+`"true"`, `"1"`, `"yes"`, and `"on"`. False forms are `False`, `0`,
+`"false"`, `"0"`, `"no"`, and `"off"`. Strings are case-insensitive.
 
 Always set both together, with the interface:
 ```python
@@ -154,8 +220,8 @@ Example (AMD R7725, ConnectX-7 NIC on NUMA node 1):
    get_irq_affinity(host, interface)           # NAME -> IRQ -> CPU table
 2. tune_nic(host, interface, channels=<from_ticket>,   # channel count first
             coalesce=<from_ticket>)                    # and coalescing
-3. tune_tcp(host, congestion_control="bbr",    # TCP stack (order vs nic doesn't matter,
-            qdisc="fq")                        # but must be before benchmark starts)
+3. tune_tcp(host, interface=<iface>,           # apply to the live queues after tune_nic
+            congestion_control="bbr", qdisc="fq")
 4. result = pin_irq(host, interface, cpus=[194],  # Pin after channel count is set
                      name_pattern=<optional>,      # or pin one named vector
                      irqbalance_mode="ban_irq")
@@ -198,6 +264,17 @@ root), the declared coalescing keys (`n/a` fields are reported as
 (fails immediately when the interface came back with no address, which would
 otherwise make the benchmark hang). Its IRQ check reports each vector's `name`
 next to its number so results can be re-identified across boots.
+
+After `tune_tcp`, copy `hook_records` from the successful `tc_qdisc` readback
+into `expected["hook_records"]`, including when the list is empty. This checks
+hook identity for every root, including a deliberately flattened mq.
+For a preserved mq, `expected` must also include `qdisc` and `mq_root`.
+The `mq_root` object requires `root_handle`, the full `leaf_count`, and `hooks`.
+If a direct `verify_host_tuning` call omits `hook_records`, `mq_root.hooks`
+checks only hook kinds. A changed handle or parent can then pass verification.
+For example, `{"qdisc": "fq", "hook_records": [], "mq_root": {"root_handle": "8001:", "leaf_count": 4, "hooks": []}}`
+requires four live TX queues with `fq` at parents `8001:1` through `8001:4`
+and an empty hook list. `tune_hosts` builds this expectation automatically.
 
 When the ticket requests RX flow-steering rules, call
 `configure_flow_steering` after `tune_nic` and before `pin_irq`. That tool
