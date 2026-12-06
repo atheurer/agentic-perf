@@ -51,11 +51,12 @@ With preservation enabled, any visible child qdisc prevents replacement of
 a non-`mq` root. Even without a visible child, the guard protects known
 classful or graft-capable kinds at the root and at direct `mq` queue parents.
 These include `mqprio`, `multiq`, `taprio`, `cbs`, `prio`, `htb`, `netem`,
-`red`, `tbf`, and `sfb`. An unprotected non-`mq` root with no visible
+`red`, `gred`, `choke`, `tbf`, and `sfb`. An unprotected non-`mq` root with no visible
 children can be replaced. Setting `preserve_multiqueue=False` explicitly
 replaces the whole root and discards its hierarchy.
-Manual `tc qdisc replace ... root` is unsupported. With an interface specified, the tool verifies the
-live qdisc change before writing any requested sysctls. If a queue replacement fails,
+Use `tune_tcp` or `tune_hosts` with `interface` for both `mq` and plain roots.
+Do not run `tc qdisc replace` manually. The tools verify the live qdisc change
+before writing any requested sysctls. If a queue replacement fails,
 inspect `attempted_parents`, `changed_parents`, and the readback `leaves`.
 A null `leaves` means readback was unavailable.
 
@@ -66,9 +67,9 @@ successful write the result contains `before`, `after` (the readback output),
 and `ok`.
 
 `tune_hosts` requires an interface for host-level qdisc verification and
-validates the requested kind before NIC tuning. It inspects the
-live queue layout after NIC tuning because a channel change can recreate the
-queues. If live qdisc tuning fails, the host result reports the steps already
+checks the requested kind and live hierarchy before NIC tuning. It inspects the
+layout again at qdisc application because a channel change can recreate the
+queues. Preserving `mq` costs one SSH replacement per TX queue. If live qdisc tuning fails, the host result reports the steps already
 attempted and skips the remaining steps for that host.
 
 The `tune_tcp` tool schema takes a boolean `preserve_multiqueue` that defaults

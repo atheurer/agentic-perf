@@ -3550,6 +3550,8 @@ _CLASSFUL_QDISCS = {
     "tbf",
     "netem",
     "red",
+    "gred",
+    "choke",
     "sfb",
     "cbs",
     "atm",
@@ -3564,7 +3566,9 @@ def _validate_tcp_qdisc(qdisc: object) -> None:
         )
 
 
-def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]:
+def _qdisc_replace_targets(
+    parsed: dict, preserve_multiqueue: bool, interface: str
+) -> list[str]:
     if not parsed["root"]:
         raise ValueError("could not identify the root qdisc")
     if not preserve_multiqueue:
@@ -3601,7 +3605,10 @@ def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]
             raise ValueError(f"duplicate mq queue parent {parent}")
         targets.append(f"parent {parent}")
     if not targets:
-        raise ValueError("could not identify any mq queue leaves")
+        raise ValueError(
+            f"could not identify any mq queue leaves. Inspect with `tc qdisc show dev {shlex.quote(interface)}`. "
+            "Set preserve_multiqueue=False only to intentionally flatten the root."
+        )
     return targets
 
 
@@ -3616,6 +3623,18 @@ def _initial_tc_qdisc_result(interface: str | None, qdisc: str | None) -> dict:
     }
 
 
+async def _inspect_qdisc_targets(
+    host: str, interface: str, preserve: bool
+) -> tuple[dict, list[str]]:
+    inspection = await _ssh.run(
+        host, f"tc qdisc show dev {shlex.quote(interface)} 2>&1"
+    )
+    if inspection.exit_code:
+        raise ValueError(inspection.stdout.strip() or f"exit {inspection.exit_code}")
+    before = parse_tc_qdisc(inspection.stdout, strict=True)
+    return before, _qdisc_replace_targets(before, preserve, interface)
+
+
 async def _apply_interface_qdisc(
     host: str, interface: str, qdisc: str, preserve_multiqueue: bool
 ) -> dict:
@@ -3623,11 +3642,9 @@ async def _apply_interface_qdisc(
     show = f"tc qdisc show dev {iface} 2>&1"
     result = _initial_tc_qdisc_result(interface, qdisc)
     try:
-        inspection = await _ssh.run(host, show)
-        if inspection.exit_code:
-            raise ValueError(inspection.stdout.strip())
-        before = parse_tc_qdisc(inspection.stdout, strict=True)
-        targets = _qdisc_replace_targets(before, preserve_multiqueue)
+        before, targets = await _inspect_qdisc_targets(
+            host, interface, preserve_multiqueue
+        )
     except Exception as exc:
         result["error"] = (
             f"tc qdisc inspection {interface}: {str(exc) or type(exc).__name__}"
@@ -5264,12 +5281,16 @@ async def verify_host_tuning(
 @mcp.tool()
 @_resolve_host_references
 async def tune_hosts(targets: list[dict]) -> str:
-    """Apply tuning to multiple hosts in one call. Runs tune_nic → tune_tcp → pin_irq → configure_xps (if requested) → disable_firewall (if requested) → verify_host_tuning for each host concurrently. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, preserve_multiqueue, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address.
+    """Apply tuning to multiple hosts in one call. Processes targets concurrently and verifies each target after its requested tuning steps. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, preserve_multiqueue, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address.
 
     preserve_multiqueue is a boolean that defaults to true, including when null.
-    A qdisc target requires an interface for live verification.
-    Replacing an mq root, a protected root, or a root with visible children
-    requires false, 0, or "false", "0", "no", "off".
+    Qdisc requests require an interface. Invalid requests and unsafe layouts
+    abort that target before mutation. NIC tuning can recreate queues, so the
+    tool inspects the layout again before applying the qdisc. A qdisc failure
+    skips the remaining steps for that target, including final verification.
+    By default an mq root is preserved, with one SSH replacement per TX queue
+    (64–128 on some NICs). Set preserve_multiqueue=False to deliberately
+    flatten the hierarchy. False forms include false, 0, "false", "0", "no", "off".
     True forms include true, 1, "true", "1", "yes", "on".
     String values are case-insensitive.
     """
@@ -5279,23 +5300,31 @@ async def tune_hosts(targets: list[dict]) -> str:
         h = t.get("host", "")
         iface = t.get("interface", "")
         qdisc = t.get("qdisc")
+        tune_nic_requested = any(
+            t.get(key) is not None
+            for key in ("channels", "ring_rx", "ring_tx", "offloads", "coalesce")
+        )
         try:
             if qdisc is not None:
                 _validate_tcp_qdisc(qdisc)
-                _parse_preserve_multiqueue(t.get("preserve_multiqueue"))
+                preserve = _parse_preserve_multiqueue(t.get("preserve_multiqueue"))
                 if not iface:
                     raise ValueError(
                         "host-level qdisc verification requires an interface"
                     )
-        except ValueError as exc:
-            return {"host": h, "status": "error", "steps": [], "errors": [str(exc)]}
+                if tune_nic_requested:
+                    await _inspect_qdisc_targets(h, iface, preserve)
+        except Exception as exc:
+            return {
+                "host": h,
+                "status": "error",
+                "steps": [],
+                "errors": [str(exc) or type(exc).__name__],
+            }
         steps = []
         errors = []
 
-        if any(
-            t.get(key) is not None
-            for key in ("channels", "ring_rx", "ring_tx", "offloads", "coalesce")
-        ):
+        if tune_nic_requested:
             r = await _tune_nic_one(
                 host=h,
                 interface=iface,

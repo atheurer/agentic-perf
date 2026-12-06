@@ -514,7 +514,7 @@ class TestTuneTcp:
             ),
             (
                 SSHResult(stdout="qdisc mq 0: root"),
-                "could not identify any mq queue leaves",
+                "tc qdisc show dev eth0",
             ),
             (
                 SSHResult(
@@ -531,7 +531,16 @@ class TestTuneTcp:
                     SSHResult(stdout=f"qdisc {kind} 8001: root"),
                     f"protected {kind} root; replacing it requires preserve_multiqueue=False",
                 )
-                for kind in ("mqprio", "multiq", "taprio", "cbs", "prio", "tbf")
+                for kind in (
+                    "mqprio",
+                    "multiq",
+                    "taprio",
+                    "cbs",
+                    "prio",
+                    "tbf",
+                    "gred",
+                    "choke",
+                )
             ],
             (
                 SSHResult(stdout="qdisc tbf 1: root\nqdisc fq 2: parent 1:1"),
@@ -565,6 +574,8 @@ class TestTuneTcp:
                     "tbf",
                     "netem",
                     "red",
+                    "gred",
+                    "choke",
                     "sfb",
                     "dsmark",
                     "cbs",
@@ -635,7 +646,10 @@ class TestTuneTcp:
         assert host["steps"] == []
         assert not ssh.calls
 
-    async def test_tune_hosts_stops_target_after_qdisc_refusal(self) -> None:
+    @pytest.mark.parametrize("nic_options", [{}, {"channels": 2}])
+    async def test_tune_hosts_stops_target_after_qdisc_refusal(
+        self, nic_options: dict
+    ) -> None:
         ssh = MockSSHExecutor(
             results={"tc qdisc show": SSHResult(stdout="qdisc taprio 8001: root")}
         )
@@ -649,6 +663,7 @@ class TestTuneTcp:
                     "xps": [],
                     "mtu": 9000,
                     "disable_firewall": True,
+                    **nic_options,
                 },
                 {"host": "peer"},
             ]
@@ -657,7 +672,9 @@ class TestTuneTcp:
         assert result["results"]["peer"]["status"] == "ok"
         assert host["status"] == "error"
         assert "protected taprio root" in host["errors"][0]
-        assert [list(step) for step in host["steps"]] == [["tune_tcp"]]
+        assert [list(step) for step in host["steps"]] == (
+            [] if nic_options else [["tune_tcp"]]
+        )
         assert [call["command"] for call in ssh.calls] == [
             "tc qdisc show dev eth0 2>&1"
         ]
