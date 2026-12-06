@@ -569,6 +569,7 @@ async def test_bootstrap_resolves_physical_alias_name(
             mcp_adapter=None,
             install_root=str(tree),
             ticket_id="PERF-1491-ALIAS",
+            subject="harness/crucible",
             agent_name="benchmark",
             phase="benchmark",
             operation="bootstrap",
@@ -590,6 +591,13 @@ async def test_bootstrap_resolves_physical_alias_name(
         ticket_id="PERF-1491-ALIAS", agent_name="benchmark", phase="benchmark"
     ).read_document("docs/agentic-perf-workflow")
     assert cached["status"] == "ok"
+    assert cached["provenance"] == {
+        "effective_source": "controller",
+        "subject": "harness/crucible",
+        "controller": "controller",
+        "path": result["requested_ref"],
+        "resolved_path": result["resolved_ref"],
+    }
 
 
 @pytest.mark.asyncio

@@ -1981,6 +1981,7 @@ async def test_controller_context_gateway_snapshots_structured_mcp_metadata(
     adapter = FakeCrucibleMCP()
     ticket_id = "PERF-MCP-METADATA"
     common = {
+        "subject": "harness/crucible",
         "mcp_adapter": adapter,
         "controller_host": "controller.example.test",
         "ssh": None,
@@ -2002,6 +2003,25 @@ async def test_controller_context_gateway_snapshots_structured_mcp_metadata(
     assert benchmark["document"]["revision"] == "benchmark-v1"
     assert benchmark["document"]["captured_at"]
     assert benchmark["document"]["next_offset_bytes"] == 64
+    cached = json.loads(
+        await controller_context_gateway(
+            **common, path="benchmark/uperf", offset_bytes=64
+        )
+    )
+    assert cached["document"]["offset_bytes"] == 64
+    manager = WorkspaceManager(
+        ticket_id=ticket_id, agent_name="benchmark-agent", phase="benchmark"
+    )
+    assert manager.read_document("benchmark/uperf")["provenance"] == {
+        "effective_source": "controller",
+        "subject": common["subject"],
+        "controller": common["controller_host"],
+        "path": "benchmark/uperf",
+        "mcp_tool": "describe_benchmark",
+        "mcp_contract_version": "3",
+        "revision": "benchmark-v1",
+        "captured_at": benchmark["document"]["captured_at"],
+    }
 
     endpoints = json.loads(
         await controller_context_gateway(
@@ -2046,9 +2066,6 @@ async def test_controller_context_gateway_snapshots_structured_mcp_metadata(
         ("list_tools", {"name": "uperf"}),
         ("list_benchmarks", {}),
     ] == [call for call in adapter.calls if call[0] != "resources/list"]
-    manager = WorkspaceManager(
-        ticket_id=ticket_id, agent_name="benchmark-agent", phase="benchmark"
-    )
     assert manager.read_document("benchmark/uperf")["status"] == "ok"
     assert manager.read_document("endpoints")["status"] == "ok"
     assert manager.read_document("tools/uperf")["status"] == "ok"
@@ -2508,6 +2525,8 @@ async def test_controller_read_refreshes_legacy_snapshot_once(
     controller_read.assert_awaited_once()
     assert manager.read_document(path)["provenance"] == {
         **provenance,
+        "effective_source": "controller",
+        "resolved_path": path,
         "subject": "harness/example",
     }
 
@@ -2551,6 +2570,12 @@ async def test_legacy_software_ref_requires_bootstrap_for_originating_subject(
     assert action["arguments"]["subject"] == subject
     read = json.loads(
         await skill_context_gateway(**installed_gateway, **action["arguments"])
+    )
+    assert read["document"]["content"] == "installed guidance"
+    read = json.loads(
+        await skill_context_gateway(
+            **installed_gateway, subject=subject, operation="read", ref=legacy_ref
+        )
     )
     assert read["document"]["content"] == "installed guidance"
 

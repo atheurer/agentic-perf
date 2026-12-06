@@ -1757,7 +1757,8 @@ async def controller_context_gateway(
                 path_type="invalid_pointer" if from_ref and path else "invalid_path",
                 next_action="Use a returned controller ref or a documented relative path.",
             )
-        provenance = {
+        base_provenance = {
+            "effective_source": "controller",
             "subject": subject,
             "controller": controller_host,
             "path": relative,
@@ -1782,6 +1783,13 @@ async def controller_context_gateway(
                     requested_ref=relative,
                     path_type="metadata",
                 )
+            provenance = {
+                **base_provenance,
+                "mcp_tool": metadata["tool_name"],
+                "mcp_contract_version": "3",
+                "revision": metadata["revision"],
+                "captured_at": metadata["captured_at"],
+            }
             saved = manager.save_source_snapshot(
                 "controller", provenance, {snapshot_path: metadata["content"]}
             )
@@ -1971,6 +1979,7 @@ async def controller_context_gateway(
                         resolved_relative = candidate
                     break
         content = result.stdout
+        provenance = {**base_provenance, "resolved_path": resolved_relative}
         saved = manager.save_source_snapshot(
             "controller", provenance, {relative: content}
         )

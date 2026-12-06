@@ -120,6 +120,11 @@ read an entrypoint. The gateway refreshes a controller snapshot when its stored
 subject differs from the requested subject, including a legacy snapshot with
 no subject when the request names one.
 
+Controller snapshot provenance records the effective source, subject, controller,
+and requested path. Host document snapshots also record the resolved path.
+MCP metadata snapshots record the tool, contract version, revision, and capture
+time. These fields are available on cached workspace document reads.
+
 If you pass a configuration, local, upstream, or organization skill ref to
 the workspace reader, its redirect includes the subject-scoped `read_action`.
 For project and controller software refs, re-run
