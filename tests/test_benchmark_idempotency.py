@@ -1863,17 +1863,19 @@ async def test_failed_run_reauthorization_and_receipt(
     )
 
 
-@pytest.mark.parametrize("preclaim", [True, False], ids=["preclaim", "late"])
+@pytest.mark.parametrize("site", ["preclaim", "late", "legacy"])
 async def test_execute_acquire_http_409_returns_attempt_in_progress(
-    tmp_path, monkeypatch, preclaim: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str
 ) -> None:
     import httpx
 
     from providers.tracing import client as tracing
 
     record, calls = _crucible_fixture(tmp_path, monkeypatch)
-    ticket_id = "T-788" if preclaim else "external"
-    if not preclaim:
+    ticket_id = "external" if site == "late" else "T-788"
+    if site == "legacy":
+        record.pop("execution_transport")
+    if site == "late":
         monkeypatch.delenv("TICKET_ID")
         benchmark_server._ticket["id"] = ""
         record["crucible_idempotency_key"] = "external:crucible:val-788"
@@ -1905,7 +1907,7 @@ async def test_execute_acquire_http_409_returns_attempt_in_progress(
         await benchmark_server.execute_benchmark(
             "controller",
             validation_id="val-788",
-            approval_request_id="approval-1" if preclaim else None,
+            approval_request_id="approval-1" if site != "late" else None,
         )
     )
     key = f"benchmark-execution:{ticket_id}:intent-1"
@@ -1920,16 +1922,12 @@ async def test_execute_acquire_http_409_returns_attempt_in_progress(
     assert not calls
 
 
-@pytest.mark.parametrize(
-    "conflict", [False, True], ids=["legacy", "conflicting-terminals"]
-)
-async def test_migrated_second_approval_replays_bound_failure_and_retries(
-    tmp_path, monkeypatch, conflict: bool
-) -> None:
+async def _migrate_second_approval_with_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[SimpleNamespace, dict, str, str, str]:
     from datetime import datetime, timedelta
 
     from providers.benchmark_identity import attempt_record
-    from state_store.trace_store import TraceStore
 
     case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
     failure = await case.execute()
@@ -1969,6 +1967,75 @@ async def test_migrated_second_approval_replays_bound_failure_and_retries(
         "crucible",
         "crucible run",
     )
+    return case, failure, second_id, new_key, digest
+
+
+async def test_active_scoped_attempt_blocks_legacy_replay_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from state_store.trace_store import TraceStore
+
+    case, failure, second_id, key, digest = await _migrate_second_approval_with_failure(
+        tmp_path, monkeypatch
+    )
+    with TraceStore(tmp_path / "trace.db") as registry:
+        old = registry.get_operation(failure["operation_id"])
+        op, status = registry.acquire_operation_result(key, digest, "worker", 60)
+        assert status == "acquired"
+        token = op.fencing_generation
+        for transition in (
+            None,
+            registry.mark_prepared,
+            registry.mark_side_effect_started,
+        ):
+            if transition:
+                transition(key, "worker", token)
+            for args in (
+                {},
+                {"approval_request_id": second_id},
+                {"retry_after_approval_id": second_id},
+            ):
+                blocked = await case.execute(**args)
+                assert blocked["reason_code"] == "attempt_in_progress", blocked
+                assert blocked["operation_id"] == key
+            assert len(case.calls) == 1
+            assert len(case.store.list_approval_requests(case.ticket.id)) == 2
+        registry.attach_external_id(key, "worker", token, old.external_ids)
+        registry.fail(key, "worker", token, old.result_descriptor)
+    retry = await case.execute(retry_after_approval_id=second_id)
+    assert retry["status"] == "completed" and retry["attempt_no"] == 3
+    assert len(case.calls) == 2
+
+
+async def test_alias_without_approval_id_rejects_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case, _, second_id, _, _ = await _migrate_second_approval_with_failure(
+        tmp_path, monkeypatch
+    )
+    ticket = case.store.get_ticket(case.ticket.id)
+    del ticket.custom_fields["approval_requests"][second_id]["approval_request_id"]
+    case.store._persist_ticket(ticket)
+    result = await case.execute()
+    assert result["reason_code"] == "approval_binding_mismatch"
+    assert len(case.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "conflict", [False, True], ids=["legacy", "conflicting-terminals"]
+)
+async def test_migrated_second_approval_replays_bound_failure_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conflict: bool
+) -> None:
+    from state_store.trace_store import TraceStore
+
+    (
+        case,
+        failure,
+        second_id,
+        new_key,
+        digest,
+    ) = await _migrate_second_approval_with_failure(tmp_path, monkeypatch)
     if conflict:
         guard = _BenchmarkOperation(new_key, digest, "other")
         op, _ = await guard.acquire()

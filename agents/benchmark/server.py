@@ -1275,8 +1275,8 @@ class _BenchmarkOperation:
                     self.benchmark_aliases,
                 )
             except Exception as exc:
-                # Only a conflict proves that another worker owns the intent.
-                # Authentication, transport, and 5xx failures must fail closed.
+                # Acquire uses HTTP 409 for lease, transition and input conflicts.
+                # All three block launch until the requested operation is reconciled.
                 cause = exc
                 while cause is not None:
                     response = getattr(cause, "response", None)
@@ -1757,6 +1757,9 @@ async def _lookup_attempt_operation(
     key, digest = identity(attempt_record(validation, approval))
     guard = _BenchmarkOperation(key, digest, owner)
     legacy = approval.get("legacy_execution_intent_id")
+    if legacy and not approval.get("approval_request_id"):
+        return reject(key, "approval_binding_mismatch")
+    old = None
     try:
         # Only a single-key replay has a fenced acquire on that same key
         # to catch a failed peek. Alias reads must fail closed.
@@ -1765,7 +1768,7 @@ async def _lookup_attempt_operation(
             if replay and not legacy
             else await guard.read_state()
         )
-        if legacy:
+        if legacy and (not operation or operation.get("state") == "terminal"):
             old_key, old_digest = identity(
                 {**validation, "execution_intent_id": legacy}
             )
@@ -1801,7 +1804,7 @@ async def _lookup_attempt_operation(
                         "conflicting_terminal_operations",
                         legacy_operation_id=old_key,
                     )
-            elif not operation or old.get("state") == "terminal":
+            elif not operation:
                 key, digest, operation = old_key, old_digest, old
                 if replay and old.get("state") != "terminal":
                     return key, None, _attempt_in_progress(key)
@@ -1809,6 +1812,14 @@ async def _lookup_attempt_operation(
         if replay and not legacy:
             return key, None, None
         return reject(key, "attempt_request_hash_mismatch")
+    if (
+        legacy
+        and replay
+        and operation
+        and operation.get("state")
+        in {"lease_acquired", "prepared", "side_effect_started"}
+    ):
+        return key, None, _attempt_in_progress(key)
     return key, operation, None
 
 

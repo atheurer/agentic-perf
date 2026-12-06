@@ -36,9 +36,10 @@ The store upgrades legacy deployment approvals carrying the automatic tool-call
 or resolution marker under the ticket lock. Creation time and approval ID
 order the attempts and each later attempt links to its predecessor. Attempt 1
 retains the validation's operation key and request hash. Later migrated approvals
-retain the legacy execution intent as an alias. Reconnect and retry check both
-keys and use the terminal result bound to that approval. Conflicting terminal
-results return `conflicting_terminal_operations` and require reconciliation.
+retain the legacy execution intent as an alias. Reconnect and retry use the
+scoped key while its operation is active. They consult the alias when the
+scoped operation is absent or terminal. Conflicting terminal results for the
+same approval return `conflicting_terminal_operations` and require reconciliation.
 A no-argument reconnect that selects an unused migrated approval replays the
 completed legacy operation. An explicit approval ID on a legacy terminal replay
 must match the ID in the operation's external IDs. Unbound terminal records
@@ -55,9 +56,11 @@ The operation registry reserves one execution per ticket and validation.
 Lease acquisition, preparation and launch all occupy the reservation, including
 after lease expiry or pre-launch release. A competing approval receives
 `attempt_in_progress` and the occupying operation ID. A same-key HTTP 409
-identifies the requested operation. Resume that attempt or reconcile it before
-starting another. The rejection trace records the attempted operation key alongside the
-occupying key. Concurrent retry mints read back the winning approval and check
+identifies the requested operation. The acquire API uses 409 for lease,
+transition and input-binding conflicts. The benchmark client fails closed with
+`attempt_in_progress` for all three, so this response alone cannot confirm a
+live lease. Check the operation's request hash and state before resuming.
+The rejection trace records the attempted operation key alongside the occupying key. Concurrent retry mints read back the winning approval and check
 its intent and fence. A pre-launch automatic approval failure identifies the
 operation and its selected approval. Pass that approval ID as
 `retry_after_approval_id` to advance. If a legacy automatic attempt failed before attaching its

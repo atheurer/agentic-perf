@@ -2944,10 +2944,15 @@ class TicketStore:
             (key, approval)
             for key, approval in approvals.items()
             if isinstance(approval, dict)
+            and isinstance(approval.get("validation_id"), str)
+            and approval.get("approval_request_id") == key
+            and isinstance(approval.get("created_at"), str)
             and (
                 legacy_automatic_approval(approval)
                 or (
-                    (approval.get("automatic_attempt_no") or 0) > 1
+                    isinstance(approval.get("automatic_attempt_no"), int)
+                    and approval["automatic_attempt_no"] > 1
+                    and approval.get("attempt_no") == approval["automatic_attempt_no"]
                     and approval.get("execution_intent_id")
                     == f"{approval.get('validation_id')}:automatic:{approval['automatic_attempt_no']}"
                     and not approval.get("legacy_execution_intent_id")

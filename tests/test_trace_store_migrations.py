@@ -255,3 +255,8 @@ def test_upgrade_reserves_released_attempt_until_original_key_resumes(
         )
         assert status == "acquired"
         assert resumed.fencing_generation == 2
+        registry.fail(key, "worker", resumed.fencing_generation, {})
+        acquired, status = registry.acquire_operation_result(
+            successor, "hash", "worker", 60, ("val", "legacy")
+        )
+        assert (acquired.operation_key, status) == (successor, "acquired")
