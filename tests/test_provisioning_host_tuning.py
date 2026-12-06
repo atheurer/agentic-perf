@@ -359,6 +359,10 @@ class TestTuneTcp:
             "taprio",
             "skbprio",
             "dsmark",
+            "tbf",
+            "netem",
+            "red",
+            "sfb",
             "cbs",
             "atm",
             "unknown_kind",
@@ -527,8 +531,16 @@ class TestTuneTcp:
                     SSHResult(stdout=f"qdisc {kind} 8001: root"),
                     f"protected {kind} root; replacing it requires preserve_multiqueue=False",
                 )
-                for kind in ("mqprio", "multiq", "taprio", "cbs", "prio")
+                for kind in ("mqprio", "multiq", "taprio", "cbs", "prio", "tbf")
             ],
+            (
+                SSHResult(stdout="qdisc tbf 1: root\nqdisc fq 2: parent 1:1"),
+                "protected tbf root",
+            ),
+            (
+                SSHResult(stdout="qdisc new_kind 1: root\nqdisc fq 2: parent 1:1"),
+                "new_kind root has child qdiscs; replacing it requires preserve_multiqueue=False",
+            ),
             (SSHResult(stdout=""), "could not identify the root"),
             (SSHResult(stdout="unknown"), "unrecognized tc qdisc line"),
             *[
@@ -550,6 +562,11 @@ class TestTuneTcp:
                     "multiq",
                     "taprio",
                     "skbprio",
+                    "tbf",
+                    "netem",
+                    "red",
+                    "sfb",
+                    "dsmark",
                     "cbs",
                     "atm",
                 )
@@ -573,6 +590,24 @@ class TestTuneTcp:
         assert [call["command"] for call in ssh.calls] == [
             "tc qdisc show dev eth0 2>&1"
         ]
+
+    async def test_explicitly_replace_protected_root(self) -> None:
+        show = "tc qdisc show dev eth0 2>&1"
+        reads = iter(["qdisc tbf 1: root\nqdisc fq 2: parent 1:1", "qdisc fq 3: root"])
+        commands = []
+
+        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+            commands.append(command)
+            return SSHResult(stdout=next(reads) if command == show else "fq")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq", preserve_multiqueue=False
+        )
+        assert result["status"] == "ok", result["errors"]
+        assert result["tc_qdisc"]["leaves"] == []
+        assert commands[:3] == [show, "tc qdisc replace dev eth0 root fq 2>&1", show]
 
     async def test_tune_hosts_requires_interface_for_qdisc_before_mutation(
         self,
@@ -898,6 +933,22 @@ class TestTuneTcp:
         }
         if interface:
             assert tcp["tc_qdisc"]["ok"]
+
+    async def test_sysctl_initial_read_failure_skips_write(self) -> None:
+        key = "net.core.default_qdisc"
+        read = f"sysctl -n {key} 2>&1"
+        ssh = MockSSHExecutor(
+            results={read: SSHResult(stdout="read failed", exit_code=1)}
+        )
+        result = await make_handlers(ssh)["tune_tcp"](host="sut", qdisc="fq")
+        assert result["status"] == "error"
+        assert result["errors"] == [f"{key}: initial read exited 1: read failed"]
+        assert result["sysctls"][key] == {
+            "before": "read failed",
+            "requested": "fq",
+            "ok": False,
+        }
+        assert [call["command"] for call in ssh.calls] == [read]
 
     @pytest.mark.asyncio
     async def test_sysctl_write_failure_reported(self):

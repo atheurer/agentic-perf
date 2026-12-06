@@ -3547,6 +3547,10 @@ _CLASSFUL_QDISCS = {
     "qfq",
     "skbprio",
     "dsmark",
+    "tbf",
+    "netem",
+    "red",
+    "sfb",
     "cbs",
     "atm",
 }
@@ -3563,11 +3567,17 @@ def _validate_tcp_qdisc(qdisc: object) -> None:
 def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]:
     if not parsed["root"]:
         raise ValueError("could not identify the root qdisc")
-    if preserve_multiqueue and parsed["root"] in _CLASSFUL_QDISCS:
+    if not preserve_multiqueue:
+        return ["root"]
+    if parsed["root"] in _CLASSFUL_QDISCS:
         raise ValueError(
             f"protected {parsed['root']} root; replacing it requires preserve_multiqueue=False"
         )
-    if parsed["root"] != "mq" or not preserve_multiqueue:
+    if parsed["root"] != "mq":
+        if parsed["leaves"]:
+            raise ValueError(
+                f"{parsed['root']} root has child qdiscs; replacing it requires preserve_multiqueue=False"
+            )
         return ["root"]
 
     # Validate the whole tree before changing any queue. A different major
@@ -3800,7 +3810,8 @@ async def tune_tcp(
     Without an interface the qdisc setting only changes net.core.default_qdisc.
     With an interface, verify the live change before writing sysctls. The default
     preserve_multiqueue=True preserves an mq root by rewriting each queue leaf
-    and protects other known classful roots. Use False only to intentionally
+    and protects known classful or graft-capable kinds and visible subtrees.
+    Use False only to intentionally
     replace the whole root, discarding its queue hierarchy. Installing a classful
     root requires a future explicit mechanism. Pair BBR with fq for per-flow pacing.
     """
@@ -5257,7 +5268,8 @@ async def tune_hosts(targets: list[dict]) -> str:
 
     preserve_multiqueue is a boolean that defaults to true, including when null.
     A qdisc target requires an interface for live verification.
-    Replacing an mq or other known classful root requires false, 0, or "false", "0", "no", "off".
+    Replacing an mq root, a protected root, or a root with visible children
+    requires false, 0, or "false", "0", "no", "off".
     True forms include true, 1, "true", "1", "yes", "on".
     String values are case-insensitive.
     """

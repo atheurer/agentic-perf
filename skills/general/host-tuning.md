@@ -39,23 +39,31 @@ and throughput suffers. `fq_codel` is a different algorithm focused on latency
 management and is NOT a substitute for `fq` with BBR.
 
 Every `tune_tcp` qdisc request must use `fq`, `fq_codel`, `pfifo`,
-`pfifo_fast`, `sfq`, or `cake`. The allowlist also excludes other classless qdiscs such as
-`netem` and `red`. There is currently no override. Without an interface, the qdisc setting only changes
+`pfifo_fast`, `sfq`, or `cake`, regardless of the preservation setting.
+Without an interface, the qdisc setting only changes
 `net.core.default_qdisc`, which applies to newly created queues. To tune a live NIC,
 pass `interface` to `tune_tcp`. It inspects `tc qdisc show dev <interface>`
 first. For an `mq` root, the tool preserves the root and replaces the qdisc
 on each direct TX queue parent. It leaves ingress and clsact alone. It refuses
-visible nested hierarchies and known classful queue qdiscs.
+visible nested hierarchies and queue qdiscs of protected kinds.
 
-With preservation enabled, the tool refuses to replace other live roots
-whose kind it recognizes as classful, including `mqprio`, `multiq`, `taprio`,
-`cbs`, `prio`, and `htb`. Setting `preserve_multiqueue=False` reproduces
-a single shared root and discards the existing hierarchy.
-Manual `tc qdisc replace ... root` is unsupported. For unprotected root kinds the
-tool replaces the root. With an interface specified, the tool verifies the
+With preservation enabled, any visible child qdisc prevents replacement of
+a non-`mq` root. Even without a visible child, the guard protects known
+classful or graft-capable kinds at the root and at direct `mq` queue parents.
+These include `mqprio`, `multiq`, `taprio`, `cbs`, `prio`, `htb`, `netem`,
+`red`, `tbf`, and `sfb`. An unprotected non-`mq` root with no visible
+children can be replaced. Setting `preserve_multiqueue=False` explicitly
+replaces the whole root and discards its hierarchy.
+Manual `tc qdisc replace ... root` is unsupported. With an interface specified, the tool verifies the
 live qdisc change before writing any requested sysctls. If a queue replacement fails,
 inspect `attempted_parents`, `changed_parents`, and the readback `leaves`.
 A null `leaves` means readback was unavailable.
+
+If the initial `sysctl -n` read fails, the tool skips the write for that key.
+Its result contains `before` (the read diagnostic), `requested`, and `ok=False`.
+A failed write also returns `before`, `requested`, and `ok=False`. After a
+successful write the result contains `before`, `after` (the readback output),
+and `ok`.
 
 `tune_hosts` requires an interface for host-level qdisc verification and
 validates the requested kind before NIC tuning. It inspects the
