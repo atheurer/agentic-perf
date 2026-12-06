@@ -13,7 +13,6 @@ import json
 import logging
 import os
 import posixpath
-import re
 import shlex
 import sys
 import weakref
@@ -789,13 +788,7 @@ def _controller_relative_path(path: str) -> str | None:
         or part.lower()
         in {
             ".ssh",
-            "env",
-            "key",
-            "mykey",
-            "apikey",
-            "api_key",
-            "api-key",
-            "secret",
+            ".env",
             "secrets",
             "credential",
             "credentials",
@@ -806,9 +799,8 @@ def _controller_relative_path(path: str) -> str | None:
             "private_key",
         }
         or part.lower().startswith(".git")
-        or part.lower().endswith((".pem", ".key", ".env"))
+        or part.lower().endswith((".pem", ".key"))
         or "token" in part.lower()
-        or "password" in part.lower()
         for part in candidate.parts
     ):
         return None
@@ -1166,39 +1158,22 @@ def _controller_metadata_selectors(available: bool) -> list[dict[str, str]]:
     return [dict(selector) for selector in _CONTROLLER_METADATA_SELECTORS]
 
 
-def controller_metadata_selector_pattern(ref: str) -> str | None:
-    """Identify a bounded, literal selector that the metadata service supports."""
-    if not re.fullmatch(r"[a-z]+(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?", ref):
-        return None
-    if (
-        _controller_relative_path(ref) != ref
-        or _controller_metadata_target(ref) is None
-    ):
-        return None
-    namespace, separator, _ = ref.partition("/")
-    return f"{namespace}/<name>" if separator else ref
-
-
-def controller_metadata_document(selector: str) -> dict[str, Any]:
-    """Discovery placeholder for a structured metadata selector."""
-    return {
-        "namespace": "controller",
-        "path": selector,
-        "ref": selector,
-        "uri": f"crucible://{selector}",
-        "source_path": selector,
-        "source": "controller",
-        "authority": "effective",
-        "entrypoint": False,
-        "type": "metadata",
-        "role": "software-metadata",
-        "size_bytes": None,
-    }
-
-
 def _controller_metadata_documents() -> list[dict[str, Any]]:
+    """Discovery placeholders for the structured metadata selectors."""
     return [
-        controller_metadata_document(selector)
+        {
+            "namespace": "controller",
+            "path": selector,
+            "ref": selector,
+            "uri": f"crucible://{selector}",
+            "source_path": selector,
+            "source": "controller",
+            "authority": "effective",
+            "entrypoint": False,
+            "type": "metadata",
+            "role": "software-metadata",
+            "size_bytes": None,
+        }
         for selector in ("endpoints", "tools", "benchmarks")
     ]
 
@@ -1616,8 +1591,8 @@ async def controller_context_gateway(
         if selectors:
             metadata_action = (
                 "Installed benchmark metadata is available through the advertised "
-                "selectors. Bootstrap with ref='benchmark/<name>' for a named benchmark "
-                "and follow the returned document read_action for its validation rules."
+                "selectors. Use the benchmarks document's returned read_action "
+                "to enumerate installed benchmarks."
             )
         else:
             metadata_action = (

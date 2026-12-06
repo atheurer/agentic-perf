@@ -526,12 +526,6 @@ class InstalledMetadataMCP:
                     "revision": "iperf-v1",
                 }
             )
-        if name == "list_tools":
-            tool = arguments["name"]
-            assert tool in {"sysstat", "procstat", "ethtool", "kernel"}
-            return json.dumps(
-                {"name": tool, "description": f"installed {tool} collector"}
-            )
         raise AssertionError(f"unexpected MCP tool {name}")
 
 
@@ -896,22 +890,10 @@ async def test_skill_gateway_reports_partial_controller_source_and_reads_schema(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("selector", "guidance"),
-    [
-        ("benchmark/iperf", "version-specific-option"),
-        ("tools/sysstat", "installed sysstat collector"),
-        ("tools/procstat", "installed procstat collector"),
-        ("tools/ethtool", "installed ethtool collector"),
-        ("tools/kernel", "installed kernel collector"),
-    ],
-)
-async def test_benchmark_agent_recovers_from_metadata_selector_read(
+async def test_selector_reads_skip_controller_and_bootstrap_offers_inventory(
     production_controller_tree: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    selector: str,
-    guidance: str,
 ) -> None:
     from unittest.mock import AsyncMock, Mock
 
@@ -943,31 +925,52 @@ async def test_benchmark_agent_recovers_from_metadata_selector_read(
     audit = Mock()
     monkeypatch.setattr(server_utils, "emit_private_tool_audit_event", audit)
     subject = "harness/crucible"
-    response = await server.get_skill_context(
-        subject, operation="read", ref=selector, max_bytes=512
-    )
-    assert len(response.encode()) <= 512
-    error = json.loads(response)
-    assert error["found"] is False
-    assert error["reason"] == "metadata_selector_requires_discovery"
-    assert error["ref"] == selector
-    assert error["subject"] == subject
-    assert error["next_action"]["tool"] == "get_skill_context"
+    controller = AsyncMock(wraps=server_utils.controller_context_gateway)
+    monkeypatch.setattr(server_utils, "controller_context_gateway", controller)
+    for selector in (
+        "benchmark/iperf",
+        "tools/sysstat",
+        "tools/password",
+        "tools/key",
+        "tools/envvars",
+        "tools/aws-credentials",
+        "tools/token",
+    ):
+        error = json.loads(
+            await server.get_skill_context(subject, operation="read", ref=selector)
+        )
+        assert error == {
+            "found": False,
+            "subject": subject,
+            "operation": "read",
+            "ref": selector,
+            "reason": "selector_not_a_document",
+            "message": (
+                "This looks like a metadata selector, not a canonical document ref. "
+                "Call get_skill_context(operation='bootstrap') for this subject and use "
+                "the document read_action from the response; selectors cannot be read directly."
+            ),
+        }
+    controller.assert_not_awaited()
+    audit.assert_not_called()
     assert ssh.commands == []
-    discovery = json.loads(
-        await server.get_skill_context(**error["next_action"]["arguments"])
-    )
-    [document] = [
-        item for item in discovery["documents"] if item.get("path") == selector
-    ]
-    assert document["ref"] == f"skill://software/controller/{subject}/{selector}"
+    assert adapter.health_checks == 0
+    assert adapter.read_resource_calls == []
     assert adapter.tool_calls == []
-    read = json.loads(
-        await server.get_skill_context(**document["read_action"]["arguments"])
+
+    discovery = json.loads(
+        await server.get_skill_context(
+            subject, operation="bootstrap", ref="benchmark/iperf"
+        )
     )
+    documents = {item.get("path"): item for item in discovery["documents"]}
+    assert "benchmark/iperf" not in documents
+    action = documents["benchmarks"]["read_action"]
+    read = json.loads(await server.get_skill_context(**action["arguments"]))
     assert read["found"] is True
-    assert guidance in read["document"]["content"]
-    assert len(adapter.tool_calls) == 1
+    assert json.loads(read["document"]["content"])["benchmarks"] == [{"name": "iperf"}]
+    assert adapter.tool_calls == [("list_benchmarks", {})]
+    assert controller.await_count == 2
     assert [call.kwargs["data"]["operation"] for call in audit.call_args_list] == [
         "bootstrap",
         "read",

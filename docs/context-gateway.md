@@ -121,33 +121,11 @@ subject differs from the requested subject, including a legacy snapshot with
 no subject when the request names one.
 
 Use a canonical document ref from bootstrap, list, or search for a direct
-`read`. In Crucible benchmark and review phases, a bare metadata selector such
-as `benchmark/iperf` or `tools/sysstat` returns
-`metadata_selector_requires_discovery`. Follow its `next_action`, for example
-
-```json
-{"tool":"get_skill_context","arguments":{"subject":"harness/crucible","operation":"bootstrap","ref":"tools/sysstat"}}
-```
-
-If the elected controller advertises the matching metadata service, find the
-document with that selector in `path` and follow its `read_action`. Discovery
-adds at most one named metadata ref. The subsequent read retrieves the
-installed metadata and reports any lookup failure.
-
-A direct read of a bare selector with an excluded component returns
-`invalid_ref` without a `next_action` or a controller metadata call.
-The controller path filter checks each component case-insensitively and excludes
-
-- exact names `key`, `mykey`, `apikey`, `api_key`, `api-key`, `env`, `secret`,
-  `secrets`, `credential`, `credentials`, `.ssh`, `authorized_keys`, `id_rsa`,
-  `id_ed25519`, `known_hosts`, and `private_key`
-- components starting with `.git` or ending in `.key`, `.pem`, or `.env`
-  (including `.env` itself)
-- components containing `password` or `token` anywhere
-
-The same filter applies to controller document paths. For example,
-`docs/how-run-files-work.md` can be read using its returned document ref.
-`password-policy.md` is excluded because its name contains `password`.
+`read`. For subjects that advertise metadata selectors, a bare named selector
+such as `tools/sysstat` or `benchmark/iperf` describes a metadata lookup.
+Reading it returns `selector_not_a_document` without contacting the controller.
+Bootstrap the same subject and use a returned document's `read_action`.
+A selector name alone does not establish that an installed document exists.
 
 Controller snapshot provenance records the effective source, subject, controller,
 and requested path. Host document snapshots also record the resolved path.

@@ -2639,15 +2639,12 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(installed_ga
         ("harness/crucible", "benchmark", "tools/.."),
         ("harness/crucible", "benchmark", "benchmark/../secrets"),
         ("harness/crucible", "benchmark", "tools/%2e%2e"),
-        ("harness/crucible", "benchmark", "tools/password"),
-        ("harness/crucible", "benchmark", "benchmark/password"),
-        ("harness/crucible", "benchmark", "tools/mypassword"),
-        ("harness/crucible", "benchmark", "tools/db-password-rotation"),
-        ("harness/crucible", "benchmark", "tools/db-PassWord-rotation"),
+        ("harness/crucible", "benchmark", "tools/sys%73tat"),
+        ("harness/crucible", "benchmark", "tools/.env"),
         ("harness/crucible", "benchmark", "tools/" + "a" * 129),
     ],
 )
-async def test_selector_recovery_rejects_out_of_scope_refs(
+async def test_out_of_scope_reads_remain_invalid(
     installed_gateway: dict,
     subject: str,
     phase: str,
@@ -2665,78 +2662,7 @@ async def test_selector_recovery_rejects_out_of_scope_refs(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "ref",
-    [
-        "tools/key",
-        "tools/mykey",
-        "tools/KEY",
-        "tools/MyKey",
-        "tools/ApiKey",
-        "tools/api_key",
-        "tools/API_KEY",
-        "tools/apikey",
-        "tools/api-key",
-        "tools/Api-Key",
-        "benchmark/key",
-        "tools/secret",
-        "benchmark/secret",
-        "benchmark/Secret",
-        "tools/prod.env",
-        "tools/Prod.ENV",
-        "tools/.env",
-        "tools/secrets.env",
-        "tools/env",
-        "tools/Env",
-    ],
-)
-async def test_secret_selector_is_rejected_before_discovery(
-    installed_gateway: dict, ref: str
-) -> None:
-    from agents.skill_gateway import skill_context_gateway
-
-    result = json.loads(
-        await skill_context_gateway(
-            **installed_gateway, subject="harness/crucible", operation="read", ref=ref
-        )
-    )
-    assert result["reason"] == "invalid_ref"
-    assert "next_action" not in result
-    assert installed_gateway["mcp_adapter"].calls == []
-
-
-@pytest.mark.asyncio
-async def test_selector_recovery_budget_and_unavailable_metadata(
-    installed_gateway: dict,
-) -> None:
-    from agents.skill_gateway import skill_context_gateway
-
-    common = {**installed_gateway, "mcp_adapter": None}
-    for budget in (4, 128, 512):
-        response = await skill_context_gateway(
-            **common,
-            subject="harness/crucible",
-            operation="read",
-            ref="tools/sysstat",
-            max_bytes=budget,
-        )
-        assert len(response.encode()) <= budget
-    error = json.loads(response)
-    discovery = json.loads(
-        await skill_context_gateway(
-            **common,
-            **error["next_action"]["arguments"],
-        )
-    )
-    controller = next(
-        item for item in discovery["sources"] if item["source"] == "controller"
-    )
-    assert controller["metadata_selectors"] == []
-    assert all(item.get("path") != "tools/sysstat" for item in discovery["documents"])
-
-
-@pytest.mark.asyncio
-async def test_selector_discovery_respects_required_organization(
+async def test_selector_guidance_respects_required_organization(
     installed_gateway: dict,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

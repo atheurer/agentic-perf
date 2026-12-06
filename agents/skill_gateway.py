@@ -50,8 +50,8 @@ Bootstrap returns applicable bundled project and organization entrypoints,
 phase-compatible software entrypoints, and approved configuration-view refs.
 Follow each document or view's read_action using its tool and arguments.
 Direct reads require a canonical ref returned by bootstrap, list, or search.
-For a metadata selector advertised by an applicable subject, follow the returned
-next_action and read the matching document using its read_action.
+Metadata selectors cannot be read directly. Bootstrap the subject and use a
+document's returned read_action.
 Project entries come from the explicit project manifest and are filtered by
 the server-owned phase and agent. Read a returned file ref; use
 operation='list' with a directory ref to see its immediate children. List results
@@ -3008,21 +3008,7 @@ async def skill_context_gateway(
             agent_name=agent_name,
             benchmark=None,
         )
-        from agents.server_utils import (
-            controller_context_gateway,
-            controller_metadata_document,
-            controller_metadata_selector_pattern,
-        )
-
-        selector_pattern = (
-            controller_metadata_selector_pattern(ref)
-            if software_allowed
-            and subject == "harness/crucible"
-            and ref
-            and not (path or from_ref)
-            and operation in {"read", "bootstrap"}
-            else None
-        )
+        from agents.server_utils import controller_context_gateway
 
         config_available = (
             subject == "harness/crucible"
@@ -3235,15 +3221,6 @@ async def skill_context_gateway(
                             ),
                         }
                     )
-                    if (
-                        selector_pattern
-                        and selector_pattern != ref
-                        and any(
-                            item["ref"] == selector_pattern
-                            for item in software.get("metadata_selectors", [])
-                        )
-                    ):
-                        software["documents"].append(controller_metadata_document(ref))
                     for software_document_value in software.get("documents", []):
                         if not isinstance(software_document_value, dict):
                             continue
@@ -3522,28 +3499,27 @@ async def skill_context_gateway(
                 return json.dumps({"found": True, "document": document})
             if not software_allowed:
                 raise SkillGatewayError("invalid_ref", "Source unavailable in phase")
-            if selector_pattern:
-                error = {
-                    "found": False,
-                    "subject": subject,
-                    "operation": operation,
-                    "reason": "metadata_selector_requires_discovery",
-                    "ref": ref,
-                    "message": "This is a metadata selector. Read requires a canonical document ref. Follow next_action and use the matching document's read_action.",
-                    "next_action": {
-                        "tool": "get_skill_context",
-                        "arguments": {
-                            "subject": subject,
-                            "operation": "bootstrap",
-                            "ref": ref,
-                        },
-                    },
-                }
-                response = json.dumps(error, separators=(",", ":"))
-                if len(response.encode()) <= max_bytes:
-                    return response
-                small = '{"reason":"page_too_small"}'
-                return small if len(small) <= max_bytes else "{}"
+            if (
+                subject == "harness/crucible"
+                and not (path or from_ref)
+                and re.fullmatch(
+                    r"(?:tools|benchmark)/[A-Za-z0-9][A-Za-z0-9._-]{0,127}", ref
+                )
+            ):
+                return json.dumps(
+                    {
+                        "found": False,
+                        "subject": subject,
+                        "operation": operation,
+                        "ref": ref,
+                        "reason": "selector_not_a_document",
+                        "message": (
+                            "This looks like a metadata selector, not a canonical document ref. "
+                            "Call get_skill_context(operation='bootstrap') for this subject and use "
+                            "the document read_action from the response; selectors cannot be read directly."
+                        ),
+                    }
+                )
             if path:
                 if ref or not from_ref:
                     raise SkillGatewayError(
