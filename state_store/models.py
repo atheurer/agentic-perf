@@ -571,6 +571,7 @@ class HostBindingsRequest(BaseModel):
         "crucible_run_config",
         "resource_allocation",
         "authorized_user_correction",
+        "authorized_operator_correction",
     ]
 
 

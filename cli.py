@@ -190,6 +190,23 @@ def cmd_list(args):
         print(f"  {t['id']}  {status:30s}  {summary}")
 
 
+def cmd_correct_hosts(args: argparse.Namespace) -> None:
+    """Replace the single-user ticket registry against an operator-reviewed snapshot."""
+    client, _ = get_client(args)
+    with client:
+        response = client.patch(
+            f"/api/v1/tickets/{args.ticket_id}/host-bindings",
+            json={
+                "source": "authorized_operator_correction",
+                "bindings": args.bindings_json,
+                "expected_bindings": args.expected,
+            },
+        )
+    if not response.is_success:
+        sys.exit(f"Host correction failed ({response.status_code}): {response.text}")
+    print(f"Host registry updated for {args.ticket_id}")
+
+
 def cmd_show(args):
     client, url = get_client(args)
     r = client.get(f"/api/v1/tickets/{args.ticket_id}")
@@ -1561,6 +1578,23 @@ def main():
     p_show = sub.add_parser("show", help="Show ticket details")
     p_show.add_argument("ticket_id", help="Ticket ID")
 
+    p_correct = sub.add_parser(
+        "correct-hosts", help="Correct a single-user ticket host registry"
+    )
+    p_correct.add_argument("ticket_id", help="Ticket ID")
+    p_correct.add_argument(
+        "--bindings-json",
+        required=True,
+        type=json.loads,
+        help="Complete replacement registry as JSON",
+    )
+    p_correct.add_argument(
+        "--expected",
+        required=True,
+        type=json.loads,
+        help="Exact current registry as JSON",
+    )
+
     p_watch = sub.add_parser("watch", help="Watch ticket progress")
     p_watch.add_argument("ticket_id", help="Ticket ID")
     p_watch.add_argument(
@@ -1822,6 +1856,7 @@ def main():
         "submit": cmd_submit,
         "list": cmd_list,
         "show": cmd_show,
+        "correct-hosts": cmd_correct_hosts,
         "watch": cmd_watch,
         "reply": cmd_reply,
         "approve": cmd_approve,

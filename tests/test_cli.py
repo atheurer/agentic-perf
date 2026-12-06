@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import sys
 from types import SimpleNamespace
 
 import httpx
@@ -372,3 +374,43 @@ def test_abort_flag_does_not_spend_iteration_allowance(monkeypatch, capsys):
         path.endswith("/iteration-extensions") for _, path, _ in client.calls
     )
     capsys.readouterr()
+
+
+@pytest.mark.parametrize("status", [200, 403, 409])
+def test_correct_hosts_sends_reviewed_snapshot_once(monkeypatch, status):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(status, json={"detail": "test result"})
+
+    client = httpx.Client(
+        base_url="http://store", transport=httpx.MockTransport(handle)
+    )
+    monkeypatch.setattr(cli, "get_client", lambda args: (client, "http://store"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "agentic-perf",
+            "correct-hosts",
+            "PERF-TEST",
+            "--bindings-json",
+            '{"H1":{"host":"new.test"}}',
+            "--expected",
+            "{}",
+        ],
+    )
+    if status == 200:
+        cli.main()
+    else:
+        with pytest.raises(SystemExit, match=str(status)):
+            cli.main()
+    [request] = requests
+    assert request.method == "PATCH"
+    assert request.url.path == "/api/v1/tickets/PERF-TEST/host-bindings"
+    assert json.loads(request.content) == {
+        "source": "authorized_operator_correction",
+        "bindings": {"H1": {"host": "new.test"}},
+        "expected_bindings": {},
+    }

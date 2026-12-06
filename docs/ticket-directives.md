@@ -76,6 +76,17 @@ pauses completion for customer guidance. The summary keeps the recorded hosts
 and SSH endpoints. The ticket comment and transition name the affected hosts
 and explain what to re-verify before resubmission.
 
+Operators can correct a single-user registry with the deployment credential
+using [`agentic-perf correct-hosts`](cli-reference.md#correct-hosts).
+The host-bindings endpoint records `authorized_operator_correction`, the
+authenticated actor (`deployment`), and a UTC timestamp on new or changed
+entries. Entries copied unchanged retain their provenance. The
+`host_bindings_updated` audit record identifies the actor, source, and
+reference sets before and after replacement. In multi-user deployments,
+corrections require a user token with ticket write access and the source
+`authorized_user_correction`. Agent tools expose only the application-defined
+registration workflows and cannot select either correction source.
+
 Before a validated Crucible start, state store atomically fences the exact
 registry fingerprint. Authorized corrections wait until the start request
 resolves. If the benchmark process exits while the outcome is ambiguous, the
