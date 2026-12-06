@@ -339,6 +339,8 @@ class TestTuneTcp:
         async def run(
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="1")
             commands.append(command)
             return SSHResult(
                 stdout=next(reads) if command.startswith("tc qdisc show") else "fq"
@@ -476,6 +478,8 @@ class TestTuneTcp:
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
             nonlocal root, root_handle
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout=str(len(queues)))
             if command.startswith("tc qdisc "):
                 tc_calls.append(command)
                 if command.startswith("tc qdisc show"):
@@ -539,10 +543,6 @@ class TestTuneTcp:
                 "hierarchical mq leaves at parent 10:7",
             ),
             (
-                SSHResult(stdout="qdisc mq 0: root"),
-                "tc qdisc show dev eth0",
-            ),
-            (
                 SSHResult(
                     stdout="qdisc mq 0: root\nqdisc fq 0: parent :1\nqdisc fq 0: parent :1"
                 ),
@@ -580,7 +580,6 @@ class TestTuneTcp:
                 SSHResult(stdout="qdisc mq 0: root\nqdisc mq 1: parent :1"),
                 "classful mq at parent :1",
             ),
-            (SSHResult(stdout=""), "could not identify the root"),
             (SSHResult(stdout="unknown"), "unrecognized tc qdisc line"),
             *[
                 (
@@ -661,6 +660,8 @@ class TestTuneTcp:
         recreate = "tc qdisc replace dev eth0 root handle 8002: mq"
 
         async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="1")
             commands.append(command)
             if command.startswith("tc qdisc show"):
                 return SSHResult(stdout="qdisc mq 0: root\nqdisc fq 8001: parent :a")
@@ -695,6 +696,8 @@ class TestTuneTcp:
         commands = []
 
         async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="3")
             commands.append(command)
             return SSHResult(stdout=next(reads) if command == show else "")
 
@@ -712,23 +715,36 @@ class TestTuneTcp:
         assert not tc["ok"] and error in tc["error"]
         assert tc["recreated_root_handle"] == "8001:" and tc["attempted_parents"] == []
 
+    @pytest.mark.parametrize("nic", [{"channels": 2}, {"ring_tx": 256}])
     @pytest.mark.parametrize(
-        ("post_nic", "attempts", "error"),
+        ("post_nic", "live_count", "attempts", "error"),
         [
-            (["qdisc mq 8001: root", TC_MQ_HANDLES], 2, None),
+            ([TC_MQ_HANDLES], 2, 1, None),
+            (["qdisc mq 8001: root", TC_MQ_HANDLES], 2, 2, None),
+            *[
+                (
+                    ["qdisc mq 8001: root\nqdisc fq 0: parent 8001:2"] * 3,
+                    count,
+                    3,
+                    "saw 1 mq leaves, expected 2 TX queues",
+                )
+                for count in (1, 2)
+            ],
             (
-                ["qdisc mq 8001: root\nqdisc fq 0: parent 8001:2"] * 3,
+                ["qdisc mq 8001: root"] * 3,
+                2,
                 3,
-                "expected at least 2 mq leaves",
+                "saw 0 mq leaves, expected 2 TX queues",
             ),
-            (["qdisc mq 8001: root"] * 3, 3, "could not identify any mq queue leaves"),
-            ([TC_MQ_HANDLES.replace("fq_codel", "htb", 1)], 1, "classful htb"),
-            (["qdisc htb 10: parent 8001:1"], 1, "protected leaf"),
+            ([TC_MQ_HANDLES.replace("fq_codel", "htb", 1)], 2, 1, "classful htb"),
+            (["qdisc htb 10: parent 8001:1"], 2, 1, "protected leaf"),
         ],
     )
     async def test_post_nic_inspection_before_any_replacement(
         self,
+        nic: dict,
         post_nic: list[str],
+        live_count: int,
         attempts: int,
         error: str | None,
         monkeypatch: pytest.MonkeyPatch,
@@ -743,6 +759,8 @@ class TestTuneTcp:
         calls = []
 
         async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="2" if calls == [show] else str(live_count))
             calls.append(command)
             if command == show:
                 return SSHResult(stdout=next(reads, final))
@@ -758,25 +776,74 @@ class TestTuneTcp:
 
         ssh = MockSSHExecutor()
         ssh.run = run
-        target = {"host": "sut", "interface": "eth0", "channels": 2, "qdisc": "fq"}
+        target = {"host": "sut", "interface": "eth0", **nic, "qdisc": "fq"}
         result = (await make_handlers(ssh)["tune_hosts"](targets=[target]))["results"][
             "sut"
         ]
-        assert calls[: 3 + attempts] == [
-            show,
-            "ethtool -l eth0 2>&1",
-            "ethtool -L eth0 combined 2 2>&1",
-            *([show] * attempts),
-        ]
+        nic_calls = (
+            ["ethtool -l eth0 2>&1", "ethtool -L eth0 combined 2 2>&1"]
+            if "channels" in nic
+            else ["ethtool -G eth0 tx 256 2>&1"]
+        )
+        inspection = [show, *nic_calls, *([show] * attempts)]
+        assert calls[: len(inspection)] == inspection
         assert delay.await_count == attempts - 1
         if error:
             assert result["status"] == "error" and error in result["errors"][0]
-            assert len(calls) == 3 + attempts
+            assert calls == inspection
         else:
             assert result["status"] == "ok", result["errors"]
-            assert calls[3 + attempts].startswith(
-                "tc qdisc replace dev eth0 parent 8001:1"
-            )
+            tc = result["steps"][1]["tune_tcp"]["tc_qdisc"]
+            assert tc["changed_parents"] == ["8001:1", "8001:2"]
+
+    @pytest.mark.parametrize(
+        ("layout", "channels", "expected", "reads"),
+        [
+            (
+                "qdisc mq 8001: root",
+                ETHTOOL_L_MULTI_QUEUE,
+                "saw 0 mq leaves, expected 4 TX queues",
+                3,
+            ),
+            (
+                "qdisc mq 8001: root\nqdisc fq 0: parent 8001:1",
+                ETHTOOL_L_MULTI_QUEUE,
+                "saw 1 mq leaves, expected 4 TX queues",
+                3,
+            ),
+            (
+                TC_MQ_HANDLES,
+                ETHTOOL_L_ONE_QUEUE,
+                "saw 2 mq leaves, expected 1 TX queues",
+                1,
+            ),
+            (TC_MQ_HANDLES, "", "expected TX queue count unavailable", 3),
+            ("", "", "could not identify the root", 3),
+        ],
+    )
+    async def test_standalone_incomplete_mq(
+        self,
+        layout: str,
+        channels: str,
+        expected: str,
+        reads: int,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+        ssh = MockSSHExecutor(
+            results={
+                "tc qdisc show": SSHResult(stdout=layout),
+                "ethtool -l": SSHResult(stdout=channels),
+            }
+        )
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        assert result["status"] == "error" and expected in result["tc_qdisc"]["error"]
+        assert result["tc_qdisc"]["attempted_parents"] == []
+        assert sum("tc qdisc show" in c["command"] for c in ssh.calls) == reads
 
     async def test_tune_hosts_requires_interface_for_qdisc_before_mutation(
         self,
@@ -814,6 +881,8 @@ class TestTuneTcp:
         async def run(
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout=str(len(queues)))
             if command.startswith(("tc qdisc ", "ethtool -l ", "ethtool -L ")):
                 commands.append(command)
             if command == show:
@@ -943,6 +1012,11 @@ class TestTuneTcp:
                 2,
                 "exit 2",
             ),
+            (
+                TC_MQ_HANDLES.replace("fq_codel", "fq") + "qdisc fq 0: parent 8001:1",
+                0,
+                "duplicate mq queue parent",
+            ),
             ("garbage", 0, "unrecognized"),
             ("qdisc fq 0: root", 0, "expected mq 8001:"),
             ("qdisc mq 8002: root", 0, "expected mq 8001:"),
@@ -978,6 +1052,8 @@ class TestTuneTcp:
         async def run(
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="2")
             return (
                 next(reads)
                 if command.startswith("tc qdisc show")
@@ -993,6 +1069,23 @@ class TestTuneTcp:
         assert not result["tc_qdisc"]["ok"]
         assert error in result["errors"][0]
 
+    async def test_readback_detects_live_queue_count_change(self) -> None:
+        counts = iter(["2", "3"])
+        ssh = MockSSHExecutor()
+
+        async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout=next(counts))
+            return SSHResult(stdout=TC_MQ_HANDLES.replace("fq_codel", "fq"))
+
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        tc = result["tc_qdisc"]
+        assert not tc["ok"] and tc["changed_parents"] == ["8001:1", "8001:2"]
+        assert "expected 2 TX queues (live count 3)" in tc["error"]
+
     async def test_partial_mq_replacement_reports_current_state(self) -> None:
         before = TC_MQ_EXPLICIT
         after = before.replace("fq_codel", "fq", 1)
@@ -1002,6 +1095,8 @@ class TestTuneTcp:
         async def run(
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="3")
             if command.startswith("tc qdisc show"):
                 return SSHResult(stdout=next(reads))
             if command.startswith("tc qdisc replace"):
@@ -1020,7 +1115,7 @@ class TestTuneTcp:
         ]
         tc = result["tc_qdisc"]
         assert result["status"] == "error" and not tc["ok"]
-        assert "parent 8001:2: busy" in result["errors"][0]
+        assert "parent 8001:2: exit 2: busy" in result["errors"][0]
         assert tc["changed_parents"] == ["8001:1"]
         assert (tc["root"], tc["root_handle"]) == ("mq", "8001:")
         assert tc["leaves"] == [
@@ -1040,6 +1135,8 @@ class TestTuneTcp:
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
             nonlocal show_count
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="3")
             commands.append(command)
             if command.startswith("tc qdisc show"):
                 show_count += 1
@@ -1088,6 +1185,8 @@ class TestTuneTcp:
         async def run(
             host: str, command: str, timeout: int = 300, **kwargs: object
         ) -> SSHResult:
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="3")
             commands.append(command)
             if len(commands) == 1:
                 return SSHResult(stdout=TC_MQ_EXPLICIT)
@@ -3127,6 +3226,7 @@ class TestGetNicState:
                 "ethtool -l": SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE),
                 "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
                 "tc qdisc show": SSHResult(stdout=TC_MQ_LEAVES),
+                "set -- /sys/class/net/": SSHResult(stdout="3"),
                 "for d in": SSHResult(stdout=_xps_readback({0: [192]})),
                 "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
                 "cat /sys/class/net/eno16695np0/mtu": SSHResult(stdout="9000"),
@@ -3227,7 +3327,12 @@ class TestVerifyExtended:
 
     @pytest.mark.asyncio
     async def test_qdisc_checks_every_leaf_not_just_mq_root(self):
-        ssh = self._base({"tc qdisc show": SSHResult(stdout=TC_MQ_LEAVES)})
+        ssh = self._base(
+            {
+                "tc qdisc show": SSHResult(stdout=TC_MQ_LEAVES),
+                "queues/tx-*": SSHResult(stdout="3"),
+            }
+        )
         handlers = make_handlers(ssh)
         result = await handlers["verify_host_tuning"](
             host="10.0.0.1", interface="eno16695np0", expected={"qdisc": "fq_codel"}
@@ -3239,14 +3344,21 @@ class TestVerifyExtended:
         }
 
     @pytest.mark.asyncio
-    async def test_qdisc_parses_real_handle_parent_syntax(self):
-        ssh = self._base({"tc qdisc show": SSHResult(stdout=TC_MQ_HANDLES)})
+    @pytest.mark.parametrize("queues", [1, 2, 4])
+    async def test_qdisc_parses_real_handle_parent_syntax(self, queues: int) -> None:
+        ssh = self._base(
+            {
+                "tc qdisc show": SSHResult(stdout=TC_MQ_HANDLES),
+                "queues/tx-*": SSHResult(stdout=str(queues)),
+            }
+        )
         handlers = make_handlers(ssh)
         result = await handlers["verify_host_tuning"](
             host="10.0.0.1", interface="eno16695np0", expected={"qdisc": "fq_codel"}
         )
         assert result["checks"]["qdisc"]["leaf_count"] == 2
-        assert result["checks"]["qdisc"]["ok"] is True
+        assert result["checks"]["qdisc"]["expected_tx_queues"] == queues
+        assert result["checks"]["qdisc"]["ok"] is (queues == 2)
 
     @pytest.mark.asyncio
     async def test_coalesce_mismatch_and_not_applicable(self):

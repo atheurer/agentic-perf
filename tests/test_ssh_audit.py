@@ -389,8 +389,10 @@ async def test_ssh_run_is_detached_from_callers_terminal(
     assert captured["input"] is None
 
 
-async def test_qdisc_preflight_records_ticket_read_only_and_redacts_transport_error(
+@pytest.mark.parametrize("failure", ["preflight", "readback"])
+async def test_qdisc_inspections_record_read_only_and_redact_errors(
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
     from agents.provisioning import server
     from providers.redaction import Redactor
@@ -411,15 +413,29 @@ async def test_qdisc_preflight_records_ticket_read_only_and_redacts_transport_er
     monkeypatch.setattr(server, "_ticket", ticket)
     events: list[object] = []
 
+    failure_output = (
+        255,
+        b"remote output",
+        f"Connection lost {secret} {'x' * 800}tail".encode(),
+    )
+    responses = iter(
+        [failure_output]
+        if failure == "preflight"
+        else [
+            (0, b"qdisc fq_codel 0: root", b""),
+            (0, b"", b""),
+            (255, f"{secret} remote output {'x' * 800}tail".encode(), b""),
+        ]
+    )
+
     class Process:
         pid = 23
-        returncode = 255
+
+        def __init__(self) -> None:
+            self.returncode, self.stdout, self.stderr = next(responses)
 
         async def communicate(self, input=None):
-            return (
-                b"remote output",
-                f"Connection lost {secret} {'x' * 800}tail".encode(),
-            )
+            return self.stdout, self.stderr
 
     async def spawn(*_args: object, **_kwargs: object) -> Process:
         return Process()
@@ -433,19 +449,26 @@ async def test_qdisc_preflight_records_ticket_read_only_and_redacts_transport_er
     )
     monkeypatch.setattr(server, "_initialized", True)
     monkeypatch.setattr(server, "_ssh", executor)
-    result = json.loads(
-        await server.tune_hosts(
-            targets=[
-                {"host": "host", "interface": "eth0", "channels": 2, "qdisc": "fq"}
-            ]
-        )
-    )["results"]["host"]
-    assert result["steps"] == [] and result["status"] == "error"
+    target = {"host": "host", "interface": "eth0", "qdisc": "fq"}
+    if failure == "preflight":
+        target["channels"] = 2
+    result = json.loads(await server.tune_hosts(targets=[target]))["results"]["host"]
+    assert result["status"] == "error"
+    requested = [
+        event.attributes["resolved_mutating"]
+        for event in events
+        if event.lifecycle.state == LifecycleState.REQUESTED
+    ]
+    if failure == "preflight":
+        assert result["steps"] == [] and requested == [False]
+        assert "Connection lost" in result["errors"][0]
+    else:
+        assert requested == [False, True, False]
+        tc = result["steps"][0]["tune_tcp"]["tc_qdisc"]
+        assert len(tc["output"]) <= 500
     (message,) = result["errors"]
-    assert "remote output" in message and "Connection lost" in message
-    assert secret not in message and "tail" not in message
-    assert len(message) < 600
-    assert events[0].attributes["resolved_mutating"] is False
+    assert "remote output" in message and len(message) <= 500
+    assert secret not in str(result) and "tail" not in str(result)
 
 
 @pytest.mark.parametrize("exit_code", [0, 1, 255])
