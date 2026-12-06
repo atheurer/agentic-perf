@@ -110,7 +110,11 @@ installs the harness when it is missing, then verifies it, in one batched call.
      - "skip": preserve and verify an existing installation without updating
        or removing it; if it is missing, install it from the approved
        provisioning config and verify it. Use ensure_harness_installed for
-       this behavior.
+       this behavior. If verification reports a stale crucible container
+       bind mount, ensure_harness_installed is also the remediation: its
+       mutating path restarts the affected containers and re-verifies. Do
+       NOT work around it with manual podman commands or by retrying
+       install_harness.
      - "update": run update_install
      - "reinstall": uninstall_harness FIRST, wait, then install_harness
      - "ask_user": use request_clarification
