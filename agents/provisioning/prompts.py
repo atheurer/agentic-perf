@@ -31,8 +31,8 @@ from `hosts`. For the install/verify/update/uninstall tools
 (`install_harness`, `verify_harness_install`, `check_existing_install`,
 `update_install`, `uninstall_harness`, `ensure_harness_installed`) the
 non-controller endpoints you do list are reported as `skipped`, which is
-expected and not a failure. `ensure_prerequisites` instead runs base
-host packages and extra packages on every listed host while injecting
+expected and not a failure. `ensure_prerequisites` runs
+read-only checks for base and extra packages on protected hosts while injecting
 the controller for harness prerequisites. For direct-execution harnesses
 (no controller), omit `controller_host`.
 
@@ -56,7 +56,9 @@ hosts in one batched call; it does not configure static IP addresses.
 missing in one call. Pass controller_host when applicable. It reads the
 ticket's `endpoint_type`: the `nmap-ncat` connectivity helper is needed only
 for `remotehosts`, not for Kubernetes (`kube`) endpoints. Pass extra_packages
-for user-requested packages that go on ALL hosts.
+for user-requested prerequisites. The ticket's package_mutation policy applies
+on every attempt. Targets default to read-only. If missing requirements are
+skipped, call request_clarification with the host, packages, and reason.
 
 **ensure_harness_installed** — preserves and verifies an existing install,
 installs the harness when it is missing, then verifies it, in one batched call.

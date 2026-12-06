@@ -243,6 +243,16 @@ async def test_install_harness_records_fresh_install_provenance(handlers, monkey
             return {"host": host, "status": "success"}
         return {"host": host, "status": "failed", "message": "install failed"}
 
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"targets": ["fresh-host", "failed-host"]},
+                "directives": {"package_mutation": {"target": "allow"}},
+            }
+        },
+    )
     record_provenance = AsyncMock()
     monkeypatch.setattr(server, "_install_harness_one", install_one)
     monkeypatch.setattr(server, "_record_harness_install_provenance", record_provenance)
@@ -904,7 +914,7 @@ async def test_ensure_prerequisites_tool_in_definitions():
 
 
 @pytest.mark.asyncio
-async def test_ensure_prerequisites_controller_gets_harness_prereqs():
+async def test_ensure_prerequisites_controller_gets_harness_prereqs(monkeypatch):
     """Controller host gets harness prereqs + base host packages."""
     from agents.provisioning.server import (
         _ensure_prerequisites_one,
@@ -924,6 +934,16 @@ async def test_ensure_prerequisites_controller_gets_harness_prereqs():
 
     import agents.provisioning.server as prov
 
+    monkeypatch.setattr(
+        prov,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "10.0.0.1"},
+                "directives": {},
+            }
+        },
+    )
     with patch.object(prov, "_ssh", type("SSH", (), {"run": staticmethod(mock_run)})()):
         result = await _ensure_prerequisites_one(
             "10.0.0.1",
@@ -940,14 +960,14 @@ async def test_ensure_prerequisites_controller_gets_harness_prereqs():
 
 
 @pytest.mark.asyncio
-async def test_ensure_prerequisites_target_gets_base_packages():
-    """Non-controller host gets base host packages (nmap-ncat) automatically."""
+async def test_ensure_prerequisites_target_reports_missing_base_packages(monkeypatch):
+    """Protected targets report missing base packages for operator guidance."""
     from agents.provisioning.server import (
         _ensure_prerequisites_one,
     )
 
     async def mock_run(host, cmd, **kwargs):
-        if "rpm -q nmap-ncat" in cmd:
+        if "rpm -q -- nmap-ncat" in cmd:
             return SSHResult(exit_code=1, stdout="", stderr="")
         if "dnf install" in cmd:
             return SSHResult(stdout="Complete!")
@@ -955,6 +975,16 @@ async def test_ensure_prerequisites_target_gets_base_packages():
 
     import agents.provisioning.server as prov
 
+    monkeypatch.setattr(
+        prov,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"targets": ["10.0.0.2"]},
+                "directives": {},
+            }
+        },
+    )
     with patch.object(prov, "_ssh", type("SSH", (), {"run": staticmethod(mock_run)})()):
         result = await _ensure_prerequisites_one(
             "10.0.0.2",
@@ -963,13 +993,15 @@ async def test_ensure_prerequisites_target_gets_base_packages():
             endpoint_type="remotehosts",
         )
 
-    assert "nmap-ncat" in result["newly_installed"]
+    assert result["missing_packages"] == ["nmap-ncat"]
+    assert result["newly_installed"] == []
+    assert result["status"] == "skipped"
     assert "podman" not in result.get("newly_installed", [])
     assert "podman" not in result.get("already_present", [])
 
 
 @pytest.mark.asyncio
-async def test_ensure_prerequisites_no_output_on_success():
+async def test_ensure_prerequisites_no_output_on_success(monkeypatch):
     """Successful installs don't include verbose dnf output."""
     from agents.provisioning.server import (
         _ensure_prerequisites_one,
@@ -984,6 +1016,16 @@ async def test_ensure_prerequisites_no_output_on_success():
 
     import agents.provisioning.server as prov
 
+    monkeypatch.setattr(
+        prov,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"targets": ["10.0.0.1"]},
+                "directives": {"package_mutation": {"target": "allow"}},
+            }
+        },
+    )
     with patch.object(prov, "_ssh", type("SSH", (), {"run": staticmethod(mock_run)})()):
         result = await _ensure_prerequisites_one(
             "10.0.0.1",
@@ -997,7 +1039,7 @@ async def test_ensure_prerequisites_no_output_on_success():
 
 
 @pytest.mark.asyncio
-async def test_ensure_prerequisites_reports_failures():
+async def test_ensure_prerequisites_reports_failures(monkeypatch):
     """Failed installs are reported in the failed list."""
     from agents.provisioning.server import (
         _ensure_prerequisites_one,
@@ -1012,6 +1054,16 @@ async def test_ensure_prerequisites_reports_failures():
 
     import agents.provisioning.server as prov
 
+    monkeypatch.setattr(
+        prov,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"targets": ["10.0.0.1"]},
+                "directives": {"package_mutation": {"target": "allow"}},
+            }
+        },
+    )
     with patch.object(prov, "_ssh", type("SSH", (), {"run": staticmethod(mock_run)})()):
         result = await _ensure_prerequisites_one(
             "10.0.0.1",
@@ -1439,7 +1491,7 @@ def test_filter_controller_only_noop_without_flag_or_host():
 
 
 @pytest.mark.asyncio
-async def test_ensure_prerequisites_injects_controller_end_to_end():
+async def test_ensure_prerequisites_injects_controller_end_to_end(monkeypatch):
     """#1402: with hosts=['client','server'] and a dedicated controller
     omitted from the list, harness prerequisites were installed on nobody
     while both endpoints reported success. The controller must be injected;
@@ -1452,7 +1504,7 @@ async def test_ensure_prerequisites_injects_controller_end_to_end():
     async def run(host, cmd, timeout=300, **kwargs):
         if "which podman" in cmd or "which git" in cmd:
             return SSHResult(exit_code=1, stdout="", stderr="")
-        if "rpm -q nmap-ncat" in cmd:
+        if "rpm -q -- nmap-ncat" in cmd:
             return SSHResult(stdout="nmap-ncat-2")
         if "dnf install" in cmd:
             harness_calls.setdefault(host, []).append(cmd)
@@ -1461,7 +1513,19 @@ async def test_ensure_prerequisites_injects_controller_end_to_end():
 
     ssh = MockSSHExecutor()
     ssh.run = run  # type: ignore[method-assign]
-    srv._ticket = {"custom_fields": {"directives": {"endpoint_type": "remotehosts"}}}
+    monkeypatch.setattr(
+        srv,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {
+                    "controller": "10.0.0.1",
+                    "targets": ["10.0.0.2", "10.0.0.3"],
+                },
+                "directives": {"endpoint_type": "remotehosts"},
+            }
+        },
+    )
     handlers = make_provisioning_handlers(ssh)
 
     result = await handlers["ensure_prerequisites"](
@@ -1481,14 +1545,14 @@ async def test_ensure_prerequisites_injects_controller_end_to_end():
 
 
 @pytest.mark.asyncio
-async def test_ensure_prerequisites_whitespace_controller_matches():
+async def test_ensure_prerequisites_whitespace_controller_matches(monkeypatch):
     """A whitespace-padded controller_host must match the listed host, not
     inject a bogus target."""
 
     async def run(host, cmd, timeout=300, **kwargs):
         if "which podman" in cmd or "which git" in cmd:
             return SSHResult(exit_code=1, stdout="", stderr="")
-        if "rpm -q nmap-ncat" in cmd:
+        if "rpm -q -- nmap-ncat" in cmd:
             return SSHResult(stdout="nmap-ncat-2")
         if "dnf install" in cmd:
             return SSHResult(stdout="Complete!")
@@ -1498,7 +1562,19 @@ async def test_ensure_prerequisites_whitespace_controller_matches():
     ssh.run = run  # type: ignore[method-assign]
     import agents.provisioning.server as srv
 
-    srv._ticket = {"custom_fields": {"directives": {"endpoint_type": "remotehosts"}}}
+    monkeypatch.setattr(
+        srv,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {
+                    "controller": "10.0.0.1",
+                    "targets": ["10.0.0.2", "10.0.0.3"],
+                },
+                "directives": {"endpoint_type": "remotehosts"},
+            }
+        },
+    )
     handlers = make_provisioning_handlers(ssh)
 
     result = await handlers["ensure_prerequisites"](
@@ -2032,7 +2108,16 @@ async def test_batch_install_container_inventory_failure_keeps_other_hosts(
             return CRUCIBLE_PRIVATE_CONFIG
 
     monkeypatch.setattr(server, "_skill_provider", FakeSkillProvider())
-    monkeypatch.setattr(server, "_ticket", {"custom_fields": {}})
+    monkeypatch.setattr(
+        server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"targets": ["good-host", "bad-host"]},
+                "directives": {"package_mutation": {"target": "allow"}},
+            }
+        },
+    )
 
     async def run(host, command, timeout=300):
         if "podman ps" in command:

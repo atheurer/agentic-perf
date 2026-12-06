@@ -37,7 +37,16 @@ async def test_provisioning_host_lists_and_target_objects_resolve_and_redact(
     import agents.provisioning.server as server
 
     monkeypatch.setenv("TICKET_ID", "PERF-1490")
-    monkeypatch.setattr(server, "assert_ticket_active", _active_ticket)
+    ticket = _ticket()
+    ticket["custom_fields"]["assigned_hardware_ips"]["targets"] = [
+        "endpoint.example.test"
+    ]
+    ticket["custom_fields"]["directives"] = {"package_mutation": {"target": "allow"}}
+
+    async def active(_ticket_id: str) -> dict:
+        return ticket
+
+    monkeypatch.setattr(server, "assert_ticket_active", active)
     monkeypatch.setattr(server, "_ensure_init", _no_init)
     seen: list[str] = []
 

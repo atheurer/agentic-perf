@@ -951,7 +951,20 @@ def _prepare_step_overrides(next_step: dict, cf: dict) -> dict:
     if agent_type in ("resource", "provision"):
         if step_params.get("directives"):
             existing = dict(cf.get("directives", {}))
-            existing.update(step_params["directives"])
+            overrides = dict(step_params["directives"])
+            if "package_mutation" in overrides:
+                requested = overrides.pop("package_mutation")
+                current = existing.get("package_mutation", {})
+                if isinstance(current, dict) and isinstance(requested, dict):
+                    restrictions = dict(requested)
+                    for role in ("controller", "target"):
+                        if restrictions.get(role) == "allow":
+                            del restrictions[role]
+                    existing["package_mutation"] = {**current, **restrictions}
+                elif isinstance(current, dict):
+                    # Carry malformed restrictions into the fail-closed tool boundary.
+                    existing["package_mutation"] = requested
+            existing.update(overrides)
             override_fields["directives"] = existing
 
     # When a benchmark step follows an inconclusive analysis,

@@ -992,6 +992,15 @@ _LOCAL_TOOLS = [
                         "mentioned."
                     ),
                     "properties": {
+                        "package_mutation": {
+                            "type": "object",
+                            "description": "Record explicit restrictions on software installation and updates by role. Preserve SUT restrictions even when controller setup is authorized.",
+                            "properties": {
+                                role: {"type": "string", "enum": ["read_only", "allow"]}
+                                for role in ("controller", "target")
+                            },
+                            "additionalProperties": False,
+                        },
                         "platform_reinstall": {
                             "type": "object",
                             "description": (
@@ -2023,6 +2032,19 @@ class TriageAgent(AgentBase):
                     if key != "harness"
                 }
             )
+
+        inferred_policy = result.get("directives", {}).get("package_mutation")
+        if isinstance(inferred_policy, dict):
+            # A model may extract role restrictions, but cannot grant target
+            # installation. Merge explicit user values per role.
+            policy = dict(inferred_policy)
+            if policy.get("target") == "allow":
+                policy["target"] = "read_only"
+            supplied = (
+                user_normalized.get("package_mutation", {}) if user_directives else {}
+            )
+            if isinstance(supplied, dict):
+                directives["package_mutation"] = {**policy, **supplied}
 
         from providers.directives import reserve_without_os_requested
 

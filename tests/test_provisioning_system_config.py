@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -45,6 +46,7 @@ class TestProvisioningSystemConfig:
             },
         ]
         cf = {
+            "assigned_hardware_ips": {"controller": "192.168.1.10"},
             "ssh_user": "testuser",
             "ssh_password": "testpassword",
         }
@@ -95,7 +97,7 @@ class TestProvisioningSystemConfig:
             ticket_id="T123",
             hosts=["192.168.1.10"],
             config_ops=config_ops,
-            cf={},
+            cf={"assigned_hardware_ips": {"controller": "192.168.1.10"}},
         )
 
         agent._update_fields.assert_called_once_with(
@@ -163,7 +165,7 @@ class TestProvisioningSystemConfig:
             ticket_id="T123",
             hosts=["192.168.1.10"],
             config_ops="not a list",
-            cf={},
+            cf={"assigned_hardware_ips": {"controller": "192.168.1.10"}},
         )
         agent._add_comment.assert_any_call(
             "T123",
@@ -176,7 +178,7 @@ class TestProvisioningSystemConfig:
             ticket_id="T123",
             hosts=["192.168.1.10"],
             config_ops=["not a dict"],
-            cf={},
+            cf={"assigned_hardware_ips": {"controller": "192.168.1.10"}},
         )
         agent._update_fields.assert_any_call(
             "T123",
@@ -210,7 +212,7 @@ class TestProvisioningSystemConfig:
             ticket_id="T123",
             hosts=["192.168.1.10"],
             config_ops=config_ops,
-            cf={},
+            cf={"assigned_hardware_ips": {"controller": "192.168.1.10"}},
         )
 
         # Verify kill was called
@@ -226,3 +228,117 @@ class TestProvisioningSystemConfig:
                 "system_config_errors": ["Op 0: run_command timed out after 1s"],
             },
         )
+
+    @pytest.mark.asyncio
+    @patch("asyncio.create_subprocess_exec")
+    async def test_read_only_target_blocks_shell_configuration(
+        self, mock_create, agent
+    ):
+        await agent._apply_system_config(
+            "T123",
+            ["sut"],
+            [{"action": "run_command", "command": "dnf install -y jq"}],
+            {"assigned_hardware_ips": {"targets": ["sut"]}},
+        )
+        mock_create.assert_not_called()
+        fields = agent._update_fields.await_args.args[1]
+        assert not fields["system_config_applied"]
+        assert "read-only for the target" in fields["system_config_errors"][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "narrowed",
+            "reclassified",
+            "refresh_error",
+            "no_config",
+            "removed",
+            "unchanged",
+        ],
+    )
+    async def test_run_authorizes_system_config_from_current_ticket(
+        self, agent, change
+    ):
+        initial = {
+            "resource_provider": "jumpstarter",
+            "platform_ready": True,
+            "hosts_provisioned": ["node"],
+            "assigned_hardware_ips": {"controller": "node"},
+            "directives": {
+                "package_mutation": {"controller": "allow"},
+                "system_config": [
+                    {
+                        "action": "write_file",
+                        "path": "/etc/example.conf",
+                        "content": "enabled",
+                    },
+                    {"action": "run_command", "command": "hostname"},
+                ],
+            },
+        }
+        if change == "no_config":
+            del initial["directives"]["system_config"]
+        current = deepcopy(initial)
+        if change == "removed":
+            del current["directives"]["system_config"]
+        if change == "narrowed":
+            current["directives"]["package_mutation"]["controller"] = "read_only"
+        if change == "reclassified":
+            current["assigned_hardware_ips"] = {"targets": ["node"]}
+
+        async def save_fields(ticket_id, updates):
+            current.update(updates)
+
+        refresh = (
+            OSError("ticket unavailable")
+            if change in {"no_config", "refresh_error"}
+            else {"custom_fields": current}
+        )
+        agent._get_ticket = AsyncMock(
+            side_effect=[
+                {"custom_fields": initial},
+                refresh,
+                {"custom_fields": current},
+            ]
+        )
+        agent._update_fields.side_effect = save_fields
+        agent._transition_ticket = AsyncMock()
+        agent._auto_complete_jumpstarter = AsyncMock()
+        agent._is_self_installing = AsyncMock(return_value=True)
+        with (
+            patch("agents.provisioning.agent.AgentMCPClient", return_value=AsyncMock()),
+            patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as ssh,
+        ):
+            ssh.return_value.returncode = 0
+            ssh.return_value.communicate.return_value = (b"", b"")
+            await agent.run("T123")
+
+        if change in {"no_config", "removed"}:
+            ssh.assert_not_called()
+            agent._auto_complete_jumpstarter.assert_awaited_once()
+            agent._transition_ticket.assert_not_awaited()
+            assert agent._get_ticket.await_count == (1 if change == "no_config" else 2)
+        elif change == "unchanged":
+            assert ssh.await_count == 3
+            assert current["system_config_applied"] == [
+                "write_file: /etc/example.conf",
+                "run_command: hostname",
+            ]
+            agent._auto_complete_jumpstarter.assert_awaited_once()
+            agent._transition_ticket.assert_not_awaited()
+        else:
+            ssh.assert_not_called()
+            agent._auto_complete_jumpstarter.assert_not_awaited()
+            assert agent._transition_ticket.await_args.args == (
+                "T123",
+                "awaiting_customer_guidance",
+            )
+            if change == "refresh_error":
+                assert (
+                    "Could not refresh"
+                    in agent._transition_ticket.await_args.kwargs["comment"]
+                )
+            else:
+                role = "controller" if change == "narrowed" else "target"
+                assert f"read-only for the {role}" in current["system_config_errors"][0]

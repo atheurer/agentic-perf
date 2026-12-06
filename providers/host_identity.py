@@ -92,13 +92,15 @@ def resolve_app_host_reference(
     role: str | None = None,
     allow_exact_hosts: set[str] | None = None,
     identity_field: str = "host",
+    allow_unrecorded_role: bool = False,
 ) -> tuple[str | None, str | None]:
     """Resolve a host handle or exact bound identity at a trusted boundary.
 
     The caller supplies ticket-owned ``host_bindings``. Handles resolve only
     when exactly one binding exists. Literal identities are accepted only on
     an exact normalized match when a binding registry is present. This keeps
-    abbreviations and unknown H<n> values from becoming SSH targets.
+    abbreviations and unknown H<n> values from becoming SSH targets. A caller
+    with independent allocation evidence can opt into accepting role-less bindings.
     """
     if not isinstance(value, str) or not value.strip():
         return None, "host identity must be a non-empty string"
@@ -144,7 +146,7 @@ def resolve_app_host_reference(
                 f"host_ref {value!r} is not bound to role {role!r}; "
                 f"recorded roles: {recorded_roles}"
             )
-        if role and not recorded_roles:
+        if role and not recorded_roles and not allow_unrecorded_role:
             return None, f"host_ref {value!r} has no authoritative role binding"
         return canonical, None
 
@@ -170,6 +172,12 @@ def resolve_app_host_reference(
         for record in all_matches
         if role is None or _binding_has_role(record, role)
     ]
+    if (
+        role
+        and allow_unrecorded_role
+        and not any(_binding_roles(r) for r in all_matches)
+    ):
+        matches = all_matches
     if len(matches) == 1:
         return _canonical_host(
             str(matches[0].get(identity_field) or matches[0]["host"])

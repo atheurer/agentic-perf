@@ -166,6 +166,29 @@ async def test_user_reinstall_directive_survives_triage():
     assert fields["required_hosts"][0]["os"] == "RHEL 8.9"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "supplied,target", [({}, "read_only"), ({"target": "allow"}, "allow")]
+)
+async def test_package_permissions_merge_per_role(supplied, target):
+    _, _, fields = await _complete_triage_result(
+        {
+            "benchmark_suite": "uperf",
+            "absent_suite": False,
+            "required_hosts": [{"roles": ["client"]}],
+            "directives": {
+                "package_mutation": {"controller": "read_only", "target": "allow"}
+            },
+        },
+        _make_provider(),
+        custom_fields={"directives": {"package_mutation": supplied}},
+    )
+    assert fields["directives"]["package_mutation"] == {
+        "controller": "read_only",
+        "target": target,
+    }
+
+
 def test_quads_assignment_directive_is_in_triage_schema():
     from agents.triage.agent import _LOCAL_TOOLS
 

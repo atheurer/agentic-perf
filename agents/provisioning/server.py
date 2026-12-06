@@ -27,6 +27,7 @@ import sys
 import textwrap
 from collections.abc import Callable
 from contextlib import AsyncExitStack
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +116,7 @@ from agents.skill_gateway import (
     skill_context_gateway,
 )
 from agents.tool_ownership import selected_harness_from_ticket
+from providers import package_policy
 from providers.crucible_identity import crucible_identity_probe_command
 from providers.llm.base import ToolDefinition
 from providers.redaction import get_shared_redactor
@@ -181,6 +183,36 @@ _skill_provider = None
 _secrets_provider = None
 _ticket: dict[str, Any] = {}
 _initialized = False
+# Identity resolution and authorization must use the same ticket revision,
+# including when multiple tool calls overlap.
+_call_ticket: ContextVar[dict[str, Any] | None] = ContextVar(
+    "provisioning_ticket", default=None
+)
+
+
+def _call_fields() -> dict[str, Any]:
+    ticket = _call_ticket.get()
+    return (ticket if ticket is not None else _ticket).get("custom_fields", {})
+
+
+def _install_restriction(host: str, *, mutation_required: bool = True) -> str:
+    fields = _call_fields()
+    return package_policy.restriction(
+        fields,
+        package_policy.install_role(fields, host),
+        mutation_required=mutation_required,
+    )
+
+
+def _filter_installable(hosts: list[str], skipped: dict[str, dict]) -> list[str]:
+    allowed = []
+    for host in hosts:
+        reason = _install_restriction(host)
+        if reason:
+            skipped[host] = package_policy.skipped(host, reason)
+        else:
+            allowed.append(host)
+    return allowed
 
 
 async def _ensure_init():
@@ -251,7 +283,7 @@ def _contains_registered_host_ref(value: Any, *, host_value: bool = False) -> bo
 
 
 async def _resolve_host_reference_arguments(
-    tool: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+    tool: Any, args: tuple[Any, ...], kwargs: dict[str, Any], snapshot: dict[str, Any]
 ) -> tuple[tuple[Any, ...], dict[str, Any], str | None, dict[str, str]]:
     """Resolve app-owned host handles in a provisioning tool call."""
     signature = inspect.signature(tool)
@@ -264,7 +296,7 @@ async def _resolve_host_reference_arguments(
         for name, value in bound.arguments.items()
         if name in _HOST_ARGUMENT_NAMES or name == "targets"
     )
-    if not referenced:
+    if not referenced and "hosts" not in bound.arguments:
         return args, kwargs, None, {}
 
     from providers.host_identity import (
@@ -297,6 +329,9 @@ async def _resolve_host_reference_arguments(
         )
     if ticket.get("status") == "rejected":
         return args, kwargs, "the owning ticket is no longer active", {}
+    if not ticket:
+        return args, kwargs, "the owning ticket could not be read", {}
+    snapshot.update(ticket)
     fields = ticket.get("custom_fields")
     bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
     trusted_hosts = ticket_host_identity_addresses(ticket)
@@ -322,6 +357,11 @@ async def _resolve_host_reference_arguments(
                 allow_exact_hosts=trusted_hosts,
                 identity_field="ssh_host",
                 role=role,
+                allow_unrecorded_role=(
+                    role == "controller"
+                    and isinstance(fields, dict)
+                    and package_policy.install_role(fields, lookup) == role
+                ),
             )
             if error or canonical is None:
                 raise _HostReferenceError(
@@ -376,12 +416,13 @@ def _resolve_host_references(tool: Any) -> Any:
 
     @functools.wraps(tool)
     async def wrapped(*args: Any, **kwargs: Any) -> str | ToolResult:
+        snapshot: dict[str, Any] = {}
         (
             resolved_args,
             resolved_kwargs,
             error,
             resolved_to_ref,
-        ) = await _resolve_host_reference_arguments(tool, args, kwargs)
+        ) = await _resolve_host_reference_arguments(tool, args, kwargs, snapshot)
         if error:
             return json.dumps(
                 {
@@ -390,22 +431,34 @@ def _resolve_host_references(tool: Any) -> Any:
                     "message": error,
                 }
             )
-        result = await tool(*resolved_args, **resolved_kwargs)
+        token = _call_ticket.set(snapshot if snapshot else None)
+        try:
+            result = await tool(*resolved_args, **resolved_kwargs)
+        finally:
+            _call_ticket.reset(token)
         if not isinstance(result, str):
-            return result
-        if not resolved_to_ref and tool.__name__ not in {
-            "verify_host_tuning",
-            "declare_tuning_contract",
-            "tune_hosts",
-        }:
             return result
         try:
             payload = json.loads(result)
         except (TypeError, ValueError):
             return _redact_resolved_host_refs(result, resolved_to_ref)
-        content = json.dumps(_redact_resolved_host_refs(payload, resolved_to_ref))
+        content = (
+            json.dumps(_redact_resolved_host_refs(payload, resolved_to_ref))
+            if resolved_to_ref
+            else result
+        )
+        if isinstance(payload, dict) and (
+            payload.get("status") == "guidance_required"
+            or payload.get("reason_code") == "package_mutation_restricted"
+        ):
+            return ToolResult(content=content, is_error=True)
         if (
             isinstance(payload, dict)
+            and (
+                resolved_to_ref
+                or tool.__name__
+                in {"verify_host_tuning", "declare_tuning_contract", "tune_hosts"}
+            )
             and payload.get("evidence_recorded") is False
             and (
                 tool.__name__ != "verify_host_tuning"
@@ -455,10 +508,12 @@ def _summarize(results: dict[str, dict]) -> dict:
     skipped = sum(1 for r in results.values() if r.get("status") == "skipped")
     failed = total - success - skipped
     summary = f"{total} host(s): {success} success, {skipped} skipped, {failed} failed"
-    return {
-        "results": results,
-        "summary": summary,
-    }
+    result = {"results": results, "summary": summary}
+    if any(
+        r.get("reason_code") == "package_mutation_restricted" for r in results.values()
+    ):
+        result["status"] = "guidance_required"
+    return result
 
 
 def _ip_interface_matches(expected: object, actual: object) -> bool:
@@ -510,7 +565,7 @@ def _effective_controller_host(controller_host: str) -> str:
     explicit = str(controller_host or "").strip()
     if explicit:
         return explicit
-    fields = _ticket.get("custom_fields", {}) if isinstance(_ticket, dict) else {}
+    fields = _call_fields()
     assigned = fields.get("assigned_hardware_ips")
     ssh_addresses = fields.get("ssh_hardware_ips")
     # A non-empty assigned map is authoritative for whether a controller role
@@ -540,7 +595,7 @@ def _effective_controller_host(controller_host: str) -> str:
             if isinstance(ssh_value, str) and ssh_value.strip()
             else ""
         )
-    return ticket_controller_host(_ticket) or ""
+    return ticket_controller_host({"custom_fields": fields}) or ""
 
 
 def _awk_interface_token(interface: str) -> str:
@@ -730,8 +785,10 @@ async def _check_host_prerequisites_one(host: str) -> dict:
 
 async def _install_packages_one(host: str, packages: list[str]) -> dict:
     """Install packages on a single host."""
-    pkg_list = " ".join(packages)
-    result = await _ssh.run(host, f"dnf install -y {pkg_list}", timeout=300)
+    pkg_list = shlex.join(packages)
+    result = await _ssh.run(
+        host, f"dnf install -y -- {pkg_list}", timeout=300, mutating=True
+    )
     response = {
         "host": host,
         "packages": packages,
@@ -747,6 +804,26 @@ async def _install_packages_one(host: str, packages: list[str]) -> dict:
 BASE_HOST_PACKAGES = ["nmap-ncat"]
 
 
+async def _query_packages(
+    host: str, packages: list[str]
+) -> tuple[list[str], list[str]]:
+    present, missing = [], []
+    for pkg in dict.fromkeys(packages):
+        check = await _ssh.run(
+            host,
+            f"rpm -q -- {shlex.quote(pkg)} 2>/dev/null",
+            timeout=10,
+            mutating=False,
+        )
+        if check.exit_code == 0:
+            present.append(pkg)
+        elif check.exit_code == 1:
+            missing.append(pkg)
+        else:
+            raise RuntimeError(f"Could not check package {pkg}")
+    return present, missing
+
+
 async def _ensure_prerequisites_one(
     host: str,
     is_controller: bool,
@@ -754,30 +831,26 @@ async def _ensure_prerequisites_one(
     endpoint_type: str,
 ) -> dict:
     """Check and install missing prerequisites on a single host."""
-    already_present = []
-    to_install = list(BASE_HOST_PACKAGES) if endpoint_type == "remotehosts" else []
-    for pkg in extra_packages:
-        if pkg not in to_install:
-            to_install.append(pkg)
+    base = BASE_HOST_PACKAGES if endpoint_type == "remotehosts" else []
+    already_present, to_install = await _query_packages(host, [*base, *extra_packages])
 
     if is_controller:
         prereqs = await _check_host_prerequisites_one(host)
         for pkg, info in prereqs.get("prerequisites", {}).items():
             if info.get("installed"):
                 already_present.append(pkg)
-            else:
-                if pkg not in to_install:
-                    to_install.append(pkg)
-    else:
-        for pkg in list(to_install):
-            check = await _ssh.run(
-                host,
-                f"rpm -q {pkg} 2>/dev/null",
-                timeout=10,
-            )
-            if check.exit_code == 0:
-                already_present.append(pkg)
-                to_install.remove(pkg)
+            elif pkg not in to_install:
+                to_install.append(pkg)
+
+    reason = _install_restriction(host, mutation_required=bool(to_install))
+    if reason:
+        return {
+            **package_policy.skipped(host, reason),
+            "already_present": already_present,
+            "missing_packages": to_install,
+            "newly_installed": [],
+            "failed": [],
+        }
 
     newly_installed = []
     failed = []
@@ -2066,7 +2139,20 @@ async def check_host_prerequisites(hosts: list[str], user: str = "root") -> str:
 async def install_packages(targets: list[dict], user: str = "root") -> str:
     """Install required packages on multiple hosts via the system package manager. Each target is {"host": "...", "packages": ["pkg1", "pkg2"]}."""
     await _ensure_init()
-    coros = [_install_packages_one(t["host"], t["packages"]) for t in targets]
+
+    async def install(host: str, packages: list[str]) -> dict:
+        reason = _install_restriction(host)
+        if reason:
+            present, missing = await _query_packages(host, packages)
+            return {
+                **package_policy.skipped(host, reason),
+                "already_present": present,
+                "missing_packages": missing,
+                "newly_installed": [],
+            }
+        return await _install_packages_one(host, packages)
+
+    coros = [install(t["host"], t["packages"]) for t in targets]
     raw = await asyncio.gather(*coros, return_exceptions=True)
     results: dict[str, dict] = {}
     for target, result in zip(targets, raw):
@@ -2086,14 +2172,10 @@ async def ensure_prerequisites(
     controller_host: str = "",
     user: str = "root",
 ) -> str:
-    """Check and install missing prerequisites on all hosts in one call.
+    """Discover prerequisites on all hosts and install missing packages where permitted.
 
-    Harness prerequisites (podman, git, jq, curl) are checked and installed
-    only on the controller_host. The base host package nmap-ncat is installed
-    on all hosts only for remotehosts endpoints, where host-to-host TCP
-    connectivity is tested. It is omitted for kube endpoints. Additional
-    extra_packages are installed on all hosts. Use this instead of calling
-    check_host_prerequisites then install_packages separately.
+    Protected hosts report missing packages and request guidance. Remotehosts
+    endpoints require nmap-ncat. Only the controller requires harness commands.
 
     Args:
         hosts: List of host IPs to process
@@ -2104,9 +2186,13 @@ async def ensure_prerequisites(
             the ticket's assigned controller role.
     """
     await _ensure_init()
-    custom_fields = _ticket.get("custom_fields", {})
+    custom_fields = _call_fields()
     directives = custom_fields.get("directives", {})
-    endpoint_type = directives.get("endpoint_type", "remotehosts")
+    endpoint_type = (
+        directives.get("endpoint_type", "remotehosts")
+        if isinstance(directives, dict)
+        else "remotehosts"
+    )
     if endpoint_type not in {"remotehosts", "kube"}:
         return json.dumps({"error": "endpoint_type must be 'remotehosts' or 'kube'."})
     extras = extra_packages or []
@@ -2118,8 +2204,7 @@ async def ensure_prerequisites(
         # #1402: harness prerequisites live in controller scope
         # (prompts/crucible.md) — omitting the controller from `hosts`
         # must not silently install them on nobody. Inject it. Base host
-        # packages (nmap-ncat) and extra_packages still run on every
-        # listed host, so unlike the install tools nothing is skipped.
+        # packages and extras are checked on every listed host.
         targets = [controller] + targets
 
     async def _run_one(host: str) -> dict:
@@ -2150,6 +2235,7 @@ async def install_harness(
     filtered, skipped = _filter_controller_only(
         hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
+    filtered = _filter_installable(filtered, skipped)
     results = await _gather_for_hosts(
         filtered,
         _install_harness_one,
@@ -2339,6 +2425,7 @@ async def update_install(
     filtered, skipped = _filter_controller_only(
         hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
+    filtered = _filter_installable(filtered, skipped)
     results = await _gather_for_hosts(
         filtered,
         _update_install_one,
@@ -2365,6 +2452,7 @@ async def uninstall_harness(
     filtered, skipped = _filter_controller_only(
         hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
+    filtered = _filter_installable(filtered, skipped)
     results = await _gather_for_hosts(
         filtered,
         lambda h, *a: cleanup_harness(_ssh, h, *a),
@@ -2381,7 +2469,11 @@ async def uninstall_harness(
 async def install_k3s(hosts: list[str], user: str = "root") -> str:
     """Install K3s (lightweight Kubernetes) on multiple hosts. K3s provides a single-node Kubernetes cluster that crucible uses for kube endpoints."""
     await _ensure_init()
-    results = await _gather_for_hosts(hosts, _install_k3s_one)
+    skipped: dict[str, dict] = {}
+    results = await _gather_for_hosts(
+        _filter_installable(hosts, skipped), _install_k3s_one
+    )
+    results.update(skipped)
     return json.dumps(_summarize(results))
 
 
@@ -7701,6 +7793,7 @@ async def ensure_harness_installed(
     filtered, skipped = _filter_controller_only(
         hosts, _effective_controller_host(controller_host), provisioning, harness_name
     )
+    filtered = _filter_installable(filtered, skipped)
     results = await _gather_for_hosts(
         filtered,
         _ensure_harness_one,
@@ -7815,11 +7908,27 @@ async def get_skill_context(
 # ---------------------------------------------------------------------------
 
 
+def _kernel_policy_rejection(ticket: dict[str, Any], hosts: list[str]) -> dict | None:
+    # Plan membership and kernel-specific approval still apply independently.
+    reason = package_policy.restriction(
+        ticket["custom_fields"], "target", planned_kernel=True
+    )
+    if not reason:
+        return None
+    return {
+        "status": "rejected",
+        "reason_code": "package_mutation_restricted",
+        "error": f"{reason}. Request operator guidance.",
+        "results": {host: package_policy.skipped(host, reason) for host in hosts},
+    }
+
+
 async def _kernel_tool_context(
     kernel: str | dict,
     hosts: list[str],
     *,
     require_coverage: bool,
+    mutating: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Shared prologue for every kernel tool.
 
@@ -7885,6 +7994,8 @@ async def _kernel_tool_context(
                 "reason_code": "host_set_mismatch",
                 **detail,
             }
+    if mutating and (blocked := _kernel_policy_rejection(ticket, allowed)):
+        return None, blocked
     return {
         "ticket": ticket,
         "ticket_id": ticket.get("id", ""),
@@ -8514,7 +8625,9 @@ async def prepare_kernel_change(
         write_intent,
     )
 
-    ctx, rejection = await _kernel_tool_context(kernel, hosts, require_coverage=True)
+    ctx, rejection = await _kernel_tool_context(
+        kernel, hosts, require_coverage=True, mutating=True
+    )
     if rejection:
         return json.dumps(rejection)
     assert ctx is not None
@@ -8610,7 +8723,9 @@ async def install_kernel(
     await _ensure_init()
     from agents.provisioning.kernel import complete_action, update_intent
 
-    ctx, rejection = await _kernel_tool_context(kernel, hosts, require_coverage=True)
+    ctx, rejection = await _kernel_tool_context(
+        kernel, hosts, require_coverage=True, mutating=True
+    )
     if rejection:
         if rejection.get("reason_code") == "action_requires_reconciliation":
             rejection["status"] = "indeterminate"
@@ -8705,7 +8820,9 @@ async def select_default_kernel(
     await _ensure_init()
     from agents.provisioning.kernel import complete_action, update_intent
 
-    ctx, rejection = await _kernel_tool_context(kernel, hosts, require_coverage=True)
+    ctx, rejection = await _kernel_tool_context(
+        kernel, hosts, require_coverage=True, mutating=True
+    )
     if rejection:
         return json.dumps(rejection)
     assert ctx is not None
@@ -9138,7 +9255,7 @@ async def reboot_hosts_and_verify(
         )
 
     ctx, rejection = await _kernel_tool_context(
-        expected_kernel, hosts, require_coverage=True
+        expected_kernel, hosts, require_coverage=True, mutating=True
     )
     if rejection:
         return json.dumps(rejection)
@@ -9907,6 +10024,9 @@ async def run_repo_cleanup(hosts: list[str]) -> str:
                     **plan_detail,
                 }
             )
+
+    if blocked := _kernel_policy_rejection(ticket, allowed):
+        return json.dumps(blocked)
 
     try:
         await _write_repo_cleanup_checkpoint(
