@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import Callable
 
 from paths import TICKET_DIR as DEFAULT_PERSIST_DIR
-from providers.benchmark_identity import legacy_automatic_approval
+from providers.benchmark_identity import (
+    approval_creation_time,
+    needs_automatic_approval_upgrade,
+)
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -2941,38 +2944,30 @@ class TicketStore:
         if not isinstance(approvals, dict):
             return ticket
         legacy = [
-            (key, approval)
+            (created, key, approval)
             for key, approval in approvals.items()
             if isinstance(approval, dict)
             and isinstance(approval.get("validation_id"), str)
             and approval.get("approval_request_id") == key
-            and isinstance(approval.get("created_at"), str)
-            and (
-                legacy_automatic_approval(approval)
-                or (
-                    isinstance(approval.get("automatic_attempt_no"), int)
-                    and approval["automatic_attempt_no"] > 1
-                    and approval.get("attempt_no") == approval["automatic_attempt_no"]
-                    and approval.get("execution_intent_id")
-                    == f"{approval.get('validation_id')}:automatic:{approval['automatic_attempt_no']}"
-                    and not approval.get("legacy_execution_intent_id")
-                )
-            )
+            and needs_automatic_approval_upgrade(approval)
+            and (created := approval_creation_time(approval)) is not None
         ]
         if not legacy:
             return ticket
-        legacy.sort(
-            key=lambda item: (datetime.fromisoformat(item[1]["created_at"]), item[0])
-        )
-        records = (fields.get("benchmark_validations") or {}).get("records") or {}
+        validations = fields.get("benchmark_validations")
+        records = validations.get("records") if isinstance(validations, dict) else None
         previous: dict[str, tuple[int, str]] = {}
         working = ticket.model_copy(deep=True)
-        for key, approval in legacy:
+        for _, key, approval in sorted(legacy):
             validation_id = approval["validation_id"]
             validation = (
-                records.get(validation_id) or fields.get("validated_run_file") or {}
+                records.get(validation_id) if isinstance(records, dict) else None
             )
-            if validation.get("validation_id") != validation_id:
+            validation = validation or fields.get("validated_run_file")
+            if (
+                not isinstance(validation, dict)
+                or validation.get("validation_id") != validation_id
+            ):
                 continue
             number, predecessor = previous.get(validation_id, (0, None))
             number += 1

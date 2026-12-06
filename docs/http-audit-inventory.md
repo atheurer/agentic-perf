@@ -81,6 +81,11 @@ a retry. An indeterminate or missing terminal outcome blocks both paths with `at
 until the operator reconciles the launch. Registry transport failures return
 a retryable `attempt_state_unavailable` response.
 
+The store orders legacy automatic approvals by their offset-aware creation
+timestamps. A missing or invalid timestamp leaves that approval available for
+inspection. Execution and lookup reject it with `malformed_approval`, and a
+comparison for the same validation pauses before reading an older receipt.
+
 Comparison receipt selection reads consumed attempts newest first. A registry
 404 permits lookup of the next candidate. A failed lookup or an operation
 without a matching successful completion pauses the comparison for guidance

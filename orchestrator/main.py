@@ -752,13 +752,14 @@ def _comparison_attempts(
         if isinstance(item, dict)
         and item.get("validation_id") == record["validation_id"]
         and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
-        and item.get("consumed_at")
     ]
     if not all(valid_attempt_approval(item) for item in approvals):
         raise ValueError("malformed_approval")
     seen = set()
     for approval in sorted(
-        approvals, key=lambda item: item.get("attempt_no") or 0, reverse=True
+        (item for item in approvals if item.get("consumed_at")),
+        key=lambda item: item.get("attempt_no") or 0,
+        reverse=True,
     ):
         execution = attempt_record(record, approval)
         identity = _validated_operation_identity(ticket_id, execution)

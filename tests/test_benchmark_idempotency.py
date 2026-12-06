@@ -2299,3 +2299,97 @@ async def test_malformed_persisted_approval_rejected_before_lookup(
     assert json.loads(rejection)["reason_code"] == "malformed_approval"
     assert (await case.execute())["reason_code"] == "malformed_approval"
     assert not case.calls
+
+
+@pytest.mark.parametrize(
+    ("timestamp_fields", "consumed"),
+    [
+        ({"created_at": "not-a-date"}, True),
+        ({"created_at": "2026-01-01T12:00:00"}, True),
+        ({"created_at": 42}, True),
+        ({}, True),
+        ({"created_at": "not-a-date"}, False),
+    ],
+    ids=["invalid", "no-offset", "non-string", "missing", "unconsumed"],
+)
+async def test_legacy_timestamp_rejects_execution_and_comparison(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timestamp_fields: dict,
+    consumed: bool,
+) -> None:
+    from state_store.trace_store import TraceStore
+    from tests.test_benchmark_comparison_identity import _advance
+
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    benchmark_server._crucible_mcp.statuses[0]["state"] = "completed"
+    result = await case.execute()
+    assert result["status"] == "completed"
+    ticket = case.store.get_ticket(case.ticket.id)
+    fields = ticket.custom_fields
+    first_id = result["approval_request_id"]
+    first = fields["approval_requests"][first_id]
+    for field in (
+        "automatic_attempt_no",
+        "attempt_no",
+        "attempt_id",
+        "execution_intent_id",
+        "previous_execution_intent_id",
+        "creation_request_hash",
+        "created_at",
+    ):
+        first.pop(field, None)
+    bad_id = "apr-" + "1" * 32
+    bad = {**first, "approval_request_id": bad_id, **timestamp_fields}
+    if not consumed:
+        bad["consumed_at"] = None
+    second_id = "apr-" + "0" * 32
+    # Insert the later instant first. Its local clock time also sorts first.
+    fields["approval_requests"] = {
+        second_id: {
+            **first,
+            "approval_request_id": second_id,
+            "created_at": "2026-01-01T09:30:00Z",
+            "consumed_at": None,
+        },
+        bad_id: bad.copy(),
+        first_id: {**first, "created_at": "2026-01-01T10:00:00+01:00"},
+    }
+    fields.update(
+        benchmark_execution_validation_id="val-788",
+        run_id=result["run_id"],
+        benchmark_status="completed",
+    )
+    case.store._persist_ticket(ticket)
+
+    fields = case.store.get_ticket(ticket.id).custom_fields
+    approvals = fields["approval_requests"]
+    assert approvals[bad_id] == bad
+    assert approvals[first_id]["attempt_no"] == 1
+    assert approvals[second_id]["attempt_no"] == 2
+    assert (
+        approvals[second_id]["previous_execution_intent_id"]
+        == approvals[first_id]["execution_intent_id"]
+    )
+    _, operation, rejection = await benchmark_server._lookup_attempt_operation(
+        case.record, approvals[bad_id], "controller", "crucible", replay=True
+    )
+    assert operation is None
+    assert json.loads(rejection)["reason_code"] == "malformed_approval"
+    assert await case.execute(approval_request_id=first_id) == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    assert len(case.calls) == 1
+
+    trace = TraceStore(tmp_path / "trace.db")
+    try:
+        older = trace.get_operation(result["operation_id"]).__dict__
+    finally:
+        trace.close()
+    comparison = await _advance(monkeypatch, fields, older, ticket_id=ticket.id)
+    assert comparison.operation_reads == 0
+    assert not comparison.patch_attempts
+    pause = comparison.posts[0][1]["json"]
+    assert pause["status"] == "awaiting_customer_guidance"
+    assert "malformed_approval" in pause["comment"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 from typing import Any
 
 
@@ -34,8 +35,38 @@ def legacy_automatic_approval(approval: dict) -> bool:
     )
 
 
+def needs_automatic_approval_upgrade(approval: dict) -> bool:
+    """Include successors numbered before the store preserved their legacy alias."""
+    number = approval.get("automatic_attempt_no")
+    return legacy_automatic_approval(approval) or (
+        type(number) is int
+        and number > 1
+        and approval.get("attempt_no") == number
+        and approval.get("execution_intent_id")
+        == f"{approval.get('validation_id')}:automatic:{number}"
+        and not approval.get("legacy_execution_intent_id")
+    )
+
+
+def approval_creation_time(approval: dict) -> datetime | None:
+    """Only offset-aware timestamps identify an instant for migration ordering."""
+    raw = approval.get("created_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        created = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return created if created.tzinfo is not None else None
+
+
 def valid_attempt_approval(approval: dict) -> bool:
     """Unnumbered legacy approvals inherit validation identity as a unit."""
+    if (
+        needs_automatic_approval_upgrade(approval)
+        and approval_creation_time(approval) is None
+    ):
+        return False
     numbers = ("attempt_no", "automatic_attempt_no")
     ids = (
         "attempt_id",
