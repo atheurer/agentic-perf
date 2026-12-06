@@ -1609,7 +1609,7 @@ async def _inspect_crucible_containers(
         # and restarting it could kill an in-flight benchmark run.
         mount_result = await _ssh.run(
             host,
-            f"podman inspect {quoted_handle} --format '{{json .Mounts}}'",
+            f"podman inspect {quoted_handle} --format '{{{{json .Mounts}}}}'",
             timeout=30,
         )
         if mount_result.exit_code != 0:

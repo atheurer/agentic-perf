@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from unittest.mock import AsyncMock, patch
 
@@ -2143,6 +2144,44 @@ async def test_stopped_container_reported_without_failing_verification(
     assert result["verified"] is True
     # A stopped container is never probed or restarted from verification.
     assert not any("crucible-cdm" in command for command in commands)
+
+
+@pytest.mark.asyncio
+async def test_podman_inspection_template_survives_shell(
+    mock_ssh, monkeypatch, tmp_path
+):
+    """The Go template must arrive at Podman with both pairs of braces."""
+    from agents.provisioning import server
+
+    fake_podman = tmp_path / "podman"
+    fake_podman.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = inspect ] && [ "$2" = container-id ] && '
+        '[ "$3" = --format ] && [ "$4" = \'{{json .Mounts}}\' ] || exit 2\n'
+        "printf '[]'\n"
+    )
+    fake_podman.chmod(0o755)
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+
+    async def run(host, command, timeout=300):
+        result = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        )
+        return SSHResult(
+            exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr
+        )
+
+    mock_ssh.run = run
+    result = await server._inspect_crucible_containers(
+        "controller",
+        "/opt/crucible",
+        [{"id": "container-id", "name": "crucible-mcp-server", "ps_state": "running"}],
+    )
+    assert result[0]["state"] == "not_mounted"
 
 
 @pytest.mark.asyncio
