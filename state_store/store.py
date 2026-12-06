@@ -14,6 +14,8 @@ from typing import Callable
 
 from paths import TICKET_DIR as DEFAULT_PERSIST_DIR
 from providers.benchmark_identity import (
+    MalformedApprovalEnvelopeError,
+    approval_audit_envelopes,
     approval_creation_time,
     needs_automatic_approval_upgrade,
 )
@@ -906,8 +908,12 @@ class TicketStore:
             raise TicketNotFound(f"Ticket {ticket_id} not found")
         if isinstance(ticket.custom_fields.get("approval_requests"), dict):
             for key, entry in ticket.custom_fields["approval_requests"].items():
-                if isinstance(entry, dict) and entry.get("audit_pending"):
-                    self._record_approval_requested(ticket, key)
+                if isinstance(entry, dict) and "audit_pending" in entry:
+                    try:
+                        self._record_approval_requested(ticket, key)
+                    except MalformedApprovalEnvelopeError:
+                        # Keep the marker readable for inspection and rejection by consumers.
+                        continue
                     ticket = self._tickets[ticket_id]
             return self._upgrade_legacy_automatic_approvals(ticket)
         return ticket
@@ -2714,24 +2720,20 @@ class TicketStore:
             return approval
 
     def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
-        pending = ticket.custom_fields["approval_requests"][approval_id].get(
-            "audit_pending"
-        )
-        if not pending:
-            return
         # Resubmit the exact committed envelopes. Either insert and the final
         # ticket replacement may have succeeded before reporting an error.
-        events = {
-            kind: TraceEventV1.model_validate(raw) for kind, raw in pending.items()
-        }
+        events = approval_audit_envelopes(
+            ticket.custom_fields["approval_requests"][approval_id]
+        )
+        if not events:
+            return
         for kind, event in events.items():
             attributes = event.attributes or {}
             if kind == "audit":
                 audit = attributes.get("legacy_audit")
                 attributes = audit.get("data") if isinstance(audit, dict) else None
             if (
-                kind not in {"audit", "trace"}
-                or event.ticket_id != ticket.id
+                event.ticket_id != ticket.id
                 or not isinstance(attributes, dict)
                 or attributes.get("approval_request_id") != approval_id
             ):

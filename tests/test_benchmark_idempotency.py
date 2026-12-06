@@ -2434,3 +2434,54 @@ async def test_legacy_timestamp_rejects_execution_and_comparison(
     pause = comparison.posts[0][1]["json"]
     assert pause["status"] == "awaiting_customer_guidance"
     assert "malformed_approval" in pause["comment"]
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        {"audit_pending": "broken"},
+        {"audit_pending": []},
+        {"audit_pending": 1},
+        {"audit_pending": None},
+        {"audit_pending": {"audit": "broken"}},
+        {"audit_pending": {"trace": 5}},
+        {"audit_pending": {"audit": None}},
+        {"audit_pending": {"trace": {}}},
+        None,
+        "x",
+    ],
+)
+async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corruption: dict | str | None
+) -> None:
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    first = await case.execute()
+    assert first["status"] == "failed"
+    ticket = case.store.get_ticket(case.ticket.id)
+    approval_id = first["approval_request_id"]
+    if isinstance(corruption, dict):
+        entry = {**ticket.custom_fields["approval_requests"][approval_id], **corruption}
+    else:
+        approval_id, entry = "apr-newest", corruption
+    ticket.custom_fields["approval_requests"] = {approval_id: entry}
+    case.store._persist_ticket(ticket)
+
+    def unexpected_operation(*args, **kwargs) -> None:
+        pytest.fail("corrupt approval reached the operation registry")
+
+    monkeypatch.setattr(benchmark_server, "_BenchmarkOperation", unexpected_operation)
+    assert await case.execute(approval_request_id=approval_id) == {
+        "status": "rejected",
+        "reason_code": "malformed_approval",
+    }
+    stored = case.store.get_ticket(ticket.id).custom_fields["approval_requests"]
+    assert stored == {approval_id: entry}
+    if entry is not None:  # None is also the direct lookup's legacy replay sentinel.
+        _, operation, rejection = await benchmark_server._lookup_attempt_operation(
+            case.record, stored[approval_id], "controller", "crucible", replay=True
+        )
+        assert operation is None
+        assert json.loads(rejection)["reason_code"] == "malformed_approval"
+    assert len(case.calls) == 1

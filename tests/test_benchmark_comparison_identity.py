@@ -1078,3 +1078,36 @@ async def test_comparison_only_searches_older_receipts_after_404(
         pause = client.posts[0][1]["json"]
         assert pause["status"] == "awaiting_customer_guidance"
         assert reason in pause["comment"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"audit_pending": "broken"},
+        {"audit_pending": []},
+        {"audit_pending": {"audit": "broken"}},
+        {"audit_pending": {"trace": 5}},
+        {"audit_pending": {"trace": {}}},
+        None,
+        "x",
+    ],
+)
+async def test_corrupt_approval_pauses_before_legacy_receipt_lookup(
+    monkeypatch: pytest.MonkeyPatch, entry: dict | str | None
+) -> None:
+    cf, record, older = _example()
+    if isinstance(entry, dict):
+        entry = {
+            "approval_request_id": "apr-newest",
+            "validation_id": record["validation_id"],
+            "consumed_at": "today",
+            **entry,
+        }
+    cf["approval_requests"] = {"apr-newest": entry}
+    client = await _advance(monkeypatch, cf, older)
+    assert client.operation_reads == 0
+    assert not client.patch_attempts
+    pause = client.posts[0][1]["json"]
+    assert pause["status"] == "awaiting_customer_guidance"
+    assert "malformed_approval" in pause["comment"]

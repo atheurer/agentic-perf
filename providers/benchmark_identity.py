@@ -7,6 +7,10 @@ import json
 from datetime import datetime
 from typing import Any
 
+from pydantic import ValidationError
+
+from providers.tracing import TraceEventV1
+
 
 def _digest(value: dict[str, Any]) -> str:
     return hashlib.sha256(
@@ -60,7 +64,37 @@ def approval_creation_time(approval: dict) -> datetime | None:
     return created if created.tzinfo is not None else None
 
 
-def valid_attempt_approval(approval: dict, approval_key: str | None = None) -> bool:
+class MalformedApprovalEnvelopeError(ValueError):
+    """A persisted approval audit marker cannot be decoded for repair."""
+
+    def __init__(self) -> None:
+        super().__init__("malformed_approval")
+
+
+def approval_audit_envelopes(approval: dict) -> dict[str, TraceEventV1]:
+    pending = approval.get("audit_pending", {})
+    if not isinstance(pending, dict) or not all(
+        kind in {"audit", "trace"} and isinstance(raw, dict)
+        for kind, raw in pending.items()
+    ):
+        raise MalformedApprovalEnvelopeError()
+    try:
+        return {kind: TraceEventV1.model_validate(raw) for kind, raw in pending.items()}
+    except ValidationError as exc:
+        raise MalformedApprovalEnvelopeError() from exc
+
+
+def valid_attempt_approval(approval: object, approval_key: str | None = None) -> bool:
+    if not isinstance(approval, dict):
+        return False
+    try:
+        approval_audit_envelopes(approval)
+    except MalformedApprovalEnvelopeError:
+        return False
+    return _valid_attempt_identity(approval, approval_key)
+
+
+def _valid_attempt_identity(approval: dict, approval_key: str | None = None) -> bool:
     """Unnumbered legacy approvals inherit validation identity as a unit."""
     approval_id = approval.get("approval_request_id")
     if (
@@ -107,15 +141,18 @@ def validation_approvals(fields: dict, validation_id: str | None) -> dict[str, d
     requests = fields.get("approval_requests", {})
     if not isinstance(requests, dict):
         raise ValueError("malformed_approval")
-    approvals = {
-        key: item
-        for key, item in requests.items()
-        if isinstance(item, dict)
-        and item.get("validation_id") == validation_id
-        and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
-    }
-    if not all(valid_attempt_approval(item, key) for key, item in approvals.items()):
-        raise ValueError("malformed_approval")
+    approvals = {}
+    for key, item in requests.items():
+        if not isinstance(key, str) or not isinstance(item, dict):
+            raise ValueError("malformed_approval")
+        approval_audit_envelopes(item)
+        if (
+            item.get("validation_id") == validation_id
+            and item.get("kind", "benchmark_run_file") == "benchmark_run_file"
+        ):
+            if not _valid_attempt_identity(item, key):
+                raise ValueError("malformed_approval")
+            approvals[key] = item
     return approvals
 
 
