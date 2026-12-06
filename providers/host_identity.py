@@ -54,8 +54,9 @@ _HOST_TOKEN = re.compile(
 # become guessed host identities.
 _DECLARED_SSH_ALIAS = re.compile(
     r"(?<![\w.-])(?:controller|client|server|sut|host|hostname|endpoint)"
-    r"(?:[ \t]+ssh)?(?:[ \t]+alias)?"
-    r"(?:[ \t]*[:=][ \t]*|[ \t]+)"
+    r"(?:[ \t]+(?:ssh(?:[ \t]+alias)?|alias|hostname)(?:[ \t]*[:=][ \t]*|[ \t]+)"
+    r"|[ \t]*[:=][ \t]*"
+    r"|[ \t]+(?=`[A-Za-z]*[0-9-]))"
     r"`(?P<alias>[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)`",
     re.IGNORECASE,
 )
@@ -911,8 +912,10 @@ def extract_ordered_host_identities(text: str) -> list[str]:
     """Extract host-shaped tokens in the order they occur in *text*.
 
     Single-label aliases must be backtick-quoted after a host or role label
-    on the same line. The label can be followed by whitespace or by ``:``
-    or ``=`` (for example, "controller: `ci-controller`").
+    on the same line. Use ``:``, ``=``, or a keyword (ssh, alias, ssh alias,
+    hostname) to declare an alias such as "server ssh `worker`". With only
+    whitespace after the role, the alias must contain a digit or hyphen,
+    as in "client `web1`" or "controller `ci-control`".
 
     Reference assignment uses occurrence order so the prompt's H1..Hn table is
     stable across runs. The legacy set-returning API derives from this helper to

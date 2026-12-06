@@ -15,6 +15,7 @@ from providers.host_identity import (
     is_human_authored_comment,
     resolve_host_binding,
     resolve_submitted_host,
+    ticket_host_identity_addresses,
 )
 
 _DESCRIPTION = """
@@ -539,6 +540,61 @@ class TestHostCandidateTable:
             assert bindings[ref]["roles"] == [role]
             assert resolve_app_host_reference(ref, bindings, role=role) == (host, None)
         assert resolve_app_host_reference("ci-sut", bindings)[0] is None
+
+    @pytest.mark.parametrize(
+        ("prefix", "alias"),
+        [
+            ("client ", "web1"),
+            ("server ", "sut2"),
+            ("host ", "ci-01"),
+            ("controller: ", "Alpha"),
+            ("endpoint=", "worker"),
+            ("server ssh ", "primary"),
+            ("client alias ", "source"),
+            ("endpoint hostname ", "edge"),
+            ("host ssh alias: ", "jump"),
+        ],
+    )
+    def test_declared_alias_forms(self, prefix: str, alias: str) -> None:
+        ticket = _triage_ticket(description=f"{prefix}`{alias}`")
+        assert [c["host"] for c in collect_host_candidates(ticket)] == [alias]
+        assert ticket_host_identity_addresses(ticket) == {alias}
+
+    @pytest.mark.parametrize(
+        "description",
+        [
+            "Set the client `mode` to fast",
+            "The server `role` is worker",
+            "Pick the host `type` now",
+            "Use endpoint `release` here",
+            "Check the client `cpu` usage",
+            "Record the server `state`",
+            "Report the host `version`",
+            "Review the controller `policy`",
+        ],
+    )
+    def test_role_proximate_prose_is_excluded(self, description: str) -> None:
+        ticket = _triage_ticket(description=description)
+        assert collect_host_candidates(ticket) == []
+        assert ticket_host_identity_addresses(ticket) == set()
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "/etc/passwd",
+            "../../etc/shadow",
+            "user@host",
+            "web1;rm -rf",
+            "$(whoami)",
+            "bad-",
+            "-bad",
+            "bad..host",
+            "a b",
+        ],
+    )
+    def test_malformed_declared_alias_is_excluded(self, value: str) -> None:
+        ticket = _triage_ticket(description=f"server: `{value}`")
+        assert collect_host_candidates(ticket) == []
 
     def test_build_target_is_not_a_host_declaration(self) -> None:
         ticket = _triage_ticket(
