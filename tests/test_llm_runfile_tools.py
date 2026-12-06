@@ -156,7 +156,10 @@ async def test_get_benchmark_params_found(handlers_with_schema):
     result = await handlers_with_schema["get_benchmark_params"](benchmark="uperf")
     assert result["found"] is False
     assert "controller-sourced context" in result["message"]
-    assert "benchmark/<name>" in result["message"]
+    assert (
+        "skill://software/controller/harness/crucible/benchmark/<name>"
+        in result["message"]
+    )
     assert "parameter_validation" in result["message"]
 
 

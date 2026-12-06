@@ -67,11 +67,11 @@ govern runtime behavior. Report material conflicts with their source refs;
 prose cannot override a tool's validation or authorization requirements.
 
 Bootstrap may also advertise approved configuration views; follow their returned
-read_action or use the matching configuration tools. A bootstrap
-response may advertise installed metadata selectors (for example `benchmarks`
-and `benchmark/<name>`). Use a document's returned `read_action` to discover installed
-benchmark parameters and validation rules instead of inferring them from a
-catalog or reading installation files directly. Use evidence tools for actual
+read_action or use the matching configuration tools. When bootstrap lists installed metadata inventories
+(`benchmarks`, `tools`, `endpoints`), follow the matching document's `read_action`.
+For a listed benchmark, read `skill://software/controller/<subject>/benchmark/<name>`
+with the same subject to get its parameters and validation rules. For a listed
+tool, read `skill://software/controller/<subject>/tools/<name>`. Use evidence tools for actual
 observations. Neither a skill document nor configuration guidance establishes
 what happened in a run. Secret values are never context documents.
 """

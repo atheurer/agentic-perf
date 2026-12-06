@@ -2642,7 +2642,7 @@ async def get_runfile_schema(harness: str = "crucible") -> str:
 
 @mcp.tool()
 async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str:
-    """Get the parameter definitions for a specific benchmark. For Crucible, bootstrap the gateway and follow document read_actions for parameter validation rules, CDM/output metadata, and the benchmark description."""
+    """Get the parameter definitions for a specific benchmark. For Crucible, bootstrap harness/crucible, follow the benchmarks inventory read_action, then read skill://software/controller/harness/crucible/benchmark/<name> for a listed name."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
@@ -2654,8 +2654,9 @@ async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str
                 "message": (
                     "Crucible benchmark metadata is controller-sourced context. "
                     "Call get_skill_context(subject='harness/crucible', "
-                    "operation='bootstrap') and follow a returned document read_action. "
-                    "Metadata for benchmark/<name> includes the benchmark description, "
+                    "operation='bootstrap') and follow the benchmarks inventory read_action. "
+                    "For a listed name, read skill://software/controller/harness/crucible/benchmark/<name> "
+                    "with the same subject for the benchmark description, "
                     "CDM/output metadata, and parameter_validation rules. Named "
                     "presets are not exposed; parameters that are omitted keep "
                     "their preset defaults automatically."
@@ -3496,8 +3497,9 @@ async def get_tool_params(tool: str, harness: str = "crucible") -> str:
                 "message": (
                     "Crucible tool metadata is controller-sourced context. "
                     "Call get_skill_context(subject='harness/crucible', "
-                    "operation='bootstrap') and follow a returned document read_action. "
-                    "The tools/<tool> selector describes installed tool metadata. "
+                    "operation='bootstrap') and follow the tools inventory read_action. "
+                    "For a listed name, read skill://software/controller/harness/crucible/tools/<name> "
+                    "with the same subject for that tool's metadata. "
                     "Consult docs/tool-collection for the default tools and their "
                     "common arguments."
                 ),

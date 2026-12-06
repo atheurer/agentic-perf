@@ -523,8 +523,22 @@ class InstalledMetadataMCP:
                             "default": 1,
                         },
                     },
+                    "parameter_validation": {
+                        "complete": True,
+                        "required": ["mv-params"],
+                    },
                     "revision": "iperf-v1",
                 }
+            )
+        if name == "list_endpoints":
+            assert arguments == {}
+            return json.dumps({"endpoints": [{"name": "remotehosts"}]})
+        if name == "list_tools":
+            if not arguments:
+                return json.dumps({"tools": [{"name": "sysstat"}]})
+            assert arguments == {"name": "sysstat"}
+            return json.dumps(
+                {"name": "sysstat", "description": "installed sysstat collector"}
             )
         raise AssertionError(f"unexpected MCP tool {name}")
 
@@ -628,9 +642,7 @@ async def test_bootstrap_missing_document_keeps_metadata_selectors(
     assert {item["ref"] for item in result["metadata_selectors"]} == {
         "endpoints",
         "tools",
-        "tools/<name>",
         "benchmarks",
-        "benchmark/<name>",
     }
     assert {item["ref"] for item in result["documents"]} == {
         "endpoints",
@@ -890,7 +902,7 @@ async def test_skill_gateway_reports_partial_controller_source_and_reads_schema(
 
 
 @pytest.mark.asyncio
-async def test_selector_reads_skip_controller_and_bootstrap_offers_inventory(
+async def test_selector_reads_recover_through_inventory_and_named_metadata(
     production_controller_tree: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -927,6 +939,8 @@ async def test_selector_reads_skip_controller_and_bootstrap_offers_inventory(
     subject = "harness/crucible"
     controller = AsyncMock(wraps=server_utils.controller_context_gateway)
     monkeypatch.setattr(server_utils, "controller_context_gateway", controller)
+    list_resources = AsyncMock(wraps=adapter.list_resources)
+    monkeypatch.setattr(adapter, "list_resources", list_resources)
     for selector in (
         "benchmark/iperf",
         "tools/sysstat",
@@ -946,12 +960,16 @@ async def test_selector_reads_skip_controller_and_bootstrap_offers_inventory(
             "ref": selector,
             "reason": "selector_not_a_document",
             "message": (
-                "This looks like a metadata selector, not a canonical document ref. "
-                "Call get_skill_context(operation='bootstrap') for this subject and use "
-                "the document read_action from the response; selectors cannot be read directly."
+                "This is a metadata selector, not a document ref. "
+                "Call get_skill_context(operation='bootstrap') for this subject and follow the "
+                "returned inventory document read_actions for tools, benchmarks, or endpoints. "
+                "For a name listed in the matching inventory, read "
+                "skill://software/controller/<subject>/benchmark/<name> or "
+                "skill://software/controller/<subject>/tools/<name> with the same subject."
             ),
         }
     controller.assert_not_awaited()
+    list_resources.assert_not_awaited()
     audit.assert_not_called()
     assert ssh.commands == []
     assert adapter.health_checks == 0
@@ -959,21 +977,66 @@ async def test_selector_reads_skip_controller_and_bootstrap_offers_inventory(
     assert adapter.tool_calls == []
 
     discovery = json.loads(
-        await server.get_skill_context(
-            subject, operation="bootstrap", ref="benchmark/iperf"
-        )
+        await server.get_skill_context(subject, operation="bootstrap")
     )
     documents = {item.get("path"): item for item in discovery["documents"]}
     assert "benchmark/iperf" not in documents
-    action = documents["benchmarks"]["read_action"]
-    read = json.loads(await server.get_skill_context(**action["arguments"]))
-    assert read["found"] is True
-    assert json.loads(read["document"]["content"])["benchmarks"] == [{"name": "iperf"}]
-    assert adapter.tool_calls == [("list_benchmarks", {})]
-    assert controller.await_count == 2
-    assert [call.kwargs["data"]["operation"] for call in audit.call_args_list] == [
-        "bootstrap",
-        "read",
+    assert "tools/sysstat" not in documents
+    names = {}
+    for inventory in ("endpoints", "tools", "benchmarks"):
+        action = documents[inventory]["read_action"]
+        assert action["tool"] == "get_skill_context"
+        read = json.loads(await server.get_skill_context(**action["arguments"]))
+        assert read["found"] is True
+        [entry] = json.loads(read["document"]["content"])[inventory]
+        names[inventory] = entry["name"]
+    assert names == {
+        "endpoints": "remotehosts",
+        "tools": "sysstat",
+        "benchmarks": "iperf",
+    }
+
+    benchmark_ref = (
+        f"skill://software/controller/{subject}/benchmark/{names['benchmarks']}"
+    )
+    benchmark = json.loads(
+        await server.get_skill_context(subject, operation="read", ref=benchmark_ref)
+    )
+    document = benchmark["document"]
+    assert benchmark["found"] is True
+    assert document["ref"] == benchmark_ref
+    assert json.loads(document["content"])["parameter_validation"] == {
+        "complete": True,
+        "required": ["mv-params"],
+    }
+
+    tool_ref = f"skill://software/controller/{subject}/tools/{names['tools']}"
+    tool = json.loads(
+        await server.get_skill_context(subject, operation="read", ref=tool_ref)
+    )
+    assert tool["found"] is True
+    assert (
+        json.loads(tool["document"]["content"])["description"]
+        == "installed sysstat collector"
+    )
+    assert adapter.tool_calls == [
+        ("list_endpoints", {}),
+        ("list_tools", {}),
+        ("list_benchmarks", {}),
+        ("describe_benchmark", {"name": "iperf"}),
+        ("list_tools", {"name": "sysstat"}),
+    ]
+    assert controller.await_count == audit.call_count == 6
+    assert [
+        (call.kwargs["data"]["operation"], call.kwargs["data"]["requested_ref"])
+        for call in audit.call_args_list
+    ] == [
+        ("bootstrap", "docs/agentic-perf-workflow"),
+        ("read", "endpoints"),
+        ("read", "tools"),
+        ("read", "benchmarks"),
+        ("read", "benchmark/iperf"),
+        ("read", "tools/sysstat"),
     ]
 
 
@@ -1289,9 +1352,7 @@ async def test_ordinary_read_keeps_legacy_metadata_shape(
     assert {item["ref"] for item in result["metadata_selectors"]} == {
         "endpoints",
         "tools",
-        "tools/<name>",
         "benchmarks",
-        "benchmark/<name>",
     }
     assert {item["ref"] for item in result["documents"]} >= {
         "endpoints",

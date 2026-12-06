@@ -14,16 +14,12 @@ Use the controller MCP capabilities for benchmark context. Do not depend on
 installed subproject file paths, and do not treat a failed document read as a
 blocking condition.
 
-- **Discover** through `get_skill_context(subject="harness/crucible")`. The
-  bootstrap reports applicable documentation entrypoints and metadata
-  selectors. A bare selector cannot be read directly. If a read reports
-  `selector_not_a_document`, bootstrap the same subject and follow a returned
-  document's `read_action`. The advertised metadata covers
-  - `benchmarks` — installed benchmark inventory;
-  - `benchmark/<name>` — that benchmark's description, CDM/output metadata,
-    and `parameter_validation` rules (the `describe_benchmark` contract);
-  - `endpoints` — installed endpoint implementations and their schemas;
-  - `tools` and `tools/<tool>` — installed tool metadata.
+- **Discover** through `get_skill_context(subject="harness/crucible")`. Follow the
+  returned inventory `read_action` for `benchmarks`, `tools`, or `endpoints`.
+  For a listed benchmark, read `skill://software/controller/harness/crucible/benchmark/<name>`
+  with the same subject for its description, CDM/output metadata, and
+  `parameter_validation` rules from `describe_benchmark`. For a listed tool,
+  read `skill://software/controller/harness/crucible/tools/<name>`.
 - **Structure** — `docs/run-files` is the structural reference for the run
   file: top-level `benchmarks`, `endpoints`, `tool-params`, `run-params`, and
   `tags`, plus the `mv-params` field rules including `role`, `id`, and `ids`.

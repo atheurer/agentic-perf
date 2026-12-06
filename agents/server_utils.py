@@ -1106,19 +1106,9 @@ _CONTROLLER_METADATA_SELECTORS: tuple[dict[str, str], ...] = (
         "mcp_tool": "list_tools",
     },
     {
-        "ref": "tools/<name>",
-        "description": "One Crucible tool's metadata",
-        "mcp_tool": "list_tools",
-    },
-    {
         "ref": "benchmarks",
         "description": "Installed benchmark inventory",
         "mcp_tool": "list_benchmarks",
-    },
-    {
-        "ref": "benchmark/<name>",
-        "description": "Benchmark metadata and validation rules",
-        "mcp_tool": "describe_benchmark",
     },
 )
 

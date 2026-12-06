@@ -2594,9 +2594,7 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(installed_ga
     assert {item["ref"] for item in software_source["metadata_selectors"]} == {
         "endpoints",
         "tools",
-        "tools/<name>",
         "benchmarks",
-        "benchmark/<name>",
     }
     document_refs = {item["path"] for item in bootstrap["documents"]}
     assert {"endpoints", "tools", "benchmarks"} <= document_refs

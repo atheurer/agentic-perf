@@ -467,8 +467,11 @@ installed-runtime truth.
 
 After a controller is assigned, the software source also exposes the logical
 `benchmarks` reference through Crucible MCP's `list_benchmarks` tool. This
-returns the installed-runtime inventory; `benchmark/<name>` remains the
-selector for one installed benchmark's metadata and validation rules.
+returns the installed-runtime inventory. Bootstrap advertises inventory
+read_actions for `endpoints`, `tools`, and `benchmarks`. For a listed name,
+read `skill://software/controller/<subject>/benchmark/<name>` for benchmark
+metadata and validation rules, or `skill://software/controller/<subject>/tools/<name>`
+for tool metadata, using the inventory's subject.
 
 Organization guidance is an additional source for the same subject. It does not
 replace the upstream catalog or the controller's documentation. Provisioning

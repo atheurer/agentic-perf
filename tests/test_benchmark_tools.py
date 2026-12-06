@@ -2212,7 +2212,7 @@ async def test_get_tool_params_found():
     res = await h["get_tool_params"](tool="sysstat", harness="crucible")
     assert res["found"] is False
     assert "controller-sourced context" in res["message"]
-    assert "tools/<tool>" in res["message"]
+    assert "skill://software/controller/harness/crucible/tools/<name>" in res["message"]
     assert "docs/tool-collection" in res["message"]
 
 
