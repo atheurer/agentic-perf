@@ -264,11 +264,12 @@ otherwise make the benchmark hang). Its IRQ check reports each vector's `name`
 next to its number so results can be re-identified across boots.
 
 When `tune_tcp` preserves an `mq` root, save the successful `tc_qdisc`
-readback. For subsequent verification, pass its `root_handle` and full
-`leaf_count` in `expected["mq_root"]`, alongside the requested `qdisc`.
-For example, `{"qdisc": "fq", "mq_root": {"root_handle": "8001:", "leaf_count": 4}}`
-requires four live TX queues with `fq` at parents `8001:1` through `8001:4`.
-Omit `root_handle` if unknown. `tune_hosts` builds this expectation automatically.
+readback. For subsequent verification, `expected["mq_root"]` requires its
+`root_handle` and full `leaf_count`. Include its `hooks` list to detect added
+or removed ingress or clsact hooks, including when the applied list is empty.
+For example, `{"qdisc": "fq", "mq_root": {"root_handle": "8001:", "leaf_count": 4, "hooks": []}}`
+requires four live TX queues with `fq` at parents `8001:1` through `8001:4`
+and an empty hook list. `tune_hosts` builds this expectation automatically.
 
 When the ticket requests RX flow-steering rules, call
 `configure_flow_steering` after `tune_nic` and before `pin_irq`. That tool

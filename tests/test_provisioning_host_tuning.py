@@ -339,16 +339,44 @@ class TestTuneTcp:
             pytest.param(
                 TC_MQ_FQ, None, 0, "TX queue count unavailable", id="missing-live-count"
             ),
+            pytest.param(
+                TC_MQ_FQ + "qdisc fq 0: parent 10:1",
+                2,
+                0,
+                "unexpected descendants under mq queue parents",
+                id="extra-descendant",
+            ),
             pytest.param(TC_MQ_FQ, 2, 0, None, id="preserved"),
         ],
     )
     async def test_tune_hosts_verifies_applied_mq_topology(
         self, snapshot: str, live_count: int | None, exit_code: int, error: str | None
     ) -> None:
+        host = await self._tune_hosts_with_final_snapshot(
+            snapshot, live_count, exit_code
+        )
+        assert host["steps"][0]["tune_tcp"]["tc_qdisc"]["ok"]
+        verify = host["steps"][1]["verify"]
+        assert verify["all_ok"] is (error is None)
+        assert verify["checks"]["qdisc"]["ok"] is (error is None)
+        if error is None:
+            assert host["status"] == "ok"
+        else:
+            assert host["status"] == "error"
+            assert error in verify["checks"]["qdisc"]["error"]
+            assert error in host["errors"][0]
+
+    async def _tune_hosts_with_final_snapshot(
+        self,
+        snapshot: str,
+        live_count: int | None,
+        exit_code: int,
+        applied_hook: str = "",
+    ) -> dict:
         reads = iter(
             [
-                SSHResult(stdout=TC_MQ_HANDLES),
-                SSHResult(stdout=TC_MQ_FQ),
+                SSHResult(stdout=TC_MQ_HANDLES + applied_hook),
+                SSHResult(stdout=TC_MQ_FQ + applied_hook),
                 SSHResult(stdout=snapshot, exit_code=exit_code),
             ]
         )
@@ -366,17 +394,29 @@ class TestTuneTcp:
         result = await make_handlers(ssh)["tune_hosts"](
             targets=[{"host": "sut", "interface": "eth0", "qdisc": "fq"}]
         )
-        host = result["results"]["sut"]
+        return result["results"]["sut"]
+
+    @pytest.mark.parametrize(
+        ("applied", "observed"),
+        [
+            pytest.param("clsact", "", id="dropped-clsact"),
+            pytest.param("", "ingress", id="added-ingress"),
+        ],
+    )
+    async def test_tune_hosts_rejects_final_hook_drift(
+        self, applied: str, observed: str
+    ) -> None:
+        def hook_line(kind: str) -> str:
+            return f"qdisc {kind} ffff: parent ffff:fff1" if kind else ""
+
+        host = await self._tune_hosts_with_final_snapshot(
+            TC_MQ_FQ + hook_line(observed), 2, 0, hook_line(applied)
+        )
         assert host["steps"][0]["tune_tcp"]["tc_qdisc"]["ok"]
-        verify = host["steps"][1]["verify"]
-        assert verify["all_ok"] is (error is None)
-        assert verify["checks"]["qdisc"]["ok"] is (error is None)
-        if error is None:
-            assert host["status"] == "ok"
-        else:
-            assert host["status"] == "error"
-            assert error in verify["checks"]["qdisc"]["error"]
-            assert error in host["errors"][0]
+        check = host["steps"][1]["verify"]["checks"]["qdisc"]
+        assert check["hooks"] == ([observed] if observed else [])
+        assert not check["ok"] and "expected hooks" in check["error"]
+        assert host["status"] == "error"
 
     def test_free_mq_handle_collisions_and_exhaustion(self) -> None:
         assert _free_mq_handle(["8001:", "8002:"]) == "8003:"
@@ -3672,13 +3712,28 @@ class TestVerifyExtended:
     ) -> None:
         expected = {"qdisc": "fq"}
         if require_mq:
-            expected["mq_root"] = {"leaf_count": 2}
+            expected["mq_root"] = {"root_handle": "8001:", "leaf_count": 2}
         result = await make_handlers(self._base())["verify_host_tuning"](
             host="sut", interface="eth0", expected=expected
         )
         assert result["all_ok"] is (not require_mq)
         if require_mq:
             assert "expected mq root, saw fq" in result["checks"]["qdisc"]["error"]
+
+    async def test_mq_expectation_requires_root_handle(self) -> None:
+        ssh = self._base(
+            {
+                "tc qdisc show": SSHResult(stdout=TC_MQ_FQ),
+                "queues/tx-*": SSHResult(stdout="2"),
+            }
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut",
+            interface="eth0",
+            expected={"qdisc": "fq", "mq_root": {"leaf_count": 2}},
+        )
+        assert not result["all_ok"]
+        assert "expected mq_root.root_handle" in result["checks"]["qdisc"]["error"]
 
     def _base(self, extra=None):
         results = {

@@ -5172,16 +5172,24 @@ async def _verify_host_tuning_one(
         qdisc_parsed = parse_tc_qdisc(tc_output, strict=True)
         if mq_root is not None:
             if not isinstance(mq_root, dict):
-                raise ValueError("expected mq_root to contain the applied leaf_count")
+                raise ValueError(
+                    "expected mq_root to contain the applied root_handle and leaf_count"
+                )
             expected_tx_queues = mq_root.get("leaf_count")
             if type(expected_tx_queues) is not int or expected_tx_queues < 1:
                 raise ValueError("expected mq_root.leaf_count to be a positive integer")
             if qdisc_parsed["root"] != "mq":
                 raise ValueError(f"expected mq root, saw {qdisc_parsed['root']}")
             handle = mq_root.get("root_handle")
-            if handle is not None and qdisc_parsed["root_handle"] != handle:
+            if handle is None:
+                raise ValueError("expected mq_root.root_handle from the apply readback")
+            if qdisc_parsed["root_handle"] != handle:
                 raise ValueError(
                     f"expected mq {handle}, saw mq {qdisc_parsed['root_handle']}"
+                )
+            if "hooks" in mq_root and qdisc_parsed["hooks"] != mq_root["hooks"]:
+                raise ValueError(
+                    f"expected hooks {mq_root['hooks']}, saw {qdisc_parsed['hooks']}"
                 )
         if qdisc_parsed["root"] == "mq":
             live = await _tx_queue_count(host, interface)
@@ -5204,6 +5212,7 @@ async def _verify_host_tuning_one(
         **summary,
         "interface": interface,
         "actual": actual_qdisc,
+        "hooks": qdisc_parsed["hooks"],
         "expected_tx_queues": expected_tx_queues,
         "expected": expected_qdisc,
         "ok": qdisc_ok,
@@ -5584,7 +5593,8 @@ async def verify_host_tuning(
     fail.
 
     To verify a preserved mq root, pass `expected["mq_root"]` with the applied
-    leaf_count and optional root_handle, alongside the requested qdisc.
+    root_handle and leaf_count, alongside the requested qdisc. Include the
+    readback hooks list to check for added or missing ingress or clsact hooks.
 
     Also supported: `expected["coalesce"]` (snake_case key -> value; fields the
     driver reports as n/a are listed as not_applicable, not failed),
@@ -5697,6 +5707,7 @@ async def tune_hosts(targets: list[dict]) -> str:
                     expected["mq_root"] = {
                         "root_handle": tc["root_handle"],
                         "leaf_count": tc["leaf_count"],
+                        "hooks": tc["hooks"],
                     }
 
         # Flow steering — must run after tune_nic, before pin_irq
