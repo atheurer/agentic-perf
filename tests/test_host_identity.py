@@ -540,6 +540,22 @@ class TestHostCandidateTable:
             assert resolve_app_host_reference(ref, bindings, role=role) == (host, None)
         assert resolve_app_host_reference("ci-sut", bindings)[0] is None
 
+    def test_build_target_is_not_a_host_declaration(self) -> None:
+        ticket = _triage_ticket(
+            description="Use the build target `release` for this ticket"
+        )
+        assert collect_host_candidates(ticket) == []
+
+    def test_controller_colon_preserves_alias_spelling_and_order(self) -> None:
+        ticket = _triage_ticket(
+            description="Use client.example.com, controller: `CI-Control`, and endpoint=`ci-sut`."
+        )
+        assert [(c["ref"], c["host"]) for c in collect_host_candidates(ticket)] == [
+            ("H1", "client.example.com"),
+            ("H2", "CI-Control"),
+            ("H3", "ci-sut"),
+        ]
+
     def test_unquoted_or_machine_supplied_short_names_are_not_candidates(self):
         ticket = _triage_ticket(
             description="Use server h14; use `ordinary-text` for planning.",

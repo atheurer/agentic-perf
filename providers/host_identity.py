@@ -53,8 +53,9 @@ _HOST_TOKEN = re.compile(
 # host-role declaration. Ordinary prose and agent-generated values must not
 # become guessed host identities.
 _DECLARED_SSH_ALIAS = re.compile(
-    r"\b(?:controller|client|server|sut|host|hostname|target)"
-    r"\s+(?:ssh\s+)?(?:alias\s*)?(?:[:=]\s*)?"
+    r"(?<![\w.-])(?:controller|client|server|sut|host|hostname|endpoint)"
+    r"(?:[ \t]+ssh)?(?:[ \t]+alias)?"
+    r"(?:[ \t]*[:=][ \t]*|[ \t]+)"
     r"`(?P<alias>[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)`",
     re.IGNORECASE,
 )
@@ -897,7 +898,7 @@ def is_human_authored_comment(comment: object) -> bool:
 
 
 def extract_host_identities(text: str) -> set[str]:
-    """Extract host-shaped tokens (FQDNs and IPs) from prose.
+    """Extract FQDNs, IP literals, and explicitly declared SSH aliases from prose.
 
     The result is a case-preserved set; callers compare case-insensitively
     through ``resolve_submitted_host``. IP literals are included verbatim —
@@ -908,6 +909,10 @@ def extract_host_identities(text: str) -> set[str]:
 
 def extract_ordered_host_identities(text: str) -> list[str]:
     """Extract host-shaped tokens in the order they occur in *text*.
+
+    Single-label aliases must be backtick-quoted after a host or role label
+    on the same line. The label can be followed by whitespace or by ``:``
+    or ``=`` (for example, "controller: `ci-controller`").
 
     Reference assignment uses occurrence order so the prompt's H1..Hn table is
     stable across runs. The legacy set-returning API derives from this helper to
