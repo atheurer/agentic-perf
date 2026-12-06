@@ -10,7 +10,12 @@ from typing import get_type_hints
 import pytest
 
 from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce
-from agents.provisioning.server import _awk_regex_escape, _device_path, tune_tcp
+from agents.provisioning.server import (
+    _awk_regex_escape,
+    _device_path,
+    _free_mq_handle,
+    tune_tcp,
+)
 from tests.conftest import MockSSHExecutor, SSHResult, make_provisioning_handlers
 
 PROC_INTERRUPTS_ONE_QUEUE = """\
@@ -280,6 +285,13 @@ qdisc fq_codel 0: parent 8001:2
 
 
 class TestTuneTcp:
+    def test_free_mq_handle_collisions_and_exhaustion(self) -> None:
+        assert _free_mq_handle(["8001:", "8002:"]) == "8003:"
+        high = [f"{n:x}:" for n in range(0x8001, 0xFFFF)]
+        assert _free_mq_handle(high) == "1:"
+        with pytest.raises(ValueError, match="no free qdisc handle"):
+            _free_mq_handle(high + [f"{n:x}:" for n in range(1, 0x8001)])
+
     @pytest.mark.asyncio
     async def test_sets_bbr_and_fq_with_tc(self):
         commands_run = []
@@ -429,12 +441,12 @@ class TestTuneTcp:
     @pytest.mark.parametrize(
         ("root_handle", "parents", "hook", "options", "preserve"),
         [
-            ("8001:", ["8001:2", "8001:a"], "clsact", {}, True),
+            ("8001:", ["8001:2", "8001:1"], "clsact", {}, True),
             ("0:", [f":{n:x}" for n in range(1, 17)], "ingress", {}, True),
             *[
                 (
                     "8001:",
-                    ["8001:2", "8001:a"],
+                    ["8001:2", "8001:1"],
                     "clsact",
                     {"preserve_multiqueue": value},
                     preserve,
@@ -480,6 +492,7 @@ class TestTuneTcp:
             nonlocal root, root_handle
             if command.startswith("set -- /sys/class/net/"):
                 return SSHResult(stdout=str(len(queues)))
+            assert not command.startswith("tc class show")
             if command.startswith("tc qdisc "):
                 tc_calls.append(command)
                 if command.startswith("tc qdisc show"):
@@ -515,7 +528,10 @@ class TestTuneTcp:
         )
         host = result["results"]["sut"]
         assert host["status"] == "ok", host["errors"]
-        assert host["steps"][0]["tune_tcp"]["tc_qdisc"]["ok"]
+        tc = host["steps"][0]["tune_tcp"]["tc_qdisc"]
+        assert tc["ok"]
+        if original_handle != "0:":
+            assert tc["root_recreation_state"] == "not_attempted"
         verify = host["steps"][1]["verify"]["checks"]["qdisc"]
         assert verify["root"] == ("mq" if preserve else "fq")
         assert verify["leaf_kinds"] == (["fq"] if preserve else [])
@@ -739,7 +755,8 @@ class TestTuneTcp:
         assert "expected hooks" in tc["error"]
 
     @pytest.mark.parametrize(
-        "failure", ["rejected", "exception", "disconnected", "timeout"]
+        "failure",
+        ["rejected", "exception", "disconnected", "timeout", "readback_failed"],
     )
     async def test_mq_recreation_failure_has_no_grafts(self, failure: str) -> None:
         commands = []
@@ -753,12 +770,14 @@ class TestTuneTcp:
             commands.append(command)
             if command == show:
                 assert kwargs["mutating"] is False
+                if failure == "readback_failed" and len(commands) > 1:
+                    raise ConnectionError("still disconnected")
                 return SSHResult(
-                    stdout="qdisc mq 0: root\nqdisc fq 8001: parent :a"
+                    stdout="qdisc mq 0: root\nqdisc fq 8001: parent :1"
                     if len(commands) == 1
                     else snapshot
                 )
-            if failure == "exception":
+            if failure in {"exception", "readback_failed"}:
                 raise ConnectionError("connection lost")
             code = {"rejected": 2, "disconnected": 255, "timeout": -1}[failure]
             return SSHResult(
@@ -781,15 +800,22 @@ class TestTuneTcp:
             assert commands == [show, recreate + " 2>&1"]
         else:
             assert tc["root_recreation_state"] == "unknown"
-            assert tc["root_recreation_readback"] == snapshot[:500]
+            assert tc["root_recreation_readback"] == (
+                "tc qdisc readback failed: still disconnected"
+                if failure == "readback_failed"
+                else snapshot[:500]
+            )
             assert (
-                "connection lost" if failure == "exception" else "transport failure"
+                "connection lost"
+                if failure in {"exception", "readback_failed"}
+                else "transport failure"
             ) in tc["error"]
             assert commands == [show, recreate + " 2>&1", show]
 
     @pytest.mark.parametrize(
         ("snapshot", "error"),
         [
+            (TC_MQ_HANDLES.replace("8001:2", "8001:3"), "queue minors"),
             ("qdisc fq 8001: root", "expected mq 8001:"),
             ("qdisc mq 8002: root\nqdisc fq 0: parent 8002:1", "expected mq 8001:"),
             ("qdisc mq 8001: root\nqdisc htb 10: parent 8001:1", "classful htb"),
@@ -799,12 +825,14 @@ class TestTuneTcp:
         self, snapshot: str, error: str
     ) -> None:
         show = "tc qdisc show dev eth0 2>&1"
-        reads = iter([TC_MQ_LEAVES, snapshot])
+        reads = iter(
+            [TC_MQ_HANDLES.replace("8001:", ":").replace("mq :", "mq 0:"), snapshot]
+        )
         commands = []
 
         async def run(host: str, command: str, **kwargs: object) -> SSHResult:
             if command.startswith("set -- /sys/class/net/"):
-                return SSHResult(stdout="3")
+                return SSHResult(stdout="2")
             commands.append(command)
             return SSHResult(stdout=next(reads) if command == show else "")
 
@@ -904,26 +932,27 @@ class TestTuneTcp:
             assert tc["changed_parents"] == ["8001:1", "8001:2"]
 
     @pytest.mark.parametrize(
-        ("layout", "channels", "expected", "reads"),
+        ("layout", "sysfs", "expected", "reads"),
         [
             (
                 "qdisc mq 8001: root",
-                ETHTOOL_L_MULTI_QUEUE,
+                "4",
                 "saw 0 mq leaves, expected 4 TX queues",
                 3,
             ),
             (
                 "qdisc mq 8001: root\nqdisc fq 0: parent 8001:1",
-                ETHTOOL_L_MULTI_QUEUE,
+                "4",
                 "saw 1 mq leaves, expected 4 TX queues",
                 3,
             ),
             (
                 TC_MQ_HANDLES,
-                ETHTOOL_L_ONE_QUEUE,
+                "1",
                 "saw 2 mq leaves, expected 1 TX queues",
                 1,
             ),
+            (TC_MQ_HANDLES.replace("8001:2", "8001:3"), "2", "queue minors", 1),
             (TC_MQ_HANDLES, "", "expected TX queue count unavailable", 3),
             ("", "", "could not identify the root", 3),
         ],
@@ -931,7 +960,7 @@ class TestTuneTcp:
     async def test_standalone_incomplete_mq(
         self,
         layout: str,
-        channels: str,
+        sysfs: str,
         expected: str,
         reads: int,
         monkeypatch: pytest.MonkeyPatch,
@@ -942,7 +971,12 @@ class TestTuneTcp:
         ssh = MockSSHExecutor(
             results={
                 "tc qdisc show": SSHResult(stdout=layout),
-                "ethtool -l": SSHResult(stdout=channels),
+                "queues/tx-*": SSHResult(stdout=sysfs),
+                "ethtool -l": SSHResult(
+                    stdout=ETHTOOL_L_ONE_QUEUE.replace(
+                        "Combined:    1\n", "Combined:    2\n"
+                    )
+                ),
             }
         )
         result = await make_handlers(ssh)["tune_tcp"](
@@ -1124,6 +1158,7 @@ class TestTuneTcp:
                 0,
                 "duplicate mq queue parent",
             ),
+            (TC_MQ_HANDLES.replace("8001:2", "8001:3"), 0, "unexpected parents"),
             ("garbage", 0, "unrecognized"),
             ("qdisc fq 0: root", 0, "expected mq 8001:"),
             ("qdisc mq 8002: root", 0, "expected mq 8001:"),
@@ -1313,7 +1348,7 @@ class TestTuneTcp:
     async def test_qdisc_without_interface_skips_tc(self):
         commands_run = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(host, command, timeout=300, **kwargs):
             commands_run.append(command)
             return SSHResult(stdout="fq")
 
@@ -1333,7 +1368,7 @@ class TestTuneTcp:
     async def test_sets_buffer_sizes(self):
         applied = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(host, command, timeout=300, **kwargs):
             if "sysctl -w" in command:
                 applied.append(command)
             return SSHResult(stdout="ok")
@@ -1429,7 +1464,7 @@ class TestTuneTcp:
     async def test_extra_sysctls_applied(self):
         applied = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(host, command, timeout=300, **kwargs):
             if "sysctl -w" in command:
                 applied.append(command)
             return SSHResult(stdout="ok")
@@ -2537,7 +2572,7 @@ class TestVerifyHostTuning:
 
     @pytest.mark.asyncio
     async def test_wrong_qdisc_detected(self):
-        async def mock_run(host, command, timeout=300):
+        async def mock_run(host, command, timeout=300, **kwargs):
             if "tc qdisc show" in command:
                 return SSHResult(stdout="qdisc fq_codel 0: root refcnt 2")
             if "tcp_congestion_control" in command:
@@ -2592,7 +2627,7 @@ class TestVerifyHostTuning:
         pin_irq's own assignments is self-consistent and cannot catch a pin
         applied outside the ticket's range."""
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(host, command, timeout=300, **kwargs):
             if "/proc/interrupts" in command:
                 return SSHResult(stdout=PROC_INTERRUPTS_TWO_QUEUES)
             if "smp_affinity_list" in command and "cat" in command:
@@ -2625,7 +2660,7 @@ class TestVerifyHostTuning:
 
     @pytest.mark.asyncio
     async def test_declared_cpu_range_accepts_multi_cpu_affinity(self):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(host, command, timeout=300, **kwargs):
             if "/proc/interrupts" in command:
                 return SSHResult(stdout=PROC_INTERRUPTS_TWO_QUEUES)
             if "smp_affinity_list" in command and "cat" in command:
@@ -2676,7 +2711,7 @@ class TestVerifyHostTuning:
         """Issue #1449: tune_hosts must build the IRQ expectation from the
         declared `irq_cpus`, not from pin_irq's own assignments."""
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(host, command, timeout=300, **kwargs):
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
             if "base64" in command:
@@ -2719,6 +2754,7 @@ class TestVerifyHostTuning:
     async def test_no_expected_values_runs_without_error(self):
         ssh = MockSSHExecutor(
             results={
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
                 "net.ipv4.tcp_congestion_control": SSHResult(stdout="bbr"),
                 "net.core.default_qdisc": SSHResult(stdout="fq"),
                 "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
@@ -3030,7 +3066,10 @@ class TestCoalesceVerification:
     @pytest.mark.asyncio
     async def test_verify_accepts_spaced_cqe_mode_label(self):
         ssh = MockSSHExecutor(
-            results={"ethtool -c": SSHResult(stdout=COALESCE_TEXT_SPACED_CQE)}
+            results={
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT_SPACED_CQE),
+            }
         )
         handlers = make_handlers(ssh)
 
@@ -3146,6 +3185,7 @@ class TestTuneNicCoalesce:
     async def test_tune_hosts_applies_coalesce_without_channel_change(self):
         ssh = MockSSHExecutor(
             results={
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
                 "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
                 "ethtool -C": SSHResult(stdout="", exit_code=0),
             }
@@ -3431,6 +3471,27 @@ class TestVerifyExtended:
         }
         results.update(extra or {})
         return MockSSHExecutor(results=results)
+
+    @pytest.mark.parametrize(
+        "snapshot",
+        [
+            TC_MQ_HANDLES.replace("8001:2", "8001:3"),
+            TC_MQ_HANDLES.replace("8001:2", "8001:1"),
+            TC_MQ_HANDLES + "bogus extra line",
+        ],
+    )
+    async def test_invalid_mq_snapshot_fails_verification(self, snapshot: str) -> None:
+        ssh = self._base(
+            {
+                "tc qdisc show": SSHResult(stdout=snapshot),
+                "queues/tx-*": SSHResult(stdout="2"),
+            }
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut", interface="eth0", expected={"qdisc": "fq_codel"}
+        )
+        assert not result["checks"]["qdisc"]["ok"]
+        assert result["checks"]["qdisc"]["error"]
 
     @pytest.mark.asyncio
     async def test_qdisc_checks_every_leaf_not_just_mq_root(self):

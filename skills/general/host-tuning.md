@@ -49,13 +49,13 @@ on each direct TX queue parent. For an `mq 0:` root, the kernel's
 The tool recreates the root as `mq` with a free explicit handle, preserving
 the multiqueue layout. Recreation resets the leaves to their defaults.
 The tool reads the new parents before applying the requested qdisc to each.
-The tools count TX queue directories under `/sys/class/net/<interface>/queues/`
-because they describe the kernel queues that `mq` serves. If sysfs is
-unavailable, they use current combined plus TX-only channels from `ethtool -l`.
-Before grafting, an incomplete snapshot gets up to three reads. A missing
-queue count, extra parents, or a count mismatch after the retries stops tuning.
-Readback checks the original parent set and queue count. Final host verification
-checks the leaves against the live TX queue count.
+The tools read the TX queue directories under `/sys/class/net/<interface>/queues/`.
+Queue indices `tx-0` through `tx-(N-1)` correspond to parent minors 1 through N
+under the mq root major. Inspection, recreation readback, and final verification
+require each parent exactly once. Before grafting, an incomplete snapshot gets
+up to three reads. If sysfs cannot establish the queue indices, tuning stops.
+The channels reported by `ethtool -l` are IRQ/queue groups and may each serve
+multiple TX queues.
 
 An existing nonzero mq handle can be used directly. The tool records the
 ingress and clsact hooks before mutation and checks them after root recreation

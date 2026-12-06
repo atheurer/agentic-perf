@@ -471,6 +471,51 @@ async def test_qdisc_inspections_record_read_only_and_redact_errors(
     assert secret not in str(result) and "tail" not in str(result)
 
 
+async def test_sysctl_and_final_verification_reads_are_audited_and_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from agents.provisioning import server
+    from providers.redaction import Redactor
+    from tests.conftest import MockSSHExecutor, SSHResult
+
+    secret = "ticket-test-secret"
+    redactor = Redactor()
+    redactor.register("PERF-SSH", "ssh.password", secret)
+    monkeypatch.setattr(server, "get_shared_redactor", lambda: redactor)
+    monkeypatch.setattr(server, "_ticket", {"id": "PERF-SSH"})
+    remote = secret + "x" * 600
+    snapshot = "qdisc mq 8001: root\n" + "\n".join(
+        f"qdisc {remote} 0: parent 8001:{i:x}" for i in range(1, 70)
+    )
+    ssh = MockSSHExecutor(
+        results={
+            "sysctl -n": SSHResult(stdout=remote),
+            "tc qdisc show": SSHResult(stdout=snapshot),
+            "queues/tx-*": SSHResult(stdout="69"),
+            "ethtool -c": SSHResult(exit_code=1, stdout=remote),
+        }
+    )
+    run = AsyncMock(wraps=ssh.run)
+    monkeypatch.setattr(ssh, "run", run)
+    monkeypatch.setattr(server, "_ssh", ssh)
+    tuned = await server._tune_tcp_one("host", congestion_control="bbr")
+    verified = await server._verify_host_tuning_one("host", "eth0", {"coalesce": {}})
+    nic = await server._get_nic_state_one("host", "eth0")
+    assert secret not in str((tuned, verified, nic["errors"]))
+    assert len(tuned["errors"][0]) <= 500
+    values = tuned["sysctls"]["net.ipv4.tcp_congestion_control"]
+    assert len(values["before"]) <= 500 and len(values["after"]) <= 500
+    check = verified["checks"]["qdisc"]
+    assert check["ok"] and len(check["tc_output"]) <= 500
+    assert len(check["leaves"]) == 64 and check["leaf_count"] == 69
+    for call in run.await_args_list:
+        command = call.args[1]
+        if command.startswith(("sysctl -n", "tc qdisc show", "ethtool -c")):
+            assert call.kwargs.get("mutating") is False, command
+
+
 @pytest.mark.parametrize("exit_code", [0, 1, 255])
 async def test_ssh_run_audits_success_and_remote_failures(
     monkeypatch: pytest.MonkeyPatch, exit_code: int

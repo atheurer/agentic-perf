@@ -2615,7 +2615,9 @@ async def tune_nic(
 
 async def _possible_cpu_count(host: str) -> int | None:
     """Return the host's configured CPU count (the width of XPS bitmaps)."""
-    r = await _ssh.run(host, "cat /sys/devices/system/cpu/possible 2>/dev/null")
+    r = await _ssh.run(
+        host, "cat /sys/devices/system/cpu/possible 2>/dev/null", mutating=False
+    )
     text = r.stdout.strip()
     if text:
         try:
@@ -2624,7 +2626,7 @@ async def _possible_cpu_count(host: str) -> int | None:
             cpus = []
         if cpus:
             return max(cpus) + 1
-    r = await _ssh.run(host, "nproc --all 2>/dev/null")
+    r = await _ssh.run(host, "nproc --all 2>/dev/null", mutating=False)
     try:
         return int(r.stdout.strip())
     except ValueError:
@@ -2644,6 +2646,7 @@ async def _read_xps(
         'printf \'{"queue":%s,"cpus":"%s"}\\n\' '
         '"$n" "$(cat "$d"/xps_cpus '
         '2>/dev/null)"; done',
+        mutating=False,
     )
     queues = []
     malformed_lines = 0
@@ -2924,19 +2927,19 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     }
     quoted = shlex.quote(interface)
 
-    r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1")
+    r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
     if r.exit_code == 0:
         result["channels"] = parse_ethtool_channels(r.stdout)
     else:
         errors.append(f"ethtool -l failed: {r.stdout.strip()}")
 
-    r = await _ssh.run(host, f"ethtool -c {quoted} 2>&1")
+    r = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
     if r.exit_code == 0:
         result["coalescing"] = parse_ethtool_coalesce(r.stdout)
     else:
         errors.append(f"ethtool -c failed: {r.stdout.strip()}")
 
-    r = await _ssh.run(host, f"tc qdisc show dev {quoted} 2>&1")
+    r = await _ssh.run(host, f"tc qdisc show dev {quoted} 2>&1", mutating=False)
     if r.exit_code != 0:
         errors.append(f"tc qdisc show failed: {r.stdout.strip()}")
     qdisc = parse_tc_qdisc(r.stdout)
@@ -2947,7 +2950,7 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         live = await _tx_queue_count(host, interface)
         qdisc["expected_tx_queues"] = live
         try:
-            _check_mq_count(_mq_parent_count(qdisc), live, live)
+            _check_mq_parents(qdisc, live, live)
         except ValueError as exc:
             errors.append(str(exc))
     result["qdisc"] = qdisc
@@ -2967,7 +2970,9 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     elif malformed_lines:
         warnings.append(f"{malformed_lines} malformed xps readback line(s) skipped")
 
-    r = await _ssh.run(host, f"cat /sys/class/net/{quoted}/mtu 2>/dev/null")
+    r = await _ssh.run(
+        host, f"cat /sys/class/net/{quoted}/mtu 2>/dev/null", mutating=False
+    )
     try:
         result["mtu"] = int(r.stdout.strip())
     except ValueError:
@@ -2977,18 +2982,23 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     r = await _ssh.run(
         host,
         f"basename $(readlink -f /sys/class/net/{quoted}/device/driver) 2>/dev/null",
+        mutating=False,
     )
     result["driver"] = r.stdout.strip() or None
     if result["driver"] is None:
         errors.append("could not resolve driver for interface")
     r = await _ssh.run(
-        host, f"basename $(readlink -f /sys/class/net/{quoted}/device) 2>/dev/null"
+        host,
+        f"basename $(readlink -f /sys/class/net/{quoted}/device) 2>/dev/null",
+        mutating=False,
     )
     result["pci"] = r.stdout.strip() or None
     if result["pci"] is None:
         errors.append("could not resolve PCI address for interface")
 
-    r = await _ssh.run(host, f"ip -o addr show dev {quoted} 2>/dev/null")
+    r = await _ssh.run(
+        host, f"ip -o addr show dev {quoted} 2>/dev/null", mutating=False
+    )
     if r.exit_code != 0:
         errors.append(f"ip addr show failed: {r.stdout.strip()}")
     addresses = []
@@ -3003,6 +3013,7 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     result["addresses"] = addresses
     result["warnings"] = warnings
     result["status"] = "error" if errors else "ok"
+    result["errors"] = [_qdisc_diagnostic(error) for error in errors]
     return result
 
 
@@ -3599,34 +3610,33 @@ async def _tx_queue_count(host: str, interface: str) -> int | None:
     iface = shlex.quote(interface)
     queues = await _ssh.run(
         host,
-        f'set -- /sys/class/net/{iface}/queues/tx-*; [ -d "$1" ] && echo "$#"',
+        f"set -- /sys/class/net/{iface}/queues/tx-*; "
+        '[ -d "$1" ] || exit 1; i=0; while [ "$i" -lt "$#" ]; do '
+        f'[ -d /sys/class/net/{iface}/queues/tx-"$i" ] || exit 1; '
+        'i=$((i+1)); done; echo "$#"',
         mutating=False,
     )
     count = queues.stdout.strip()
     if not queues.exit_code and re.fullmatch(r"[1-9][0-9]*", count):
         return int(count)
-    channels = await _ssh.run(host, f"ethtool -l {iface} 2>&1", mutating=False)
-    if channels.exit_code:
-        return None
-    info = parse_ethtool_channels(channels.stdout)
-    return (
-        sum(info.get(kind, {}).get("current") or 0 for kind in ("combined", "tx"))
-        or None
-    )
+    return None
 
 
-def _mq_parent_count(parsed: dict) -> int:
-    # A classful queue can have descendants with a different major.
+def _check_mq_parents(parsed: dict, live: int | None, expected: int | None) -> None:
+    # Descendants of classful queue qdiscs have a different major.
     major = int(parsed["root_handle"][:-1], 16)
-    parents = set()
+    minors = set()
     for leaf in parsed["leaves"]:
-        handle = re.fullmatch(r"([0-9a-fA-F]{0,4}):([0-9a-fA-F]{1,4})", leaf["parent"])
-        if handle and int(handle[1] or "0", 16) == major and int(handle[2], 16):
-            parents.add(int(handle[2], 16))
-    return len(parents)
-
-
-def _check_mq_count(observed: int, live: int | None, expected: int | None) -> None:
+        parent = leaf["parent"]
+        handle = re.fullmatch(r"([0-9a-fA-F]{0,4}):([0-9a-fA-F]{1,4})", parent)
+        if not handle:
+            raise ValueError(f"invalid mq queue parent {parent!r}")
+        if int(handle[1] or "0", 16) == major:
+            minor = int(handle[2], 16)
+            if minor in minors:
+                raise ValueError(f"duplicate mq queue parent {parent}")
+            minors.add(minor)
+    observed = len(minors)
     if live is None:
         raise _IncompleteQdiscError(
             f"saw {observed} mq leaves, expected TX queue count unavailable"
@@ -3639,6 +3649,8 @@ def _check_mq_count(observed: int, live: int | None, expected: int | None) -> No
         raise ValueError(message)
     if observed != expected or live != expected:
         raise _IncompleteQdiscError(message)
+    if minors != set(range(1, live + 1)):
+        raise ValueError(f"mq queue parents do not match TX queue minors 1..{live:x}")
 
 
 def _validate_tcp_qdisc(qdisc: object) -> None:
@@ -3728,13 +3740,18 @@ def _check_qdisc_hooks(result: dict, snapshot: dict) -> None:
         )
 
 
-def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
+_VERIFY_QDISC_LIST_LIMIT = 64
+
+
+def _qdisc_result_leaves(
+    parsed: dict, *, limit: int | None = None
+) -> list[dict[str, str]]:
     return [
         {
             "kind": _qdisc_diagnostic(leaf["kind"]),
             "parent": _qdisc_diagnostic(leaf["parent"]),
         }
-        for leaf in parsed["leaves"]
+        for leaf in parsed["leaves"][:limit]
     ]
 
 
@@ -3778,8 +3795,7 @@ async def _inspect_qdisc_targets(
                 live = await _tx_queue_count(host, interface)
                 if expected_queues is None:
                     expected_queues = live
-                observed = len(targets) if preserve else _mq_parent_count(before)
-                _check_mq_count(observed, live, expected_queues)
+                _check_mq_parents(before, live, expected_queues)
             elif expected_queues is not None:
                 raise ValueError(
                     f"expected mq root with {expected_queues} TX queues, saw {before['root']}"
@@ -3926,7 +3942,7 @@ async def _apply_interface_qdisc(
                 )
             if len(actual) != len(after["leaves"]):
                 raise ValueError("duplicate mq queue parent")
-            _check_mq_count(len(actual), live, expected_queues)
+            _check_mq_parents(after, live, expected_queues)
             for leaf in after["leaves"]:
                 if leaf["kind"] != qdisc:
                     raise ValueError(
@@ -3975,7 +3991,9 @@ async def _tune_tcp_one(
                 )
     except ValueError as exc:
         tc_result = _initial_tc_qdisc_result(interface, qdisc)
-        tc_result["error"] = str(exc)
+        if isinstance(qdisc, str):
+            tc_result["qdisc"] = _qdisc_diagnostic(qdisc)
+        tc_result["error"] = _qdisc_diagnostic(str(exc))
 
     if tc_result and not tc_result["ok"]:
         return {
@@ -4004,26 +4022,36 @@ async def _tune_tcp_one(
 
     for key, value in sysctls.items():
         quoted_key = shlex.quote(key)
-        rb = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1")
-        before = rb.stdout.strip()
+        rb = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1", mutating=False)
+        before = _qdisc_diagnostic(rb.stdout.strip())
         if rb.exit_code:
             errors.append(f"{key}: initial read exited {rb.exit_code}: {before}")
-            results[key] = {"before": before, "requested": value, "ok": False}
+            results[key] = {
+                "before": before,
+                "requested": _qdisc_diagnostic(value),
+                "ok": False,
+            }
             continue
         rw = await _ssh.run(host, f"sysctl -w {shlex.quote(f'{key}={value}')} 2>&1")
         if rw.exit_code != 0:
             errors.append(f"{key}: {rw.stdout.strip()}")
-            results[key] = {"before": before, "requested": value, "ok": False}
+            results[key] = {
+                "before": before,
+                "requested": _qdisc_diagnostic(value),
+                "ok": False,
+            }
             continue
-        rv = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1")
+        rv = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1", mutating=False)
         after = rv.stdout.strip()
         if rv.exit_code:
             errors.append(f"{key}: readback exited {rv.exit_code}: {after}")
         elif after != value:
-            errors.append(f"{key}: expected {value!r}, read back {after!r}")
+            errors.append(
+                f"{key}: expected {_qdisc_diagnostic(value)!r}, read back {_qdisc_diagnostic(after)!r}"
+            )
         results[key] = {
             "before": before,
-            "after": after,
+            "after": _qdisc_diagnostic(after),
             "ok": rv.exit_code == 0 and after == value,
         }
 
@@ -4032,7 +4060,7 @@ async def _tune_tcp_one(
         "status": "error" if errors else "ok",
         "sysctls": results,
         "tc_qdisc": tc_result,
-        "errors": errors,
+        "errors": [_qdisc_diagnostic(error) for error in errors],
     }
 
 
@@ -5093,13 +5121,15 @@ async def _verify_host_tuning_one(
     all_ok = True
 
     # TCP congestion control (sysctl)
-    r = await _ssh.run(host, "sysctl -n net.ipv4.tcp_congestion_control 2>&1")
+    r = await _ssh.run(
+        host, "sysctl -n net.ipv4.tcp_congestion_control 2>&1", mutating=False
+    )
     actual_cc = r.stdout.strip()
     expected_cc = exp.get("congestion_control")
     cc_ok = (expected_cc is None) or (actual_cc == expected_cc)
     all_ok = all_ok and cc_ok
     checks["net.ipv4.tcp_congestion_control"] = {
-        "actual": actual_cc,
+        "actual": _qdisc_diagnostic(actual_cc),
         "expected": expected_cc,
         "ok": cc_ok,
     }
@@ -5107,64 +5137,73 @@ async def _verify_host_tuning_one(
     # Qdisc: check via tc on the interface (authoritative) not sysctl
     # (sysctl net.core.default_qdisc only affects new interfaces)
     expected_qdisc = exp.get("qdisc")
-    r_tc = await _ssh.run(host, f"tc qdisc show dev {shlex.quote(interface)} 2>&1")
-    qdisc_parsed = parse_tc_qdisc(r_tc.stdout)
-    effective = effective_qdisc_kinds(qdisc_parsed)
-    if expected_qdisc is None:
-        qdisc_ok = True
-    elif qdisc_parsed["leaf_kinds"]:
-        # On a multiqueue device a flow hits a per-queue leaf, not the `mq`
-        # root. Every active leaf must carry the expected qdisc (#1371).
-        qdisc_ok = all(kind == expected_qdisc for kind in qdisc_parsed["leaf_kinds"])
-    else:
-        qdisc_ok = qdisc_parsed["root"] == expected_qdisc
+    r_tc = await _ssh.run(
+        host, f"tc qdisc show dev {shlex.quote(interface)} 2>&1", mutating=False
+    )
     expected_tx_queues = None
+    error = None
+    try:
+        qdisc_parsed = parse_tc_qdisc(r_tc.stdout, strict=True)
+    except ValueError as exc:
+        qdisc_parsed = parse_tc_qdisc("", strict=True)
+        error = _qdisc_diagnostic(str(exc))
+    if r_tc.exit_code:
+        error = _qdisc_command_error(r_tc)
     if qdisc_parsed["root"] == "mq":
         expected_tx_queues = await _tx_queue_count(host, interface)
-        qdisc_ok = (
-            qdisc_ok
-            and not r_tc.exit_code
-            and qdisc_parsed["leaf_count"] == expected_tx_queues
-            and _mq_parent_count(qdisc_parsed) == expected_tx_queues
-        )
+        try:
+            _check_mq_parents(qdisc_parsed, expected_tx_queues, expected_tx_queues)
+            if qdisc_parsed["leaf_count"] != expected_tx_queues:
+                raise ValueError("unexpected descendants under mq queue parents")
+        except ValueError as exc:
+            error = _qdisc_diagnostic(str(exc))
+    kinds = effective_qdisc_kinds(qdisc_parsed)
+    qdisc_ok = error is None and (expected_qdisc is None or kinds == [expected_qdisc])
+    effective = [_qdisc_diagnostic(kind) for kind in kinds[:_VERIFY_QDISC_LIST_LIMIT]]
     all_ok = all_ok and qdisc_ok
-    if not qdisc_parsed["leaf_kinds"]:
-        actual_qdisc: Any = qdisc_parsed["root"]
-    else:
-        actual_qdisc = effective[0] if len(effective) == 1 else effective
+    actual_qdisc = effective[0] if len(effective) == 1 else effective or None
     checks["qdisc"] = {
         "interface": interface,
-        "root": qdisc_parsed["root"],
+        "root": _qdisc_diagnostic(qdisc_parsed["root"])
+        if qdisc_parsed["root"]
+        else None,
         "actual": actual_qdisc,
         "effective": effective,
-        "leaves": qdisc_parsed["leaves"],
+        "leaves": _qdisc_result_leaves(qdisc_parsed, limit=_VERIFY_QDISC_LIST_LIMIT),
         "leaf_count": qdisc_parsed["leaf_count"],
         "expected_tx_queues": expected_tx_queues,
-        "leaf_kinds": qdisc_parsed["leaf_kinds"],
+        "leaf_kinds": effective if qdisc_parsed["leaf_kinds"] else [],
         "expected": expected_qdisc,
         "ok": qdisc_ok,
-        "tc_output": r_tc.stdout.strip(),
+        "tc_output": _qdisc_diagnostic(r_tc.stdout.strip()),
+        **({"error": error} if error else {}),
     }
 
     # Interrupt coalescing: only compare keys the ticket declared. Drivers
     # legally report a field as n/a; that is "not applicable", not a failure.
     expected_coalesce = exp.get("coalesce")
     if expected_coalesce is not None:
-        r_c = await _ssh.run(host, f"ethtool -c {shlex.quote(interface)} 2>&1")
+        r_c = await _ssh.run(
+            host, f"ethtool -c {shlex.quote(interface)} 2>&1", mutating=False
+        )
         if r_c.exit_code != 0:
             checks["coalesce"] = {
                 "expected": expected_coalesce,
-                "error": f"ethtool -c failed: {r_c.stdout.strip()}",
+                "error": _qdisc_diagnostic(f"ethtool -c failed: {r_c.stdout.strip()}"),
                 "ok": False,
             }
             all_ok = False
         else:
             coalesce_actual = parse_ethtool_coalesce(r_c.stdout)
             values = coalesce_actual["values"]
+            reported = {}
             mismatches = []
             not_applicable = []
             for key, want in expected_coalesce.items():
                 have = values.get(key)
+                reported[key] = (
+                    _qdisc_diagnostic(have) if isinstance(have, str) else have
+                )
                 if have == "n/a":
                     not_applicable.append(key)
                     continue
@@ -5173,13 +5212,13 @@ async def _verify_host_tuning_one(
                 )
                 if have != want_value:
                     mismatches.append(
-                        {"key": key, "expected": want_value, "actual": have}
+                        {"key": key, "expected": want_value, "actual": reported[key]}
                     )
             coalesce_ok = not mismatches
             all_ok = all_ok and coalesce_ok
             checks["coalesce"] = {
                 "expected": expected_coalesce,
-                "actual": {key: values.get(key) for key in expected_coalesce},
+                "actual": reported,
                 "mismatches": mismatches,
                 "not_applicable": not_applicable,
                 "ok": coalesce_ok,
@@ -5245,7 +5284,9 @@ async def _verify_host_tuning_one(
         }
 
     # NIC channel count
-    r = await _ssh.run(host, f"ethtool -l {shlex.quote(interface)} 2>&1")
+    r = await _ssh.run(
+        host, f"ethtool -l {shlex.quote(interface)} 2>&1", mutating=False
+    )
     channel_info = parse_ethtool_channels(r.stdout)
     actual_channels: int | None = channel_info.get("combined", {}).get("current")
     if actual_channels is None:
