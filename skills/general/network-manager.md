@@ -81,11 +81,26 @@ nm_set_ip(host, interface="eno16695np0",
 ```
 nm_set_dhcp(host, interface="eno16695np0")
 ```
-Confirm `ipv4.method: auto` with `nm_show_connection` and record the observed
-live address. `nm_verify_interface` checks link state, but does not by itself
-prove that a DHCP lease was acquired. `nm_show_connection` also does not expose
-lease metadata, so do not treat any live address as lease proof; request
-clarification when lease verification is required.
+Then verify the lease with `nm_verify_interface(host, interface=...,
+expected_dhcp=true)`. It requires an active NetworkManager connection
+(resolved by UUID) with `ipv4.method: auto`, an acquired DHCP4 lease
+(nmcli `DHCP4.OPTION`), and a live IPv4 address matching both the lease's
+`ip_address` and the prefix derived from its dotted-decimal `subnet_mask`.
+For a point-to-point record, the local IP must match the lease IP. Either an
+explicit local prefix or the prefix printed on the peer may match the lease
+mask. A bare local IP with a /32 peer may also use the lease mask because the
+peer prefix identifies a host route. Each required option must occur once.
+A finite `dhcp_lease_time` requires the matching address record to carry the
+`dynamic` flag and have a remaining `valid_lft` of at least one second and at
+most the granted lease duration. Infinite leases (`infinite`, `infinity`,
+`4294967295`, `0xffffffff`, or legacy `0`, case-insensitive) require `valid_lft forever`
+on that record.
+In the DHCP check, `dynamic_address` means a lease-matching live IPv4 address
+was found. For an infinite lease it can be true while
+`matched_live_address.dynamic`, which records the kernel flag, is false. For a device
+displayed as `iface@peer`, verification probes the local `iface`. Include the
+verification result in the provisioning evidence. When verifying MTU alone,
+the IP check reports `not_requested` even if the address probe fails.
 
 ### Private test network pattern
 
