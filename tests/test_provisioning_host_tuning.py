@@ -5017,6 +5017,50 @@ async def test_firewall_failure_preserves_applied_qdisc_topology_for_reboot_gate
     assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
 
 
+async def test_flow_steering_failure_preserves_verified_qdisc_topology_for_reboot_gate(
+    qdisc_ticket: tuple,
+) -> None:
+    from agents.provisioning.host_state import (
+        contract_field,
+        evidence_field,
+        gate_for_ticket,
+    )
+    from tests.test_ethtool_flow_rules import _tcp4_table
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    ssh._results["ethtool -N"] = SSHResult(stdout="rule insertion failed", exit_code=1)
+    ssh._results["ethtool -u"] = SSHResult(stdout="Total 0 rules")
+    rules = [{"flow_type": "tcp4", "queue": 3, "dst_port": 443}]
+    result = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "flow_steering_rules": rules}]
+    )
+    tuned = result["results"][host]
+    assert tuned["status"] == "error"
+    assert any("rule insertion failed" in err for err in tuned["errors"])
+    verify = tuned["steps"][-1]["verify"]
+    assert verify["checks"]["qdisc"]["ok"] and not verify["all_ok"]
+    rec = cf[evidence_field(host, iface)]["records"][-1]
+    assert not rec["ok"] and rec["failed"] == ["flow_steering_rules"]
+    elements = cf[contract_field(host)]["interfaces"][iface]["elements"]
+    assert {"hooks", "hook_records", "mq_root"} <= elements.keys()
+
+    boot = "22222222-2222-2222-2222-222222222222"
+    cf["kernel_transitions"] = {"1": {"hosts": {host: {"post_boot_id": boot}}}}
+    ssh._results["/proc/sys/kernel/random/boot_id"] = SSHResult(stdout=boot)
+    ssh._results["ethtool -u"] = SSHResult(stdout=_tcp4_table())
+    ssh._results["tc qdisc show"] = SSHResult(
+        stdout=TC_MQ_FQ + "qdisc clsact ffff: parent ffff:fff2"
+    )
+    checked = await handlers["verify_host_tuning"](**pair, expected=elements)
+    assert checked["checks"]["flow_steering_rules"]["ok"]
+    assert not checked["checks"]["qdisc"]["ok"] and not checked["all_ok"]
+    assert (
+        checked["evidence_recorded"]
+        and gate_for_ticket(cf, 1)[host]["action"] == "hold"
+    )
+
+
 async def test_qdisc_topology_apply_conflict(qdisc_ticket, monkeypatch) -> None:
     from agents.provisioning.host_state import contract_field, evidence_field
     from tests.fake_rhel import FakeKernelStore

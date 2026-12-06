@@ -7070,7 +7070,7 @@ async def tune_hosts(
             r = await _verify_host_tuning_one(
                 host=h, interface=iface, expected=expected
             )
-            qdisc_verified = qdisc is not None and r.get("all_ok")
+            qdisc_verified = qdisc is not None and r["checks"]["qdisc"]["ok"]
             if pin_irq_result and pin_irq_result.get("status") == "error":
                 r["all_ok"] = False
                 r.setdefault("checks", {})["pin_irq"] = {
