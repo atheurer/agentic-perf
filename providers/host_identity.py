@@ -13,7 +13,8 @@ the single place that resolves it back to the canonical string.
 
 The legacy transcription helpers remain deliberately conservative:
 
-- Extraction recognizes FQDN-shaped tokens and IP literals. It never
+- Extraction recognizes FQDN-shaped tokens, IP literals, and explicitly
+  quoted SSH aliases in human-authored host-role declarations. It never
   invents hostnames.
 - Recovery accepts only an exact case-insensitive match, or a unique
   candidate that differs from the submitted string by EXACTLY ONE omitted
@@ -46,6 +47,18 @@ _HOST_TOKEN = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?![A-Za-z0-9-])"
+)
+
+# Single-label SSH aliases are authoritative only when explicitly quoted in a
+# host-role declaration. Ordinary prose and agent-generated values must not
+# become guessed host identities.
+_DECLARED_SSH_ALIAS = re.compile(
+    r"(?<![\w.-])(?:controller|client|server|sut|host|hostname|endpoint)"
+    r"(?:[ \t]+(?:ssh(?:[ \t]+alias)?|alias|hostname)(?:[ \t]*[:=][ \t]*|[ \t]+)"
+    r"|[ \t]*[:=][ \t]*"
+    r"|[ \t]+(?=`[A-Za-z]*[0-9-]))"
+    r"`(?P<alias>[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)`",
+    re.IGNORECASE,
 )
 
 # IPv4 and IPv6 literals, surrounded by non-address characters.
@@ -886,7 +899,7 @@ def is_human_authored_comment(comment: object) -> bool:
 
 
 def extract_host_identities(text: str) -> set[str]:
-    """Extract host-shaped tokens (FQDNs and IPs) from prose.
+    """Extract FQDNs, IP literals, and explicitly declared SSH aliases from prose.
 
     The result is a case-preserved set; callers compare case-insensitively
     through ``resolve_submitted_host``. IP literals are included verbatim —
@@ -897,6 +910,12 @@ def extract_host_identities(text: str) -> set[str]:
 
 def extract_ordered_host_identities(text: str) -> list[str]:
     """Extract host-shaped tokens in the order they occur in *text*.
+
+    Single-label aliases must be backtick-quoted after a host or role label
+    on the same line. Use ``:``, ``=``, or a keyword (ssh, alias, ssh alias,
+    hostname) to declare an alias such as "server ssh `worker`". With only
+    whitespace after the role, the alias must contain a digit or hyphen,
+    as in "client `web1`" or "controller `ci-control`".
 
     Reference assignment uses occurrence order so the prompt's H1..Hn table is
     stable across runs. The legacy set-returning API derives from this helper to
@@ -914,6 +933,11 @@ def extract_ordered_host_identities(text: str) -> list[str]:
                 or (not is_ip_literal(token) and any(c.isalpha() for c in token))
             ):
                 matches.append((match.start(), match.end(), token))
+
+    for match in _DECLARED_SSH_ALIAS.finditer(text):
+        alias = match.group("alias")
+        if not is_host_ref(alias) and any(c.isalpha() for c in alias):
+            matches.append((match.start("alias"), match.end("alias"), alias))
 
     found: list[str] = []
     seen: set[str] = set()
