@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -176,21 +177,41 @@ def test_resuming_to_previous_status_preserves_pending_approval(tmp_path):
     assert store.list_approval_requests(ticket.id)[0].status == "pending"
 
 
-@pytest.mark.parametrize("post_commit_failure", [False, True])
-def test_approval_creation_is_idempotent_and_expiry_is_durable(
-    tmp_path, monkeypatch, post_commit_failure, request
-):
-    from unittest.mock import Mock
-
+@pytest.mark.parametrize(
+    "fault", [None, "after_ticket_replace", "audit_write", "after_audit_insert"]
+)
+def test_approval_creation_repairs_committed_request_once(
+    tmp_path, monkeypatch, fault, request
+) -> None:
+    from providers.tracing import new_trace_context
     from state_store.audit import AuditLog
+    from state_store.trace_store import TraceStore, TraceStoreWriteError
 
     now = datetime.now(timezone.utc)
-    audit = AuditLog(path=tmp_path / "audit.jsonl")
-    request.addfinalizer(audit.close)
-    store = TicketStore(
-        persist_dir=tmp_path / "tickets", clock=lambda: now, audit_log=audit
-    )
+    traces = TraceStore(tmp_path / "trace.db")
+    request.addfinalizer(traces.close)
+    audit = AuditLog(path=tmp_path / "audit.jsonl", trace_store=traces)
+
+    def open_store() -> TicketStore:
+        return TicketStore(
+            persist_dir=tmp_path / "tickets",
+            clock=lambda: now,
+            audit_log=audit,
+            trace_store=traces,
+        )
+
+    store = open_store()
     ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
+    context = new_trace_context(ticket_id=ticket.id)
+    monkeypatch.setattr("state_store.store.current_trace_context", lambda: context)
+
+    def approval_traces() -> list:
+        return [
+            e.attributes
+            for e in traces.list_events(ticket.id)
+            if e.action.target == "approval_requested"
+        ]
+
     session_id = uuid4()
     store.acquire_orchestrator_lease(
         AcquireOrchestratorLeaseRequest(
@@ -211,19 +232,41 @@ def test_approval_creation_is_idempotent_and_expiry_is_durable(
         "execution_intent_digest": body.execution_intent_digest,
     }
     store._persist_ticket(ticket)
-    trace = Mock(wraps=store._trace_mutation)
-    monkeypatch.setattr(store, "_trace_mutation", trace)
-    if post_commit_failure:
+    if fault == "after_ticket_replace":
         persist = store._persist_ticket
 
         def fail_after_replace(ticket, *, require_durable: bool = False) -> None:
             persist(ticket, require_durable=require_durable)
-            raise OSError("audit emitter failed after durable replace")
+            raise OSError("ticket writer failed after durable replace")
 
         with monkeypatch.context() as patch:
             patch.setattr(store, "_persist_ticket", fail_after_replace)
             with pytest.raises(OSError, match="after durable replace"):
                 store.create_approval_request(ticket.id, body, created_by="benchmark")
+    elif fault in ("audit_write", "after_audit_insert"):
+        insert = traces.insert_event
+
+        def fail_audit(event):
+            persisted = json.loads(
+                (tmp_path / "tickets" / f"{ticket.id}.json").read_text()
+            )
+            (approval,) = persisted["custom_fields"]["approval_requests"].values()
+            assert approval["audit_pending"]
+            assert event.action.phase == "approval_requested"
+            if fault == "after_audit_insert":
+                insert(event)
+            raise TraceStoreWriteError("approval event store unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(traces, "insert_event", fail_audit)
+            with pytest.raises(TraceStoreWriteError, match="event store unavailable"):
+                store.create_approval_request(ticket.id, body, created_by="benchmark")
+        assert approval_traces() == []
+        assert len(
+            [e for e in audit.read() if e["mutation"] == "approval_requested"]
+        ) == (1 if fault == "after_audit_insert" else 0)
+        store = open_store()
+        monkeypatch.setattr("state_store.store.current_trace_context", lambda: None)
     first = store.create_approval_request(ticket.id, body, created_by="benchmark")
     second = store.create_approval_request(ticket.id, body, created_by="benchmark")
     assert first.approval_request_id == second.approval_request_id
@@ -234,11 +277,14 @@ def test_approval_creation_is_idempotent_and_expiry_is_durable(
             "validation_id": body.validation_id,
         }
     ]
-    trace.assert_called_once_with(
-        ticket.id,
-        "approval_requested",
-        attributes={"approval_request_id": first.approval_request_id},
-    )
+    assert approval_traces() == [{"approval_request_id": first.approval_request_id}]
+    (emitted,) = [
+        e
+        for e in traces.list_events(ticket.id)
+        if e.action.target == "approval_requested"
+    ]
+    assert emitted.trace_id == context.trace_id
+    assert emitted.parent_action_id == context.action_id
     distinct_waiter = body.model_copy(update={"tool_call_id": "tool-call-2"})
     third = store.create_approval_request(
         ticket.id, distinct_waiter, created_by="benchmark"
@@ -254,6 +300,69 @@ def test_approval_creation_is_idempotent_and_expiry_is_durable(
     store._clock = lambda: now + timedelta(seconds=2)
     assert store.list_approval_requests(ticket.id)[-1].status == "expired"
     assert expired.approval_request_id != first.approval_request_id
+
+
+@pytest.mark.parametrize("same_time", [False, True])
+def test_legacy_automatic_approvals_upgrade_in_creation_order(
+    tmp_path, same_time
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from providers.benchmark_identity import AUTOMATIC_APPROVAL_SUMMARY
+
+    store = TicketStore(persist_dir=tmp_path)
+    ticket = store.create_ticket(CreateTicketRequest(summary="s", description="d"))
+    validation = {
+        "validation_id": "v",
+        "execution_intent_id": "legacy-key",
+        "attempt_id": "legacy-attempt",
+    }
+    ticket.custom_fields["validated_run_file"] = validation
+    now = datetime.now(timezone.utc)
+    ids = [f"apr-{n:032x}" for n in range(3)]
+
+    def entry(key, when, creator):
+        return ApprovalRequest(
+            approval_request_id=key,
+            ticket_id=ticket.id,
+            created_at=when,
+            created_by=creator,
+            tool_call_id="execute-benchmark-autoapproval",
+            summary=AUTOMATIC_APPROVAL_SUMMARY,
+            validation_id="v",
+            presented_run_file_digest="f" * 64,
+            execution_intent_digest="e" * 64,
+        ).model_dump(mode="json")
+
+    first, second, human = ids if same_time else [ids[1], ids[0], ids[2]]
+    ticket.custom_fields["approval_requests"] = {
+        second: entry(
+            second, now if same_time else now + timedelta(seconds=1), "deployment"
+        ),
+        human: entry(human, now, "alice"),
+        first: entry(first, now, "deployment"),
+    }
+    store._persist_ticket(ticket)
+    with ThreadPoolExecutor(2) as pool:
+        a, b = pool.map(store.list_approval_requests, [ticket.id, ticket.id])
+    assert a == b == TicketStore(persist_dir=tmp_path).list_approval_requests(ticket.id)
+    records = {item.approval_request_id: item for item in a}
+    assert records[first].attempt_no == records[first].automatic_attempt_no == 1
+    assert records[first].execution_intent_id == "legacy-key"
+    assert records[first].attempt_id == "legacy-attempt"
+    assert records[first].previous_execution_intent_id is None
+    assert records[second].attempt_no == records[second].automatic_attempt_no == 2
+    assert (
+        records[second].execution_intent_id
+        == records[second].attempt_id
+        == "v:automatic:2"
+    )
+    assert records[second].previous_execution_intent_id == "legacy-key"
+    assert (
+        records[human].automatic_attempt_no
+        is records[human].execution_intent_id
+        is None
+    )
 
 
 def test_approval_creation_rejects_missing_fence(tmp_path):

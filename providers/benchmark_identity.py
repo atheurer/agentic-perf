@@ -21,6 +21,12 @@ def legacy_automatic_approval(approval: dict) -> bool:
     return (
         approval.get("kind", "benchmark_run_file") == "benchmark_run_file"
         and approval.get("summary") == AUTOMATIC_APPROVAL_SUMMARY
+        and approval.get("created_by") == "deployment"
+        and (
+            approval.get("tool_call_id") == "execute-benchmark-autoapproval"
+            or approval.get("resolution_reason")
+            == "automatic approval per user_pre_run_approval=false"
+        )
         and all(
             approval.get(key) is None
             for key in ("automatic_attempt_no", "attempt_id", "execution_intent_id")

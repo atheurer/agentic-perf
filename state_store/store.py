@@ -508,6 +508,34 @@ class TicketStore:
             critical=True,
         )
 
+    def _mutation_event(
+        self,
+        ticket_id: str,
+        mutation: str,
+        *,
+        rejected: bool = False,
+        attributes: dict | None = None,
+    ) -> TraceEventV1 | None:
+        context = current_trace_context()
+        if self._trace_store is None or context is None:
+            return None
+        child = child_context(context)
+        return TraceEventV1(
+            ticket_id=ticket_id,
+            agent_id=context.agent_id,
+            invocation_id=context.invocation_id,
+            trace_id=child.trace_id,
+            action_id=child.action_id,
+            parent_action_id=child.parent_action_id,
+            action=ActionDescriptor(type=ActionType.STATE, target=mutation),
+            lifecycle=LifecycleDescriptor(
+                state=LifecycleState.REJECTED if rejected else LifecycleState.COMPLETED
+            ),
+            duration_ms=0,
+            outcome=OperationOutcome.REJECTED if rejected else OperationOutcome.SUCCESS,
+            attributes=attributes,
+        )
+
     def _trace_mutation(
         self,
         ticket_id: str,
@@ -517,32 +545,12 @@ class TicketStore:
         attributes: dict | None = None,
     ) -> None:
         """Persist a state outcome under the request context when available."""
-        context = current_trace_context()
-        if self._trace_store is None or context is None:
-            return
-        child = child_context(context)
         try:
-            self._trace_store.insert_event_result(
-                TraceEventV1(
-                    ticket_id=ticket_id,
-                    agent_id=context.agent_id,
-                    invocation_id=context.invocation_id,
-                    trace_id=child.trace_id,
-                    action_id=child.action_id,
-                    parent_action_id=child.parent_action_id,
-                    action=ActionDescriptor(type=ActionType.STATE, target=mutation),
-                    lifecycle=LifecycleDescriptor(
-                        state=LifecycleState.REJECTED
-                        if rejected
-                        else LifecycleState.COMPLETED
-                    ),
-                    duration_ms=0,
-                    outcome=OperationOutcome.REJECTED
-                    if rejected
-                    else OperationOutcome.SUCCESS,
-                    attributes=attributes,
-                )
+            event = self._mutation_event(
+                ticket_id, mutation, rejected=rejected, attributes=attributes
             )
+            if event is not None:
+                self._trace_store.insert_event_result(event)
         except Exception:
             logger.exception("failed to persist state mutation trace")
 
@@ -893,7 +901,11 @@ class TicketStore:
             ticket = self._load_deferred(ticket_id)
         if ticket is None:
             raise TicketNotFound(f"Ticket {ticket_id} not found")
-        if ticket.custom_fields.get("approval_requests"):
+        if isinstance(ticket.custom_fields.get("approval_requests"), dict):
+            for key, entry in ticket.custom_fields["approval_requests"].items():
+                if isinstance(entry, dict) and entry.get("audit_pending"):
+                    self._record_approval_requested(ticket, key)
+                    ticket = self._tickets[ticket_id]
             return self._upgrade_legacy_automatic_approvals(ticket)
         return ticket
 
@@ -2628,7 +2640,10 @@ class TicketStore:
                     "attempt_id": attempt_id,
                     "execution_intent_id": intent_id,
                     "previous_execution_intent_id": (
-                        previous[-1].get("execution_intent_id")
+                        max(
+                            reversed(previous),
+                            key=lambda item: item.get("attempt_no") or 0,
+                        ).get("execution_intent_id")
                         or validation.get("execution_intent_id")
                         or request.validation_id
                     )
@@ -2666,34 +2681,56 @@ class TicketStore:
                 ),
             )
             working = ticket.model_copy(deep=True)
-            working.custom_fields["approval_requests"][approval_id] = (
-                approval.model_dump(mode="json")
+            entry = approval.model_dump(mode="json")
+            pending = {}
+            if self._audit is not None:
+                audit = self._audit.prepare_event(
+                    "approval_requested",
+                    ticket_id,
+                    {
+                        "approval_request_id": approval_id,
+                        "validation_id": request.validation_id,
+                    },
+                )
+                pending["audit"] = audit.model_dump(mode="json")
+            trace = self._mutation_event(
+                ticket_id,
+                "approval_requested",
+                attributes={"approval_request_id": approval_id},
             )
+            if trace is not None:
+                pending["trace"] = trace.model_dump(mode="json")
+            if pending:
+                entry["audit_pending"] = pending
+            working.custom_fields["approval_requests"][approval_id] = entry
             working.updated_at = datetime.now(timezone.utc)
             self._persist_iteration_ticket(
                 working,
-                on_commit=lambda: self._record_approval_requested(
-                    ticket_id, approval_id, request.validation_id
-                ),
+                on_commit=lambda: self._record_approval_requested(working, approval_id),
             )
             return approval
 
-    def _record_approval_requested(
-        self, ticket_id: str, approval_id: str, validation_id: str
-    ) -> None:
-        self._audit_log(
-            "approval_requested",
-            ticket_id,
-            {
-                "approval_request_id": approval_id,
-                "validation_id": validation_id,
-            },
+    def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
+        pending = ticket.custom_fields["approval_requests"][approval_id].get(
+            "audit_pending"
         )
-        self._trace_mutation(
-            ticket_id,
-            "approval_requested",
-            attributes={"approval_request_id": approval_id},
-        )
+        if not pending:
+            return
+        # Resubmit the exact committed envelopes. Either insert and the final
+        # ticket replacement may have succeeded before reporting an error.
+        if "audit" in pending:
+            if self._audit is None:
+                raise RuntimeError("Approval audit store is unavailable")
+            self._audit.write_prepared(TraceEventV1.model_validate(pending["audit"]))
+        if "trace" in pending:
+            if self._trace_store is None:
+                raise RuntimeError("Approval trace store is unavailable")
+            self._trace_store.insert_event_result(
+                TraceEventV1.model_validate(pending["trace"])
+            )
+        cleared = ticket.model_copy(deep=True)
+        del cleared.custom_fields["approval_requests"][approval_id]["audit_pending"]
+        self._persist_iteration_ticket(cleared)
 
     def _cancel_pending_approvals_unlocked(
         self, ticket: Ticket, *, reason: str, validation_id: str | None = None
@@ -2888,30 +2925,41 @@ class TicketStore:
         approvals = fields["approval_requests"]
         if not isinstance(approvals, dict):
             return ticket
-        working = None
-        for key, approval in approvals.items():
-            if not isinstance(approval, dict) or not legacy_automatic_approval(
-                approval
-            ):
-                continue
-            records = (fields.get("benchmark_validations") or {}).get("records") or {}
+        legacy = [
+            (key, approval)
+            for key, approval in approvals.items()
+            if isinstance(approval, dict) and legacy_automatic_approval(approval)
+        ]
+        if not legacy:
+            return ticket
+        legacy.sort(
+            key=lambda item: (datetime.fromisoformat(item[1]["created_at"]), item[0])
+        )
+        records = (fields.get("benchmark_validations") or {}).get("records") or {}
+        previous: dict[str, tuple[int, str]] = {}
+        working = ticket.model_copy(deep=True)
+        for key, approval in legacy:
             validation_id = approval["validation_id"]
             validation = (
                 records.get(validation_id) or fields.get("validated_run_file") or {}
             )
             if validation.get("validation_id") != validation_id:
                 continue
-            if working is None:
-                working = ticket.model_copy(deep=True)
+            number, predecessor = previous.get(validation_id, (0, None))
+            number += 1
+            intent = validation.get("execution_intent_id") or validation_id
+            attempt = validation.get("attempt_id") or validation_id
+            if number > 1:
+                attempt = intent = f"{validation_id}:automatic:{number}"
             working.custom_fields["approval_requests"][key].update(
-                automatic_attempt_no=1,
-                attempt_no=1,
-                attempt_id=validation.get("attempt_id") or validation_id,
-                execution_intent_id=validation.get("execution_intent_id")
-                or validation_id,
-                previous_execution_intent_id=None,
+                automatic_attempt_no=number,
+                attempt_no=number,
+                attempt_id=attempt,
+                execution_intent_id=intent,
+                previous_execution_intent_id=predecessor,
             )
-        if working is None:
+            previous[validation_id] = (number, intent)
+        if not previous:
             return ticket
         self._persist_iteration_ticket(working)
         return working

@@ -1252,18 +1252,29 @@ async def test_answered_request_is_not_remediated(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("state", "reason"),
+    ("state", "outcome", "status", "retry", "reason"),
     [
-        (None, "attempt_not_found"),
-        ("pending", "attempt_in_progress"),
-        ("indeterminate_pending", "attempt_in_progress"),
-        ("different_hash", "attempt_request_hash_mismatch"),
-        ("terminal", "attempt_not_failed"),
+        (None, None, None, False, None),
+        (None, None, None, True, "attempt_not_started"),
+        ("pending", None, None, False, "attempt_in_progress"),
+        ("pending", None, None, True, "attempt_in_progress"),
+        ("indeterminate_pending", None, None, True, "attempt_in_progress"),
+        ("different_hash", None, None, True, "attempt_request_hash_mismatch"),
+        ("terminal", "indeterminate", "failed", False, "attempt_indeterminate"),
+        ("terminal", "indeterminate", "failed", True, "attempt_indeterminate"),
+        ("terminal", None, "failed", False, "attempt_indeterminate"),
+        ("terminal", None, "failed", True, "attempt_indeterminate"),
+        ("terminal", "success", "failed", True, "attempt_not_failed"),
+        ("terminal", "success", "completed", False, None),
+        *(
+            ("terminal", "failure", status, True, None)
+            for status in ("failed", "partial", "unavailable", "rejected")
+        ),
     ],
 )
-async def test_automatic_retry_classifies_predecessor(
-    tmp_path, monkeypatch, state, reason
-):
+async def test_successor_classifies_predecessor(
+    tmp_path, monkeypatch, state, outcome, status, retry, reason
+) -> None:
     record, _ = _crucible_fixture(tmp_path, monkeypatch)
     previous = {"approval_request_id": "apr-1"}
 
@@ -1272,16 +1283,23 @@ async def test_automatic_retry_classifies_predecessor(
             return None
         return {
             "state": state,
+            "terminal_outcome": outcome,
             "request_hash": "other" if state == "different_hash" else self.request_hash,
             "external_ids": previous,
-            "result_descriptor": {"benchmark_result": {"status": "completed"}},
+            "result_descriptor": {"benchmark_result": {"status": status}},
         }
 
     monkeypatch.setattr(_BenchmarkOperation, "read_state", lookup)
     payload = await benchmark_server._predecessor_rejection(
-        record, previous, "controller", "crucible", require_failure=True
+        record, previous, "controller", "crucible", require_failure=retry
     )
-    assert json.loads(payload)["reason_code"] == reason
+    if reason is None:
+        assert payload is None
+    else:
+        rejection = json.loads(payload)
+        assert rejection["reason_code"] == reason
+        if reason == "attempt_indeterminate":
+            assert "reconcile" in rejection["message"].lower()
 
 
 @pytest.mark.parametrize("bound", [None, "apr-1"])
@@ -1514,12 +1532,14 @@ async def test_failed_run_reauthorization_and_receipt(
             assert conflict.status_code == 409
             return {"approval_request_id": approval_id}
 
-    async def execute(**kwargs):
-        return json.loads(
-            await benchmark_server.execute_benchmark(
-                "controller", validation_id="val-788", **kwargs
+    async def execute(**kwargs) -> dict:
+        # A broken gate can send a second caller into the held poll or launch.
+        async with asyncio.timeout(5):
+            return json.loads(
+                await benchmark_server.execute_benchmark(
+                    "controller", validation_id="val-788", **kwargs
+                )
             )
-        )
 
     def remove_attempt_fields() -> dict:
         ticket_state = store.get_ticket(ticket.id)

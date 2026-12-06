@@ -76,6 +76,7 @@ from providers.benchmark_identity import (
     attempt_record,
     comparison_fingerprint,
     comparison_step_requested,
+    legacy_automatic_approval,
 )
 from providers.benchmark_identity import (
     benchmark_intent_identity as _benchmark_intent_identity,
@@ -1695,7 +1696,7 @@ async def _predecessor_rejection(
     *,
     require_failure: bool,
 ) -> str | None:
-    """A new attempt can claim only after its predecessor reaches a durable terminal state."""
+    """Gate successors on the durable launch state of their predecessor."""
     execution = attempt_record(validation, previous)
     ticket_id = os.environ.get("TICKET_ID", "")
     key, digest, _ = _benchmark_intent_identity(
@@ -1721,23 +1722,34 @@ async def _predecessor_rejection(
             }
         )
     if operation is None:
-        reason = "attempt_not_found"
+        if not require_failure:
+            return None
+        reason = "attempt_not_started"
     elif operation.get("request_hash") != digest:
         reason = "attempt_request_hash_mismatch"
     elif operation.get("state") != "terminal":
         reason = "attempt_in_progress"
+    elif operation.get("terminal_outcome") not in {
+        "success",
+        "failure",
+        "cancelled",
+        "rejected",
+    }:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "attempt_indeterminate",
+                "operation_id": key,
+                "message": "Reconcile the predecessor with the controller before starting another attempt.",
+            }
+        )
     elif require_failure:
         binding_error = _replay_binding_error(
             operation, previous["approval_request_id"], execution
         )
         if binding_error:
             return binding_error
-        descriptor = operation.get("result_descriptor") or {}
-        result = descriptor.get("benchmark_result") or descriptor.get("result") or {}
-        if (
-            isinstance(result, dict)
-            and _replay_operation_result(ticket_id, result).get("status") == "failed"
-        ):
+        if operation["terminal_outcome"] == "failure":
             return None
         reason = "attempt_not_failed"
     else:
@@ -3806,7 +3818,10 @@ async def _autoconsume_runfile_approval(
     def same_automatic_intent(item: Any) -> bool:
         return (
             isinstance(item, dict)
-            and (item.get("automatic_attempt_no") or 1) == automatic_attempt_no
+            and (
+                item.get("automatic_attempt_no") == automatic_attempt_no
+                or (automatic_attempt_no == 1 and legacy_automatic_approval(item))
+            )
             and all(item.get(key) == value for key, value in intent_binding.items())
         )
 
@@ -4410,6 +4425,9 @@ async def execute_benchmark(
     the legacy runfile argument until they gain the same validation contract.
     To retry a failed automatic run, pass its approval_request_id as
     retry_after_approval_id. Re-delivering that retry resumes the same attempt.
+    A new authorization may follow an unstarted predecessor. A retry requires
+    a terminal failure. A running predecessor blocks both paths, and an
+    indeterminate predecessor requires reconciliation before either can launch.
     """
     global _ticket
     await _ensure_init()
