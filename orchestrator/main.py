@@ -13,7 +13,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
@@ -24,6 +24,7 @@ from agents.base import AgentAbortedError, HITLDriftError
 from agents.server_utils import build_skill_provider_async
 from paths import AGENTIC_PERF_HOME, LOCK_FILE, TRACE_SPOOL_DIR, resolve_state_store
 from providers.benchmark_identity import (
+    attempt_record,
     benchmark_intent_identity,
     comparison_fingerprint,
     comparison_step_requested,
@@ -723,14 +724,46 @@ def _comparison_operation_identity(
         "execution_plan_fingerprint"
     ):
         return None
+    return _validated_operation_identity(ticket_id, record)
+
+
+def _validated_operation_identity(
+    ticket_id: str, record: dict
+) -> tuple[str, str, dict]:
     return benchmark_intent_identity(
         ticket_id,
-        validation_id,
+        record["validation_id"],
         record,
         record["controller"],
         record["harness"],
         record.get("run_command") or "crucible run",
     )[:2] + (record,)
+
+
+def _comparison_attempts(
+    ticket_id: str, fields: dict, legacy_identity: tuple[str, str, dict]
+) -> Iterator[tuple[str, str, dict]]:
+    """Check consumed approvals newest first, including pre-upgrade executions."""
+    legacy_key, _, record = legacy_identity
+    approvals = sorted(
+        (
+            item
+            for item in (fields.get("approval_requests") or {}).values()
+            if isinstance(item, dict)
+            and item.get("validation_id") == record["validation_id"]
+            and item.get("kind") == "benchmark_run_file"
+            and item.get("consumed_at")
+            and item.get("execution_intent_id")
+        ),
+        key=lambda item: item.get("attempt_no") or 0,
+        reverse=True,
+    )
+    for approval in approvals:
+        execution = attempt_record(record, approval)
+        identity = _validated_operation_identity(ticket_id, execution)
+        if identity[0] != legacy_key:
+            yield identity
+    yield legacy_identity
 
 
 def _comparison_receipt(
@@ -759,6 +792,11 @@ def _comparison_receipt(
     ):
         return None
     return {
+        **(
+            {"execution_intent_id": validation["execution_intent_id"]}
+            if validation.get("execution_intent_id")
+            else {}
+        ),
         "runfile_fingerprint": comparison_fingerprint(validation),
         "runfile": validation["run_file"],
         "validation_id": validation["validation_id"],
@@ -787,6 +825,11 @@ def _capture_step_results(
             else None
         )
         return {
+            **(
+                {"execution_intent_id": comparison_receipt["execution_intent_id"]}
+                if comparison_receipt and comparison_receipt.get("execution_intent_id")
+                else {}
+            ),
             "run_id": cf.get("run_id", ""),
             "benchmark_status": cf.get("benchmark_status", ""),
             "benchmark_duration": cf.get("benchmark_duration"),
@@ -1130,21 +1173,25 @@ async def _advance_plan(
                 else None
             )
             if identity is not None:
-                key, request_hash, validation = identity
-                try:
-                    op_response = await client.get(
-                        f"{store_url}/api/v1/traces/operations",
-                        params={"operation_key": key},
-                    )
-                    if op_response.status_code == 200:
-                        operation = op_response.json().get("operation") or {}
-                        comparison_receipt = _comparison_receipt(
-                            validation, cf, key, request_hash, operation
+                for key, request_hash, validation in _comparison_attempts(
+                    ticket_id, cf, identity
+                ):
+                    try:
+                        op_response = await client.get(
+                            f"{store_url}/api/v1/traces/operations",
+                            params={"operation_key": key},
                         )
-                except (httpx.HTTPError, ValueError, TypeError):
-                    logger.warning(
-                        "Could not verify benchmark operation for %s", ticket_id
-                    )
+                        if op_response.status_code == 200:
+                            operation = op_response.json().get("operation") or {}
+                            comparison_receipt = _comparison_receipt(
+                                validation, cf, key, request_hash, operation
+                            )
+                            if comparison_receipt:
+                                break
+                    except (httpx.HTTPError, ValueError, TypeError):
+                        logger.warning(
+                            "Could not verify benchmark operation for %s", ticket_id
+                        )
             if comparison_receipt is None:
                 response = await client.post(
                     f"{store_url}/api/v1/tickets/{ticket_id}/transition",

@@ -209,6 +209,12 @@ class ApprovalRequest(BaseModel):
     session_id: str | None = None
     session_epoch: str | None = None
     validation_id: str
+    creation_request_hash: str | None = None
+    attempt_no: int | None = None
+    attempt_id: str | None = None
+    execution_intent_id: str | None = None
+    previous_execution_intent_id: str | None = None
+    automatic_attempt_no: int | None = None
     presented_run_file_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     execution_intent_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     summary: str = ""
@@ -237,6 +243,7 @@ class ApprovalRequest(BaseModel):
 
 class CreateApprovalRequest(BaseModel):
     kind: Literal["benchmark_run_file", "kernel_change"] = "benchmark_run_file"
+    automatic_attempt_no: int | None = Field(default=None, gt=0)
     validation_id: str = Field(min_length=1, max_length=255)
     presented_run_file_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     execution_intent_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -530,6 +537,7 @@ class ValidationRecordV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     validation_id: str = Field(pattern=r"^val-[a-f0-9]{32}$")
+    approval_scoped_attempts: bool = False
     # Wave-7 execution fencing binds a durable operation to the validation
     # that authorized it.  Keep these optional so validation records created
     # before that extension remain readable and addressable.

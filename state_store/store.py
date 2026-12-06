@@ -2409,6 +2409,10 @@ class TicketStore:
             fields = ticket.custom_fields
             derived_roles: dict[str, list[str]] | None = None
             if request.kind == "kernel_change":
+                if request.automatic_attempt_no is not None:
+                    raise ValueError(
+                        "automatic benchmark attempts require a run-file approval"
+                    )
                 # A kernel change binds to the immutable intent record the
                 # provisioning server persisted; both digests carry the
                 # intent digest so the shared resolve/consume paths work
@@ -2489,13 +2493,36 @@ class TicketStore:
             if not isinstance(raw, dict):
                 raise ValueError("approval request state is malformed")
             self._expire_pending_approvals_unlocked(ticket)
+            request_hash = hashlib.sha256(
+                json.dumps(
+                    request.model_dump(mode="json"),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
             for value in raw.values():
                 if not isinstance(value, dict):
                     continue
                 existing = ApprovalRequest.model_validate(value)
                 if (
+                    existing.creation_request_hash
+                    and request.invocation_id
+                    and request.tool_call_id
+                    and existing.validation_id == request.validation_id
+                    and existing.invocation_id == request.invocation_id
+                    and existing.tool_call_id == request.tool_call_id
+                    and existing.claim_id == request.claim_id
+                    and existing.automatic_attempt_no == request.automatic_attempt_no
+                ):
+                    if existing.creation_request_hash != request_hash:
+                        raise ValueError(
+                            "approval delivery has different request content"
+                        )
+                    return existing
+                if (
                     existing.status == "pending"
                     and existing.kind == request.kind
+                    and existing.automatic_attempt_no == request.automatic_attempt_no
                     and existing.validation_id == request.validation_id
                     and existing.presented_run_file_digest
                     == request.presented_run_file_digest
@@ -2544,7 +2571,54 @@ class TicketStore:
             else:
                 bound_session_id = request.session_id
                 bound_session_epoch = request.session_epoch
+            attempt = {}
+            if request.kind == "benchmark_run_file":
+                previous = [
+                    item
+                    for item in raw.values()
+                    if item.get("validation_id") == request.validation_id
+                    and item.get("kind", "benchmark_run_file") == request.kind
+                ]
+                number = len(previous) + 1
+                intent_id = f"{request.validation_id}:{approval_id}"
+                attempt_id = intent_id
+                if request.automatic_attempt_no is not None:
+                    auto_count = sum(
+                        item.get("automatic_attempt_no") is not None
+                        for item in previous
+                    )
+                    if (ticket.custom_fields.get("directives") or {}).get(
+                        "user_pre_run_approval"
+                    ) is not False or request.automatic_attempt_no != auto_count + 1:
+                        raise ValueError(
+                            "automatic approval attempt does not match ticket state"
+                        )
+                    if request.automatic_attempt_no == 1 and not validation.get(
+                        "approval_scoped_attempts"
+                    ):
+                        # An in-flight automatic operation may already own this legacy key.
+                        intent_id = (
+                            validation.get("execution_intent_id")
+                            or request.validation_id
+                        )
+                        attempt_id = (
+                            validation.get("attempt_id") or request.validation_id
+                        )
+                attempt = {
+                    "creation_request_hash": request_hash,
+                    "attempt_no": number,
+                    "attempt_id": attempt_id,
+                    "execution_intent_id": intent_id,
+                    "previous_execution_intent_id": (
+                        previous[-1].get("execution_intent_id")
+                        or validation.get("execution_intent_id")
+                        or request.validation_id
+                    )
+                    if previous
+                    else None,
+                }
             approval = ApprovalRequest(
+                **attempt,
                 approval_request_id=approval_id,
                 ticket_id=ticket_id,
                 created_by=created_by,
@@ -2573,9 +2647,12 @@ class TicketStore:
                     or (claim.get("claim_id") if isinstance(claim, dict) else None)
                 ),
             )
-            raw[approval_id] = approval.model_dump(mode="json")
-            ticket.updated_at = datetime.now(timezone.utc)
-            self._persist_ticket(ticket)
+            working = ticket.model_copy(deep=True)
+            working.custom_fields["approval_requests"][approval_id] = (
+                approval.model_dump(mode="json")
+            )
+            working.updated_at = datetime.now(timezone.utc)
+            self._persist_iteration_ticket(working)
             self._audit_log(
                 "approval_requested",
                 ticket_id,

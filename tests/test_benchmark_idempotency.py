@@ -1293,3 +1293,265 @@ async def test_terminal_replay_requires_matching_request_hash(tmp_path, monkeypa
     # No replay of the mismatched terminal record; execution continued
     # down its normal validation path (which rejects in the fixture).
     assert result.get("existing_operation") is not True
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_failed_run_reauthorization_and_receipt(tmp_path, monkeypatch, automatic):
+    """Exercise the approval API, controller adapter, registry and comparison reader together."""
+    from uuid import uuid4
+
+    import httpx
+    from fastapi import Depends, FastAPI
+
+    from orchestrator.main import (
+        _comparison_attempts,
+        _comparison_operation_identity,
+        _comparison_receipt,
+    )
+    from providers.execution.http import AuditedAsyncHTTPClient
+    from state_store.api.router import api_router
+    from state_store.auth import make_auth_dependency
+    from state_store.models import AcquireOrchestratorLeaseRequest, CreateTicketRequest
+    from state_store.store import TicketStore
+    from state_store.trace_store import TraceStore
+    from tests.test_benchmark_comparison_identity import _advance, _example
+
+    record, calls = _crucible_fixture(
+        tmp_path,
+        monkeypatch,
+        statuses=[
+            {
+                "state": state,
+                "result_status": "available",
+                "cdm_run_id": f"cdm-{number}",
+                "rickshaw_run_id": f"rickshaw-{number}",
+                "run_directory": f"/runs/{number}",
+            }
+            for number, state in enumerate(("failed", "completed"), 1)
+        ],
+    )
+    store = TicketStore(persist_dir=tmp_path / "tickets")
+    ticket = store.create_ticket(CreateTicketRequest(summary="Retry", description=""))
+    fields = ticket.custom_fields
+    fields.update(benchmark_server._ticket["custom_fields"])
+    comparison, _, _ = _example()
+    fields["execution_plan"] = comparison["execution_plan"]
+    fields["directives"] = {"user_pre_run_approval": not automatic}
+    record.update(
+        approval_scoped_attempts=True,
+        execution_intent_digest="e" * 64,
+        execution_plan_step_id="0",
+        execution_plan_fingerprint=benchmark_server._execution_plan_fingerprint(fields),
+        crucible_idempotency_key=f"{ticket.id}:crucible:val-788",
+    )
+    session = uuid4()
+    store.acquire_orchestrator_lease(
+        AcquireOrchestratorLeaseRequest(
+            session_id=session,
+            instance_name="test",
+            host="localhost",
+            pid=1,
+            process_start_id="retry-test",
+            ttl_seconds=60,
+        )
+    )
+    claim = store.claim_ticket(ticket.id, "benchmark", session_id=session, epoch=1)[
+        "claim_id"
+    ]
+    for key, value in {
+        "TICKET_ID": ticket.id,
+        "AGENTIC_PERF_ORCHESTRATOR_SESSION_ID": str(session),
+        "AGENTIC_PERF_ORCHESTRATOR_EPOCH": "1",
+        "AGENTIC_PERF_CLAIM_ID": claim,
+        "AGENTIC_PERF_TRACE_ID": "a" * 32,
+        "AGENTIC_PERF_TRACE_INVOCATION_ID": "b" * 32,
+        "AGENTIC_PERF_TRACE_ACTION_ID": "c" * 16,
+    }.items():
+        monkeypatch.setenv(key, value)
+    app = FastAPI()
+    app.state.store = store
+    app.state.multi_user = False
+    app.include_router(
+        api_router, dependencies=[Depends(make_auth_dependency("service"))]
+    )
+
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    def client(**kwargs):
+        headers = {**kwargs.pop("headers", {}), "Authorization": "Bearer service"}
+        return AuditedAsyncHTTPClient(
+            emit=emit,
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://store",
+            headers=headers,
+            **kwargs,
+        )
+
+    monkeypatch.setattr("providers.execution.AuditedAsyncHTTPClient", client)
+    paused = False
+
+    async def active(**kwargs):
+        data = store.get_ticket(ticket.id).model_dump(mode="json")
+        if (snapshot := kwargs.get("ticket_snapshot")) is not None:
+            snapshot.update(data)
+        return {"status": "rejected"} if paused else data
+
+    monkeypatch.setattr(server_utils, "assert_ticket_active", active)
+    monkeypatch.setattr(benchmark_server, "_ticket", await active())
+
+    async def authorize(number):
+        from providers.tracing import current_trace_context
+
+        invocation = str(current_trace_context().invocation_id)
+        tool_id = f"tool-{number}"
+        async with client(
+            headers={
+                **server_utils.ticket_state_headers(),
+                "X-Agentic-Perf-Invocation-Id": invocation,
+                "X-Agentic-Perf-Tool-Call-Id": tool_id,
+            }
+        ) as api:
+            url = f"/api/v1/tickets/{ticket.id}/approvals"
+            body = dict(
+                validation_id="val-788",
+                presented_run_file_digest=record["runfile_fingerprint"],
+                execution_intent_digest="e" * 64,
+                invocation_id=invocation,
+                tool_call_id=tool_id,
+                session_id=str(session),
+                session_epoch="1",
+                waiter_owner=invocation,
+                claim_id=claim,
+                ticket_attempt=claim,
+                execution_intent_id="forged",
+            )
+            response = await api.post(url + "/mint", json=body)
+            assert response.status_code == 200, response.text
+            entry = response.json()
+            assert entry["execution_intent_id"] != "forged"
+            assert entry == (await api.post(url + "/mint", json=body)).json()
+            approval_id = entry["approval_request_id"]
+            (
+                await api.post(
+                    f"{url}/{approval_id}/resolve", json={"decision": "approved"}
+                )
+            ).raise_for_status()
+            again = await api.post(url + "/mint", json=body)
+            assert again.json()["approval_request_id"] == approval_id
+            conflict = await api.post(
+                url + "/mint", json={**body, "summary": "changed"}
+            )
+            assert conflict.status_code == 409
+            return {"approval_request_id": approval_id}
+
+    async def execute(**kwargs):
+        return json.loads(
+            await benchmark_server.execute_benchmark(
+                "controller", validation_id="val-788", **kwargs
+            )
+        )
+
+    first = await execute(**({} if automatic else await authorize(1)))
+    assert first["status"] == "failed", first
+    paused = True
+    replay = await execute(approval_request_id=first["approval_request_id"])
+    assert replay["existing_operation"] and replay["run_id"] == "cdm-1"
+    assert replay["message"].startswith("Replayed")
+    assert (await execute(approval_request_id="unknown"))[
+        "reason_code"
+    ] == "unknown_approval"
+    paused = False
+    retry = (
+        {"retry_after_approval_id": first["approval_request_id"]}
+        if automatic
+        else await authorize(2)
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_launch():
+        entered.set()
+        await release.wait()
+
+    benchmark_server._crucible_mcp.launch = hold_launch
+    launching = asyncio.create_task(execute(**retry))
+    try:
+        await _wait_for_event_or_producer(
+            entered, launching, operation="second attempt"
+        )
+        assert (await execute(**retry))["reason_code"] == "existing_operation"
+        if not automatic:
+            # A third authorization races the unresolved second start.
+            outstanding = store.get_ticket(ticket.id).custom_fields[
+                "host_bindings_launch_fence"
+            ]
+            blocked = await execute(**await authorize(3))
+            assert blocked["reason_code"] == "host_bindings_launch_fence_failed"
+            assert blocked["launch_fence_id"] != outstanding["launch_id"]
+            assert (
+                store.get_ticket(ticket.id).custom_fields["host_bindings_launch_fence"]
+                == outstanding
+            )
+    finally:
+        release.set()
+        second = await launching
+    assert second["status"] == "completed", second
+    assert second["attempt_no"] == 2
+    assert second["previous_execution_intent_id"] == first["execution_intent_id"]
+    duplicate = await execute(**retry)
+    assert duplicate["existing_operation"] and duplicate["run_id"] == "cdm-2"
+    assert (
+        len({args["idempotency_key"] for name, args in calls if name == "launch"}) == 2
+    )
+    assert len([name for name, args in calls if name == "launch"]) == 2
+
+    cf = (await active())["custom_fields"]
+    cf.update(
+        benchmark_execution_validation_id="val-788",
+        run_id="cdm-2",
+        benchmark_status="completed",
+    )
+    identity = _comparison_operation_identity(
+        ticket.id, cf["execution_plan"]["steps"][0], cf
+    )
+    trace = TraceStore(tmp_path / "trace.db")
+    try:
+        attempts = list(_comparison_attempts(ticket.id, cf, identity))
+        for result in (second, first):
+            key, digest, validation = next(
+                item
+                for item in attempts
+                if item[2]["execution_intent_id"] == result["execution_intent_id"]
+            )
+            op = trace.get_operation(key).__dict__
+            assert op["request_hash"] == digest
+            ids = op["external_ids"]
+            number = result["attempt_no"]
+            assert ids["crucible_mcp_job_id"] == f"mcp-job-{number}"
+            assert ids["cdm_run_id"] == result["run_id"] == f"cdm-{number}"
+            assert result["run_path"] == f"/runs/{number}"
+            if number == 2:
+                advanced = await _advance(monkeypatch, cf, op, ticket_id=ticket.id)
+                plan = advanced.patches[0][1]["json"]["fields"]["execution_plan"]
+                assert plan["steps"][0]["results"]["run_id"] == "cdm-2"
+            assert bool(_comparison_receipt(validation, cf, key, digest, op)) == (
+                number == 2
+            )
+    finally:
+        trace.close()
+
+    mint_actions = {}
+    for event in events:
+        if event.action.target.endswith("/approvals/mint"):
+            mint_actions.setdefault(event.action_id, []).append(
+                event.lifecycle.state.value
+            )
+    assert mint_actions
+    assert all(
+        len(states) == 2
+        and states[0] == "requested"
+        and states[1] in {"completed", "failed"}
+        for states in mint_actions.values()
+    )

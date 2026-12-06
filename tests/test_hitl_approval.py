@@ -210,6 +210,7 @@ def test_approval_creation_is_idempotent_and_expiry_is_durable(tmp_path):
     assert third.approval_request_id != first.approval_request_id
 
     expiring = body.model_copy(update={"expires_at": now + timedelta(seconds=1)})
+    ticket = store.get_ticket(ticket.id)
     ticket.custom_fields["validated_run_file"]["validation_id"] = "val-" + "b" * 32
     expiring = expiring.model_copy(update={"validation_id": "val-" + "b" * 32})
     store._persist_ticket(ticket)
@@ -393,6 +394,7 @@ class TestApprovalResolutionIdempotency:
                 "resolved_at": datetime.now(timezone.utc),
             }
         )
+        ticket = store.get_ticket(ticket.id)
         raw = ticket.custom_fields.get("approval_requests", {})
         raw[approval.approval_request_id] = expired.model_dump(mode="json")
         store._persist_ticket(ticket)

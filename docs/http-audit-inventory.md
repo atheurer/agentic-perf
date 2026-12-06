@@ -21,3 +21,13 @@ below.  These exclusions are deliberately per-file, not directory-wide:
 Every listed exclusion must remain narrow and be removed when that caller gets
 a ticket-bound lifecycle.  Production files not listed above must not create a
 direct `httpx` client.
+
+`POST /api/v1/tickets/{ticket_id}/approvals/mint` shares the fenced
+`create_approval` handler with `POST /approvals`. A benchmark approval
+persists its attempt number, execution intent and predecessor in the protected
+approval record. Automatic execution mints through the audited HTTP client.
+A repeated mint with the same delivery identity and request hash returns the
+original approval. After a failed automatic execution, passing its approval ID
+as `retry_after_approval_id` requests the next attempt. An ordinary reconnect
+returns the recorded result. The controller key and host-binding fence follow
+the execution intent through launch and reconciliation.

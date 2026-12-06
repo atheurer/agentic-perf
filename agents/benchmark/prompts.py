@@ -180,7 +180,9 @@ APPROVAL_STEP_AUTO = """\
 7. **Automatic approval** — The user has opted out of pre-run
    approval. The execution tool creates and consumes the durable
    run-file approval automatically. Proceed directly to execution
-   without a human pause.\
+   without a human pause. To authorize another attempt after a failure,
+   pass the failed run's approval_request_id as retry_after_approval_id.
+   A repeated delivery of the same attempt returns its recorded result.\
 """
 
 APPROVAL_STEP_SKIP = """\

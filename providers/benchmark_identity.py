@@ -13,6 +13,17 @@ def _digest(value: dict[str, Any]) -> str:
     ).hexdigest()
 
 
+def attempt_record(record: dict, approval: dict) -> dict:
+    """Scope only the identity fields; execution inputs stay validation-owned."""
+    if not approval.get("execution_intent_id"):
+        return record
+    return {
+        **record,
+        "execution_intent_id": approval["execution_intent_id"],
+        "attempt_id": approval["attempt_id"],
+    }
+
+
 def benchmark_intent_identity(
     ticket_id: str,
     validation_id: str,

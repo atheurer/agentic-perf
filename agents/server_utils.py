@@ -2720,6 +2720,8 @@ async def assert_ticket_active(
     ticket_id: str | None = None,
     state_store_url: str | None = None,
     expected_status: str | None = None,
+    *,
+    ticket_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check that the ticket is still in an active, expected status.
 
@@ -2757,6 +2759,9 @@ async def assert_ticket_active(
         )
         r.raise_for_status()
         ticket = r.json()
+
+    if ticket_snapshot is not None:
+        ticket_snapshot.update(ticket)
 
     cf = ticket.get("custom_fields", {})
     status = ticket.get("status", "")
