@@ -580,6 +580,16 @@ def test_active_gate_requires_hosts():
         {"xps": []},
         {"channels": False},
         {"mtu": 0},
+        {"hooks": []},
+        {"qdisc": "fq", "hook_records": [["clsact", "ffff:", "unknown"]]},
+        {"qdisc": "fq", "hook_records": [["clsact", "ffff:0:1", "ffff:fff1"]]},
+        {"qdisc": "fq", "hooks": ["clsact", "clsact"]},
+        {"qdisc": "fq", "hooks": ["clsact"], "hook_records": []},
+        {
+            "qdisc": "fq",
+            "mq_root": {"root_handle": "8001:", "hooks": [], "leaf_count": True},
+        },
+        {"qdisc": "fq", "mq_root": {"root_handle": None, "hooks": [], "leaf_count": 2}},
     ],
 )
 def test_malformed_stored_contract_fails_closed(elements):

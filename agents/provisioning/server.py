@@ -59,6 +59,7 @@ from agents.provisioning.host_state import (
 )
 from agents.provisioning.host_state import (
     HOST_GLOBAL_KEYS,
+    QDISC_TOPOLOGY_KEYS,
     UNVERIFIED_SETTINGS,
     canonical_host,
     canonical_value,
@@ -3840,6 +3841,15 @@ def _qdisc_result(parsed: dict) -> dict:
     }
 
 
+def _qdisc_topology(snapshot: dict) -> dict:
+    topology = {"hooks": snapshot["hooks"], "hook_records": snapshot["hook_records"]}
+    if snapshot["root"] == "mq":
+        topology["mq_root"] = {
+            k: snapshot[k] for k in ("root_handle", "leaf_count", "hooks")
+        }
+    return topology
+
+
 def _initial_tc_qdisc_result(interface: str | None, qdisc: str | None) -> dict:
     return {
         "interface": interface,
@@ -6261,6 +6271,12 @@ async def _verify_host_tuning_one(
     checks["irqbalance"] = ib_check
 
     element_values = {}
+    if qdisc_ok and exp.keys() & QDISC_TOPOLOGY_KEYS:
+        element_values.update(
+            (key, value)
+            for key, value in _qdisc_topology(qdisc_parsed).items()
+            if key in exp
+        )
     aliases = {
         "net.ipv4.tcp_congestion_control": "congestion_control",
         "address": "require_address",
@@ -6277,9 +6293,7 @@ async def _verify_host_tuning_one(
             # An exact address assertion is stronger than address presence.
             element_values.setdefault(aliases.get(name, name), check["expected"])
     supported = set(element_values) | {
-        "hooks",
-        "hook_records",
-        "mq_root",
+        *QDISC_TOPOLOGY_KEYS,
         "require_address",
         "ip",
         "irq_assignments",
@@ -6359,6 +6373,20 @@ async def _interface_exists(host: str, interface: str) -> bool:
     return result.exit_code == 0
 
 
+def _retain_applied_topology(interfaces: dict, previous: dict) -> dict:
+    """Keep the last applied identity until a re-apply proves its replacement."""
+    requested = dict(interfaces)
+    for nic, entry in interfaces.items():
+        old = previous.get("interfaces", {}).get(nic)
+        if "qdisc" not in entry["elements"] or not isinstance(old, dict):
+            continue
+        prior = old.get("elements")
+        if isinstance(prior, dict):
+            topology = {k: prior[k] for k in prior.keys() & QDISC_TOPOLOGY_KEYS}
+            requested[nic] = {**entry, "elements": {**entry["elements"], **topology}}
+    return requested
+
+
 async def _declare_tuning_interfaces(
     targets: dict[str, dict[str, dict]],
     *,
@@ -6368,6 +6396,7 @@ async def _declare_tuning_interfaces(
     remove_interfaces: list[str] | None = None,
     warnings_by_host: dict[str, list[str]] | None = None,
     fields: dict | None = None,
+    saved_revisions: dict[str, int] | None = None,
 ) -> dict:
     ticket_id = os.environ.get("TICKET_ID", "").strip()
     try:
@@ -6446,18 +6475,29 @@ async def _declare_tuning_interfaces(
                 for h in declarations
             }
             for _ in range(len(updates) + 4):
+                if source == "tune_hosts":
+                    for host, interfaces in declarations.items():
+                        updates[contract_field(host)]["interfaces"] = (
+                            _retain_applied_topology(interfaces, previous.get(host, {}))
+                        )
                 response = await _patch_tuning_fields(
                     ticket_id, updates, expected_contract_versions=versions
                 )
                 if "field" not in response:
                     saved = response["custom_fields"]
+                    if saved_revisions is not None:
+                        saved_revisions.update(
+                            (key, saved[key]["revision"]) for key in updates
+                        )
                     notes = {
                         host: saved[contract_field(host)].get("warnings", [])
                         for host in declarations
                     }
                     break
                 key = response["field"]
-                versions[key] = (response["current"] or {}).get("revision", 0)
+                current = response["current"] or {}
+                previous[updates[key]["host"]] = current
+                versions[key] = current.get("revision", 0)
                 # A concurrent declaration added targets outside our snapshot.
                 updates[key]["replace"] = False
             else:
@@ -6502,7 +6542,10 @@ async def declare_tuning_contract(
 
 
 async def _record_tuning_verification(
-    result: dict[str, Any], expected: dict[str, Any] | None
+    result: dict[str, Any],
+    expected: dict[str, Any] | None,
+    *,
+    applied_revisions: dict[str, int] | None = None,
 ) -> bool:
     """Append ticket evidence and, when present, the active kernel step's audit."""
     from agents.provisioning.kernel import (
@@ -6541,13 +6584,43 @@ async def _record_tuning_verification(
         )
         key = evidence_field(host, interface)
         cf = ticket["custom_fields"]
-        await _patch_tuning_fields(ticket_id, {}, append_evidence={key: record})
+        if applied_revisions is None:
+            await _patch_tuning_fields(ticket_id, {}, append_evidence={key: record})
+        else:
+            # Bind enrichment to the pre-apply declaration. A stale apply must
+            # never restore an interface that a concurrent declaration retired.
+            field = contract_field(host)
+            contract = cf[field]
+            entry = contract["interfaces"][interface]
+            update = {
+                **{
+                    k: contract[k]
+                    for k in ("version", "host", "complete", "updated_by", "warnings")
+                },
+                "interfaces": {
+                    interface: {**entry, "elements": contract_elements(expected)}
+                },
+                "replace": False,
+                "updated_at": utc_timestamp(),
+                "reason": "record applied qdisc topology",
+            }
+            response = await _patch_tuning_fields(
+                ticket_id,
+                {field: update},
+                expected_contract_versions={field: applied_revisions[field]},
+                append_evidence={key: record},
+            )
+            if "field" in response:
+                raise ValueError("tuning declaration changed during apply")
+            applied_revisions[field] = response["custom_fields"][field]["revision"]
     except Exception as exc:
         logger.warning("Could not record tuning verification for %s: %s", host, exc)
         result.update(all_ok=False, evidence_recorded=False)
         result["checks"]["evidence_recorded"] = {
             "ok": False,
-            "error": "Evidence write failed; retry verification.",
+            "error": "Topology contract write failed; retry tune_hosts."
+            if applied_revisions is not None
+            else "Evidence write failed; retry verification.",
         }
         return False
     result["evidence_recorded"] = True
@@ -6834,6 +6907,7 @@ async def tune_hosts(
                     }
                 )
 
+    saved_revisions: dict[str, int] = {}
     declaration_warnings = []
     if verifiable or not targets or remove_interfaces:
         declaration = await _declare_tuning_interfaces(
@@ -6843,6 +6917,7 @@ async def tune_hosts(
             replace=replace_contract,
             remove_interfaces=remove_interfaces,
             warnings_by_host=warnings_by_host,
+            saved_revisions=saved_revisions,
             fields=fields,
         )
         if declaration.get("error"):
@@ -6921,15 +6996,7 @@ async def tune_hosts(
 
             if qdisc is not None:
                 expected["qdisc"] = qdisc
-                tc = r["tc_qdisc"]
-                expected["hooks"] = tc["hooks"]
-                expected["hook_records"] = tc["hook_records"]
-                if tc["root"] == "mq":
-                    expected["mq_root"] = {
-                        "root_handle": tc["root_handle"],
-                        "leaf_count": tc["leaf_count"],
-                        "hooks": tc["hooks"],
-                    }
+                expected.update(_qdisc_topology(r["tc_qdisc"]))
 
         # Flow steering — must run after tune_nic, before pin_irq
         if t.get("flow_steering_rules") is not None:
@@ -7010,7 +7077,13 @@ async def tune_hosts(
                     "errors": pin_irq_result.get("errors") or ["IRQ pin failed"],
                 }
             steps.append({"verify": r})
-            await _record_tuning_verification(r, declarations[h][iface])
+            await _record_tuning_verification(
+                r,
+                expected,
+                applied_revisions=saved_revisions
+                if qdisc is not None and not errors and r.get("all_ok")
+                else None,
+            )
             if not r.get("all_ok"):
                 errors.append(f"Verification failed: {r.get('checks', {})}")
 

@@ -20,7 +20,9 @@ OK = "ok"  # verified after the last recorded reboot; the pipeline may proceed
 HOLD = "hold"  # declaration or matching current-boot verification is missing
 
 HOST_GLOBAL_KEYS = ("congestion_control", "irqbalance_mode", "rmem_max", "wmem_max")
+QDISC_TOPOLOGY_KEYS = {"hooks", "hook_records", "mq_root"}
 CONTRACT_KEYS = {
+    *QDISC_TOPOLOGY_KEYS,
     "rmem_max",
     "wmem_max",
     "irqbalance_mode",
@@ -38,7 +40,7 @@ CONTRACT_KEYS = {
 }
 UNVERIFIED_SETTINGS = ("offloads", "ring_rx", "ring_tx")
 TUNING_CONFIGURATION_KEYS = {
-    *CONTRACT_KEYS,
+    *(CONTRACT_KEYS - QDISC_TOPOLOGY_KEYS),
     "expected_ip",
     "irq_numa_node",
     "irq_pinning_cpu",
@@ -407,6 +409,46 @@ def _integer(value: Any) -> int:
 
 
 def canonical_value(key: str, value: Any, *, diagnostic: bool = False) -> Any:
+    if key == "hooks":
+        if (
+            not isinstance(value, list)
+            or any(kind not in ("ingress", "clsact") for kind in value)
+            or len(set(value)) != len(value)
+        ):
+            raise ValueError("expected unique ingress or clsact hook kinds")
+        return sorted(value)
+    if key == "hook_records":
+        if not isinstance(value, list):
+            raise ValueError("expected a list of qdisc hook records")
+        records = []
+        for record in value:
+            if not isinstance(record, list) or len(record) != 3:
+                raise ValueError("expected qdisc hook kind, handle and parent")
+            kind, handle, parent = record
+            if not isinstance(handle, str) or not re.fullmatch(
+                r"[0-9a-f]{1,4}:[0-9a-f]{0,4}", handle
+            ):
+                raise ValueError("invalid qdisc hook handle")
+            if not isinstance(parent, str) or not re.fullmatch(
+                r"[0-9a-f]{1,4}:[0-9a-f]{1,4}", parent
+            ):
+                raise ValueError("invalid qdisc hook parent")
+            records.append([kind, handle, parent])
+        canonical_value("hooks", [r[0] for r in records])
+        return sorted(records)
+    if key == "mq_root":
+        if not isinstance(value, dict) or value.keys() != {
+            "root_handle",
+            "leaf_count",
+            "hooks",
+        }:
+            raise ValueError("expected mq root_handle, leaf_count and hooks")
+        handle, count = value["root_handle"], value["leaf_count"]
+        if not isinstance(handle, str) or not re.fullmatch(r"[0-9a-f]{1,4}:", handle):
+            raise ValueError("invalid mq root_handle")
+        if type(count) is not int or count < 1:
+            raise ValueError("expected positive mq leaf_count")
+        return {**value, "hooks": canonical_value("hooks", value["hooks"])}
     if key == "irq_cpus":
         return normalize_cpu_contract(value)
     if key == "xps":
@@ -489,6 +531,16 @@ def validated_elements(elements: Any) -> dict[str, Any]:
         del normalized["require_address"]
     if not normalized:
         raise ValueError("interface needs verifiable tuning settings")
+    if normalized.keys() & QDISC_TOPOLOGY_KEYS:
+        if "qdisc" not in normalized:
+            raise ValueError("qdisc topology requires qdisc")
+        kinds = [normalized["hooks"]] if "hooks" in normalized else []
+        if "mq_root" in normalized:
+            kinds.append(normalized["mq_root"]["hooks"])
+        if "hook_records" in normalized:
+            kinds.append([r[0] for r in normalized["hook_records"]])
+        if any(hooks != kinds[0] for hooks in kinds):
+            raise ValueError("inconsistent qdisc hook kinds")
     if "irq_name_pattern" in normalized and "irq_cpus" not in normalized:
         raise ValueError("irq_name_pattern requires irq_cpus")
     return normalized

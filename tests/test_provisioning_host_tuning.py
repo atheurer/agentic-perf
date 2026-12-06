@@ -4880,12 +4880,18 @@ async def test_hostname_expected_ip_checks_address_presence():
 def test_bulk_target_schema_classifies_every_setting() -> None:
     from pydantic import TypeAdapter
 
-    from agents.provisioning.host_state import CONTRACT_KEYS, UNVERIFIED_SETTINGS
+    from agents.provisioning.host_state import (
+        CONTRACT_KEYS,
+        QDISC_TOPOLOGY_KEYS,
+        UNVERIFIED_SETTINGS,
+    )
     from agents.provisioning.server import TuneHostTarget
 
     schema = TypeAdapter(TuneHostTarget).json_schema()
     assert schema["additionalProperties"] is False
-    assert set(schema["properties"]) == CONTRACT_KEYS | set(UNVERIFIED_SETTINGS) | {
+    assert set(schema["properties"]) == (CONTRACT_KEYS - QDISC_TOPOLOGY_KEYS) | set(
+        UNVERIFIED_SETTINGS
+    ) | {
         "host",
         "interface",
         "disable_firewall",
@@ -4926,6 +4932,125 @@ def tuning_ticket(monkeypatch) -> None:
     monkeypatch.setenv("TICKET_ID", "PERF-TEST")
     monkeypatch.setattr(server_utils, "AuditedAsyncHTTPClient", FakeKernelStore)
     monkeypatch.setattr(server, "AuditedAsyncHTTPClient", FakeKernelStore)
+
+
+@pytest.fixture
+def qdisc_ticket(tuning_ticket) -> tuple:
+    from tests.fake_rhel import FakeKernelStore
+
+    hook = "qdisc clsact ffff: parent ffff:fff1"
+    ssh = MockSSHExecutor(
+        results={
+            "sysctl -n net.core.default_qdisc": SSHResult(stdout="fq"),
+            "tc qdisc show": SSHResult(stdout=TC_MQ_FQ + hook),
+            "set -- /sys/class/net/": SSHResult(stdout="2"),
+        }
+    )
+    pair = {"host": "10.0.0.1", "interface": "eno1"}
+    return make_handlers(ssh), ssh, pair, FakeKernelStore.custom_fields()
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "action"),
+    [
+        (TC_MQ_FQ + "qdisc clsact ffff: parent ffff:fff1", "ok"),
+        (TC_MQ_FQ + "qdisc clsact ffff: parent ffff:fff2", "hold"),
+        ("qdisc fq 8001: root\nqdisc clsact ffff: parent ffff:fff1", "hold"),
+        ("unreadable", "hold"),
+    ],
+)
+async def test_applied_qdisc_topology_reboot_gate(
+    qdisc_ticket, snapshot: str, action: str
+) -> None:
+    from agents.provisioning.host_state import contract_field, gate_for_ticket
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host = pair["host"]
+    result = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert result["results"][host]["status"] == "ok", result
+    elements = cf[contract_field(host)]["interfaces"]["eno1"]["elements"]
+    boot = "22222222-2222-2222-2222-222222222222"
+    cf["kernel_transitions"] = {"1": {"hosts": {host: {"post_boot_id": boot}}}}
+    ssh._results["/proc/sys/kernel/random/boot_id"] = SSHResult(stdout=boot)
+    ssh._results["tc qdisc show"] = SSHResult(stdout=snapshot)
+    await handlers["verify_host_tuning"](**pair, expected=elements)
+    assert gate_for_ticket(cf, 1)[host]["action"] == action
+    if action == "ok":
+        checked = await handlers["verify_host_tuning"](**pair, expected={"qdisc": "fq"})
+        assert checked["all_ok"]
+        assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
+
+
+async def test_qdisc_topology_apply_conflict(qdisc_ticket, monkeypatch) -> None:
+    from agents.provisioning.host_state import contract_field, evidence_field
+    from tests.fake_rhel import FakeKernelStore
+
+    handlers, _, pair, cf = qdisc_ticket
+    host = pair["host"]
+    patch = FakeKernelStore.patch
+
+    async def race(client, url: str, **kwargs):
+        body = kwargs["json"]
+        if body.get("append_evidence") and body["fields"]:
+            await handlers["declare_tuning_contract"](
+                host=host, interfaces={"eno1": {"mtu": 9000}}, reason="new target"
+            )
+        return await patch(client, url, **kwargs)
+
+    monkeypatch.setattr(FakeKernelStore, "patch", race)
+    result = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert result.is_error
+    payload = json.loads(result.content[0].text)
+    assert payload["results"][host]["status"] == "error"
+    assert payload["evidence_recorded"] is False
+    assert cf[contract_field(host)]["interfaces"]["eno1"]["elements"] == {"mtu": 9000}
+    assert evidence_field(host, "eno1") not in cf
+
+
+async def test_qdisc_topology_evidence_and_legacy_declaration(qdisc_ticket) -> None:
+    from agents.provisioning.host_state import (
+        contract_field,
+        contract_hash,
+        evidence_field,
+        gate_for_ticket,
+    )
+    from agents.provisioning.server import _patch_tuning_fields
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host = pair["host"]
+    boot = ssh._results["/proc/sys/kernel/random/boot_id"].stdout
+    cf["kernel_transitions"] = {"1": {"hosts": {host: {"post_boot_id": boot}}}}
+    legacy = {"qdisc": "fq"}
+    await handlers["declare_tuning_contract"](
+        host=host, interfaces={"eno1": legacy}, reason="legacy qdisc only"
+    )
+    await handlers["verify_host_tuning"](**pair, expected=legacy)
+    assert gate_for_ticket(cf, 1)[host]["action"] == "ok"
+    key = contract_field(host)
+    assert cf[key]["interfaces"]["eno1"]["elements"] == legacy
+    result = await handlers["tune_hosts"](targets=[{**pair, **legacy}])
+    assert result["results"][host]["status"] == "ok", result
+    expected = {
+        **legacy,
+        "hooks": ["clsact"],
+        "hook_records": [["clsact", "ffff:", "ffff:fff1"]],
+        "mq_root": {"root_handle": "8001:", "leaf_count": 2, "hooks": ["clsact"]},
+    }
+    assert cf[key]["interfaces"]["eno1"]["elements"] == expected
+    assert cf[key]["revision"] == cf[key]["previous"]["revision"] + 1
+    evidence = evidence_field(host, "eno1")
+    old, applied = cf[evidence]["records"]
+    assert applied["element_values"] == expected
+    assert applied["verified_elements"] == sorted(expected)
+    assert applied["contract_hash"] == contract_hash(expected) != old["contract_hash"]
+    await _patch_tuning_fields("PERF-TEST", {}, append_evidence={evidence: applied})
+    assert cf[evidence]["records"] == [old, applied]
+
+    # An unsuccessful re-apply must not narrow the durable target to qdisc alone.
+    ssh._results["tc qdisc show"] = SSHResult(stdout="cannot read qdisc", exit_code=1)
+    result = await handlers["tune_hosts"](targets=[{**pair, **legacy}])
+    assert result["results"][host]["status"] == "error"
+    assert cf[key]["interfaces"]["eno1"]["elements"] == expected
 
 
 @pytest.mark.parametrize(

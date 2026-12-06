@@ -35,6 +35,16 @@ the new interface and list the old name in `remove_interfaces`. On bulk calls
 the removal list applies to each host being declared. An unknown target key
 rejects the entire bulk request before any settings are applied.
 
+After a successful qdisc apply and verification, `tune_hosts` stores the
+interface's `hooks` and `hook_records` alongside the effective `qdisc` kind.
+Each hook record contains its kind, handle and parent. An empty list records
+the absence of hooks. A preserved multiqueue root also declares `mq_root`
+with its handle, leaf count and hook kinds. The contract revision and its
+boot-bound evidence are written together. Verify the stored elements after
+reboot so that a changed hook parent or a flattened queue hierarchy holds the
+gate even when the effective qdisc still matches. Older qdisc-only contracts
+continue to check the effective kind until the interface is tuned again.
+
 The verifier reads `rmem_max` and `wmem_max` from the corresponding
 `net.core` sysctls. Bulk `irqbalance_mode=disable` masks and stops the service.
 Standalone `enable` unmasks the service, starts it and enables it at boot.
