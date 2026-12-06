@@ -1782,6 +1782,10 @@ class ProvisioningAgent(AgentBase):
         self, ticket_id: str, submit_call: ToolCall
     ) -> str | None:
         """Reject malformed provisioning results while the agent can still retry."""
+        # This call object survives through completion. Keep validation evidence
+        # outside its model-supplied input and scoped to this submission.
+        submit_call._validated_host_snapshot = None
+        host_snapshot = None
         payload = submit_call.input
         errors: list[str] = []
         if not isinstance(payload, dict):
@@ -1883,7 +1887,11 @@ class ProvisioningAgent(AgentBase):
                     "could not verify hosts_provisioned against the ticket allocation"
                 )
             else:
-                _, host_errors = _resolve_provisioned_hosts(hosts, custom_fields)
+                resolved_hosts, host_errors = _resolve_provisioned_hosts(
+                    hosts, custom_fields
+                )
+                if not host_errors and any(parse_host_ref_argument(h) for h in hosts):
+                    host_snapshot = tuple(zip(hosts, resolved_hosts, strict=True))
                 errors.extend(host_errors)
 
         if not errors and complete is True:
@@ -1913,6 +1921,7 @@ class ProvisioningAgent(AgentBase):
                     )
 
         if not errors:
+            submit_call._validated_host_snapshot = host_snapshot
             return None
 
         # Invalidate stale provisioning output before returning the error to the
@@ -2601,23 +2610,6 @@ class ProvisioningAgent(AgentBase):
                 ticket_cache,
                 refresh=not any(tc is checked_submit for tc in response.tool_calls),
             )
-        # Resolve handles again against current ticket state before persisting
-        # allocation identities or projecting resource-owned SSH endpoints.
-        reported_hosts = result.get("hosts_provisioned")
-        if reported_hosts and any(parse_host_ref_argument(h) for h in reported_hosts):
-            custom_fields = (ticket_cache or {}).get("custom_fields", {})
-            resolved_hosts, host_errors = _resolve_provisioned_hosts(
-                reported_hosts, custom_fields
-            )
-            if host_errors:
-                result = {**result, "hosts_provisioned": []}
-                prov_complete = False
-                verification = {
-                    "status": "not_verified",
-                    "details": "; ".join(host_errors),
-                }
-            else:
-                result = {**result, "hosts_provisioned": resolved_hosts}
         if is_kernel_step:
             # Code decides whether a kernel step is complete: the checkpoint,
             # not the model's summary, is the evidence.
@@ -2629,6 +2621,38 @@ class ProvisioningAgent(AgentBase):
                     ticket_id,
                 )
                 prov_complete = False
+        # Resolve handles again against current ticket state before persisting
+        # allocation identities or projecting resource-owned SSH endpoints.
+        reported_hosts = result.get("hosts_provisioned")
+        if reported_hosts and any(parse_host_ref_argument(h) for h in reported_hosts):
+            custom_fields = (ticket_cache or {}).get("custom_fields", {})
+            resolved_hosts, host_errors = _resolve_provisioned_hosts(
+                reported_hosts, custom_fields
+            )
+            if not host_errors:
+                submit = next(
+                    (tc for tc in response.tool_calls if tc.name.startswith("submit_")),
+                    None,
+                )
+                snapshot = getattr(submit, "_validated_host_snapshot", None)
+                if snapshot != tuple(zip(reported_hosts, resolved_hosts, strict=True)):
+                    host_errors.append(
+                        "The current host reference bindings for "
+                        + ", ".join(
+                            h for h in reported_hosts if parse_host_ref_argument(h)
+                        )
+                        + " do not match a validated submission. Verify the current hosts "
+                        "and resubmit the provisioning result."
+                    )
+            if host_errors:
+                result = {**result, "hosts_provisioned": []}
+                prov_complete = False
+                verification = {
+                    "status": "not_verified",
+                    "details": "; ".join(host_errors),
+                }
+            else:
+                result = {**result, "hosts_provisioned": resolved_hosts}
         if (
             not prov_complete
             and getattr(self, "_harness_self_installing", False)

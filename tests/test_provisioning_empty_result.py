@@ -276,6 +276,10 @@ class TestProvisioningCompletion:
             ),
             patch("providers.workspace.manager.WorkspaceManager"),
         ):
+            assert (
+                await agent._validate_submit_call("TICKET", response.tool_calls[0])
+                is None
+            )
             await agent._handle_completion("TICKET", response)
         stored = fields.await_args.args[1]
         assert stored["provisioning_complete"] is True
@@ -286,15 +290,37 @@ class TestProvisioningCompletion:
         }
 
     @pytest.mark.asyncio
-    async def test_revoked_host_ref_cannot_complete_or_replace_hosts(self):
+    @pytest.mark.parametrize(
+        ("new_host", "expected_error"),
+        [
+            pytest.param(
+                "sut-b",
+                "Verify the current hosts and resubmit",
+                id="allocated-rebinding",
+            ),
+            pytest.param(
+                "other", "not allocated to this ticket", id="unallocated-revocation"
+            ),
+        ],
+    )
+    async def test_changed_host_ref_cannot_complete_or_replace_hosts(
+        self, new_host: str, expected_error: str
+    ) -> None:
         agent = _make_agent()
         response = _make_response(
-            _valid_complete_result(hosts_provisioned=["host_ref:H1"])
+            _valid_complete_result(hosts_provisioned=["host_ref:H2"])
         )
         ticket = {
             "custom_fields": {
-                "assigned_hardware_ips": {"controller": "ctrl", "targets": []},
-                "host_bindings": {"H1": {"host": "other"}},
+                "assigned_hardware_ips": {
+                    "controller": "ctrl",
+                    "targets": ["sut-a", "sut-b"],
+                },
+                "ssh_hardware_ips": {
+                    "controller": "ctrl-ssh",
+                    "targets": ["ssh-a", "ssh-b"],
+                },
+                "host_bindings": {"H2": {"host": "sut-a"}},
             }
         }
         with (
@@ -314,9 +340,18 @@ class TestProvisioningCompletion:
             ),
             patch("providers.workspace.manager.WorkspaceManager"),
         ):
+            assert (
+                await agent._validate_submit_call("TICKET", response.tool_calls[0])
+                is None
+            )
+            ticket["custom_fields"]["host_bindings"]["H2"]["host"] = new_host
             await agent._handle_completion("TICKET", response)
         stored = fields.await_args.args[1]
         assert stored["provisioning_complete"] is False
+        verification = stored["provisioning_verification"]
+        assert verification["status"] == "not_verified"
+        assert "host_ref:H2" in verification["details"]
+        assert expected_error in verification["details"]
         assert "hosts_provisioned" not in stored
         assert "ssh_hardware_ips" not in stored
         assert transition.await_args.args[1] == "awaiting_customer_guidance"
