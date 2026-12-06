@@ -18,14 +18,33 @@ from state_store.store import TicketStore
 
 
 @pytest.mark.asyncio
-async def test_checkpoint_requires_service_and_live_platform_claim(tmp_path):
+@pytest.mark.parametrize(
+    ("field", "status", "agent", "other_status"),
+    [
+        (
+            "foreman_reinstall_state",
+            TicketStatus.PREPARING_PLATFORM,
+            "platform",
+            TicketStatus.AWAITING_PROVISION,
+        ),
+        (
+            "provisioning_host_snapshot",
+            TicketStatus.AWAITING_PROVISION,
+            "provisioning",
+            TicketStatus.PREPARING_PLATFORM,
+        ),
+    ],
+)
+async def test_checkpoint_requires_service_and_live_claim(
+    tmp_path, field: str, status: TicketStatus, agent: str, other_status: TicketStatus
+) -> None:
     store = TicketStore(persist_dir=tmp_path / "tickets")
     users = UserStore(tmp_path / "users.json")
     _, user_token = users.create_user("alice")
     ticket = store.create_ticket(
         CreateTicketRequest(summary="test", description="test"), owners=["alice"]
     )
-    store._tickets[ticket.id].status = TicketStatus.PREPARING_PLATFORM
+    store._tickets[ticket.id].status = status
     session = uuid4()
     lease = store.acquire_orchestrator_lease(
         AcquireOrchestratorLeaseRequest(
@@ -37,9 +56,7 @@ async def test_checkpoint_requires_service_and_live_platform_claim(tmp_path):
             ttl_seconds=30,
         )
     )
-    claim = store.claim_ticket(
-        ticket.id, "platform", session_id=session, epoch=lease.epoch
-    )
+    claim = store.claim_ticket(ticket.id, agent, session_id=session, epoch=lease.epoch)
     app = FastAPI()
     app.state.store = store
     app.state.multi_user = True
@@ -54,7 +71,7 @@ async def test_checkpoint_requires_service_and_live_platform_claim(tmp_path):
         "X-Agentic-Perf-Orchestrator-Epoch": str(lease.epoch),
         "X-Agentic-Perf-Claim-Id": claim["claim_id"],
     }
-    body = {"fields": {"foreman_reinstall_state": {"status": "verified"}}}
+    body = {"fields": {field: {"status": "verified"}}}
     path = f"/api/v1/tickets/{ticket.id}/fields"
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://store"
@@ -97,7 +114,7 @@ async def test_checkpoint_requires_service_and_live_platform_claim(tmp_path):
             )
         ).status_code == 409
         store._tickets[ticket.id].custom_fields["claim"]["expires"] = expires
-        store._tickets[ticket.id].status = TicketStatus.AWAITING_PROVISION
+        store._tickets[ticket.id].status = other_status
         assert (
             await client.patch(
                 path, headers={"Authorization": "Bearer service", **fence}, json=body
@@ -105,10 +122,13 @@ async def test_checkpoint_requires_service_and_live_platform_claim(tmp_path):
         ).status_code == 422
 
 
-def test_ticket_creation_rejects_preloaded_checkpoint():
-    with pytest.raises(ValueError, match="checkpoints are server-owned"):
+@pytest.mark.parametrize(
+    "field", ["foreman_reinstall_state", "provisioning_host_snapshot"]
+)
+def test_ticket_creation_rejects_preloaded_checkpoint(field: str) -> None:
+    with pytest.raises(ValueError, match="are server-owned"):
         CreateTicketRequest(
             summary="test",
             description="test",
-            custom_fields={"foreman_reinstall_state": {"status": "verified"}},
+            custom_fields={field: {"status": "verified"}},
         )

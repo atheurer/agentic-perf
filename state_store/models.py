@@ -485,6 +485,8 @@ class CreateTicketRequest(BaseModel):
     def _reject_reserved_validation_fields(self) -> "CreateTicketRequest":
         if "host_bindings" in self.custom_fields:
             raise ValueError("host_bindings is an application-owned registry")
+        if "provisioning_host_snapshot" in self.custom_fields:
+            raise ValueError("Provisioning host snapshots are server-owned")
         if "foreman_reinstall_state" in self.custom_fields:
             raise ValueError("Foreman reinstall checkpoints are server-owned")
         if has_tuning_fields(self.custom_fields) or contains_kernel_reserved(

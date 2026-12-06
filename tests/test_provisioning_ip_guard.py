@@ -30,6 +30,10 @@ def _make_agent() -> ProvisioningAgent:
     return agent
 
 
+def _direct_host_snapshot(*hosts: str) -> dict:
+    return {"tool_call_id": "submit-ip", "step": None, "hosts": [[h, h] for h in hosts]}
+
+
 def _make_response(submit_input: dict) -> MagicMock:
     submit_input = dict(submit_input)
     if submit_input.get("provisioning_complete") is True:
@@ -41,6 +45,7 @@ def _make_response(submit_input: dict) -> MagicMock:
             },
         )
     tc = MagicMock()
+    tc.id = "submit-ip"
     tc.name = "submit_provisioning_result"
     tc.input = submit_input
     response = MagicMock()
@@ -98,6 +103,7 @@ class TestHandleCompletionIPGuard:
                 new_callable=AsyncMock,
                 return_value={
                     "custom_fields": {
+                        "provisioning_host_snapshot": _direct_host_snapshot("10.0.0.1"),
                         "assigned_hardware_ips": {
                             "controller": "10.0.0.1",
                             "targets": ["10.0.0.1"],
@@ -121,6 +127,7 @@ class TestHandleCompletionIPGuard:
         """Even when the result explicitly carries
         assigned_hardware_ips, provisioning must not write it."""
         agent = _make_agent()
+        agent._get_ticket = AsyncMock(return_value={"custom_fields": {}})
 
         response = _make_response(
             {
@@ -204,6 +211,9 @@ class TestHandleCompletionIPGuard:
                 new_callable=AsyncMock,
                 return_value={
                     "custom_fields": {
+                        "provisioning_host_snapshot": _direct_host_snapshot(
+                            "10.0.0.5", "10.0.0.6"
+                        ),
                         "assigned_hardware_ips": {
                             "controller": "10.0.0.5",
                             "targets": ["10.0.0.5", "10.0.0.6"],
@@ -250,6 +260,9 @@ class TestHandleCompletionIPGuard:
                 new_callable=AsyncMock,
                 return_value={
                     "custom_fields": {
+                        "provisioning_host_snapshot": _direct_host_snapshot(
+                            "10.0.0.5", "10.0.0.6"
+                        ),
                         "assigned_hardware_ips": {
                             "controller": "10.0.0.5",
                             "targets": ["10.0.0.6"],
@@ -313,6 +326,7 @@ class TestHandleCompletionIPGuard:
                 new_callable=AsyncMock,
                 return_value={
                     "custom_fields": {
+                        "provisioning_host_snapshot": _direct_host_snapshot("10.0.0.1"),
                         "assigned_hardware_ips": {
                             "controller": "10.0.0.1",
                             "targets": [],
@@ -447,6 +461,7 @@ class TestRoleProjection:
                 new_callable=AsyncMock,
                 return_value={
                     "custom_fields": {
+                        "provisioning_host_snapshot": _direct_host_snapshot("10.0.0.1"),
                         "assigned_hardware_ips": {
                             "controller": "10.0.0.1",
                             "targets": ["10.0.0.2", "10.0.0.3"],
@@ -464,9 +479,8 @@ class TestRoleProjection:
             }
 
     @pytest.mark.asyncio
-    async def test_no_assigned_ips_falls_back_to_first_host(self):
-        """When ticket has no assigned_hardware_ips, provisioning
-        falls back to first provisioned host as controller."""
+    async def test_no_assigned_ips_blocks_projection(self) -> None:
+        """No current allocation can authorize a submitted host."""
         agent = _make_agent()
 
         response = _make_response(
@@ -509,10 +523,9 @@ class TestRoleProjection:
             await agent._handle_completion("PERF-TEST", response)
 
             fields = mock_fields.call_args[0][1]
-            assert fields["ssh_hardware_ips"] == {
-                "controller": "10.0.0.99",
-                "targets": ["10.0.0.99"],
-            }
+            assert fields["provisioning_complete"] is False
+            assert "hosts_provisioned" not in fields
+            assert "ssh_hardware_ips" not in fields
 
     @pytest.mark.asyncio
     async def test_ticket_lookup_failure_does_not_overwrite_ssh_mapping(self):
@@ -806,10 +819,13 @@ class TestPlatformIPScoping:
                 new_callable=AsyncMock,
                 return_value={
                     "custom_fields": {
+                        "provisioning_host_snapshot": _direct_host_snapshot(
+                            "10.0.0.1", "10.0.0.2"
+                        ),
                         "assigned_hardware_ips": {
                             "controller": "10.0.0.1",
                             "targets": ["10.0.0.2"],
-                        }
+                        },
                     }
                 },
             ),
