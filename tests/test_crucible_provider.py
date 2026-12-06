@@ -2639,6 +2639,11 @@ async def test_software_mcp_metadata_refs_stay_behind_skill_gateway(installed_ga
         ("harness/crucible", "benchmark", "tools/.."),
         ("harness/crucible", "benchmark", "benchmark/../secrets"),
         ("harness/crucible", "benchmark", "tools/%2e%2e"),
+        ("harness/crucible", "benchmark", "tools/password"),
+        ("harness/crucible", "benchmark", "benchmark/password"),
+        ("harness/crucible", "benchmark", "tools/mypassword"),
+        ("harness/crucible", "benchmark", "tools/db-password-rotation"),
+        ("harness/crucible", "benchmark", "tools/db-PassWord-rotation"),
         ("harness/crucible", "benchmark", "tools/" + "a" * 129),
     ],
 )

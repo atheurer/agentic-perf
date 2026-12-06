@@ -802,6 +802,7 @@ def _controller_relative_path(path: str) -> str | None:
         or part.lower().startswith(".git")
         or part.lower().endswith((".pem", ".key"))
         or "token" in part.lower()
+        or "password" in part.lower()
         for part in candidate.parts
     ):
         return None

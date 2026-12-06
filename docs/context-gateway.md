@@ -134,6 +134,10 @@ document with that selector in `path` and follow its `read_action`. Discovery
 adds at most one named metadata ref. The subsequent read retrieves the
 installed metadata and reports any lookup failure.
 
+A direct read of a selector with a path component containing `password`
+(case-insensitive) returns `invalid_ref` without a `next_action` or a
+controller metadata call.
+
 Controller snapshot provenance records the effective source, subject, controller,
 and requested path. Host document snapshots also record the resolved path.
 MCP metadata snapshots record the tool, contract version, revision, and capture

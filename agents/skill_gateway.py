@@ -50,8 +50,8 @@ Bootstrap returns applicable bundled project and organization entrypoints,
 phase-compatible software entrypoints, and approved configuration-view refs.
 Follow each document or view's read_action using its tool and arguments.
 Direct reads require a canonical ref returned by bootstrap, list, or search.
-For an installed Crucible metadata selector, bootstrap the same subject with the selector in ref
-and read the matching document.
+For a metadata selector advertised by an applicable subject, follow the returned
+next_action and read the matching document using its read_action.
 Project entries come from the explicit project manifest and are filtered by
 the server-owned phase and agent. Read a returned file ref; use
 operation='list' with a directory ref to see its immediate children. List results
