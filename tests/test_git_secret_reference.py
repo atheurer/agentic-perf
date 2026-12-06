@@ -525,6 +525,16 @@ async def test_install_harness_tool_surfaces_git_secret_source_failure(
     monkeypatch.setattr(provisioning_server, "_ensure_init", ensure_initialized)
     monkeypatch.setattr(provisioning_server, "_install_harness_one", install_one)
 
+    monkeypatch.setattr(
+        provisioning_server,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "host"},
+                "directives": {},
+            }
+        },
+    )
     result = json.loads(await provisioning_server.install_harness(["host"], "demo"))
     message = result["results"]["host"]["message"]
     assert "GitLab HTTPS secret source" in message

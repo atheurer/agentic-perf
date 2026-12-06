@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from paths import TICKET_DIR as DEFAULT_PERSIST_DIR
+from providers import package_policy
 from providers.benchmark_identity import (
     MalformedApprovalEnvelopeError,
     approval_audit_envelopes,
@@ -1757,6 +1758,22 @@ class TicketStore:
             self._validate_mutation_fence(
                 ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
+            if "directives" in fields:
+                # Generic field writers may narrow permissions but cannot
+                # grant new installation rights or discard a kernel restriction.
+                for role, kernel in (
+                    ("controller", False),
+                    ("target", False),
+                    ("target", True),
+                ):
+                    if package_policy.restriction(
+                        ticket.custom_fields, role, planned_kernel=kernel
+                    ) and not package_policy.restriction(
+                        fields, role, planned_kernel=kernel
+                    ):
+                        raise ValueError(
+                            "Generic field updates cannot widen package_mutation permissions"
+                        )
             if ticket.custom_fields.get("host_bindings_launch_fence") and {
                 "crucible_controller_context",
                 "ssh_hardware_ips",

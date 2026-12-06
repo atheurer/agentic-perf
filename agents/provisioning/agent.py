@@ -12,6 +12,7 @@ from uuid import uuid4
 from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
+from providers import package_policy
 from providers.events import EventBus
 from providers.host_identity import parse_host_ref_argument, resolve_app_host_reference
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
@@ -2128,6 +2129,14 @@ class ProvisioningAgent(AgentBase):
 
         applied: list[str] = []
         errors: list[str] = []
+
+        # Both supported operations can install software through shell commands.
+        reason = package_policy.restriction(cf, package_policy.install_role(cf, host))
+        if reason:
+            errors.append(
+                f"System configuration skipped: {reason}. Request operator guidance."
+            )
+            config_ops = []
 
         for i, op in enumerate(config_ops):
             if not isinstance(op, dict):

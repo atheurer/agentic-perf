@@ -28,6 +28,22 @@ Pipeline fields must not be put inside `directives`. Triage writes derived
 same-named inferred directives; `image_version` and `serial_capture` may
 also be promoted from top-level custom fields for compatibility.
 
+### Package and harness installation
+
+Set `custom_fields.directives.package_mutation` to a role map, for example
+`{"controller": "allow", "target": "read_only"}`. Omitted roles use those
+defaults for prerequisite, package, service and harness installation. The
+target role covers all allocated SUTs, including clients and servers.
+To authorize installation on them, supply `{"target": "allow"}` at ticket creation. Generic ticket-field updates
+can narrow permissions. If a prerequisite is missing on a protected host,
+the operator can supply it independently or authorize a new ticket.
+Triage can extract restrictions from prose. Plan steps and tool arguments
+cannot grant target installation. Unknown roles and malformed policies
+require operator guidance. Explicit read-only settings also fence kernel
+changes that would otherwise require their own plan and approval. Provisioning
+also checks the host before running unrestricted `system_config` shell
+operations, which can install packages.
+
 ### Structured host identities
 
 Triage extracts exact host strings from human-authored ticket text

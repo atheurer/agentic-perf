@@ -45,6 +45,7 @@ class TestProvisioningSystemConfig:
             },
         ]
         cf = {
+            "assigned_hardware_ips": {"controller": "192.168.1.10"},
             "ssh_user": "testuser",
             "ssh_password": "testpassword",
         }
@@ -95,7 +96,7 @@ class TestProvisioningSystemConfig:
             ticket_id="T123",
             hosts=["192.168.1.10"],
             config_ops=config_ops,
-            cf={},
+            cf={"assigned_hardware_ips": {"controller": "192.168.1.10"}},
         )
 
         agent._update_fields.assert_called_once_with(
@@ -163,7 +164,7 @@ class TestProvisioningSystemConfig:
             ticket_id="T123",
             hosts=["192.168.1.10"],
             config_ops="not a list",
-            cf={},
+            cf={"assigned_hardware_ips": {"controller": "192.168.1.10"}},
         )
         agent._add_comment.assert_any_call(
             "T123",
@@ -176,7 +177,7 @@ class TestProvisioningSystemConfig:
             ticket_id="T123",
             hosts=["192.168.1.10"],
             config_ops=["not a dict"],
-            cf={},
+            cf={"assigned_hardware_ips": {"controller": "192.168.1.10"}},
         )
         agent._update_fields.assert_any_call(
             "T123",
@@ -210,7 +211,7 @@ class TestProvisioningSystemConfig:
             ticket_id="T123",
             hosts=["192.168.1.10"],
             config_ops=config_ops,
-            cf={},
+            cf={"assigned_hardware_ips": {"controller": "192.168.1.10"}},
         )
 
         # Verify kill was called
@@ -226,3 +227,19 @@ class TestProvisioningSystemConfig:
                 "system_config_errors": ["Op 0: run_command timed out after 1s"],
             },
         )
+
+    @pytest.mark.asyncio
+    @patch("asyncio.create_subprocess_exec")
+    async def test_read_only_target_blocks_shell_configuration(
+        self, mock_create, agent
+    ):
+        await agent._apply_system_config(
+            "T123",
+            ["sut"],
+            [{"action": "run_command", "command": "dnf install -y jq"}],
+            {"assigned_hardware_ips": {"targets": ["sut"]}},
+        )
+        mock_create.assert_not_called()
+        fields = agent._update_fields.await_args.args[1]
+        assert not fields["system_config_applied"]
+        assert "read-only for the target" in fields["system_config_errors"][0]

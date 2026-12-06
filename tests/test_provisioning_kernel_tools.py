@@ -7,6 +7,7 @@ state-store client; no test needs a running state store.
 from __future__ import annotations
 
 import copy
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -242,6 +243,27 @@ class TestPrepareKernelChange:
             hosts=["10.0.0.1", "10.0.0.2"], kernel=KERNEL_B
         )
         assert result["actions_required"] == ["reboot"]
+
+    @pytest.mark.asyncio
+    async def test_retry_after_policy_change_refuses_kernel_install(
+        self, handlers, fake_store, fleet_ssh
+    ):
+        intent = await prepared_intent(handlers)
+        approval_id = fake_store.seed_approval(intent)
+        fake_store.ticket["custom_fields"]["directives"] = {
+            "package_mutation": {"target": "read_only"}
+        }
+        fleet_ssh.calls.clear()
+        result = await handlers["install_kernel"](
+            hosts=["10.0.0.1", "10.0.0.2"],
+            kernel=KERNEL_B,
+            approval_request_id=approval_id,
+        )
+        assert result.is_error
+        result = json.loads(result.content[0].text)
+        assert result["status"] == "rejected"
+        assert result["reason_code"] == "package_mutation_restricted"
+        assert fleet_ssh.calls == []
 
     @pytest.mark.asyncio
     async def test_rejects_when_step_has_no_kernel(self, handlers):

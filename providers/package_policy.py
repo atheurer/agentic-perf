@@ -1,0 +1,88 @@
+"""Ticket-owned package and harness installation policy."""
+
+from typing import Any
+
+from providers.host_identity import resolve_app_host_reference
+
+
+def install_role(fields: dict[str, Any], host: str) -> str | None:
+    """Match the resolved SSH destination to the current resource allocation."""
+    assigned = fields.get("assigned_hardware_ips") or {}
+    ssh = fields.get("ssh_hardware_ips") or {}
+    if not host.strip() or not isinstance(assigned, dict) or not isinstance(ssh, dict):
+        return None
+    bindings = fields.get("host_bindings")
+    bound_identity, _ = resolve_app_host_reference(host, bindings)
+    identities = {host.strip().casefold().rstrip(".")}
+    if bound_identity:
+        identities.add(bound_identity.casefold().rstrip("."))
+
+    def matches(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and value.strip().casefold().rstrip(".") in identities
+        )
+
+    roles = set()
+    controller = assigned.get("controller")
+    if isinstance(controller, str) and controller.strip():
+        if matches(controller) or matches(ssh.get("controller")):
+            roles.add("controller")
+    targets = assigned.get("targets", [])
+    endpoints = ssh.get("targets", [])
+    if isinstance(targets, list):
+        for index, target in enumerate(targets):
+            if not isinstance(target, str) or not target.strip():
+                continue
+            if matches(target) or (
+                isinstance(endpoints, list)
+                and len(endpoints) == len(targets)
+                and matches(endpoints[index])
+            ):
+                roles.add("target")
+
+    if bound_identity and roles == {"controller"}:
+        controller_identity, _ = resolve_app_host_reference(
+            host, bindings, role="controller"
+        )
+        if not controller_identity:
+            return None
+        for target_role in ("target", "sut", "client", "server"):
+            endpoint, _ = resolve_app_host_reference(host, bindings, role=target_role)
+            if endpoint:
+                return None
+    if bound_identity and roles == {"target"}:
+        endpoint, _ = resolve_app_host_reference(host, bindings, role="controller")
+        if endpoint:
+            return None
+    return roles.pop() if len(roles) == 1 else None
+
+
+def restriction(
+    fields: dict[str, Any], role: str | None, *, planned_kernel: bool = False
+) -> str:
+    """Return the reason to skip, or an empty string when the action is permitted."""
+    directives = fields.get("directives", {})
+    policy = (
+        directives.get("package_mutation", {}) if isinstance(directives, dict) else None
+    )
+    if not isinstance(policy, dict) or any(
+        k not in {"controller", "target"} or v not in ("allow", "read_only")
+        for k, v in policy.items()
+    ):
+        return "Invalid package_mutation directive"
+    if role is None:
+        return "Cannot establish an unambiguous allocated host role"
+    default = "allow" if role == "controller" or planned_kernel else "read_only"
+    if policy.get(role, default) == "allow":
+        return ""
+    return f"Package changes are read-only for the {role} role"
+
+
+def skipped(host: str, reason: str) -> dict[str, str]:
+    return {
+        "host": host,
+        "status": "skipped",
+        "reason_code": "package_mutation_restricted",
+        "message": f"{reason}. Installation skipped. Request operator guidance before proceeding.",
+    }
