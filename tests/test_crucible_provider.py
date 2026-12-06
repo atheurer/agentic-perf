@@ -2430,7 +2430,38 @@ async def test_bootstrap_controller_and_configuration_read_actions(
 
 
 @pytest.mark.asyncio
-async def test_installed_document_redirect_retains_non_crucible_subject(
+async def test_bootstrap_snapshot_action_reads_through_workspace_server(
+    installed_gateway, monkeypatch
+) -> None:
+    from agents.skill_gateway import skill_context_gateway
+    from agents.workspace import server
+
+    monkeypatch.setenv("TICKET_ID", installed_gateway["ticket_id"])
+    monkeypatch.setenv("AGENT_NAME", installed_gateway["agent_name"])
+    monkeypatch.delenv("WORKSPACE_DIR", raising=False)
+    monkeypatch.setattr(server, "_manager", None)
+
+    bootstrap = json.loads(
+        await skill_context_gateway(
+            **installed_gateway, subject="harness/example", operation="bootstrap"
+        )
+    )
+    entry = next(
+        doc
+        for doc in bootstrap["documents"]
+        if doc["scope"] == "software" and doc["ref"] in bootstrap["entrypoints"]
+    )
+    action = entry["workspace_read_action"]
+    assert action["tool"] == "read_document_from_workspace"
+    page = json.loads(await server.read_document_from_workspace(**action["arguments"]))
+    assert page["workspace_ref"] == action["arguments"]["ref"]
+    assert page["source"] == "controller"
+    assert page["provenance"]["controller"] == installed_gateway["controller_host"]
+    assert page["content"] == "installed guidance"
+
+
+@pytest.mark.asyncio
+async def test_legacy_software_ref_requires_bootstrap_for_originating_subject(
     installed_gateway,
 ) -> None:
     from agents.skill_gateway import skill_context_gateway
@@ -2450,9 +2481,21 @@ async def test_installed_document_redirect_retains_non_crucible_subject(
         agent_name=installed_gateway["agent_name"],
         phase=installed_gateway["phase"],
     )
-    redirect = manager.read_document(entry["ref"])
-    action = redirect["read_action"]
-    assert action == entry["read_action"]
+    prefix = f"skill://software/controller/{subject}/"
+    assert entry["ref"].startswith(prefix)
+    legacy_ref = "skill://software/controller/harness/crucible/" + entry[
+        "ref"
+    ].removeprefix(prefix)
+    for ref in (legacy_ref, entry["ref"]):
+        redirect = manager.read_document(ref)
+        assert redirect["error"] == "gateway_read_required"
+        assert "read_action" not in redirect
+        assert redirect["message"] == (
+            "Re-run get_skill_context(operation='bootstrap') with the ticket's subject "
+            "and use the returned read_action for this ref."
+        )
+
+    action = entry["read_action"]
     assert action["arguments"]["subject"] == subject
     read = json.loads(
         await skill_context_gateway(**installed_gateway, **action["arguments"])

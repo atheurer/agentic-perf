@@ -394,10 +394,15 @@ async def test_mcp_read_and_search_indexed_documents(ws_env):
             "harness/crucible",
         ),
         (
-            "skill://software/controller/harness/crucible/docs/workflow",
-            "harness/crucible",
+            f"skill://organization/{'a' * 64}/resource/example/guide.md",
+            "resource/example",
         ),
         ("skill://local/resource/aws/README.md", "resource/aws"),
+        (
+            f"skill://upstream/harness/example/docs/workflow?revision={'b' * 40}",
+            "harness/example",
+        ),
+        ("skill://software/controller/harness/crucible/docs/workflow", None),
         ("skill://project/skills/common/README.md", None),
     ],
 )
@@ -414,7 +419,11 @@ async def test_workspace_reader_redirects_gateway_refs(
         }
     else:
         assert "read_action" not in result
-        assert "get_skill_context bootstrap" in result["message"]
+        assert "bootstrap_read_action" not in result
+        assert result["message"] == (
+            "Re-run get_skill_context(operation='bootstrap') with the ticket's subject "
+            "and use the returned read_action for this ref."
+        )
 
 
 async def test_workspace_reader_preserves_alternate_visibility(ws_env) -> None:

@@ -15,7 +15,7 @@ from providers.execution import (
     RootedPath,
     durable_filesystem_emitter,
 )
-from providers.skills.gateway import workspace_gateway_redirect
+from providers.skills.refs import workspace_gateway_redirect
 from providers.workspace.charts.models import ChartValidationError, validate_chart_spec
 
 logger = logging.getLogger(__name__)

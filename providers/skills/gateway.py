@@ -32,12 +32,20 @@ from providers.execution import (
     durable_filesystem_emitter,
 )
 from providers.secrets.base import SecretsProvider
+from providers.skills.refs import (
+    SUBJECT_PATTERN,
+)
+from providers.skills.refs import (
+    gateway_read_action as gateway_read_action,
+)
+from providers.skills.refs import (
+    workspace_gateway_redirect as workspace_gateway_redirect,
+)
 from providers.skills.runtime_config import validate_runtime_config
 
 MAX_PAGE_BYTES = 16 * 1024
 MAX_DOCUMENT_BYTES = 1024 * 1024
 MAX_PACKAGE_BYTES = 16 * MAX_DOCUMENT_BYTES
-SUBJECT_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
 class SkillGatewayError(ValueError):
@@ -74,48 +82,6 @@ def _relative(path: str) -> str:
     if normalized in {".", ""}:
         raise SkillGatewayError("invalid_document", "Invalid document path")
     return normalized
-
-
-def gateway_read_action(subject: str, ref: str) -> dict[str, Any]:
-    return {
-        "tool": "get_skill_context",
-        "arguments": {"subject": subject, "operation": "read", "ref": ref},
-    }
-
-
-def workspace_gateway_redirect(ref: str) -> dict[str, Any] | None:
-    """Guide a misplaced gateway read without looking outside the workspace."""
-    if not ref.startswith("skill://"):
-        return None
-    kind, _, location = ref.removeprefix("skill://").partition("/")
-    if kind not in {
-        "project",
-        "software",
-        "local",
-        "upstream",
-        "organization",
-        "configuration",
-    }:
-        return None
-    result: dict[str, Any] = {
-        "status": "error",
-        "error": "gateway_read_required",
-        "ref": ref,
-        "message": "Use the document's read_action from get_skill_context bootstrap for the originating subject.",
-    }
-    # Project refs have no subject component. The bootstrap action retains it.
-    if kind == "project":
-        return result
-    if kind == "software" and not location.startswith("controller/"):
-        return None
-    if kind in {"configuration", "organization", "software"}:
-        _, _, location = location.partition("/")
-    parts = location.split("/", 2)
-    if len(parts) == 3 and parts[2]:
-        subject = "/".join(parts[:2])
-        if SUBJECT_PATTERN.fullmatch(subject):
-            result["read_action"] = gateway_read_action(subject, ref)
-    return result
 
 
 def is_organization_ref(ref: str) -> bool:

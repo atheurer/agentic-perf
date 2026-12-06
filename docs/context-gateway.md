@@ -119,6 +119,15 @@ until the offset is null. When a document also has a `workspace_read_action`,
 its arguments identify a visible indexed snapshot in the current ticket.
 Workspace reads return content and continuation fields at the top level.
 
+If you pass a configuration, local, upstream, or organization skill ref to
+the workspace reader, its redirect includes the subject-scoped `read_action`.
+For project and controller software refs, re-run
+`get_skill_context(operation='bootstrap')` with the ticket's subject and use
+the matching document's returned `read_action`. The workspace reader has no
+record of the subject selected for that bootstrap. Project refs omit it, and
+older controller software refs used the `harness/crucible` prefix for every
+harness. For a legacy ref, match the document by its controller path.
+
 ## Current source paths
 
 Context currently reaches agents through several mechanisms. They serve
