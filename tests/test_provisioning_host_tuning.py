@@ -550,6 +550,10 @@ class TestTuneTcp:
                 SSHResult(stdout="qdisc new_kind 1: root\nqdisc fq 2: parent 1:1"),
                 "new_kind root has child qdiscs; replacing it requires preserve_multiqueue=False",
             ),
+            (
+                SSHResult(stdout="qdisc mq 0: root\nqdisc mq 1: parent :1"),
+                "classful mq at parent :1",
+            ),
             (SSHResult(stdout=""), "could not identify the root"),
             (SSHResult(stdout="unknown"), "unrecognized tc qdisc line"),
             *[
@@ -560,6 +564,7 @@ class TestTuneTcp:
                     f"classful {kind} at parent :2",
                 )
                 for kind in (
+                    "mq",
                     "htb",
                     "prio",
                     "ets",
@@ -646,13 +651,68 @@ class TestTuneTcp:
         assert host["steps"] == []
         assert not ssh.calls
 
-    @pytest.mark.parametrize("nic_options", [{}, {"channels": 2}])
-    async def test_tune_hosts_stops_target_after_qdisc_refusal(
-        self, nic_options: dict
-    ) -> None:
-        ssh = MockSSHExecutor(
-            results={"tc qdisc show": SSHResult(stdout="qdisc taprio 8001: root")}
+    async def test_tune_hosts_reinspects_queues_after_channel_change(self) -> None:
+        show = "tc qdisc show dev eth0 2>&1"
+        channels = "ethtool -l eth0 2>&1"
+        resize = "ethtool -L eth0 combined 4 2>&1"
+        queues = {":1": "fq_codel"}
+        commands = []
+
+        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+            if command.startswith(("tc qdisc ", "ethtool -l ", "ethtool -L ")):
+                commands.append(command)
+            if command == show:
+                lines = ["qdisc mq 0: root"]
+                lines.extend(
+                    f"qdisc {kind} 0: parent {p}" for p, kind in queues.items()
+                )
+                return SSHResult(stdout="\n".join(lines))
+            if command == channels:
+                output = (
+                    ETHTOOL_L_ONE_QUEUE if len(queues) == 1 else ETHTOOL_L_MULTI_QUEUE
+                )
+                return SSHResult(stdout=output)
+            if command == resize:
+                queues.update({f":{i}": "fq_codel" for i in range(2, 5)})
+            if command.startswith("tc qdisc replace"):
+                parent, kind = command.split()[6:8]
+                queues[parent] = kind
+            return SSHResult(stdout="fq")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[{"host": "sut", "interface": "eth0", "channels": 4, "qdisc": "fq"}]
         )
+        host = result["results"]["sut"]
+        assert host["status"] == "ok", host["errors"]
+        assert commands == [
+            show,
+            channels,
+            resize,
+            show,
+            *(f"tc qdisc replace dev eth0 parent :{i} fq 2>&1" for i in range(1, 5)),
+            show,  # tune_tcp readback
+            show,
+            channels,  # final host verification
+        ]
+
+    @pytest.mark.parametrize(
+        ("nic_options", "layout", "error"),
+        [
+            ({}, "qdisc taprio 8001: root", "protected taprio root"),
+            ({"channels": 2}, "qdisc taprio 8001: root", "protected taprio root"),
+            (
+                {"channels": 1},
+                "qdisc mq 0: root\nqdisc fq 0: parent :1\nqdisc htb 10: parent :2",
+                "classful htb at parent :2",
+            ),
+        ],
+    )
+    async def test_tune_hosts_stops_target_after_qdisc_refusal(
+        self, nic_options: dict, layout: str, error: str
+    ) -> None:
+        ssh = MockSSHExecutor(results={"tc qdisc show": SSHResult(stdout=layout)})
         result = await make_handlers(ssh)["tune_hosts"](
             targets=[
                 {
@@ -671,7 +731,13 @@ class TestTuneTcp:
         host = result["results"]["sut"]
         assert result["results"]["peer"]["status"] == "ok"
         assert host["status"] == "error"
-        assert "protected taprio root" in host["errors"][0]
+        assert error in host["errors"][0]
+        if nic_options.get("channels") == 1:
+            assert "before changing channels" in host["errors"][0]
+            assert (
+                "shrink channels in a separate call first, then apply the qdisc"
+                in host["errors"][0]
+            )
         assert [list(step) for step in host["steps"]] == (
             [] if nic_options else [["tune_tcp"]]
         )

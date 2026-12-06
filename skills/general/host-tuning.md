@@ -67,7 +67,8 @@ successful write the result contains `before`, `after` (the readback output),
 and `ok`.
 
 `tune_hosts` requires an interface for host-level qdisc verification and
-checks the requested kind and live hierarchy before NIC tuning. It inspects the
+checks the requested kind and live hierarchy before NIC tuning. To drop an unsafe
+queue, shrink channels in a separate call first, then apply the qdisc. It inspects the
 layout again at qdisc application because a channel change can recreate the
 queues. Preserving `mq` costs one SSH replacement per TX queue. If live qdisc tuning fails, the host result reports the steps already
 attempted and skips the remaining steps for that host.

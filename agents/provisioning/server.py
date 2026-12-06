@@ -3556,6 +3556,11 @@ _CLASSFUL_QDISCS = {
     "cbs",
     "atm",
 }
+_PROTECTED_LEAF_QDISCS = _CLASSFUL_QDISCS | {"mq"}
+
+
+class _ProtectedQueueError(ValueError):
+    """Replacing this queue would flatten its qdisc hierarchy."""
 
 
 def _validate_tcp_qdisc(qdisc: object) -> None:
@@ -3594,11 +3599,11 @@ def _qdisc_replace_targets(
         if not handle or not int(handle[2], 16):
             raise ValueError(f"invalid mq queue parent {parent!r}")
         if int(handle[1] or "0", 16) != root_major:
-            raise ValueError(
+            raise _ProtectedQueueError(
                 f"hierarchical mq leaves at parent {parent}; refusing to flatten"
             )
-        if leaf["kind"] in _CLASSFUL_QDISCS:
-            raise ValueError(
+        if leaf["kind"] in _PROTECTED_LEAF_QDISCS:
+            raise _ProtectedQueueError(
                 f"classful {leaf['kind']} at parent {parent}; refusing to flatten"
             )
         if f"parent {parent}" in targets:
@@ -5285,9 +5290,10 @@ async def tune_hosts(targets: list[dict]) -> str:
 
     preserve_multiqueue is a boolean that defaults to true, including when null.
     Qdisc requests require an interface. Invalid requests and unsafe layouts
-    abort that target before mutation. NIC tuning can recreate queues, so the
-    tool inspects the layout again before applying the qdisc. A qdisc failure
-    skips the remaining steps for that target, including final verification.
+    abort that target before mutation. To drop an unsafe queue, shrink channels
+    in a separate call first, then apply the qdisc. NIC tuning can recreate
+    queues, so the tool inspects the layout again before applying the qdisc.
+    A qdisc failure skips the remaining steps, including final verification.
     By default an mq root is preserved, with one SSH replacement per TX queue
     (64–128 on some NICs). Set preserve_multiqueue=False to deliberately
     flatten the hierarchy. False forms include false, 0, "false", "0", "no", "off".
@@ -5315,11 +5321,17 @@ async def tune_hosts(targets: list[dict]) -> str:
                 if tune_nic_requested:
                     await _inspect_qdisc_targets(h, iface, preserve)
         except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            if isinstance(exc, _ProtectedQueueError) and t.get("channels") is not None:
+                error += (
+                    ". Preflight checks queues before changing channels. To drop an "
+                    "unsafe queue, shrink channels in a separate call first, then apply the qdisc."
+                )
             return {
                 "host": h,
                 "status": "error",
                 "steps": [],
-                "errors": [str(exc) or type(exc).__name__],
+                "errors": [error],
             }
         steps = []
         errors = []
