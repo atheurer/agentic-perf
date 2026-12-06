@@ -626,7 +626,9 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
 
 
 _QDISC_LINE = re.compile(
-    r"^qdisc\s+(\S+)\s+[0-9a-fA-F]+:\s+(root|parent\s+(\S+))", re.IGNORECASE
+    r"^qdisc\s+(?P<kind>\S+)\s+(?P<handle>[0-9a-fA-F]+:)\s+"
+    r"(root\b|parent\s+(?P<parent>\S+))",
+    re.IGNORECASE,
 )
 
 
@@ -638,20 +640,24 @@ def parse_tc_qdisc(output: str) -> dict[str, Any]:
     root token hides leaves created by a runtime channel change (#1371).
     """
     root: str | None = None
+    root_handle: str | None = None
     leaves: list[dict[str, str]] = []
     for raw in output.splitlines():
         line = raw.strip()
         match = _QDISC_LINE.match(line)
         if not match:
             continue
-        kind = match.group(1)
-        if match.group(2).lower() == "root":
+        kind = match["kind"]
+        if match["parent"] is None:
             root = kind
-        else:
-            leaves.append({"kind": kind, "parent": match.group(3)})
+            root_handle = match["handle"]
+        elif kind not in {"clsact", "ingress"}:
+            # Ingress and classifier hooks are independent of TX queues.
+            leaves.append({"kind": kind, "parent": match["parent"]})
     kinds = sorted({leaf["kind"] for leaf in leaves})
     return {
         "root": root,
+        "root_handle": root_handle,
         "leaves": leaves,
         "leaf_kinds": kinds,
         "uniform_leaf": kinds[0] if len(kinds) == 1 else None,

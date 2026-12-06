@@ -3520,6 +3520,31 @@ async def reset_flow_steering(
     return json.dumps(await _reset_flow_steering_one(host, interface))
 
 
+def _qdisc_replace_targets(parsed: dict, preserve_multiqueue: bool) -> list[str]:
+    if not parsed["root"]:
+        raise ValueError("could not identify the root qdisc")
+    if parsed["root"] != "mq" or not preserve_multiqueue:
+        return ["root"]
+
+    # Validate the whole tree before changing any queue. A different major
+    # identifies a subtree that replacing its queue's qdisc would destroy.
+    root_major = int(parsed["root_handle"][:-1], 16)
+    targets = []
+    for leaf in parsed["leaves"]:
+        parent = leaf["parent"]
+        handle = re.fullmatch(r"([0-9a-fA-F]*):([0-9a-fA-F]+)", parent)
+        if not handle or not int(handle[2], 16):
+            raise ValueError(f"invalid mq queue parent {parent!r}")
+        if int(handle[1] or "0", 16) != root_major:
+            raise ValueError(
+                f"hierarchical mq leaves at parent {parent}; refusing to flatten"
+            )
+        targets.append(f"parent {parent}")
+    if not targets:
+        raise ValueError("could not identify any mq queue leaves")
+    return targets
+
+
 async def _tune_tcp_one(
     host: str,
     interface: str | None = None,
@@ -3528,6 +3553,7 @@ async def _tune_tcp_one(
     rmem_max: int | None = None,
     wmem_max: int | None = None,
     extra_sysctls: dict | None = None,
+    preserve_multiqueue: bool = True,
 ) -> dict:
     results = {}
     errors = []
@@ -3567,12 +3593,29 @@ async def _tune_tcp_one(
     tc_result: dict = {}
     if qdisc and interface:
         quoted_iface = shlex.quote(interface)
-        rt = await _ssh.run(
-            host,
-            f"tc qdisc replace dev {quoted_iface} root {shlex.quote(qdisc)} 2>&1",
-        )
-        if rt.exit_code == 0:
-            rv2 = await _ssh.run(host, f"tc qdisc show dev {quoted_iface} 2>&1")
+        show_cmd = f"tc qdisc show dev {quoted_iface} 2>&1"
+        inspection = await _ssh.run(host, show_cmd)
+        error = ""
+        if inspection.exit_code:
+            error = f"tc qdisc show {interface}: {inspection.stdout.strip()}"
+        else:
+            try:
+                targets = _qdisc_replace_targets(
+                    parse_tc_qdisc(inspection.stdout), preserve_multiqueue
+                )
+            except ValueError as exc:
+                error = f"tc qdisc {interface}: {exc}"
+            else:
+                for target in targets:
+                    rt = await _ssh.run(
+                        host,
+                        f"tc qdisc replace dev {quoted_iface} {target} {shlex.quote(qdisc)} 2>&1",
+                    )
+                    if rt.exit_code:
+                        error = f"tc qdisc replace {interface} {target}: {rt.stdout.strip()}"
+                        break
+        if not error:
+            rv2 = await _ssh.run(host, show_cmd)
             qdisc_parsed = parse_tc_qdisc(rv2.stdout)
             qdisc_effective = effective_qdisc_kinds(qdisc_parsed)
             tc_result = {
@@ -3584,12 +3627,12 @@ async def _tune_tcp_one(
                 "output": rv2.stdout.strip(),
             }
         else:
-            errors.append(f"tc qdisc replace {interface}: {rt.stdout.strip()}")
+            errors.append(error)
             tc_result = {
                 "interface": interface,
                 "qdisc": qdisc,
                 "ok": False,
-                "error": rt.stdout.strip(),
+                "error": error,
             }
 
     return {
@@ -3613,8 +3656,9 @@ async def tune_tcp(
     extra_sysctls: dict | None = None,
     user: str = "root",
     ssh_key_path: str = "",
+    preserve_multiqueue: bool = True,
 ) -> str:
-    """Apply TCP/network stack settings on a host. Sets congestion control and qdisc via sysctl AND applies the qdisc directly to existing interfaces via 'tc qdisc replace' — the sysctl alone only affects newly-created interfaces. BBR requires fq (not fq_codel) for per-flow pacing; always set both. Optionally sets socket buffer sizes (rmem_max, wmem_max)."""
+    """Apply TCP/network stack settings on a host. Sets congestion control and qdisc via sysctl AND applies the qdisc directly to existing interfaces via 'tc qdisc replace' — the sysctl alone only affects newly-created interfaces. On mq devices each queue is tuned individually by default. Set preserve_multiqueue=false to replace the root. BBR requires fq (not fq_codel) for per-flow pacing; always set both. Optionally sets socket buffer sizes (rmem_max, wmem_max)."""
     await _ensure_init()
     return json.dumps(
         await _tune_tcp_one(
@@ -3625,6 +3669,7 @@ async def tune_tcp(
             rmem_max,
             wmem_max,
             extra_sysctls,
+            preserve_multiqueue=preserve_multiqueue,
         )
     )
 
@@ -5063,7 +5108,7 @@ async def verify_host_tuning(
 @mcp.tool()
 @_resolve_host_references
 async def tune_hosts(targets: list[dict]) -> str:
-    """Apply tuning to multiple hosts in one call. Runs tune_nic → tune_tcp → pin_irq → configure_xps (if requested) → disable_firewall (if requested) → verify_host_tuning for each host concurrently. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address."""
+    """Apply tuning to multiple hosts in one call. Runs tune_nic → tune_tcp → pin_irq → configure_xps (if requested) → disable_firewall (if requested) → verify_host_tuning for each host concurrently. Use this instead of calling individual tuning tools one host at a time — saves multiple iterations. Always read general/host-tuning.md before calling this. Per-target keys: channels, ring_rx, ring_tx, offloads, coalesce, congestion_control, qdisc, preserve_multiqueue, irq_cpus, irq_numa_node, irq_name_pattern, xps, xps_workload_cpus, mtu, expected_ip, require_address."""
     await _ensure_init()
 
     async def _tune_one(t: dict) -> dict:
@@ -5097,6 +5142,7 @@ async def tune_hosts(targets: list[dict]) -> str:
                 qdisc=t.get("qdisc"),
                 rmem_max=t.get("rmem_max"),
                 wmem_max=t.get("wmem_max"),
+                preserve_multiqueue=t.get("preserve_multiqueue", True),
             )
             steps.append({"tune_tcp": r})
             if r.get("status") == "error":

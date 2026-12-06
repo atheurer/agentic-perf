@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 
 import pytest
 
 from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce
-from agents.provisioning.server import _awk_regex_escape, _device_path
+from agents.provisioning.server import _awk_regex_escape, _device_path, tune_tcp
 from tests.conftest import MockSSHExecutor, SSHResult, make_provisioning_handlers
 
 PROC_INTERRUPTS_ONE_QUEUE = """\
@@ -295,9 +296,98 @@ class TestTuneTcp:
         )
         assert result["status"] == "ok"
         assert "net.ipv4.tcp_congestion_control" in result["sysctls"]
-        # tc qdisc replace must have been called on the interface
-        assert any("tc qdisc replace" in c and "eno16695np0" in c for c in commands_run)
+        assert "tc qdisc replace dev eno16695np0 root fq 2>&1" in commands_run
         assert result["tc_qdisc"]["ok"] is True
+
+    def test_preserve_multiqueue_appended_to_signature(self) -> None:
+        params = inspect.signature(tune_tcp).parameters
+        assert list(params)[-3:] == ["user", "ssh_key_path", "preserve_multiqueue"]
+        assert params["preserve_multiqueue"].default is True
+
+    @pytest.mark.parametrize(
+        ("root_handle", "parents", "hook", "options"),
+        [
+            ("8001:", ["8001:2", "8001:a"], "clsact", {}),
+            ("0:", [":1", ":4"], "ingress", {}),
+            ("8001:", ["8001:2", "8001:a"], "clsact", {"preserve_multiqueue": False}),
+        ],
+    )
+    async def test_tune_hosts_applies_and_verifies_mq(
+        self, root_handle: str, parents: list[str], hook: str, options: dict
+    ) -> None:
+        root = "mq"
+        queues = dict.fromkeys(parents, "fq_codel")
+        tc_calls = []
+        ssh = MockSSHExecutor()
+
+        async def run(host: str, command: str, timeout: int = 300) -> SSHResult:
+            nonlocal root
+            if command.startswith("tc qdisc "):
+                tc_calls.append(command)
+                if command.startswith("tc qdisc show"):
+                    lines = [
+                        f"qdisc {root} {root_handle} root",
+                        f"qdisc {hook} ffff: parent ffff:fff1",
+                    ]
+                    lines.extend(
+                        f"qdisc {kind} 0: parent {parent}"
+                        for parent, kind in queues.items()
+                    )
+                    return SSHResult(stdout="\n".join(lines))
+                words = command.split()
+                if words[5] == "root":
+                    root = words[6]
+                    queues.clear()
+                else:
+                    queues[words[6]] = words[7]
+            return SSHResult(stdout="fq")
+
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[{"host": "sut", "interface": "eth0", "qdisc": "fq", **options}]
+        )
+        host = result["results"]["sut"]
+        assert host["status"] == "ok", host["errors"]
+        assert host["steps"][0]["tune_tcp"]["tc_qdisc"]["ok"]
+        verify = host["steps"][1]["verify"]["checks"]["qdisc"]
+        assert verify["root"] == ("fq" if options else "mq")
+        assert verify["leaf_kinds"] == ([] if options else ["fq"])
+        show = "tc qdisc show dev eth0 2>&1"
+        targets = ["root"] if options else [f"parent {parent}" for parent in parents]
+        assert tc_calls == [
+            show,
+            *(f"tc qdisc replace dev eth0 {target} fq 2>&1" for target in targets),
+            show,
+            show,
+        ]
+
+    @pytest.mark.parametrize(
+        ("inspection", "error"),
+        [
+            (
+                SSHResult(
+                    stdout="qdisc mq 8001: root\nqdisc htb 10: parent 8001:1\nqdisc fq_codel 0: parent 10:7"
+                ),
+                "hierarchical mq leaves at parent 10:7",
+            ),
+            (
+                SSHResult(stdout="qdisc mq 0: root"),
+                "could not identify any mq queue leaves",
+            ),
+            (SSHResult(stdout="unknown"), "could not identify the root"),
+            (SSHResult(stdout="device missing", exit_code=1), "device missing"),
+        ],
+    )
+    async def test_refuses_unsafe_qdisc_replacement(
+        self, inspection: SSHResult, error: str
+    ) -> None:
+        ssh = MockSSHExecutor(results={"tc qdisc show": inspection})
+        result = await make_handlers(ssh)["tune_tcp"](
+            host="sut", interface="eth0", qdisc="fq"
+        )
+        assert result["status"] == "error"
+        assert error in result["tc_qdisc"]["error"]
+        assert not any("tc qdisc replace" in call["command"] for call in ssh.calls)
 
     @pytest.mark.asyncio
     async def test_qdisc_without_interface_skips_tc(self):
