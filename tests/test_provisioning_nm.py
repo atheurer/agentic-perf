@@ -554,6 +554,19 @@ class TestNmVerifyInterfaceDhcp:
             "connection_uuid": "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
             "ipv4_method": "auto",
             "dhcp4_lease": True,
+            "lease_details": {
+                "ip_address": "192.0.2.10",
+                "subnet_mask": "255.255.255.0",
+                "prefix_length": 24,
+                "dhcp_lease_time": "60",
+                "infinite": False,
+            },
+            "matched_live_address": {
+                "address": "192.0.2.10/24",
+                "peer": None,
+                "valid_lft": "60sec",
+                "dynamic": True,
+            },
             "dynamic_address": True,
             "error": None,
             "expected": "auto method with acquired DHCP4 lease and matching live address",
@@ -1070,6 +1083,8 @@ class TestNmVerifyInterfaceDhcpFraming:
                 True,
             ),
             (LEASE.replace("60", "infinite"), address_record("60sec"), False),
+            (LEASE.replace("60", "0"), address_record("forever", flags=""), True),
+            (LEASE.replace("60", "0"), address_record("60sec"), False),
         ],
     )
     async def test_lease_matches_live_address(
@@ -1090,13 +1105,73 @@ class TestNmVerifyInterfaceDhcpFraming:
         assert result["all_ok"] is ok
         assert result["checks"]["dhcp"]["dynamic_address"] is ok
 
+        if lease == LEASE.replace("60", "0"):
+            dhcp = result["checks"]["dhcp"]
+            assert dhcp["lease_details"]["infinite"] is True
+            if ok:
+                assert dhcp["matched_live_address"]["valid_lft"] == "forever"
+                assert dhcp["matched_live_address"]["dynamic"] is False
+
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(("peer_prefix", "ok"), [(24, True), (32, False)])
-    async def test_point_to_point_dhcp_uses_local_ip_and_peer_prefix(
-        self, peer_prefix: int, ok: bool
+    @pytest.mark.parametrize(
+        ("expected_ip", "lifetime", "ip_ok", "dhcp_ok"),
+        [
+            ("192.0.2.10/24", "59sec", True, True),
+            ("192.0.2.20/24", "59sec", True, True),
+            ("192.0.2.30/24", "59sec", False, True),
+            ("192.0.2.20/24", "61sec", True, False),
+        ],
+    )
+    async def test_expected_ip_and_dhcp_are_independent(
+        self, expected_ip: str, lifetime: str, ip_ok: bool, dhcp_ok: bool
+    ) -> None:
+        records = address_record("forever", "192.0.2.20", "") + address_record(lifetime)
+        ssh = MockSSHExecutor(
+            results={
+                "ip link show": addr_result("eno1", ""),
+                "ip addr show": addr_result("eno1", records),
+                "command -v nmcli": SSHResult(
+                    stdout=dhcp_stdout(
+                        "profile",
+                        "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+                        "auto",
+                        LEASE,
+                        records,
+                    )
+                ),
+            }
+        )
+        result = await make_handlers(ssh)["nm_verify_interface"](
+            host="host", interface="eno1", expected_ip=expected_ip, expected_dhcp=True
+        )
+        assert result["checks"]["ip"]["ok"] is ip_ok
+        dhcp = result["checks"]["dhcp"]
+        assert dhcp["ok"] is dhcp_ok
+        assert dhcp["lease_details"]["ip_address"] == "192.0.2.10"
+        if dhcp_ok:
+            assert dhcp["matched_live_address"]["address"] == "192.0.2.10/24"
+        else:
+            assert dhcp["matched_live_address"] is None
+        assert result["all_ok"] is (ip_ok and dhcp_ok)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("local", "peer_prefix", "ok"),
+        [
+            ("192.0.2.10", 24, True),
+            ("192.0.2.10", 32, True),
+            ("192.0.2.10", 25, False),
+            ("192.0.2.12", 32, False),
+            ("192.0.2.10/24", 32, True),
+            ("192.0.2.10/32", 24, True),
+            ("192.0.2.10/25", 32, False),
+        ],
+    )
+    async def test_point_to_point_dhcp_uses_local_ip_and_prefix(
+        self, local: str, peer_prefix: int, ok: bool
     ) -> None:
         record = (
-            f"    inet 192.0.2.10 peer 192.0.2.11/{peer_prefix} scope global dynamic ptp0\n"
+            f"    inet {local} peer 192.0.2.11/{peer_prefix} scope global dynamic ptp0\n"
             "       valid_lft 59sec preferred_lft 30sec\n"
         )
         ssh = MockSSHExecutor(
@@ -1137,7 +1212,7 @@ class TestNmVerifyInterfaceDhcpFraming:
             (LEASE.split(" | ", 1)[1], "missing DHCP4 dhcp_lease_time"),
             *[
                 (LEASE.replace("60", value), "invalid DHCP4 dhcp_lease_time")
-                for value in ("0", "-1", "never", "0xff", "4294967296")
+                for value in ("-1", "never", "0xff", "4294967296")
             ],
         ],
     )

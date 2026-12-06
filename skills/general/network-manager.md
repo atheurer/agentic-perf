@@ -87,11 +87,12 @@ expected_dhcp=true)`. It requires an active NetworkManager connection
 (nmcli `DHCP4.OPTION`), and a live IPv4 address matching both the lease's
 `ip_address` and the prefix derived from its dotted-decimal `subnet_mask`.
 For a point-to-point record with a bare local IP, DHCP verification uses the
-local IP and the prefix printed on the peer. Each required option must occur once.
+local IP and the prefix printed on the peer. A /32 peer identifies a host
+route, so the lease mask can supply the local prefix. Each required option must occur once.
 A finite `dhcp_lease_time` requires the matching address record to carry the
 `dynamic` flag and have a remaining `valid_lft` of at least one second and at
 most the granted lease duration. Infinite leases (`infinite`, `infinity`,
-`4294967295`, or `0xffffffff`, case-insensitive) require `valid_lft forever`
+`4294967295`, `0xffffffff`, or legacy `0`, case-insensitive) require `valid_lft forever`
 on that record.
 The kernel normally displays such addresses without `dynamic`. For a device
 displayed as `iface@peer`, verification probes the local `iface`. Include the

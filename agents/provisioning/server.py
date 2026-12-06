@@ -5040,7 +5040,7 @@ def _ip_device_name(output: str, interface: str) -> str | None:
     return None
 
 
-def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]:
+def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[dict, dict | None]:
     required = ("ip_address", "subnet_mask", "dhcp_lease_time")
     options: dict[str, str] = {}
     for option in re.split(r"[|\n]", lease):
@@ -5070,12 +5070,19 @@ def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]
 
     duration = options["dhcp_lease_time"].lower()
     lease_seconds = None
-    if duration not in {"infinite", "infinity", "4294967295", "0xffffffff"}:
+    if duration not in {"0", "infinite", "infinity", "4294967295", "0xffffffff"}:
         if not re.fullmatch(r"[0-9]{1,10}", duration):
             raise ValueError("invalid DHCP4 dhcp_lease_time")
         lease_seconds = int(duration)
         if not 0 < lease_seconds < 0xFFFFFFFF:
             raise ValueError("invalid DHCP4 dhcp_lease_time")
+    lease_details = {
+        "ip_address": str(leased_ip),
+        "subnet_mask": str(mask),
+        "prefix_length": leased_address.network.prefixlen,
+        "dhcp_lease_time": options["dhcp_lease_time"],
+        "infinite": lease_seconds is None,
+    }
     lines = addresses.splitlines()
     for address, lifetime in zip(lines, lines[1:]):
         fields = address.split()
@@ -5084,30 +5091,46 @@ def _nm_live_lease(lease: str, addresses: str, device: str) -> tuple[bool, bool]
         # ip prints the optional address label after the flags.
         flags = fields[2:-1] if fields[-1] == device else fields[2:]
         try:
-            local = fields[1]
-            if "/" not in local and fields[2] == "peer" and len(fields) > 3:
-                # iproute2 puts the point-to-point prefix on the peer.
+            live_address = ipaddress.IPv4Interface(fields[1])
+            prefix_matches = live_address.network == leased_address.network
+            peer = None
+            if fields[2] == "peer":
+                if len(fields) < 4 or "/" not in fields[3]:
+                    continue
                 peer = ipaddress.IPv4Interface(fields[3])
-                local = f"{local}/{peer.network.prefixlen}"
-            live_address = ipaddress.IPv4Interface(local)
+                peer_prefix = peer.network.prefixlen
+                # A /32 peer is a host route. With no explicit local prefix,
+                # the lease supplies the subnet mask for the local address.
+                if "/" not in fields[1]:
+                    prefix_matches = peer_prefix == 32
+                prefix_matches |= peer_prefix == leased_address.network.prefixlen
         except ValueError:
             continue
         tokens = lifetime.split()
         if (
-            live_address == leased_address
-            and tokens[:1] == ["valid_lft"]
-            and len(tokens) >= 2
+            live_address.ip != leased_ip
+            or not prefix_matches
+            or tokens[:1] != ["valid_lft"]
+            or len(tokens) < 2
         ):
-            if lease_seconds is None and tokens[1] == "forever":
-                return True, True
-            if (
-                lease_seconds is not None
-                and "dynamic" in flags
-                and re.fullmatch(r"[1-9][0-9]{0,9}sec", tokens[1])
-                and int(tokens[1][:-3]) <= lease_seconds
-            ):
-                return True, True
-    return True, False
+            continue
+        valid_lft = tokens[1]
+        if lease_seconds is None:
+            lifetime_matches = valid_lft == "forever"
+        else:
+            lifetime_matches = (
+                "dynamic" in flags
+                and re.fullmatch(r"[1-9][0-9]{0,9}sec", valid_lft) is not None
+                and int(valid_lft[:-3]) <= lease_seconds
+            )
+        if lifetime_matches:
+            return lease_details, {
+                "address": fields[1],
+                "peer": str(peer) if peer else None,
+                "valid_lft": valid_lft,
+                "dynamic": "dynamic" in flags,
+            }
+    return lease_details, None
 
 
 def _nm_dhcp_probe(q_interface: str) -> str:
@@ -5136,7 +5159,7 @@ printf 'DONE\\n'"""
 
 def _nm_dhcp_check(result: SSHResult, interface: str) -> dict:
     conn_name = conn_uuid = method = ""
-    has_lease = has_dynamic_address = False
+    lease_details = matched_address = None
     error = None
     if result.exit_code != 0:
         error = f"DHCP probe failed (exit {result.exit_code})"
@@ -5179,7 +5202,7 @@ def _nm_dhcp_check(result: SSHResult, interface: str) -> dict:
                     error = "address lifetime probe returned unexpected device"
                 else:
                     try:
-                        has_lease, has_dynamic_address = _nm_live_lease(
+                        lease_details, matched_address = _nm_live_lease(
                             lease_text, life_text, device
                         )
                     except ValueError as exc:
@@ -5188,11 +5211,13 @@ def _nm_dhcp_check(result: SSHResult, interface: str) -> dict:
         "connection": conn_name,
         "connection_uuid": conn_uuid,
         "ipv4_method": method,
-        "dhcp4_lease": has_lease,
-        "dynamic_address": has_dynamic_address,
+        "dhcp4_lease": lease_details is not None,
+        "lease_details": lease_details,
+        "dynamic_address": matched_address is not None,
+        "matched_live_address": matched_address,
         "error": error,
         "expected": "auto method with acquired DHCP4 lease and matching live address",
-        "ok": error is None and method == "auto" and has_lease and has_dynamic_address,
+        "ok": error is None and method == "auto" and matched_address is not None,
     }
 
 
@@ -5206,7 +5231,24 @@ async def nm_verify_interface(
     user: str = "root",
     expected_dhcp: bool = False,
 ) -> str:
-    """Verify that a network interface matches expected configuration. Checks live state (ip link) not just the NM profile. Returns pass/fail per parameter: mtu, ip_address, dhcp, state. expected_dhcp=True requires an active NetworkManager connection (resolved by UUID) with ipv4.method auto AND an acquired DHCP4 lease (nmcli DHCP4.OPTION) AND a live IPv4 address matching its IP and subnet mask. A finite lease requires a dynamic address with a positive valid_lft no greater than the granted lease in seconds. An infinite lease requires valid_lft forever. When neither expected_ip nor expected_dhcp is given the ip check is reported with status="not_requested": all_ok then asserts nothing about addresses, so request the address or DHCP check you actually need."""
+    """Verify interface MTU, IPv4 address, DHCP, and link state against live data.
+
+    expected_ip and expected_dhcp are independent assertions. When both are
+    supplied, the expected IP must be present and DHCP must be verified on the
+    interface. A different live address may satisfy the DHCP check.
+
+    expected_dhcp=True requires an active NetworkManager connection resolved by
+    UUID, ipv4.method auto, and a live IPv4 address matching the DHCP4.OPTION
+    lease IP and prefix. A bare point-to-point local IP uses the peer prefix,
+    or the lease mask for a /32 peer. Finite leases require a dynamic address
+    with positive valid_lft bounded by the granted duration. Infinite leases
+    (including legacy duration 0) require valid_lft forever and may appear
+    permanent. checks["dhcp"]["ok"] is the DHCP verdict and all_ok combines
+    all checks. dhcp4_lease and dynamic_address describe partial evidence.
+
+    When neither address assertion is requested, the IP status is
+    "not_requested" and all_ok asserts nothing about addresses.
+    """
     await _ensure_init()
     checks: dict[str, dict] = {}
     all_ok = True

@@ -158,8 +158,12 @@ installs the harness when it is missing, then verifies it, in one batched call.
       required. For DHCP requirements, call `nm_verify_interface` with
       `expected_dhcp=true` — it requires an active NetworkManager
       connection with `ipv4.method: auto`, an acquired DHCP4 lease
-      (nmcli DHCP4.OPTION), and a dynamic live address, so an UP
-      interface with no address can never pass. Include the complete
+      (nmcli DHCP4.OPTION), and a matching live IPv4 address, so an UP
+      interface with no address can never pass. Finite leases
+      require a dynamic address with a positive valid_lft no greater than
+      the granted duration. Infinite leases require valid_lft forever and
+      may appear permanent. Use `checks["dhcp"]["ok"]` for the DHCP verdict
+      and `all_ok` for the overall result. Include the complete
       result in submit_provisioning_result. If `all_ok` is false, do not report
       provisioning as complete.
    f. When RX flow-steering rules are requested, call
