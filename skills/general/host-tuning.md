@@ -348,6 +348,22 @@ NetworkManager mutation tools reject changes. Configure static IP or DHCP
 before declaration. For a ring or offload change, include a verifiable setting
 or use an interface with an existing contract to recheck.
 
+On a contract-less ticket, each direct tool acquires `direct_tuning_lease`
+with the service-authenticated provisioning claim. Each SSH write changes
+the lease from `idle` to `writing` before dispatch and back after the command
+returns. A declaration revokes an idle lease in the same commit as the
+contract, so the old tool fails before its next write. If a write is in
+progress, retry the declaration after it finishes.
+
+An idle lease is released on return, error or cancellation and expires after
+five minutes without a write. Cancellation during SSH waits for the command
+to finish. A lost SSH reply, worker crash during a write, or lost completion
+receipt can leave a durable `writing` lease. Before recovering it, confirm
+both the old worker and its remote command have stopped. With the current
+service-authenticated provisioning claim, PATCH the ticket's `/fields` with
+`{"fields":{"direct_tuning_lease":{"action":"recover","id":"<stored UUID>","reason":"<how the stop was confirmed>"}}}`.
+Then retry the declaration and verify the affected settings.
+
 While applying, even a full passing `verify_host_tuning` leaves the gate on
 hold. Apply completion records evidence and changes the hold in one revisioned
 write. After a failed apply, `awaiting_proof` requires passing verification

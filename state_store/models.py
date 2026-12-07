@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
+from time import time
 from typing import Any, Literal
 from uuid import UUID
 
@@ -18,11 +19,15 @@ from pydantic import (
 from providers.iteration_budget import ITERATION_BUDGET_FIELD
 from providers.tracing import PayloadDescriptor
 
+TUNING_LEASE = "direct_tuning_lease"
+
 
 def is_tuning_field(key: str) -> bool:
-    return key in ("tuning_contract", "tuning_evidence") or key.startswith(
-        ("tuning_contract:", "tuning_evidence:")
-    )
+    return key in (
+        "tuning_contract",
+        "tuning_evidence",
+        TUNING_LEASE,
+    ) or key.startswith(("tuning_contract:", "tuning_evidence:"))
 
 
 def has_tuning_fields(fields: dict[str, Any]) -> bool:
@@ -89,6 +94,49 @@ def _update_apply_state(
                 item.pop(field, None)
 
 
+def _direct_tuning_transition(current: dict, request: object) -> dict | None:
+    """Compare and swap the operation owner and SSH dispatch state under the ticket lock."""
+    if not isinstance(request, dict) or not isinstance(request.get("id"), str):
+        raise ValueError("direct tuning requires a lease ID and operation")
+    lease_id = str(UUID(request["id"]))
+    action = request.get("action")
+    lease = current.get(TUNING_LEASE)
+    now = time()
+    if lease and lease["state"] == "idle" and lease["expires_at"] <= now:
+        lease = None
+    idle = {"id": lease_id, "state": "idle", "expires_at": now + 300}
+    if action == "acquire":
+        if any(
+            k == "tuning_contract" or k.startswith("tuning_contract:") for k in current
+        ):
+            raise ValueError(
+                "Ticket has a tuning contract; use tune_hosts for tuning changes."
+            )
+        if lease:
+            raise ValueError("another direct tuning operation holds the lease")
+        return idle
+    if not lease or lease["id"] != lease_id:
+        raise ValueError(
+            "direct tuning lease changed; inspect the ticket and use tune_hosts"
+        )
+    if action == "recover":
+        if not isinstance(request.get("reason"), str) or not request["reason"].strip():
+            raise ValueError("direct tuning recovery requires a reason")
+        return None
+    transitions = {
+        ("idle", "begin"): "writing",
+        ("writing", "end"): "idle",
+        ("idle", "release"): None,
+    }
+    key = (lease["state"], action)
+    if not isinstance(action, str) or key not in transitions:
+        raise ValueError("invalid direct tuning lease transition")
+    state = transitions[key]
+    if state == "idle":
+        return idle
+    return {"id": lease_id, "state": state} if state else None
+
+
 def apply_tuning_updates(
     current: dict, fields: dict, expected_versions: dict, append_evidence: dict
 ) -> dict:
@@ -103,6 +151,11 @@ def apply_tuning_updates(
         target_boot_evidence,
         validate_contract_interfaces,
     )
+
+    if TUNING_LEASE in fields:
+        if len(fields) != 1 or expected_versions or append_evidence:
+            raise ValueError("direct tuning lease requires a separate operation")
+        return {TUNING_LEASE: _direct_tuning_transition(current, fields[TUNING_LEASE])}
 
     evidence_updates = {}
     if any(is_tuning_field(k) and not k.startswith("tuning_contract:") for k in fields):
@@ -145,6 +198,11 @@ def apply_tuning_updates(
     contract_keys = {k for k in fields if k.startswith("tuning_contract:")}
     if contract_keys != expected_versions.keys():
         raise ValueError("each tuning contract requires an expected version")
+    lease = current.get(TUNING_LEASE)
+    if contract_keys and lease:
+        if lease["state"] != "idle":
+            raise ValueError("direct tuning SSH write in progress")
+        updates[TUNING_LEASE] = None
     for key in contract_keys:
         value = fields[key]
         if not isinstance(value, dict) or not isinstance(value.get("host"), str):

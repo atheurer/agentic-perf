@@ -9660,3 +9660,180 @@ async def test_replacement_retains_failed_pending_interface(qdisc_ticket) -> Non
     assert f"{host}: eno1: explicitly removed pending interface" in removed["warnings"]
     assert fields[key]["interfaces"].keys() == {"eno2"}
     assert gate_for_ticket(fields, 1)[host]["action"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "tool,options,prior_dispatches",
+    [
+        ("tune_tcp", {"qdisc": "fq_codel"}, 0),
+        ("tune_nic", {"ring_rx": 64, "offloads": {"gro": "off"}}, 1),
+        ("configure_xps", {"mapping": []}, 1),
+        ("pin_irq", {"irqs": [42], "cpus": [1], "irqbalance_mode": "disable"}, 1),
+        ("reset_irq_pinning", {"irqs": [42]}, 0),
+        ("configure_flow_steering", {"rules": [{"flow_type": "tcp4", "queue": 0}]}, 1),
+        ("reset_flow_steering", {}, 0),
+        ("nm_set_mtu", {"mtu": 1500}, 2),
+        ("nm_set_ip", {"ip_cidr": "192.0.2.1/24"}, 2),
+        ("nm_set_dhcp", {}, 1),
+    ],
+)
+async def test_contract_revokes_direct_writer_between_commands(
+    qdisc_ticket, monkeypatch, tool: str, options: dict, prior_dispatches: int
+) -> None:
+    from agents.provisioning import server
+    from agents.provisioning.host_state import gate_for_ticket
+    from state_store.models import TUNING_LEASE
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    host = pair["host"]
+    fields["kernel_transitions"] = {
+        "1": {"hosts": {host: {"post_boot_id": "11111111-1111-1111-1111-111111111111"}}}
+    }
+    ssh._results.update(
+        {
+            "queues/ 2>": SSHResult(stdout="tx-0 tx-1"),
+            "ethtool -u": SSHResult(stdout="Total 0 rules"),
+        }
+    )
+    transition = server._transition_direct_lease
+    paused, resume = asyncio.Event(), asyncio.Event()
+    completed = 0
+
+    async def pause_before_write(lease, action):
+        nonlocal completed
+        if action == "begin" and completed == prior_dispatches:
+            paused.set()
+            await resume.wait()
+        await transition(lease, action)
+        if action == "end":
+            completed += 1
+
+    monkeypatch.setattr(server, "_transition_direct_lease", pause_before_write)
+    direct = asyncio.create_task(handlers[tool](**pair, **options))
+    try:
+        await asyncio.wait_for(paused.wait(), 3)
+        if tool == "tune_tcp":
+            assert any(
+                call["command"].startswith("tc qdisc show") for call in ssh.calls
+            )
+        assert fields[TUNING_LEASE]["state"] == "idle"
+        await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+        assert fields[TUNING_LEASE] is None
+        assert gate_for_ticket(fields, 1)[host]["action"] == "ok"
+        writes_before_resume = len(ssh.calls)
+    finally:
+        resume.set()
+        result = await direct
+    assert result.is_error and "use tune_hosts" in result.content[0].text
+    # NIC diagnostics and tc readbacks can still run after dispatch rejection.
+    assert all(
+        call["command"].startswith(
+            (
+                "tc qdisc show",
+                "ethtool -l",
+                "ls /sys/class/net/",
+                "set -- /sys/class/net/",
+            )
+        )
+        for call in ssh.calls[writes_before_resume:]
+    )
+    assert not any(
+        "tc qdisc replace" in call["command"] and "fq_codel" in call["command"]
+        for call in ssh.calls
+    )
+    assert completed == prior_dispatches
+
+
+@pytest.mark.parametrize(
+    "cancel,exit_code",
+    [(False, 0), (False, 1), (True, 0), (False, 255), (False, -1), (True, 255)],
+)
+async def test_direct_lease_covers_inflight_ssh(
+    qdisc_ticket, monkeypatch, cancel, exit_code
+) -> None:
+    from agents.provisioning import server
+    from state_store.models import TUNING_LEASE
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    # Exercise the real lazy initializer as well as its injectable SSH transport.
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(server, "_initialized", False)
+    monkeypatch.setattr(server, "_ticket", {})
+    monkeypatch.setattr(
+        server, "build_ssh_from_ticket", AsyncMock(return_value=(ssh, {}))
+    )
+    monkeypatch.setattr(server, "build_skill_provider_async", AsyncMock())
+    monkeypatch.setattr(server, "build_secrets_provider", lambda: None)
+    run = ssh.run
+    sent, finish = asyncio.Event(), asyncio.Event()
+
+    async def paused(host, command, **kwargs):
+        if command.startswith("nmcli connection modify"):
+            sent.set()
+            await finish.wait()
+            return SSHResult(exit_code=exit_code)
+        return await run(host, command, **kwargs)
+
+    monkeypatch.setattr(ssh, "run", paused)
+    direct = asyncio.create_task(handlers["nm_set_dhcp"](**pair))
+    try:
+        await asyncio.wait_for(sent.wait(), 3)
+        lease = fields[TUNING_LEASE]
+        assert lease["state"] == "writing"
+        if cancel:
+            direct.cancel()
+            await asyncio.sleep(0)
+        rejected = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+        assert rejected.is_error and "write in progress" in rejected.content[0].text
+        assert fields[TUNING_LEASE] == lease
+    finally:
+        finish.set()
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await direct
+    else:
+        result = await direct
+        if exit_code in (-1, 255):
+            assert result.is_error
+        else:
+            assert result["status"] == ("error" if exit_code else "ok")
+    if exit_code in (-1, 255):
+        assert fields[TUNING_LEASE] == lease
+        await server._patch_tuning_fields(
+            "PERF-TEST",
+            {
+                TUNING_LEASE: {
+                    "action": "recover",
+                    "id": lease["id"],
+                    "reason": "worker and SSH stopped",
+                }
+            },
+        )
+    assert fields[TUNING_LEASE] is None
+    assert (await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}]))["results"][
+        pair["host"]
+    ]["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    "action,receipt",
+    [
+        ("acquire", {"id": "other", "state": "idle"}),
+        ("begin", {"id": "owner", "state": "idle"}),
+        ("end", {"id": "owner", "state": "writing"}),
+        ("release", {"id": "owner", "state": "idle"}),
+    ],
+)
+async def test_direct_lease_rejects_unconfirmed_receipt(
+    monkeypatch, action, receipt
+) -> None:
+    from agents.provisioning import server
+    from state_store.models import TUNING_LEASE
+
+    async def unconfirmed(ticket_id, fields):
+        return {"custom_fields": {TUNING_LEASE: receipt}}
+
+    monkeypatch.setattr(server, "_patch_tuning_fields", unconfirmed)
+    with pytest.raises(server._DirectTuningConflict):
+        await server._transition_direct_lease(("ticket", "owner"), action)

@@ -244,7 +244,8 @@ async def _ensure_init():
     global _initialized, _ssh, _skill_provider, _secrets_provider, _ticket
     if _initialized:
         return
-    _ssh, _ticket = await build_ssh_from_ticket()
+    executor, _ticket = await build_ssh_from_ticket()
+    _ssh = _ProvisioningSSH(executor)
     _secrets_provider = build_secrets_provider()
     _skill_provider = await build_skill_provider_async(
         secrets_provider=_secrets_provider,
@@ -435,6 +436,73 @@ def _redact_resolved_host_refs(value: Any, resolved_to_ref: dict[str, str]) -> A
     return redact_host_identity_payload(value, resolved_to_ref)
 
 
+class _DirectTuningConflict(RuntimeError):
+    pass
+
+
+_direct_lease: ContextVar[tuple[str, str] | None] = ContextVar(
+    "direct_tuning_lease", default=None
+)
+
+
+async def _transition_direct_lease(lease: tuple[str, str], action: str) -> None:
+    from state_store.models import TUNING_LEASE
+
+    ticket_id, lease_id = lease
+    try:
+        saved = await _patch_tuning_fields(
+            ticket_id, {TUNING_LEASE: {"id": lease_id, "action": action}}
+        )
+        record = saved["custom_fields"][TUNING_LEASE]
+        expected_state = "writing" if action == "begin" else "idle"
+        if action == "release":
+            confirmed = record is None
+        else:
+            confirmed = record["id"] == lease_id and record["state"] == expected_state
+        if not confirmed:
+            raise ValueError("unconfirmed lease")
+    except Exception as exc:
+        raise _DirectTuningConflict(
+            "Direct tuning lease unavailable or changed; inspect direct_tuning_lease before retrying. If a contract exists, use tune_hosts."
+        ) from exc
+
+
+class _ProvisioningSSH:
+    """Fence command dispatch for the direct tool executing in this task."""
+
+    def __init__(self, executor: SSHExecutor) -> None:
+        self.executor = executor
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.executor, name)
+
+    async def run(
+        self, host: str, command: str, *args: Any, **kwargs: Any
+    ) -> SSHResult:
+        lease = _direct_lease.get()
+        if lease is None or kwargs.get("mutating") is False:
+            return await self.executor.run(host, command, *args, **kwargs)
+
+        await _transition_direct_lease(lease, "begin")
+
+        async def dispatch() -> SSHResult:
+            result = await self.executor.run(host, command, *args, **kwargs)
+            if result.exit_code in (-1, 255):
+                raise _DirectTuningConflict(
+                    "SSH outcome unknown; confirm the writer stopped before recovering its lease."
+                )
+            await _transition_direct_lease(lease, "end")
+            return result
+
+        # A cancelled caller still owns its fence until the SSH command stops.
+        pending = asyncio.create_task(dispatch())
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            await asyncio.gather(pending, return_exceptions=True)
+            raise
+
+
 def _resolve_host_references(tool: Any) -> Any:
     """Expose the same ticket-owned handles to provisioning SSH tools."""
 
@@ -455,7 +523,7 @@ def _resolve_host_references(tool: Any) -> Any:
                     "message": error,
                 }
             )
-        if tool.__name__ in {
+        direct = tool.__name__ in {
             "tune_tcp",
             "tune_nic",
             "configure_xps",
@@ -466,18 +534,33 @@ def _resolve_host_references(tool: Any) -> Any:
             "nm_set_mtu",
             "nm_set_ip",
             "nm_set_dhcp",
-        } and any(
-            key == "tuning_contract" or key.startswith("tuning_contract:")
-            for key in snapshot.get("custom_fields", {})
-        ):
-            return ToolResult(
-                content="Ticket has a tuning contract; use tune_hosts for tuning changes.",
-                is_error=True,
-            )
+        }
+        ticket_id = os.environ.get("TICKET_ID", "").strip() or str(
+            snapshot.get("id") or _ticket.get("id") or ""
+        )
+        lease = (ticket_id, str(uuid4())) if direct and ticket_id else None
+        lease_token = _direct_lease.set(lease)
         token = _call_ticket.set(snapshot if snapshot else None)
         try:
-            result = await tool(*resolved_args, **resolved_kwargs)
+            if lease:
+                await _transition_direct_lease(lease, "acquire")
+            try:
+                result = await tool(*resolved_args, **resolved_kwargs)
+            except BaseException:
+                if lease:
+                    try:
+                        await _transition_direct_lease(lease, "release")
+                    except _DirectTuningConflict:
+                        logger.warning(
+                            "Could not release direct tuning lease for %s", ticket_id
+                        )
+                raise
+            if lease:
+                await _transition_direct_lease(lease, "release")
+        except _DirectTuningConflict as exc:
+            return ToolResult(content=str(exc), is_error=True)
         finally:
+            _direct_lease.reset(lease_token)
             _call_ticket.reset(token)
         if not isinstance(result, str):
             return result
