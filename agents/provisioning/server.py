@@ -2639,7 +2639,15 @@ async def _tune_nic_one(
                 if rx_channels is not None and tx_channels is not None:
                     before_channels = rx_channels + tx_channels
 
-            if channels != before_channels:
+            if before_channels is None:
+                detail = r.stdout.strip() or "<empty output>"
+                errors.append(
+                    _diagnostic_text(
+                        "ethtool -l output could not be parsed into a usable "
+                        f"channel count, channels left unchanged: {detail}"
+                    )
+                )
+            elif channels != before_channels:
                 r2 = await _ssh.run(
                     host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
                 )
@@ -2771,7 +2779,7 @@ async def tune_nic(
     `coalesce` is passed to `ethtool -C` using snake_case keys: adaptive_rx,
     adaptive_tx, rx_usecs, rx_frames, tx_usecs, tx_frames, rx_usecs_irq,
     rx_frames_irq, tx_usecs_irq, tx_frames_irq, cqe_mode_rx, cqe_mode_tx, etc.
-    Only supplied keys are touched. Driver rejections are returned verbatim in
+    Only supplied keys are touched. Driver rejections are redacted and bounded in
     `errors`; fields the driver reports as `n/a` are listed under
     `coalesce_after.not_applicable` rather than treated as failures."""
     await _ensure_init()
@@ -3176,7 +3184,8 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         f"basename $(readlink -f /sys/class/net/{quoted}/device/driver) 2>/dev/null",
         mutating=False,
     )
-    result["driver"] = r.stdout.strip() or None
+    driver = r.stdout.strip()
+    result["driver"] = _diagnostic_text(driver) if driver else None
     if result["driver"] is None:
         errors.append("could not resolve driver for interface")
     r = await _ssh.run(
@@ -3184,7 +3193,8 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         f"basename $(readlink -f /sys/class/net/{quoted}/device) 2>/dev/null",
         mutating=False,
     )
-    result["pci"] = r.stdout.strip() or None
+    pci = r.stdout.strip()
+    result["pci"] = _diagnostic_text(pci) if pci else None
     if result["pci"] is None:
         errors.append("could not resolve PCI address for interface")
 
@@ -3778,10 +3788,14 @@ def _free_mq_handle(handles: list[str]) -> str:
 
 
 _DIAGNOSTIC_LIMIT = 500
+_DIAGNOSTIC_KEY_LIMIT = 120
+_DIAGNOSTIC_NODE_LIMIT = 256
 _COALESCE_PASSTHROUGH = frozenset({"on", "off", "n/a"})
+_COALESCE_FIELD_LIMIT = 64
 _VERIFICATION_RENDER_LIMIT = 8
 _VERIFICATION_STRING_LIMIT = 240
 _VERIFICATION_AGGREGATE_LIMIT = 2000
+_VERIFICATION_DEPTH_LIMIT = 5
 # Keep the pass/fail verdict and its reason visible when a detail dict is too
 # large to render whole; noise like qdisc leaf lists can be elided instead.
 _VERIFICATION_PRIORITY_KEYS = ("ok", "error", "all_ok")
@@ -3793,15 +3807,15 @@ def _diagnostic_text(value: Any, limit: int = _DIAGNOSTIC_LIMIT) -> str:
     Every tune/verify message is passed through the ticket-scoped shared
     redactor before leaving the server, then truncated to ``limit`` characters
     so a hostile or noisy command cannot flood the ticket. When truncation
-    happens the marker retains the original length, so operators know evidence
-    was elided rather than absent (#1536).
+    happens the marker reports the sanitized length, so operators know the
+    evidence was redacted/bounded rather than absent (#1536).
     """
     text = "" if value is None else (value if isinstance(value, str) else str(value))
     ticket = _ticket.get("id") or os.environ.get("TICKET_ID") or "unscoped"
     redacted = get_shared_redactor().redact_string(ticket, text)
     if len(redacted) <= limit:
         return redacted
-    marker = f"...[truncated, {len(redacted)} chars total]"
+    marker = f"...[truncated, {len(redacted)} chars after sanitization]"
     keep = max(0, limit - len(marker))
     return redacted[:keep] + marker
 
@@ -3810,25 +3824,90 @@ def _qdisc_diagnostic(message: str) -> str:
     return _diagnostic_text(message, limit=_DIAGNOSTIC_LIMIT)
 
 
+def _sanitize_diagnostic_key(value: Any) -> str:
+    """Return a redacted, bounded mapping key suitable for diagnostics."""
+    raw = "" if value is None else str(value)
+    sanitized = _diagnostic_text(raw, limit=_DIAGNOSTIC_KEY_LIMIT)
+    # Different raw keys can redact to different registered paths. Collapse
+    # them to one stable marker so callers can de-duplicate deterministically.
+    return "[REDACTED:key]" if "[REDACTED:" in sanitized else sanitized
+
+
+def _sanitize_diagnostic_value(
+    value: Any, *, depth: int = 0, budget: list[int] | None = None
+) -> Any:
+    """Recursively redact and bound a remote-derived evidence structure."""
+    if depth > _VERIFICATION_DEPTH_LIMIT:
+        return "[depth-limit]"
+    if budget is None:
+        budget = [_DIAGNOSTIC_NODE_LIMIT]
+    budget[0] -= 1
+    if budget[0] < 0:
+        return "[node-limit]"
+    if isinstance(value, dict):
+        items = list(value.items())
+        rendered: dict[str, Any] = {}
+        for key, item in items[:_VERIFICATION_RENDER_LIMIT]:
+            safe_key = _sanitize_diagnostic_key(key)
+            if safe_key in rendered:
+                continue
+            rendered[safe_key] = _sanitize_diagnostic_value(
+                item, depth=depth + 1, budget=budget
+            )
+        if len(items) > _VERIFICATION_RENDER_LIMIT:
+            shown = min(len(items), _VERIFICATION_RENDER_LIMIT)
+            rendered[f"...[{len(items)} entries total, {shown} shown]"] = None
+        return rendered
+    if isinstance(value, list):
+        rendered = [
+            _sanitize_diagnostic_value(item, depth=depth + 1, budget=budget)
+            for item in value[:_VERIFICATION_RENDER_LIMIT]
+        ]
+        if len(value) > _VERIFICATION_RENDER_LIMIT:
+            rendered.append(
+                f"...[{len(value)} items total, {_VERIFICATION_RENDER_LIMIT} shown]"
+            )
+        return rendered
+    if isinstance(value, str):
+        return _diagnostic_text(value, limit=_VERIFICATION_STRING_LIMIT)
+    return value
+
+
 def _sanitize_coalesce(parsed: dict) -> dict:
     """Sanitize remote strings in ``parse_ethtool_coalesce`` output.
 
     The parser stays pure so it remains unit-testable; ethtool can echo
-    arbitrary driver text into non-numeric fields, so the emit path redacts and
-    bounds those values while leaving ints and on/off/n-a tokens unchanged
-    (#1536).
+    arbitrary driver text into field names as well as values, so the emit path
+    redacts and bounds keys, values, and ``not_applicable`` entries while
+    leaving ints and on/off/n-a tokens unchanged. Field count is capped with a
+    deterministic marker (#1536).
     """
-    return {
+    values: dict[str, Any] = {}
+    for raw_key, raw_value in sorted(
+        parsed.get("values", {}).items(), key=lambda item: str(item[0])
+    ):
+        key = _sanitize_diagnostic_key(raw_key)
+        if key in values:
+            continue
+        values[key] = (
+            raw_value
+            if not isinstance(raw_value, str) or raw_value in _COALESCE_PASSTHROUGH
+            else _diagnostic_text(raw_value)
+        )
+    shown_keys = sorted(values)[:_COALESCE_FIELD_LIMIT]
+    capped = {key: values[key] for key in shown_keys}
+    result = {
         **parsed,
-        "values": {
-            key: (
-                value
-                if not isinstance(value, str) or value in _COALESCE_PASSTHROUGH
-                else _diagnostic_text(value)
-            )
-            for key, value in parsed.get("values", {}).items()
-        },
+        "values": capped,
+        "not_applicable": sorted(
+            key for key, value in capped.items() if value == "n/a"
+        ),
     }
+    if len(values) > _COALESCE_FIELD_LIMIT:
+        result["truncated"] = (
+            f"...[{len(values)} fields total, {_COALESCE_FIELD_LIMIT} shown]"
+        )
+    return result
 
 
 def _verification_diagnostic(checks: dict) -> str:
@@ -3836,21 +3915,36 @@ def _verification_diagnostic(checks: dict) -> str:
 
     Qdisc verification caps leaves at 64, but embedding the whole checks tree
     in one error line still produced tens of kilobytes (#1536). Cap the number
-    of rendered entries and per-string length at every level, then bound the
-    aggregate, recording how many entries were elided.
+    of rendered entries and per-string length at every level, always retaining
+    failing checks ahead of passing ones, then bound the aggregate. Recursion
+    is capped and truncation is recorded so omitted evidence is visible.
     """
 
-    def bounded(value: Any) -> Any:
+    def is_failed_check(value: Any) -> bool:
+        return isinstance(value, dict) and (
+            value.get("ok") is False or "error" in value
+        )
+
+    def bounded(value: Any, depth: int = 0) -> Any:
+        if depth > _VERIFICATION_DEPTH_LIMIT:
+            return "[depth-limit]"
         if isinstance(value, dict):
             items = list(value.items())
-            items.sort(key=lambda item: item[0] not in _VERIFICATION_PRIORITY_KEYS)
+            items.sort(
+                key=lambda item: (
+                    0 if is_failed_check(item[1]) else 1,
+                    0 if item[0] in _VERIFICATION_PRIORITY_KEYS else 1,
+                )
+            )
             shown = items[:_VERIFICATION_RENDER_LIMIT]
-            rendered = {key: bounded(item) for key, item in shown}
+            rendered = {key: bounded(item, depth + 1) for key, item in shown}
             if len(items) > _VERIFICATION_RENDER_LIMIT:
                 rendered[f"...[{len(items)} entries total, {len(shown)} shown]"] = None
             return rendered
         if isinstance(value, list):
-            rendered = [bounded(item) for item in value[:_VERIFICATION_RENDER_LIMIT]]
+            rendered = [
+                bounded(item, depth + 1) for item in value[:_VERIFICATION_RENDER_LIMIT]
+            ]
             if len(value) > _VERIFICATION_RENDER_LIMIT:
                 rendered.append(
                     f"...[{len(value)} items total, {_VERIFICATION_RENDER_LIMIT} shown]"
@@ -5909,9 +6003,13 @@ async def _verify_host_tuning_one(
             readback = await _ssh.run(
                 host, f"sysctl -n net.core.{key} 2>&1", mutating=False
             )
-            actual = readback.stdout.strip()
-            ok = readback.exit_code == 0 and actual == str(exp[key])
-            checks[key] = {"actual": actual, "expected": exp[key], "ok": ok}
+            raw_actual = readback.stdout.strip()
+            ok = readback.exit_code == 0 and raw_actual == str(exp[key])
+            checks[key] = {
+                "actual": _diagnostic_text(raw_actual),
+                "expected": exp[key],
+                "ok": ok,
+            }
             all_ok = all_ok and ok
 
     if "flow_steering_rules" in exp:
@@ -5922,7 +6020,7 @@ async def _verify_host_tuning_one(
         missing, remaining = compare_flow_rules(table.get("rules", []), rules)
         ok = table["status"] == "ok" and not missing and (additive or not remaining)
         checks["flow_steering_rules"] = {
-            "actual": table,
+            "actual": _sanitize_diagnostic_value(table),
             "expected": expected_rules,
             "missing": missing,
             "ok": ok,

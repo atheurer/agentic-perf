@@ -25,6 +25,7 @@ from agents.provisioning.server import (
     _irqbalance_cpu_command,
     _irqbalance_socket_command,
     _parse_cpu_bitmap,
+    _verification_diagnostic,
     tune_tcp,
 )
 from tests.conftest import MockSSHExecutor, SSHResult, make_provisioning_handlers
@@ -3668,6 +3669,33 @@ class TestTuneNicDiagnostics:
         assert any("ethtool -l failed" in e for e in result["errors"])
         assert not any("ethtool -L" in c["command"] for c in ssh.calls)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            pytest.param("", id="empty"),
+            pytest.param("not an ethtool channel table\n", id="garbage"),
+            pytest.param(
+                "Channel parameters for eth0:\n"
+                "Pre-set maximums:\nRX: 8\nTX: 8\n"
+                "Current hardware settings:\nRX: n/a\nTX: n/a\n",
+                id="rx-tx-na",
+            ),
+        ],
+    )
+    async def test_zero_exit_unparsable_channel_read_fails_closed(self, stdout):
+        """Issue #1536: a zero exit with no usable count must not apply -L."""
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=stdout, exit_code=0)}
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", channels=4
+        )
+        assert result["status"] == "error"
+        assert any("could not be parsed" in e for e in result["errors"])
+        assert not any("channels:" in item for item in result["applied"])
+        assert not any("ethtool -L" in call["command"] for call in ssh.calls)
+
 
 # ---------------------------------------------------------------------------
 # configure_xps / get_nic_state (#1445, #1431, #1371)
@@ -4008,6 +4036,73 @@ class TestGetNicState:
         assert len(values["junk_field"]) <= 500
         assert "[truncated" in values["junk_field"]
 
+    @pytest.mark.asyncio
+    async def test_sanitizes_coalesce_keys_and_not_applicable(self, monkeypatch):
+        """Issue #1536: field names and n/a entries are remote-controlled too."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "s3cr3t" + "q" * 594
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/coalesce-key", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -c": SSHResult(
+                    stdout=(f"Coalesce parameters for eth0:\nlong_{secret}: n/a\n")
+                )
+            }
+        )
+        result = await make_handlers(ssh)["get_nic_state"](host="sut", interface="eth0")
+        coalescing = result["coalescing"]
+        key = next(iter(coalescing["values"]))
+        assert secret not in json.dumps(coalescing)
+        assert key == "[REDACTED:key]"
+        assert len(key) <= 120
+        assert coalescing["not_applicable"] == [key]
+
+    @pytest.mark.asyncio
+    async def test_coalesce_payload_cardinality_is_bounded(self):
+        """Issue #1536: 256 long fields must render a bounded payload."""
+        lines = ["Coalesce parameters for eth0:", "field-000: 8"]
+        lines.extend(f"field-{index:03d}: {'x' * 500}" for index in range(1, 256))
+        ssh = MockSSHExecutor(
+            results={"ethtool -c": SSHResult(stdout="\n".join(lines) + "\n")}
+        )
+        result = await make_handlers(ssh)["get_nic_state"](host="sut", interface="eth0")
+        coalescing = result["coalescing"]
+        assert len(coalescing["values"]) == 64
+        assert coalescing["values"]["field_000"] == 8
+        assert coalescing["truncated"] == "...[256 fields total, 64 shown]"
+        assert len(json.dumps(coalescing)) < 40_000
+
+    @pytest.mark.asyncio
+    async def test_sanitizes_driver_and_pci_strings(self):
+        """Issue #1536: raw driver/PCI strings are redacted and bounded."""
+        secret = "S3cr3t" + "Q" * 594
+        payload = f"Bearer {secret} " + "z" * 600
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "cat /sys/class/net/eno16695np0/mtu": SSHResult(stdout="1500"),
+                "device/driver": SSHResult(stdout=payload),
+                "readlink -f /sys/class/net/eno16695np0/device": SSHResult(
+                    stdout=payload
+                ),
+            }
+        )
+        result = await make_handlers(ssh)["get_nic_state"](
+            host="10.0.0.1", interface="eno16695np0"
+        )
+        for field in ("driver", "pci"):
+            assert secret not in result[field]
+            assert "[REDACTED:" in result[field]
+            assert "[truncated" in result[field]
+            assert len(result[field]) <= 500
+
 
 # ---------------------------------------------------------------------------
 # Extended verify_host_tuning checks (#1371, #1445, #1446, #1447)
@@ -4318,6 +4413,80 @@ class TestVerifyExtended:
         )
         assert result["checks"]["address"]["ok"] is False
         assert result["all_ok"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["rmem_max", "wmem_max"])
+    async def test_sysctl_actual_is_redacted_and_bounded(self, key: str):
+        """Issue #1536: sysctl readback is raw remote evidence."""
+        secret = "S3cr3t" + "Q" * 594
+        payload = f"Bearer {secret} " + "z" * 600
+        ssh = self._base({f"sysctl -n net.core.{key}": SSHResult(stdout=payload)})
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="10.0.0.1", interface="eno16695np0", expected={key: 4096}
+        )
+        actual = result["checks"][key]["actual"]
+        assert secret not in actual
+        assert "[REDACTED:" in actual
+        assert "[truncated" in actual
+        assert len(actual) <= 500
+        assert result["checks"][key]["ok"] is False
+
+    @pytest.mark.asyncio
+    async def test_flow_steering_actual_is_redacted_and_bounded(self):
+        """Issue #1536: parsed rule fields and raw stdout both need sanitizing."""
+        from tests.test_ethtool_flow_rules import _tcp4_table
+
+        secret = "S3cr3t" + "Q" * 594
+        table = _tcp4_table(
+            extra_qualifier=f"Future field: Bearer {secret} mask: 0xffff\n"
+            + "z" * 600
+            + "\n"
+        )
+        ssh = self._base({"ethtool -u": SSHResult(stdout=table)})
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"flow_steering_rules": []},
+        )
+        actual = result["checks"]["flow_steering_rules"]["actual"]
+        rendered = json.dumps(actual)
+        assert secret not in rendered
+        assert "[REDACTED:" in rendered
+        assert "[truncated" in actual["stdout"]
+        assert len(actual["stdout"]) <= 240
+
+    def test_verification_render_keeps_late_failing_check(self):
+        """Issue #1536: a failing check must survive the render cap."""
+        checks = {
+            "qdisc": {"ok": True},
+            "congestion_control": {"ok": True},
+            "channels": {"ok": True},
+            "mtu": {"ok": True},
+            "coalesce": {"ok": True},
+            "xps": {"ok": True},
+            "require_address": {"ok": True},
+            "rmem_max": {"ok": True},
+            "wmem_max": {"ok": True},
+            "ip": {
+                "actual": [],
+                "actual_interfaces": [],
+                "expected": "10.0.0.1/24",
+                "ok": False,
+                "error": "address missing",
+            },
+        }
+        rendered = _verification_diagnostic(checks)
+        assert rendered.index('"ip"') < rendered.index('"qdisc"')
+        assert "address missing" in rendered
+        assert "10 entries total, 8 shown" in rendered
+
+    def test_verification_render_caps_recursion_depth(self):
+        """Issue #1536: nested check evidence must not recurse without bound."""
+        nested: dict = {"ok": True}
+        for _ in range(8):
+            nested = {"nested": nested}
+        rendered = _verification_diagnostic({"deep": nested})
+        assert "[depth-limit]" in rendered
 
 
 class TestDeviceHelpers:

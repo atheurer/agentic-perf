@@ -493,6 +493,11 @@ async def test_sysctl_and_final_verification_reads_are_audited_and_redacted(
     ssh = MockSSHExecutor(
         results={
             "sysctl -n": SSHResult(stdout=remote),
+            "ethtool -l": SSHResult(
+                stdout="Channel parameters for eth0:\n"
+                "Pre-set maximums:\nCombined: 16\n"
+                "Current hardware settings:\nCombined: 1\n"
+            ),
             "tc qdisc show": SSHResult(stdout=snapshot),
             "queues/tx-*": SSHResult(stdout="69"),
             "tc class show": SSHResult(stdout=""),
