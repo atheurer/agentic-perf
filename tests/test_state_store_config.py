@@ -405,14 +405,18 @@ def test_reconciler_token_configuration(monkeypatch):
 
 @pytest.mark.parametrize("source", ["generated", "file", "env", "equal"])
 def test_launcher_reconciler_token_initializes_store(
-    tmp_path: Path, source: str
+    launcher_tmp_path: Path, source: str
 ) -> None:
+    tmp_path = launcher_tmp_path
     secret_file = tmp_path / "secrets" / "fence-reconciler-token"
     if source != "generated":
         secret_file.parent.mkdir(mode=0o700)
     if source in {"file", "env"}:
         secret_file.write_text("configured-file-secret")
-        secret_file.chmod(0o600 if source == "file" else 0o644)
+        secret_file.chmod(0o644)
+        if source == "file":
+            tmp_path.chmod(0o755)
+            secret_file.parent.chmod(0o755)
     env = dict(
         os.environ,
         AGENTIC_PERF_HOME=str(tmp_path),
@@ -430,7 +434,7 @@ def test_launcher_reconciler_token_initializes_store(
     script = """
 source scripts/start-bg.sh status >/dev/null
 endpoint_identity() { return 1; }
-nohup() {
+launch_service() {
     python3 - <<'PY'
 from state_store.main import create_app, _close_runtime
 from pathlib import Path
@@ -452,6 +456,13 @@ prepare_start && start_store
     result = subprocess.run(
         ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30
     )
+    assert "configured-file-secret" not in result.stdout + result.stderr
+    if source == "file":
+        assert result.stderr.count("mode 0700") == 2
+        assert "mode 0600" in result.stderr
+        assert tmp_path.stat().st_mode & 0o7777 == 0o700
+        assert secret_file.parent.stat().st_mode & 0o7777 == 0o700
+        assert secret_file.stat().st_mode & 0o7777 == 0o600
     if source == "equal":
         assert result.returncode
         assert "distinct from the API token" in result.stderr
@@ -467,10 +478,11 @@ prepare_start && start_store
             assert secret_file.read_text() == "configured-file-secret"
 
 
-@pytest.mark.parametrize(
-    "invalid", ["mode", "symlink", "dangling", "directory", "parent-mode"]
-)
-def test_launcher_rejects_unsafe_reconciler_token(tmp_path: Path, invalid: str) -> None:
+@pytest.mark.parametrize("invalid", ["symlink", "dangling", "directory"])
+def test_launcher_rejects_unsafe_reconciler_token(
+    launcher_tmp_path: Path, invalid: str
+) -> None:
+    tmp_path = launcher_tmp_path
     path = tmp_path / "secrets" / "fence-reconciler-token"
     path.parent.mkdir(mode=0o700)
     secret = "preconfigured-private-value"
@@ -482,11 +494,6 @@ def test_launcher_rejects_unsafe_reconciler_token(tmp_path: Path, invalid: str) 
         path.symlink_to(target)
     elif invalid == "directory":
         path.mkdir(mode=0o600)
-    else:
-        path.write_text(secret)
-        path.chmod(0o644 if invalid == "mode" else 0o600)
-        if invalid == "parent-mode":
-            path.parent.chmod(0o755)
     (tmp_path / "config.json").write_text("{}")
     result = subprocess.run(
         [
@@ -512,12 +519,8 @@ cmd_start
     assert not (tmp_path / "services-started").exists()
     assert secret not in result.stderr + result.stdout
     assert "service-test-secret" not in result.stderr + result.stdout
-    if invalid == "parent-mode":
-        assert str(path.parent) in result.stderr
-        assert "0700" in result.stderr
-    else:
-        assert str(path) in result.stderr
-        assert "0600" in result.stderr
+    assert path.name in result.stderr
+    assert "0600" in result.stderr
     if invalid == "dangling":
         assert not target.exists()
 
@@ -583,9 +586,7 @@ def test_api_file_initialization(
     assert auth.read_token_from_file() == auth.load_or_generate_token() == token
 
 
-@pytest.mark.parametrize(
-    "invalid", ["empty", "mode", "owner", "dir-owner", "symlink", "fifo"]
-)
+@pytest.mark.parametrize("invalid", ["empty", "owner", "dir-owner", "symlink", "fifo"])
 def test_api_file_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
 ) -> None:
@@ -603,7 +604,7 @@ def test_api_file_rejected(
         os.mkfifo(path, 0o600)
     else:
         path.write_text(" \n" if invalid == "empty" else marker)
-        path.chmod(0o640 if invalid == "mode" else 0o600)
+        path.chmod(0o640)
     if invalid in {"owner", "dir-owner"}:
         fstat = os.fstat
         inode = (path if invalid == "owner" else path.parent).stat().st_ino

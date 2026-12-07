@@ -29,20 +29,20 @@ export AGENTIC_PERF_HOME="$AP_HOME"
 env_reconciler_token="${AGENTIC_PERF_FENCE_RECONCILER_TOKEN:-}"
 store_reconciler_token=""
 unset AGENTIC_PERF_FENCE_RECONCILER_TOKEN
-CONFIG="$AP_HOME/config.json"
-LOG_DIR="$AP_HOME/logs"
-STORE_LOCK="$AP_HOME/state-store.lock"
+CONFIG="config.json"
+LOG_DIR="logs"
+STORE_LOCK="state-store.lock"
 STORE_PID_FILE="$LOG_DIR/state-store.pid"
 STORE_LOG="$LOG_DIR/state-store.log"
-ORCH_LOCK="$AP_HOME/orchestrator.pid"
+ORCH_LOCK="orchestrator.pid"
 ORCH_LOG="$LOG_DIR/orchestrator.log"
-ORCH_SUPERVISOR_LOCK="$AP_HOME/orchestrator-supervisor.lock"
+ORCH_SUPERVISOR_LOCK="orchestrator-supervisor.lock"
 ORCH_SUPERVISOR_PID_FILE="$LOG_DIR/orchestrator-supervisor.pid"
 ORCH_SUPERVISOR_LOG="$LOG_DIR/orchestrator-supervisor.log"
-ORCH_SUPERVISOR_STATUS_FILE="$AP_HOME/orchestrator-supervisor.status"
-LAUNCH_LOCK="$AP_HOME/state-store-launch.lock"
-STORE_STATUS_FILE="$AP_HOME/state-store.status"
-ORCH_STATUS_FILE="$AP_HOME/orchestrator.status"
+ORCH_SUPERVISOR_STATUS_FILE="orchestrator-supervisor.status"
+LAUNCH_LOCK="state-store-launch.lock"
+STORE_STATUS_FILE="state-store.status"
+ORCH_STATUS_FILE="orchestrator.status"
 STORE_START_TIMEOUT="${START_BG_STORE_TIMEOUT:-20}"
 ORCH_START_TIMEOUT="${START_BG_ORCH_TIMEOUT:-45}"
 STOP_TIMEOUT="${START_BG_STOP_TIMEOUT:-10}"
@@ -55,9 +55,13 @@ RESTART_BACKOFF_MAX="${START_BG_RESTART_BACKOFF_MAX:-60}"
 RESTART_STABLE_SECONDS="${START_BG_RESTART_STABLE_SECONDS:-60}"
 CRASH_LOOP_THRESHOLD="${START_BG_CRASH_LOOP_THRESHOLD:-3}"
 
-# Reopen and verify the instance home on every credential lookup.
+# Import application code from this checkout, including after pinning the home cwd.
+export PYTHONSAFEPATH=1
+export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
 credential_file() {
     python3 - "$AP_HOME" "$@" <<'PYTHON'
+import os
+import stat
 import sys
 from pathlib import Path
 from providers.execution.filesystem import private_directory, system_token
@@ -65,16 +69,32 @@ from providers.execution.filesystem import private_directory, system_token
 home = Path(sys.argv[1])
 try:
     if sys.argv[2] == "home":
-        with private_directory(home, create=True):
-            pass
+        if not home.is_absolute() or ".." in home.parts or len(home.parts) == 1:
+            sys.exit("ERROR: AGENTIC_PERF_HOME must be an absolute instance directory without '..'")
+        for parent in reversed(home.parents):
+            info = parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}
+                    or info.st_mode & 0o022):
+                sys.exit(f"ERROR: choose a trusted AGENTIC_PERF_HOME parent: {parent} must be owned by root or the launcher, non-symlink, and not group- or other-writable")
+        with private_directory(home, create=True) as fd:
+            info = os.fstat(fd)
+            print(f"{info.st_dev}:{info.st_ino}")
     else:
-        sys.stdout.write(system_token(Path(sys.argv[3]), home, create=sys.argv[2] == "create"))
+        path = Path(sys.argv[3])
+        if path.is_relative_to(home):
+            path = path.relative_to(home)
+        sys.stdout.write(system_token(path, Path("."), create=sys.argv[2] == "create"))
 except (OSError, ValueError) as exc:
     sys.exit(f"ERROR: {exc}")
 PYTHON
 }
 
-credential_file home || exit 1
+home_identity="$(credential_file home)" || exit 1
+cd -P -- "$AP_HOME" || exit 1
+if [[ "$(stat -Lc '%d:%i' .)" != "$home_identity" ]]; then
+    echo "ERROR: instance home changed during launcher validation" >&2
+    exit 1
+fi
 mkdir -p "$LOG_DIR"
 
 validate_launch_settings() {
@@ -264,7 +284,7 @@ initialize_launch_settings() {
 }
 
 validate_application_config() {
-    python3 <<'PY'
+    AGENTIC_PERF_HOME=. python3 <<'PY'
 import sys
 
 from orchestrator.config import ConfigFileError, OrchestratorConfig, _load_config_file
@@ -436,8 +456,13 @@ supervisor_owner_valid() {
     local pid="$1" cmd
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     process_alive "$pid" || return 1
-    [ "$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)" = "$REPO_DIR" ] || return 1
     cmd="$(process_cmdline "$pid")"
+    if [[ "/proc/$pid/cwd" -ef . ]]; then
+        [[ "$cmd" == *"$SCRIPT_DIR/start-bg.sh __supervise-orchestrator"* ]]
+        return
+    fi
+    # Supervisors started before home pinning ran from the checkout.
+    [[ "/proc/$pid/cwd" -ef "$REPO_DIR" ]] || return 1
     [[ "$cmd" == *"start-bg.sh __supervise-orchestrator"* ]]
 }
 
@@ -506,12 +531,14 @@ write_pid_file() {
 read_api_token() {
     token="${AGENTIC_PERF_API_TOKEN:-}"
     if [ -z "$token" ]; then
-        token="$(credential_file read "${AGENTIC_PERF_SECRETS:-$AP_HOME/secrets}/api-token")" || return 1
+        local directory="${AGENTIC_PERF_SECRETS:-$AP_HOME/secrets}"
+        [[ "$directory" == /* ]] || directory="$REPO_DIR/$directory"
+        token="$(credential_file read "$directory/api-token")" || return 1
     fi
 }
 
 prepare_reconciler_token() {
-    local path="$AP_HOME/secrets/fence-reconciler-token" token
+    local path="secrets/fence-reconciler-token" token
     store_reconciler_token="$env_reconciler_token"
     if [ -z "$store_reconciler_token" ]; then
         store_reconciler_token="$(credential_file create "$path")" || return 1
@@ -534,7 +561,7 @@ store_get() {
 endpoint_identity() {
     local response local_id remote_id
     response="$(store_get diagnostics)" || return 1
-    local_id="$(tr -d '\n' < "$AP_HOME/state-store.id" 2>/dev/null || true)"
+    local_id="$(tr -d '\n' < state-store.id 2>/dev/null || true)"
     remote_id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("store_id", ""))' "$response" 2>/dev/null || true)"
     if [ -n "$remote_id" ] && [ "$remote_id" = "$local_id" ]; then
         printf '%s' this-store
@@ -890,6 +917,13 @@ stop_store() {
     rm -f "$STORE_PID_FILE"
 }
 
+# Redirect logs in the launcher before changing to the cwd used to identify services.
+launch_service() {
+    AGENTIC_PERF_HOME="$(pwd -P)" || exit 1
+    cd -- "$REPO_DIR" || exit 1
+    exec nohup "$@"
+}
+
 start_store() {
     local pid="" expected=""
     if lock_is_held "$STORE_LOCK"; then
@@ -931,7 +965,7 @@ start_store() {
     echo "Starting state store on port $STORE_PORT..."
     rm -f "$STORE_STATUS_FILE"
     rotate_log "$STORE_LOG"
-    AGENTIC_PERF_FENCE_RECONCILER_TOKEN="$store_reconciler_token" STORE_PORT="$STORE_PORT" nohup python3 -m uvicorn state_store.main:app \
+    AGENTIC_PERF_FENCE_RECONCILER_TOKEN="$store_reconciler_token" STORE_PORT="$STORE_PORT" launch_service python3 -m uvicorn state_store.main:app \
         --host 0.0.0.0 --port "$STORE_PORT" --log-level warning > "$STORE_LOG" 2>&1 &
     pid=$!
     write_pid_file "$STORE_PID_FILE" "$pid"
@@ -1029,7 +1063,7 @@ start_orchestrator() {
         echo "Starting orchestrator..."
         rm -f "$ORCH_STATUS_FILE"
         rotate_log "$ORCH_LOG"
-        nohup python3 -m orchestrator.main > "$ORCH_LOG" 2>&1 &
+        launch_service python3 -m orchestrator.main > "$ORCH_LOG" 2>&1 &
         pid=$!
         for attempt in 1 2 3 4 5; do
             pid_start_identity="$(process_start_identity "$pid")"
@@ -1101,7 +1135,7 @@ start_orchestrator_supervisor() {
     START_BG_RESTART_BACKOFF_MAX="$RESTART_BACKOFF_MAX" \
     START_BG_RESTART_STABLE_SECONDS="$RESTART_STABLE_SECONDS" \
     START_BG_CRASH_LOOP_THRESHOLD="$CRASH_LOOP_THRESHOLD" \
-        nohup bash "$SCRIPT_DIR/start-bg.sh" __supervise-orchestrator \
+        AGENTIC_PERF_HOME="$(pwd -P)" nohup bash "$SCRIPT_DIR/start-bg.sh" __supervise-orchestrator \
         >> "$ORCH_SUPERVISOR_LOG" 2>&1 &
     local launched=$!
     pid=$launched
@@ -1240,7 +1274,7 @@ cmd_supervise_orchestrator() {
             "starting orchestrator (restart failure count: $failures)"
         # The child must not inherit the supervisor lock; otherwise a crashed
         # supervisor cannot be replaced while that child remains alive.
-        nohup python3 -m orchestrator.main > "$ORCH_LOG" 2>&1 {supervisor_fd}>&- &
+        launch_service python3 -m orchestrator.main > "$ORCH_LOG" 2>&1 {supervisor_fd}>&- &
         child=$!
         if [ "$stopping" -ne 0 ]; then
             kill -TERM "$child" 2>/dev/null || true

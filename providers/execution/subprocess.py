@@ -325,6 +325,7 @@ class AuditedSubprocessRunner:
         stderr: Any = asyncio.subprocess.PIPE,
         mutating: bool = False,
         system_context: bool = False,
+        set_spawn_pending: Callable[[bool], None] | None = None,
     ) -> AuditedProcess:
         if not argv or any(not isinstance(part, str) for part in argv):
             raise ValueError("argv must be a non-empty string sequence")
@@ -339,6 +340,10 @@ class AuditedSubprocessRunner:
             requested,
             critical=mutating,
         )
+        # A cancelled spawn may already have created a child. Only a known
+        # spawn failure can clear this before control returns to the caller.
+        if set_spawn_pending is not None:
+            set_spawn_pending(True)
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -349,6 +354,8 @@ class AuditedSubprocessRunner:
                 stderr=stderr,
             )
         except OSError:
+            if set_spawn_pending is not None:
+                set_spawn_pending(False)
             await self._record(
                 self._event(
                     LifecycleState.FAILED,

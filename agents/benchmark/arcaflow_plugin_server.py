@@ -463,6 +463,9 @@ async def execute_arcaflow_plugin(
                         }
                     )
 
+                def set_spawn_pending(pending: bool) -> None:
+                    fence.retained = pending
+
                 proc = await AuditedSubprocessRunner().start(
                     [
                         podman_path,
@@ -475,9 +478,11 @@ async def execute_arcaflow_plugin(
                     ],
                     stdin=input_content.encode(),
                     mutating=True,
+                    set_spawn_pending=set_spawn_pending,
                 )
                 stdout_bytes, stderr_bytes = await proc.communicate()
-                exit_code = proc.returncode or 0
+                fence.retained = proc.returncode != 0
+                exit_code = proc.returncode
                 stdout_str = stdout_bytes.decode(errors="replace")
                 stderr_str = stderr_bytes.decode(errors="replace")
             else:
@@ -644,6 +649,15 @@ async def execute_arcaflow_plugin(
     if exit_code != 0:
         response["output"] = stdout_str[-3000:] if stdout_str else ""
         response["error"] = stderr_str[-1000:] if stderr_str else ""
+        if is_local:
+            response.update(
+                status="indeterminate", message="Local Podman cleanup is unconfirmed."
+            )
+            if fence.launch_id:
+                response["launch_fence_id"] = fence.launch_id
+                response["message"] += " " + launch_fence_retained_note(
+                    fence.ticket_id, fence.launch_id, "Arcaflow"
+                )
     return json.dumps(response)
 
 

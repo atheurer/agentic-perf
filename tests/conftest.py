@@ -75,6 +75,17 @@ TEST_DEFS_YAML = textwrap.dedent("""\
 
 
 @pytest.fixture
+def launcher_tmp_path(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    # A shared, sticky system temp directory is deliberately outside the
+    # launcher's trust boundary. Honor private pytest temp roots when available.
+    root = tmp_path_factory.getbasetemp()
+    if any(p.stat().st_mode & 0o022 for p in (root, *root.parents)):
+        root = Path.home()
+    with _tempfile.TemporaryDirectory(dir=root, prefix="launcher-") as instance:
+        yield Path(instance)
+
+
+@pytest.fixture
 def tmp_zathras_repo(tmp_path: Path) -> Path:
     config_dir = tmp_path / "config"
     config_dir.mkdir()

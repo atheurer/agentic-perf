@@ -7,11 +7,11 @@ skipped (with shadow-detection logging when a duplicate exists).
 
 ## State-store and fence reconciler tokens
 
-Run the launcher as the owner of `AGENTIC_PERF_HOME`. Choose a parent
-directory controlled by that account or the system administrator. The launcher
+Run the launcher as the owner of `AGENTIC_PERF_HOME`. Use an absolute home path whose ancestors are real directories owned by
+the launcher or root, with group and other write permissions disabled. The launcher
 creates the instance home with mode 0700 and keeps umask 077 for its children.
-For an existing installation, verify the ownership and contents of the home
-and secrets directory before setting both to mode 0700. Rotate credentials
+The launcher warns when it repairs permissions on existing owned directories
+(0700) and token files (0600). Rotate credentials
 that may have been exposed.
 
 File-based `api-token` and `fence-reconciler-token` credentials must be nonempty

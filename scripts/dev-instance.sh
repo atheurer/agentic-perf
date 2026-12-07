@@ -17,6 +17,7 @@
 #       --ticket PERF-123   # dry-run; add --apply to write
 
 set -euo pipefail
+umask 077
 
 script_repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dev_root="${AGENTIC_PERF_DEV_ROOT:-$(dirname "$script_repo")}"

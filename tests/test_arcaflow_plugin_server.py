@@ -397,3 +397,97 @@ async def test_concurrent_identical_plugin_executions_allow_exactly_one(
         return
     assert first_result.get("plugin_image")
     assert InMemoryLaunchFenceClient.fences == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome", ["spawn-error", "cancel", "lost", "failed", "success"]
+)
+async def test_local_plugin_fence(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+
+    import agents.benchmark.arcaflow_plugin_server as plugin
+    import agents.server_utils as server_utils
+    from providers.execution import AuditedSubprocessRunner
+    from tests.conftest import InMemoryLaunchFenceClient, MockSSHExecutor
+
+    ticket = {
+        "id": "PERF-LOCAL",
+        "custom_fields": {
+            "directives": {"harness": "arcaflow-plugins"},
+            "assigned_hardware_ips": {"controller": "localhost"},
+        },
+    }
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(plugin, "_initialized", True)
+    monkeypatch.setattr(plugin, "_ssh", MockSSHExecutor())
+    monkeypatch.setattr(plugin, "_ticket", ticket)
+    for module in (plugin, server_utils):
+        monkeypatch.setattr(module, "fetch_ticket", AsyncMock(return_value=ticket))
+    InMemoryLaunchFenceClient.reset()
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+    monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/podman")
+    events = MagicMock()
+    monkeypatch.setattr(AuditedSubprocessRunner, "_event", events)
+    monkeypatch.setattr(AuditedSubprocessRunner, "_record", AsyncMock())
+    child = MagicMock()
+    child.stdin.drain = AsyncMock()
+    child.returncode = 125 if outcome == "failed" else 0
+    child.communicate = AsyncMock(return_value=(b"", b""))
+    spawn = AsyncMock(return_value=child)
+    if outcome == "spawn-error":
+        spawn.side_effect = FileNotFoundError
+    elif outcome == "cancel":
+        running = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def communicate(_input: bytes | None) -> tuple[bytes, bytes]:
+            running.set()
+            await stopped.wait()
+            return b"", b""
+
+        child.communicate.side_effect = communicate
+        child.terminate.side_effect = stopped.set
+    elif outcome == "lost":
+        child.communicate.side_effect = RuntimeError("lost contact")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+    call = plugin.execute_arcaflow_plugin(
+        "quay.io/arcalot/arcaflow-plugin-fio:latest", "run", {}, host="localhost"
+    )
+    if outcome in {"spawn-error", "cancel", "lost"}:
+        error_type = {
+            "spawn-error": FileNotFoundError,
+            "cancel": asyncio.CancelledError,
+            "lost": RuntimeError,
+        }[outcome]
+        task = asyncio.create_task(call)
+        if outcome == "cancel":
+            await asyncio.wait_for(running.wait(), timeout=5)
+            task.cancel()
+        with pytest.raises(error_type) as error:
+            await task
+        if outcome == "cancel":
+            assert [event.args[0].value for event in events.call_args_list] == [
+                "requested",
+                "started",
+                "cancelled",
+            ]
+        guidance = " ".join(getattr(error.value, "__notes__", []))
+    else:
+        result = json.loads(await call)
+        assert result["status"] == (
+            "completed" if outcome == "success" else "indeterminate"
+        )
+        guidance = result["message"]
+    spawn.assert_awaited_once()
+    if outcome in {"cancel", "lost", "failed"}:
+        launch_id = InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"]
+        assert f"/{launch_id}/reconcile-release" in guidance
+    else:
+        assert not InMemoryLaunchFenceClient.fences

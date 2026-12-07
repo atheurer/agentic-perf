@@ -37,6 +37,11 @@ PY
 """
 
 
+@pytest.fixture
+def tmp_path(launcher_tmp_path: Path) -> Path:
+    return launcher_tmp_path
+
+
 def _holder(path: Path, *, role: str, lock_path: Path, store_id: str) -> None:
     if role in {"store", "unverifiable-store"}:
         argv0 = (
@@ -715,7 +720,7 @@ terminate_process() {{
     kill -KILL "$1" 2>/dev/null || true
     return 1
 }}
-nohup() {{ sleep 30 >/dev/null 2>&1; }}
+launch_service() {{ sleep 30 >/dev/null 2>&1; }}
 if cmd_start; then status=0; else status=$?; fi
 [ "$status" -eq 1 ]
 """
@@ -2132,7 +2137,7 @@ time.sleep(5)
                 "bash",
                 "-c",
                 'source "$1" status >/dev/null 2>&1; '
-                "(sleep 0.4; python3 -m orchestrator.main) & child=$!; "
+                "(sleep 0.4; launch_service python3 -m orchestrator.main) & child=$!; "
                 'start_orchestrator; status=$?; kill "$child" 2>/dev/null || true; '
                 'wait "$child" 2>/dev/null || true; exit "$status"',
                 str(SCRIPT),
@@ -2466,7 +2471,7 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
     )
     slow_supervisor.write_text(
         "#!/usr/bin/env bash\n"
-        'exec -a "bash start-bg.sh __supervise-orchestrator" '
+        f'exec -a "bash {SCRIPT} __supervise-orchestrator" '
         f"{shlex.quote(sys.executable)} {shlex.quote(str(slow_child))}\n"
     )
     slow_supervisor.chmod(slow_supervisor.stat().st_mode | stat.S_IXUSR)
@@ -2545,7 +2550,7 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "invalid",
-    ["loose", "symlink", "file", "secrets-link", "token-link", "api-link", None],
+    ["symlink", "file", "secrets-link", "token-link", "api-link", None],
 )
 def test_launcher_private_credentials(tmp_path: Path, invalid: str | None) -> None:
     home = tmp_path / "home"
@@ -2554,10 +2559,7 @@ def test_launcher_private_credentials(tmp_path: Path, invalid: str | None) -> No
     target = tmp_path / "target"
     target.write_text(marker)
     target.chmod(0o600)
-    if invalid == "loose":
-        home.mkdir()
-        home.chmod(0o777)
-    elif invalid == "symlink":
+    if invalid == "symlink":
         home.symlink_to(tmp_path, target_is_directory=True)
     elif invalid == "file":
         home.write_text(marker)
@@ -2590,7 +2592,7 @@ prepare_reconciler_token
     assert marker not in result.stdout + result.stderr
     if invalid:
         assert result.returncode != 0
-        if invalid in {"loose", "file", "symlink"}:
+        if invalid in {"file", "symlink"}:
             assert "0700" in result.stderr
             assert not (home / "logs").exists()
     else:
@@ -2600,3 +2602,122 @@ prepare_reconciler_token
         assert (
             stat.S_IMODE((directory / "fence-reconciler-token").stat().st_mode) == 0o600
         )
+
+
+@pytest.mark.parametrize(
+    "setting", ["relative/path", "~/literal", "/", "//", "/private/../instance"]
+)
+def test_launcher_requires_absolute_home(tmp_path: Path, setting: str) -> None:
+    result = subprocess.run(
+        [SCRIPT, "status"],
+        env=dict(os.environ, AGENTIC_PERF_HOME=setting),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "absolute instance directory" in result.stderr
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o1777])
+def test_launcher_requires_trusted_ancestors(tmp_path: Path, mode: int) -> None:
+    parent = tmp_path / "shared"
+    home = parent / "private" / "instance"
+    home.parent.mkdir(parents=True)
+    parent.chmod(mode)
+    result = subprocess.run(
+        [SCRIPT, "status"],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(home)),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert str(parent) in result.stderr and "group- or other-writable" in result.stderr
+    assert not home.exists()
+
+
+def test_launcher_writes_to_pinned_home(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    original = tmp_path / "original"
+    script = r"""
+source "$1" status >/dev/null
+mv -- "$AP_HOME" "$2"
+mkdir -- "$AP_HOME"
+write_pid_file "$STORE_PID_FILE" 123
+acquire_lifecycle_lock
+prepare_reconciler_token
+printf hello >> "$ORCH_LOG"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "test", SCRIPT, original],
+        env=dict(
+            os.environ,
+            AGENTIC_PERF_HOME=str(home),
+            AGENTIC_PERF_FENCE_RECONCILER_TOKEN="",
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert list(home.iterdir()) == []
+    assert (original / "logs/state-store.pid").read_text().strip() == "123"
+    assert (original / "logs/orchestrator.log").read_text() == "hello"
+    assert (original / "state-store-launch.lock").exists()
+    assert (original / "secrets/fence-reconciler-token").exists()
+
+
+def test_launcher_home_identity_must_match(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'stat() { echo mismatched; }; source "$1" status',
+            "test",
+            SCRIPT,
+        ],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(home)),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "home changed" in result.stderr
+    assert not (home / "logs").exists()
+
+
+def test_launcher_rejects_linked_ancestor(tmp_path: Path) -> None:
+    parent = tmp_path / "link"
+    parent.symlink_to(tmp_path, target_is_directory=True)
+    result = subprocess.run(
+        [SCRIPT, "status"],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(parent / "instance")),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "trusted" in result.stderr
+    assert not (tmp_path / "instance").exists()
+
+
+def test_dev_instance_creates_private_home(tmp_path: Path) -> None:
+    source = tmp_path / "source.json"
+    source.write_text("{}")
+    script = """
+umask 000
+source "$1" list >/dev/null
+instance_home="$2/home"
+source_config="$2/source.json"
+config="$instance_home/config.json"
+port=18999
+store_url=http://localhost:18999
+write_config
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "test", REPO / "scripts/dev-instance.sh", tmp_path],
+        env=dict(os.environ, AGENTIC_PERF_INSTANCE_ROOT=str(tmp_path / "instances")),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE((tmp_path / "home").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / "home/config.json").stat().st_mode) == 0o600

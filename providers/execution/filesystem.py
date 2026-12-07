@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import inspect
+import logging
 import os
 import re
 import stat
@@ -75,8 +76,13 @@ def private_directory(
         raise PermissionError(message) from exc
     try:
         info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        if info.st_uid != os.geteuid():
             raise PermissionError(message)
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+            logging.getLogger(__name__).warning(
+                "Set launcher directory %s to mode 0700", path
+            )
         yield fd
     finally:
         os.close(fd)
@@ -123,12 +129,13 @@ def system_token(path: Path, home: Path, *, create: bool) -> str:
             raise PermissionError(message) from exc
         try:
             info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != 0o600
-            ):
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
                 raise PermissionError(message)
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+                logging.getLogger(__name__).warning(
+                    "Set launcher token file %s to mode 0600", path
+                )
             with os.fdopen(fd, encoding="utf-8", closefd=False) as stream:
                 token = stream.read().strip()
             if not token:
