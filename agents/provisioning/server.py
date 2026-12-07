@@ -56,6 +56,12 @@ from agents.ethtool import (
 from agents.infra.topology import format_cpu_list
 from agents.mcp_audit import create_ticket_mcp
 from agents.provisioning.host_state import (
+    CHANNEL_COUNT_MAX as _CHANNEL_COUNT_MAX,
+)
+from agents.provisioning.host_state import (
+    COALESCE_ARG_MAX as _COALESCE_ARG_MAX,
+)
+from agents.provisioning.host_state import (
     COALESCE_ARGS as _COALESCE_ARGS,
 )
 from agents.provisioning.host_state import (
@@ -2615,12 +2621,21 @@ async def _tune_nic_one(
     if channels is not None and (
         isinstance(channels, bool) or not isinstance(channels, int) or channels <= 0
     ):
-        errors.append(f"channels must be a positive integer, got {channels!r}")
+        errors.append(
+            f"channels must be a positive integer, got {_bounded_argument_repr(channels)}"
+        )
+        channels = None
+    elif channels is not None and channels >= _CHANNEL_COUNT_LIMIT:
+        errors.append(
+            f"channels must be less than {_CHANNEL_COUNT_LIMIT}, "
+            f"got {_bounded_argument_repr(channels)}"
+        )
         channels = None
 
     if channels is not None:
         # Read the current channel count. A failed read must fail closed: issuing
-        # ethtool -L without the live value can shrink a running NIC (#1536).
+        # ethtool -L without a validated live value can shrink a running NIC or
+        # apply an absurd count (#1536).
         r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
         if r.exit_code != 0:
             errors.append(
@@ -2630,27 +2645,21 @@ async def _tune_nic_one(
             )
         else:
             channel_info = parse_ethtool_channels(r.stdout)
-            before_channels = _plausible_channel_count(
-                channel_info.get("combined", {}).get("current")
-            )
-            if before_channels is None:
-                rx_channels = _plausible_channel_count(
-                    channel_info.get("rx", {}).get("current")
-                )
-                tx_channels = _plausible_channel_count(
-                    channel_info.get("tx", {}).get("current")
-                )
-                if rx_channels is not None and tx_channels is not None:
-                    before_channels = _plausible_channel_count(
-                        rx_channels + tx_channels
-                    )
-
-            if before_channels is None:
+            before_channels, channel_max, channel_error = _channel_table(channel_info)
+            if channel_error is not None:
                 detail = r.stdout.strip() or "<empty output>"
                 errors.append(
                     _diagnostic_text(
                         "ethtool -l output could not be parsed into a usable "
-                        f"channel count, channels left unchanged: {detail}"
+                        f"channel count, channels left unchanged: "
+                        f"{channel_error}: {detail}"
+                    )
+                )
+            elif channel_max is not None and channels > channel_max:
+                errors.append(
+                    _diagnostic_text(
+                        f"channels {channels} exceeds ethtool -l maximum "
+                        f"{channel_max}, channels left unchanged"
                     )
                 )
             elif channels != before_channels:
@@ -2672,15 +2681,23 @@ async def _tune_nic_one(
     coalesce_after = None
     if coalesce:
         parts: list[str] = []
+        display_parts: list[str] = []
         for key, value in coalesce.items():
             key = normalize_coalesce_key(key)
             if key not in _COALESCE_ARGS:
-                errors.append(f"ethtool -C unsupported key: {key}")
+                errors.append(
+                    f"ethtool -C unsupported key: {_UNSUPPORTED_COALESCE_KEY}"
+                )
                 continue
             try:
-                parts.extend([_COALESCE_ARGS[key], _coalesce_argument(key, value)])
+                token = _coalesce_argument(key, value)
             except ValueError as exc:
-                errors.append(str(exc))
+                errors.append(_diagnostic_text(str(exc)))
+                continue
+            parts.extend([_COALESCE_ARGS[key], token])
+            display_parts.extend(
+                [_COALESCE_ARGS[key], _coalesce_display_argument(token)]
+            )
         if not errors:
             rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
             if rb.exit_code != 0:
@@ -2695,7 +2712,9 @@ async def _tune_nic_one(
                     host, f"ethtool -C {quoted} {shlex.join(parts)} 2>&1"
                 )
                 if rc.exit_code == 0:
-                    applied.append(f"coalesce: {' '.join(parts)}")
+                    applied.append(
+                        _diagnostic_text(f"coalesce: {' '.join(display_parts)}")
+                    )
                     ra = await _ssh.run(
                         host, f"ethtool -c {quoted} 2>&1", mutating=False
                     )
@@ -3822,17 +3841,18 @@ _DIAGNOSTIC_LIMIT = 500
 _DIAGNOSTIC_KEY_LIMIT = 120
 _DIAGNOSTIC_NODE_LIMIT = 256
 _DIAGNOSTIC_INT_LIMIT = 10**12
+_CHANNEL_COUNT_LIMIT = _CHANNEL_COUNT_MAX
 _COALESCE_TOKENS = frozenset({"on", "off", "n/a", "aggressive", "normal"})
-_COALESCE_INT_LIMIT = 10**12
+_COALESCE_INT_LIMIT = _COALESCE_ARG_MAX
 _COALESCE_FIELD_LIMIT = 32
 _COALESCE_BYTES_LIMIT = 8000
 _UNEXPECTED_COALESCE_FIELD = "[unexpected-field]"
 _UNEXPECTED_COALESCE_VALUE = "[unexpected-value]"
+_UNSUPPORTED_COALESCE_KEY = "[unsupported-coalesce-key]"
 _VERIFICATION_RENDER_LIMIT = 8
 _VERIFICATION_STRING_LIMIT = 240
 _VERIFICATION_NAME_LIMIT = 80
 _VERIFICATION_ERROR_LIMIT = 160
-_VERIFICATION_ERROR_LINE_LIMIT = 4
 _VERIFICATION_AGGREGATE_LIMIT = 2000
 _VERIFICATION_DEPTH_LIMIT = 5
 # Keep the pass/fail verdict and its reason visible when a detail dict is too
@@ -3860,6 +3880,14 @@ def _diagnostic_text(value: Any, limit: int = _DIAGNOSTIC_LIMIT) -> str:
     marker = f"...[truncated, {len(redacted)} chars after sanitization]"
     keep = max(0, limit - len(marker))
     return redacted[:keep] + marker
+
+
+def _bounded_argument_repr(value: Any, limit: int = 80) -> str:
+    """Return a short repr for caller-supplied arguments in error messages."""
+    text = repr(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "...[truncated]"
 
 
 def _qdisc_diagnostic(message: str) -> str:
@@ -3951,14 +3979,82 @@ def _plausible_channel_count(value: Any) -> int | None:
     """Return a usable live channel count, else ``None``.
 
     ``ethtool -l`` is remote input: a zero-exit read can still report ``-1`` or
-    a thousands-of-digits current count. Only a positive count below the shared
-    integer bound is safe to compare or feed into ``ethtool -L`` (#1536).
+    a thousands-of-digits current count. Only a positive count below the
+    plausibility bound is safe to compare or feed into ``ethtool -L`` (#1536).
     """
     if isinstance(value, bool) or not isinstance(value, int):
         return None
-    if 1 <= value < _DIAGNOSTIC_INT_LIMIT:
+    if 1 <= value < _CHANNEL_COUNT_LIMIT:
         return value
     return None
+
+
+def _channel_table(parsed: dict) -> tuple[int | None, int | None, str | None]:
+    """Validate one ``ethtool -l`` table for the selected channel mode.
+
+    Returns ``(current, maximum, error)``. The maximum/current pair must be
+    plausible and internally consistent; combined and rx/tx sections cannot
+    both claim the device. Any inconsistency fails closed so callers never
+    feed an unvalidated value into ``ethtool -L`` or a verification verdict
+    (#1536).
+    """
+    combined = parsed.get("combined") or {}
+    rx = parsed.get("rx") or {}
+    tx = parsed.get("tx") or {}
+
+    combined_max = _plausible_channel_count(combined.get("max"))
+    combined_current = _plausible_channel_count(combined.get("current"))
+    rx_max = _plausible_channel_count(rx.get("max"))
+    rx_current = _plausible_channel_count(rx.get("current"))
+    tx_max = _plausible_channel_count(tx.get("max"))
+    tx_current = _plausible_channel_count(tx.get("current"))
+
+    if combined_max is not None or combined_current is not None:
+        if combined_max is None or combined_current is None:
+            return None, None, "combined max/current missing, n/a, or implausible"
+        if combined_current > combined_max:
+            return None, None, "combined current exceeds maximum"
+        if rx_current is not None or tx_current is not None:
+            return None, None, "combined and rx/tx current settings conflict"
+        if rx_max is not None or tx_max is not None:
+            return None, None, "combined and rx/tx maximums conflict"
+        return combined_current, combined_max, None
+
+    if (
+        rx_max is not None
+        or rx_current is not None
+        or tx_max is not None
+        or tx_current is not None
+    ):
+        if None in (rx_max, rx_current, tx_max, tx_current):
+            return None, None, "rx/tx max/current missing, n/a, or implausible"
+        if rx_current > rx_max or tx_current > tx_max:
+            return None, None, "rx/tx current exceeds maximum"
+        total = rx_current + tx_current
+        if not 1 <= total < _CHANNEL_COUNT_LIMIT:
+            return None, None, "rx/tx channel total is implausible"
+        return total, rx_max + tx_max, None
+
+    return None, None, "no combined or rx/tx channel counts"
+
+
+def _coalesce_display_argument(token: str) -> str:
+    """Render one ethtool coalesce token in the finite display domain."""
+    if token in _COALESCE_TOKENS:
+        return token
+    try:
+        return str(_bounded_coalesce_value(int(token)))
+    except (TypeError, ValueError):
+        return _UNEXPECTED_COALESCE_VALUE
+
+
+def _sanitize_coalesce_expected(values: dict) -> dict:
+    """Render caller-declared coalesce values in the finite display domain."""
+    return {
+        key: _bounded_coalesce_value(value)
+        for key, value in values.items()
+        if key in _COALESCE_ARGS
+    }
 
 
 def _sanitize_coalesce(parsed: dict) -> dict:
@@ -4069,33 +4165,63 @@ def _verification_diagnostic(checks: dict) -> str:
             return _diagnostic_text(value, limit=_VERIFICATION_STRING_LIMIT)
         return value
 
-    failed_names: list[str] = []
-    failed_lines: list[str] = []
-    failed_total = 0
+    failed: list[tuple[str, str | None]] = []
     for name, check in checks.items():
         if not is_failed_check(check):
             continue
-        failed_total += 1
-        safe_name = _diagnostic_text(str(name), limit=_VERIFICATION_NAME_LIMIT)
-        if len(failed_names) < _VERIFICATION_RENDER_LIMIT:
-            failed_names.append(json.dumps(safe_name))
         error = check.get("error") if isinstance(check, dict) else None
-        if error is not None and len(failed_lines) < _VERIFICATION_ERROR_LINE_LIMIT:
-            safe_error = _diagnostic_text(str(error), limit=_VERIFICATION_ERROR_LIMIT)
-            failed_lines.append(f"{json.dumps(safe_name)}: {json.dumps(safe_error)}")
+        failed.append(
+            (
+                _diagnostic_text(str(name), limit=_VERIFICATION_NAME_LIMIT),
+                None
+                if error is None
+                else _diagnostic_text(str(error), limit=_VERIFICATION_ERROR_LIMIT),
+            )
+        )
 
     rendered = json.dumps(bounded(checks), default=str)
-    if not failed_names:
+    total = len(failed)
+    if not total:
         return _diagnostic_text(rendered, limit=_VERIFICATION_AGGREGATE_LIMIT)
-    header = "failed: [" + ", ".join(failed_names)
-    remaining = failed_total - len(failed_names)
-    if remaining:
-        header += f", ...[{remaining} more failing checks]"
-    header += "]"
-    if failed_lines:
-        header += "\n" + "\n".join(failed_lines)
-    # Reserve the header first so a long failure list cannot push the total
-    # past the aggregate budget; verbose evidence gets only what is left.
+
+    def header_for(count: int, error_limit: int) -> str:
+        names = [json.dumps(name) for name, _ in failed[:count]]
+        header = "failed: [" + ", ".join(names)
+        if total > count:
+            header += f", ...[{total - count} more failing checks]"
+        header += "]"
+        lines = []
+        for name, error in failed[:count]:
+            if error is None:
+                continue
+            safe_error = _diagnostic_text(error, limit=error_limit)
+            lines.append(f"{json.dumps(name)}: {json.dumps(safe_error)}")
+        if lines:
+            header += "\n" + "\n".join(lines)
+        return header
+
+    # Budget the header, not a fixed line count: include every failing name and
+    # its error when they fit, and guarantee at least 12 when the evidence is
+    # reasonable. Only elide with an explicit marker when the hard aggregate
+    # limit cannot hold them (#1536).
+    required = min(12, total)
+    error_limit = _VERIFICATION_ERROR_LIMIT
+    while (
+        error_limit > 16
+        and len(header_for(required, error_limit)) > _VERIFICATION_AGGREGATE_LIMIT
+    ):
+        error_limit = max(16, error_limit // 2)
+    count = required
+    while (
+        count < total
+        and len(header_for(count + 1, error_limit)) <= _VERIFICATION_AGGREGATE_LIMIT
+    ):
+        count += 1
+    while count > 0 and len(header_for(count, error_limit)) > (
+        _VERIFICATION_AGGREGATE_LIMIT
+    ):
+        count -= 1
+    header = header_for(count, error_limit)
     budget = _VERIFICATION_AGGREGATE_LIMIT - len(header) - 1
     if budget <= _VERIFICATION_ERROR_LIMIT:
         return _diagnostic_text(header, limit=_VERIFICATION_AGGREGATE_LIMIT)
@@ -4161,7 +4287,8 @@ def _check_mq_leaf_kinds(parsed: dict, expected: str) -> None:
     for leaf in parsed["leaves"]:
         if leaf["kind"] != expected:
             raise ValueError(
-                f"parent {leaf['parent']}: expected {expected}, saw {leaf['kind']}"
+                f"parent {leaf['parent']}: expected {expected}, "
+                f"saw {_qdisc_kind_diagnostic(leaf['kind'])}"
             )
 
 
@@ -4190,12 +4317,14 @@ def _qdisc_replace_targets(
         return ["root"]
     if parsed["root"] in _CLASSFUL_QDISCS:
         raise ValueError(
-            f"protected {parsed['root']} root; replacing it requires preserve_multiqueue=False"
+            f"protected {_qdisc_kind_diagnostic(parsed['root'])} root; "
+            "replacing it requires preserve_multiqueue=False"
         )
     if parsed["root"] != "mq":
         if parsed["leaves"]:
             raise ValueError(
-                f"{parsed['root']} root has child qdiscs; replacing it requires preserve_multiqueue=False"
+                f"{_qdisc_kind_diagnostic(parsed['root'])} root has child qdiscs; "
+                "replacing it requires preserve_multiqueue=False"
             )
         return ["root"]
 
@@ -4214,7 +4343,8 @@ def _qdisc_replace_targets(
             )
         if leaf["kind"] in _PROTECTED_LEAF_QDISCS:
             raise _ProtectedQueueError(
-                f"classful {leaf['kind']} at parent {parent}; refusing to flatten"
+                f"classful {_qdisc_kind_diagnostic(leaf['kind'])} at parent {parent}; "
+                "refusing to flatten"
             )
         target = f"parent {root_major:x}:{int(handle[2], 16):x}"
         if target in targets:
@@ -4240,7 +4370,8 @@ def _check_unknown_qdisc_classes(
             raise ValueError(f"unrecognized tc class output: {line}")
         if match[1] in unknown:
             raise _ProtectedQueueError(
-                f"{match[1]} owns class {match[2]}; refusing to flatten"
+                f"{_qdisc_kind_diagnostic(match[1])} owns class {match[2]}; "
+                "refusing to flatten"
             )
 
 
@@ -4343,7 +4474,8 @@ async def _inspect_qdisc_targets(
                 expected_handle,
             ):
                 raise ValueError(
-                    f"expected mq {expected_handle}, saw {before['root']} {before['root_handle']}"
+                    f"expected mq {expected_handle}, saw "
+                    f"{_qdisc_kind_diagnostic(before['root'])} {before['root_handle']}"
                 )
             if before["root"] == "mq":
                 live = await _tx_queue_count(host, interface)
@@ -4351,7 +4483,9 @@ async def _inspect_qdisc_targets(
                     expected_queues = live
                 _check_mq_parents(before, live, expected_queues)
             elif require_mq or expected_queues is not None:
-                raise ValueError(f"expected mq root, saw {before['root']}")
+                raise ValueError(
+                    f"expected mq root, saw {_qdisc_kind_diagnostic(before['root'])}"
+                )
             # An unrecognized qdisc can expose classes without child qdiscs.
             # Probe only when preservation depends on its classless status.
             if preserve:
@@ -4472,12 +4606,15 @@ async def _apply_interface_qdisc(
         if targets == ["root"]:
             if after["root"] != qdisc or effective_qdisc_kinds(after) != [qdisc]:
                 raise ValueError(
-                    f"expected root {qdisc}, saw {after['root']} with effective {result['effective']}"
+                    f"expected root {qdisc}, saw "
+                    f"{_qdisc_kind_diagnostic(after['root'])} with effective "
+                    f"{result['effective']}"
                 )
         else:
             if after["root"] != "mq" or after["root_handle"] != before["root_handle"]:
                 raise ValueError(
-                    f"expected mq {before['root_handle']}, saw {after['root']} {after['root_handle']}"
+                    f"expected mq {before['root_handle']}, saw "
+                    f"{_qdisc_kind_diagnostic(after['root'])} {after['root_handle']}"
                 )
             live = await _tx_queue_count(host, interface)
             expected = {leaf["parent"] for leaf in before["leaves"]}
@@ -6219,7 +6356,10 @@ async def _verify_host_tuning_one(
             if type(expected_tx_queues) is not int or expected_tx_queues < 1:
                 raise ValueError("expected mq_root.leaf_count to be a positive integer")
             if qdisc_parsed["root"] != "mq":
-                raise ValueError(f"expected mq root, saw {qdisc_parsed['root']}")
+                raise ValueError(
+                    "expected mq root, saw "
+                    f"{_qdisc_kind_diagnostic(qdisc_parsed['root'])}"
+                )
             handle = mq_root.get("root_handle")
             if handle is None:
                 raise ValueError("expected mq_root.root_handle from the apply readback")
@@ -6272,7 +6412,7 @@ async def _verify_host_tuning_one(
         )
         if r_c.exit_code != 0:
             checks["coalesce"] = {
-                "expected": expected_coalesce,
+                "expected": _sanitize_coalesce_expected(expected_coalesce),
                 "error": _qdisc_diagnostic(f"ethtool -c failed: {r_c.stdout.strip()}"),
                 "ok": False,
             }
@@ -6304,12 +6444,16 @@ async def _verify_host_tuning_one(
                 )
                 if have != want_value:
                     mismatches.append(
-                        {"key": key, "expected": want_value, "actual": reported[key]}
+                        {
+                            "key": key,
+                            "expected": _bounded_coalesce_value(want_value),
+                            "actual": reported[key],
+                        }
                     )
             coalesce_ok = not mismatches
             all_ok = all_ok and coalesce_ok
             checks["coalesce"] = {
-                "expected": expected_coalesce,
+                "expected": _sanitize_coalesce_expected(expected_coalesce),
                 "actual": reported,
                 "mismatches": mismatches,
                 "not_applicable": not_applicable,
@@ -6386,24 +6530,43 @@ async def _verify_host_tuning_one(
             "ok": xps_ok,
         }
 
-    # NIC channel count
+    # NIC channel count. Enforce max/current consistency only when the ticket
+    # declares channels; keep the read best-effort otherwise so a failed probe
+    # cannot turn an unrelated verification into a channel failure.
     r = await _ssh.run(
         host, f"ethtool -l {shlex.quote(interface)} 2>&1", mutating=False
     )
-    channel_info = parse_ethtool_channels(r.stdout)
-    actual_channels: int | None = channel_info.get("combined", {}).get("current")
-    if actual_channels is None:
-        rx_channels = channel_info.get("rx", {}).get("current")
-        tx_channels = channel_info.get("tx", {}).get("current")
-        if rx_channels is not None and tx_channels is not None:
-            actual_channels = rx_channels + tx_channels
     expected_channels = exp.get("channels")
-    ch_ok = (expected_channels is None) or (actual_channels == expected_channels)
+    actual_channels: int | None = None
+    channel_error: str | None = None
+    if expected_channels is not None:
+        if r.exit_code != 0:
+            channel_error = _diagnostic_text(f"ethtool -l failed: {r.stdout.strip()}")
+        else:
+            actual_channels, _, table_error = _channel_table(
+                parse_ethtool_channels(r.stdout)
+            )
+            if table_error is not None:
+                channel_error = _diagnostic_text(f"ethtool -l rejected: {table_error}")
+    elif r.exit_code == 0:
+        actual_channels, _, _ = _channel_table(parse_ethtool_channels(r.stdout))
+    ch_ok = expected_channels is None or (
+        channel_error is None and actual_channels == expected_channels
+    )
     all_ok = all_ok and ch_ok
     checks["channels"] = {
-        "actual": actual_channels,
-        "expected": expected_channels,
+        "actual": (
+            actual_channels
+            if actual_channels is not None
+            else (None if expected_channels is None else _UNEXPECTED_COALESCE_VALUE)
+        ),
+        "expected": (
+            _bounded_coalesce_value(expected_channels)
+            if expected_channels is not None
+            else None
+        ),
         "ok": ch_ok,
+        **({"error": channel_error} if channel_error else {}),
     }
 
     # MTU and IPv4 address are part of the required interface gate when the
@@ -7414,6 +7577,7 @@ async def tune_hosts(
             resolved=resolved,
         )
         if declaration.get("error"):
+            declaration["error"] = _qdisc_diagnostic(str(declaration["error"]))
             return json.dumps(declaration)
         declaration_warnings = declaration["warnings"]
 
@@ -7637,7 +7801,7 @@ async def tune_hosts(
                 "status": "error",
                 "steps": [],
                 "warnings": [],
-                "errors": [str(result)],
+                "errors": [_qdisc_diagnostic(str(result))],
             }
         summary = results.setdefault(
             host,

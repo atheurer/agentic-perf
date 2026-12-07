@@ -376,6 +376,21 @@ COALESCE_ARGS = {
 
 COALESCE_TOGGLE_KEYS = {"adaptive_rx", "adaptive_tx", "cqe_mode_rx", "cqe_mode_tx"}
 
+# Caller-declared coalesce integers outside this domain are almost certainly
+# typos or hostile input; reject them before they can be echoed or applied.
+COALESCE_ARG_MAX = 10**12
+# A channel count at or above this bound cannot describe a real NIC. Reject it
+# at input so a hostile declaration cannot inflate or escape verification.
+CHANNEL_COUNT_MAX = 65536
+
+
+def _bounded_repr(value: Any, limit: int = 80) -> str:
+    """Return a short repr for error messages without echoing hostile input."""
+    text = repr(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "...[truncated]"
+
 
 def coalesce_argument(key: str, value: Any) -> str:
     """Normalize a coalesce value to a safe ethtool token, or raise."""
@@ -384,22 +399,36 @@ def coalesce_argument(key: str, value: Any) -> str:
             return "on" if value else "off"
         if isinstance(value, str) and value.strip().lower() in ("on", "off"):
             return value.strip().lower()
-        raise ValueError(f"{key} must be 'on'/'off' or a boolean, got {value!r}")
+        raise ValueError(
+            f"{key} must be 'on'/'off' or a boolean, got {_bounded_repr(value)}"
+        )
     if isinstance(value, bool):
-        raise ValueError(f"{key} must be an integer, got {value!r}")
+        raise ValueError(f"{key} must be an integer, got {_bounded_repr(value)}")
     if isinstance(value, int):
         if value < 0:
-            raise ValueError(f"{key} must be non-negative, got {value}")
+            raise ValueError(f"{key} must be non-negative, got {_bounded_repr(value)}")
+        if value >= COALESCE_ARG_MAX:
+            raise ValueError(
+                f"{key} must be less than {COALESCE_ARG_MAX}, "
+                f"got {_bounded_repr(value)}"
+            )
         return str(value)
     if isinstance(value, str):
         try:
             number = int(value.strip())
         except ValueError:
-            raise ValueError(f"{key} must be an integer, got {value!r}") from None
+            raise ValueError(
+                f"{key} must be an integer, got {_bounded_repr(value)}"
+            ) from None
         if number < 0:
-            raise ValueError(f"{key} must be non-negative, got {number}")
+            raise ValueError(f"{key} must be non-negative, got {_bounded_repr(number)}")
+        if number >= COALESCE_ARG_MAX:
+            raise ValueError(
+                f"{key} must be less than {COALESCE_ARG_MAX}, "
+                f"got {_bounded_repr(number)}"
+            )
         return str(number)
-    raise ValueError(f"{key} must be an integer, got {value!r}")
+    raise ValueError(f"{key} must be an integer, got {_bounded_repr(value)}")
 
 
 def _integer(value: Any) -> int:
@@ -486,6 +515,8 @@ def canonical_value(key: str, value: Any, *, diagnostic: bool = False) -> Any:
         number = _integer(value)
         if number <= 0:
             raise ValueError(f"{key} must be positive")
+        if key == "channels" and number >= CHANNEL_COUNT_MAX:
+            raise ValueError(f"channels must be less than {CHANNEL_COUNT_MAX}")
         return number
     if key in ("require_address", "ip"):
         text = str(value).strip().lower()
@@ -501,7 +532,9 @@ def canonical_value(key: str, value: Any, *, diagnostic: bool = False) -> Any:
         for name, setting in value.items():
             field = normalize_coalesce_key(name) if isinstance(name, str) else ""
             if field not in COALESCE_ARGS or field in fields:
-                raise ValueError(f"invalid coalesce field {name!r}")
+                raise ValueError(
+                    "invalid coalesce field; use a supported snake_case name"
+                )
             if diagnostic and setting == "n/a":
                 fields[field] = setting
                 continue

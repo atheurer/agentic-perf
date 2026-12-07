@@ -920,7 +920,7 @@ class TestTuneTcp:
             ),
             (
                 SSHResult(stdout="qdisc new_kind 1: root\nqdisc fq 2: parent 1:1"),
-                "new_kind root has child qdiscs; replacing it requires preserve_multiqueue=False",
+                "[unexpected-qdisc] root has child qdiscs; replacing it requires preserve_multiqueue=False",
             ),
             (
                 SSHResult(stdout="qdisc mq 0: root\nqdisc mq 1: parent :1"),
@@ -1179,6 +1179,53 @@ class TestTuneTcp:
         tc = result["tc_qdisc"]
         assert not tc["ok"] and error in tc["error"]
         assert tc["recreated_root_handle"] == "8001:" and tc["attempted_parents"] == []
+
+    @pytest.mark.asyncio
+    async def test_mq_leaf_kind_diagnostic_hides_casefolded_secret(
+        self, monkeypatch
+    ) -> None:
+        """Issue #1536 P4: a secret leaf kind is replaced by the finite marker
+        in the apply error while the raw kind still fails the verdict."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/leaf-kind", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        show = "tc qdisc show dev eth0 2>&1"
+        state = {"kind": "fq_codel"}
+
+        async def run(host: str, command: str, timeout: int = 300, **kwargs: object):
+            if "/proc/sys/kernel/random/boot_id" in command:
+                return SSHResult(stdout="11111111-1111-1111-1111-111111111111")
+            if command == "ip link show dev eth0":
+                return SSHResult(stdout="eth0")
+            if command.startswith("set -- /sys/class/net/"):
+                return SSHResult(stdout="2")
+            if command == show:
+                leaves = "\n".join(
+                    f"qdisc {state['kind']} 0: parent 8001:{index}" for index in (1, 2)
+                )
+                return SSHResult(stdout=f"qdisc mq 8001: root\n{leaves}")
+            if command.startswith("tc qdisc replace"):
+                state["kind"] = secret
+                return SSHResult(stdout="")
+            return SSHResult(stdout="fq")
+
+        ssh = MockSSHExecutor()
+        ssh.run = run
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[{"host": "sut", "interface": "eth0", "qdisc": "fq"}]
+        )
+        host = result["results"]["sut"]
+        assert host["status"] == "error"
+        rendered = json.dumps(result)
+        assert "[unexpected-qdisc]" in rendered
+        assert secret not in rendered
+        assert secret.lower() not in rendered
 
     @pytest.mark.parametrize("nic", [{"channels": 2}, {"ring_tx": 256}])
     @pytest.mark.parametrize(
@@ -3777,9 +3824,9 @@ class TestTuneNicDiagnostics:
         assert all(len(error) <= 500 for error in result["errors"])
 
     @pytest.mark.asyncio
-    async def test_applied_channel_text_is_bounded(self):
-        """Issue #1536 review F3: a hostile requested count cannot inflate
-        the applied summary."""
+    async def test_absurd_requested_channel_count_rejected_before_read(self):
+        """Issue #1536 review F3: a hostile requested count is rejected at
+        input, so it cannot reach ethtool or inflate the applied summary."""
         digits = int("9" * 3999)
         ssh = MockSSHExecutor(
             results={
@@ -3790,10 +3837,153 @@ class TestTuneNicDiagnostics:
         result = await make_handlers(ssh)["tune_nic"](
             host="sut", interface="eth0", channels=digits
         )
-        assert result["status"] == "ok"
-        assert result["applied"]
-        assert all(len(item) <= 500 for item in result["applied"])
+        assert result["status"] == "error"
+        assert result["applied"] == []
+        assert any("channels must be less than" in e for e in result["errors"])
+        assert all(len(item) <= 500 for item in result["errors"])
+        assert not any("ethtool -L" in call["command"] for call in ssh.calls)
         assert "9" * 3999 not in json.dumps(result)
+
+    @pytest.mark.asyncio
+    async def test_unsupported_coalesce_key_uses_finite_marker(self, monkeypatch):
+        """Issue #1536 P1: a casefolded caller key must never be echoed."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/unsupported-coalesce-key", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)}
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut",
+            interface="eth0",
+            channels=1,
+            coalesce={secret: 8},
+        )
+        assert result["status"] == "error"
+        assert "[unsupported-coalesce-key]" in result["errors"][0]
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+
+    @pytest.mark.asyncio
+    async def test_absurd_coalesce_integer_rejected_before_write(self):
+        """Issue #1536 P2: an out-of-domain coalesce int fails at input."""
+        digits = int("9" * 3999)
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut",
+            interface="eth0",
+            channels=1,
+            coalesce={"rx_usecs": digits},
+        )
+        assert result["status"] == "error"
+        assert any("must be less than" in e for e in result["errors"])
+        assert not any("ethtool -C" in call["command"] for call in ssh.calls)
+        rendered = json.dumps(result)
+        assert "9" * 3999 not in rendered
+        assert len(rendered) < 4096
+
+    @pytest.mark.asyncio
+    async def test_tune_hosts_rejects_absurd_coalesce_before_mutation(self):
+        """Issue #1536 P2: the full tune_hosts payload stays tiny for a hostile
+        coalesce declaration because it is rejected before any step runs."""
+        digits = int("9" * 3999)
+        ssh = MockSSHExecutor(
+            results={
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[
+                {
+                    "host": "10.0.0.1",
+                    "interface": "eth0",
+                    "coalesce": {"rx_usecs": digits},
+                }
+            ]
+        )
+        assert result.is_error
+        body = json.loads(result.content[0].text)
+        rendered = json.dumps(body)
+        assert body["evidence_recorded"] is False
+        assert "must be less than" in body["error"]
+        assert "9" * 3999 not in rendered
+        assert len(rendered) < 4096
+        assert not any("ethtool -C" in call["command"] for call in ssh.calls)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stdout",
+        [
+            pytest.param(
+                "Channel parameters for eth0:\n"
+                "Pre-set maximums:\nCombined:    4\n"
+                "Current hardware settings:\nCombined:    8\n",
+                id="current-gt-max",
+            ),
+            pytest.param(
+                "Channel parameters for eth0:\n"
+                "Pre-set maximums:\nCombined:    0\n"
+                "Current hardware settings:\nCombined:    4\n",
+                id="max-zero",
+            ),
+            pytest.param(
+                "Channel parameters for eth0:\n"
+                "Pre-set maximums:\nCombined:    -1\n"
+                "Current hardware settings:\nCombined:    4\n",
+                id="max-negative",
+            ),
+            pytest.param(
+                "Channel parameters for eth0:\n"
+                "Pre-set maximums:\nCombined:    n/a\n"
+                "Current hardware settings:\nCombined:    4\n",
+                id="max-na",
+            ),
+            pytest.param(
+                "Channel parameters for eth0:\n"
+                "Pre-set maximums:\nCombined:    " + "9" * 3999 + "\n"
+                "Current hardware settings:\nCombined:    4\n",
+                id="max-3999-digits",
+            ),
+            pytest.param(
+                "Channel parameters for eth0:\n"
+                "Pre-set maximums:\nCombined:    16\nRX:          8\nTX:          8\n"
+                "Current hardware settings:\nCombined:    4\nRX:          4\nTX:          4\n",
+                id="combined-rx-tx-mismatch",
+            ),
+        ],
+    )
+    async def test_inconsistent_channel_table_fails_closed(self, stdout):
+        """Issue #1536 P3: inconsistent max/current or mode sections must not
+        reach ethtool -L."""
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=stdout),
+                "ethtool -L": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", channels=4
+        )
+        assert result["status"] == "error"
+        assert result["applied"] == []
+        assert any("could not be parsed" in e for e in result["errors"])
+        assert all(len(error) <= 500 for error in result["errors"])
+        assert not any("ethtool -L" in call["command"] for call in ssh.calls)
 
 
 # ---------------------------------------------------------------------------
@@ -4496,7 +4686,6 @@ class TestVerifyExtended:
             provisioning_server, "get_shared_redactor", lambda: redactor
         )
         digits = "9" * 3999
-        at_limit = 10**12
         ssh = self._base(
             {
                 "ethtool -c": SSHResult(
@@ -4505,7 +4694,7 @@ class TestVerifyExtended:
                     f"CQE mode RX: {secret}\n"
                     f"rx-usecs: {digits}\n"
                     "rx-frames: 128\n"
-                    f"stats-block-usecs: {at_limit}\n"
+                    "stats-block-usecs: 1024\n"
                 )
             }
         )
@@ -4518,7 +4707,7 @@ class TestVerifyExtended:
                     "cqe_mode_rx": "on",
                     "rx_usecs": 8,
                     "rx_frames": 128,
-                    "stats_block_usecs": at_limit,
+                    "stats_block_usecs": 1024,
                 }
             },
         )
@@ -4528,7 +4717,7 @@ class TestVerifyExtended:
             "cqe_mode_rx": "[unexpected-value]",
             "rx_usecs": "[unexpected-value]",
             "rx_frames": 128,
-            "stats_block_usecs": "[unexpected-value]",
+            "stats_block_usecs": 1024,
         }
         assert coalesce["ok"] is False
         assert {item["key"] for item in coalesce["mismatches"]} == {
@@ -4539,8 +4728,7 @@ class TestVerifyExtended:
         assert all(
             item["actual"] == "[unexpected-value]" for item in coalesce["mismatches"]
         )
-        # stats_block_usecs is displayed as a marker yet still matched: the
-        # verdict compared the raw 10**12 value, not the sanitized display.
+        # A matching in-domain value stays typed and is not reported.
         assert "stats_block_usecs" not in {
             item["key"] for item in coalesce["mismatches"]
         }
@@ -4549,6 +4737,75 @@ class TestVerifyExtended:
         assert secret.lower() not in rendered
         assert digits not in rendered
         assert len(json.dumps(coalesce)) < 4096
+
+    @pytest.mark.asyncio
+    async def test_verify_rejects_absurd_channel_declaration(self) -> None:
+        """Issue #1536 P6: an implausible expected channel count fails closed
+        and the whole verification payload stays bounded."""
+        digits = "9" * 3999
+        ssh = self._base(
+            {
+                "ethtool -l": SSHResult(
+                    stdout="Channel parameters for eth0:\n"
+                    "Pre-set maximums:\nCombined:    16\n"
+                    "Current hardware settings:\n"
+                    f"Combined:    {digits}\n"
+                )
+            }
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut", interface="eth0", expected={"channels": int(digits)}
+        )
+        assert result["all_ok"] is False
+        assert "invalid:channels" in result["checks"]
+        rendered = json.dumps(result)
+        assert digits not in rendered
+        assert len(rendered) < 8192
+
+    @pytest.mark.asyncio
+    async def test_verify_absurd_live_channels_fails_closed(self) -> None:
+        """Issue #1536 P6: a hostile live channel read cannot pass even when it
+        matches the declared value."""
+        digits = "9" * 3999
+        ssh = self._base(
+            {
+                "ethtool -l": SSHResult(
+                    stdout="Channel parameters for eth0:\n"
+                    "Pre-set maximums:\nCombined:    16\n"
+                    "Current hardware settings:\n"
+                    f"Combined:    {digits}\n"
+                )
+            }
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut", interface="eth0", expected={"channels": 4}
+        )
+        check = result["checks"]["channels"]
+        assert check["ok"] is False
+        assert check["actual"] == "[unexpected-value]"
+        assert "error" in check
+        rendered = json.dumps(result)
+        assert digits not in rendered
+        assert len(rendered) < 8192
+
+    @pytest.mark.asyncio
+    async def test_tune_hosts_rejects_absurd_channels_before_mutation(self) -> None:
+        """Issue #1536 P6: tune_hosts bounds an absurd channel declaration."""
+        digits = int("9" * 3999)
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE)}
+        )
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[{"host": "10.0.0.1", "interface": "eth0", "channels": digits}]
+        )
+        assert result.is_error
+        body = json.loads(result.content[0].text)
+        rendered = json.dumps(body)
+        assert body["evidence_recorded"] is False
+        assert "channels must be less than" in body["error"]
+        assert "9" * 3999 not in rendered
+        assert len(rendered) < 4096
+        assert not any("ethtool -L" in call["command"] for call in ssh.calls)
 
     @pytest.mark.asyncio
     async def test_flow_rule_raw_field_keys_are_collapsed(self, monkeypatch):
@@ -4859,20 +5116,39 @@ class TestVerifyExtended:
         assert digits not in rendered
         assert len(rendered) < 8192
 
-    def test_verification_diagnostic_caps_failure_header_and_total(self):
-        """Issue #1536 I1/F7: the failure header is capped by name count and
-        the whole diagnostic stays under the aggregate budget."""
+    def test_verification_diagnostic_includes_all_twelve_failures(self):
+        """Issue #1536 I1/F7: twelve failures and their unique errors must all
+        fit inside the aggregate budget without an elision marker."""
         checks: dict[str, dict] = {}
         for index in range(12):
-            checks[f"fail_{index:02d}"] = {"ok": False, "error": "boom"}
+            checks[f"fail_{index:02d}"] = {
+                "ok": False,
+                "error": f"unique error {index:02d}",
+            }
         for index in range(12):
             checks[f"pass_{index:02d}"] = {"ok": True}
         rendered = _verification_diagnostic(checks)
         assert rendered.startswith("failed: [")
-        for index in range(8):
+        for index in range(12):
             name = f"fail_{index:02d}"
             assert f'"{name}"' in rendered
-        assert "...[4 more failing checks]" in rendered
+            assert f'"unique error {index:02d}"' in rendered
+        assert "more failing checks" not in rendered
+        assert len(rendered) <= _VERIFICATION_AGGREGATE_LIMIT
+
+    def test_verification_diagnostic_marks_only_unfittable_failures(self):
+        """Issue #1536 I1/F7: a hundred failures stay bounded and report how
+        many could not fit in the header."""
+        checks: dict[str, dict] = {
+            f"fail_{index:03d}": {
+                "ok": False,
+                "error": f"unique error {index:03d}",
+            }
+            for index in range(100)
+        }
+        rendered = _verification_diagnostic(checks)
+        assert rendered.startswith("failed: [")
+        assert "more failing checks]" in rendered
         assert len(rendered) <= _VERIFICATION_AGGREGATE_LIMIT
 
     def test_verification_diagnostic_keeps_late_failure_with_large_evidence(self):
