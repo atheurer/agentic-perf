@@ -1278,7 +1278,7 @@ async def test_successor_classifies_predecessor(
     tmp_path, monkeypatch, state, outcome, status, retry, reason
 ) -> None:
     record, _ = _crucible_fixture(tmp_path, monkeypatch)
-    previous = {"approval_request_id": "apr-1"}
+    previous = {"ticket_id": "T-788", "approval_request_id": "apr-1"}
 
     async def lookup(self) -> dict | None:
         if state is None:
@@ -2335,9 +2335,18 @@ async def test_retry_rejects_malformed_predecessor_before_lookup(
     monkeypatch.setattr(
         benchmark_server, "_lookup_attempt_operation", unexpected_lookup
     )
+
+    # Exercise the consumer with the already-read ticket snapshot. A fresh
+    # store read would reject a mismatched map key before returning a ticket.
+    async def active_snapshot(**kwargs: object) -> dict:
+        return ticket.model_dump(mode="json")
+
+    monkeypatch.setattr(server_utils, "assert_ticket_active", active_snapshot)
     assert await case.execute(retry_after_approval_id=first_id) == {
         "status": "rejected",
-        "reason_code": "malformed_approval",
+        "reason_code": "malformed_approval"
+        if invalid_id is None
+        else "approval_envelope_binding_mismatch",
     }
     assert len(case.calls) == 1
 
@@ -2491,29 +2500,37 @@ async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
     ("bound_ticket", "bound_approval", "reason"),
     [
         ("T-788", "  ", "malformed_approval"),
+        ("other-ticket", None, "approval_envelope_binding_mismatch"),
+        (None, None, "malformed_approval"),
+        (13, None, "malformed_approval"),
+        ("   ", None, "malformed_approval"),
         ("T-788", "other-approval", "approval_envelope_binding_mismatch"),
         ("other-ticket", "approval-1", "approval_envelope_binding_mismatch"),
     ],
 )
-async def test_nested_approval_identity_blocks_execution_and_comparison(
+async def test_approval_identity_blocks_execution_and_comparison(
     tmp_path, monkeypatch, bound_ticket, bound_approval, reason
 ) -> None:
     from providers.event_projection import audit_to_trace
     from tests.test_benchmark_comparison_identity import _advance, _example
 
     record, calls = _crucible_fixture(tmp_path, monkeypatch)
-    envelope = audit_to_trace(
-        bound_ticket,
-        "approval_requested",
-        "deployment",
-        {"approval_request_id": bound_approval},
-    )
     entry = {
         "approval_request_id": "approval-1",
         "validation_id": record["validation_id"],
         "status": "approved",
-        "audit_pending": {"audit": envelope.model_dump(mode="json")},
+        "consumed_at": "today",
     }
+    if bound_ticket is not None:
+        entry["ticket_id"] = bound_ticket if bound_approval is None else "T-788"
+    if bound_approval is not None:
+        envelope = audit_to_trace(
+            bound_ticket,
+            "approval_requested",
+            "deployment",
+            {"approval_request_id": bound_approval},
+        )
+        entry["audit_pending"] = {"audit": envelope.model_dump(mode="json")}
     benchmark_server._ticket["custom_fields"]["approval_requests"] = {
         "approval-1": entry
     }

@@ -7,6 +7,7 @@ import os
 import threading
 import uuid
 from bisect import bisect_left, bisect_right, insort
+from collections.abc import Collection
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -178,6 +179,7 @@ class TicketStore:
         self._pending_iteration_writes: dict[
             str, tuple[Ticket, Callable[[], None] | None]
         ] = {}
+        self._warned_misbound: set[str] = set()
         # Deferred ticket paths: closed tickets not yet loaded
         # into memory.  Loaded on demand by get_ticket().
         self._deferred_paths: dict[str, Path] = {}
@@ -986,6 +988,7 @@ class TicketStore:
         if ticket is None:
             raise TicketNotFound(f"Ticket {ticket_id} not found")
         if isinstance(ticket.custom_fields.get("approval_requests"), dict):
+            self._validate_pending_approval_envelopes(ticket)
             for key, entry in ticket.custom_fields["approval_requests"].items():
                 if isinstance(entry, dict) and "audit_pending" in entry:
                     try:
@@ -993,14 +996,6 @@ class TicketStore:
                     except MalformedApprovalEnvelopeError:
                         # Keep the marker readable for inspection and rejection by consumers.
                         continue
-                    except ApprovalEnvelopeBindingError:
-                        # The marker is bound to another ticket: never repair or clear it.
-                        logger.error(
-                            "Preserving misbound approval audit marker for %s on %s",
-                            key,
-                            ticket_id,
-                        )
-                        raise
                     ticket = self._tickets[ticket_id]
             return self._upgrade_legacy_automatic_approvals(ticket)
         return ticket
@@ -1029,7 +1024,9 @@ class TicketStore:
         self,
         status: TicketStatus | None = None,
         *,
+        exclude_status: Collection[TicketStatus] = (),
         skip_misbound: bool = False,
+        skipped: list[dict[str, str]] | None = None,
     ) -> list[Ticket]:
         """List tickets with pending approval audit markers validated.
 
@@ -1039,33 +1036,47 @@ class TicketStore:
         the result and a warning is logged so aggregate views do not fail.
         """
         with self._lock:
+            selected = set(TicketStatus) if status is None else {status}
+            selected.difference_update(exclude_status)
             tickets = list(self._tickets.values())
-            # Load deferred tickets when the caller needs them.
-            # For status=None (dashboard list view) or terminal
-            # status filters, load all deferred tickets so the
-            # dashboard shows the complete ticket list.
-            if self._deferred_paths and (status is None or status in TERMINAL_STATUSES):
+            if selected & TERMINAL_STATUSES:
                 for tid in list(self._deferred_paths):
-                    t = self._load_deferred(tid)
-                    if t is not None:
-                        tickets.append(t)
-            if status is not None:
-                tickets = [t for t in tickets if t.status == status]
+                    deferred = self._load_deferred(tid, read_only=True)
+                    if deferred is not None:
+                        tickets.append(deferred)
             readable: list[Ticket] = []
             for ticket in tickets:
+                if ticket.status not in selected:
+                    continue
                 try:
                     self._validate_pending_approval_envelopes(ticket)
-                except ApprovalEnvelopeBindingError:
+                except ApprovalEnvelopeBindingError as exc:
                     if not skip_misbound:
                         raise
-                    logger.warning(
-                        "Excluding %s from listing: pending approval audit "
-                        "marker is bound to another identity",
-                        ticket.id,
-                    )
+                    if skipped is not None:
+                        skipped.append({"id": ticket.id, "reason": exc.reason_code})
+                    if ticket.id not in self._warned_misbound:
+                        logger.warning("Excluding %s from listing: %s", ticket.id, exc)
+                        self._warned_misbound.add(ticket.id)
                     continue
+                self._warned_misbound.discard(ticket.id)
                 readable.append(ticket)
             return [t.model_copy() for t in readable]
+
+    def find_open_webhook_dedup(self, trigger_source: str, key: str) -> str | None:
+        # Only closed tickets can be deferred. Dedup ownership survives a
+        # damaged approval on the same open ticket.
+        with self._lock:
+            for ticket in self._tickets.values():
+                fields = ticket.custom_fields
+                if (
+                    ticket.status != TicketStatus.CLOSED
+                    and fields.get("trigger_source") == trigger_source
+                    and (fields.get("webhook_dedup_key") or fields.get("dedup_key"))
+                    == key
+                ):
+                    return ticket.id
+        return None
 
     def list_ticket_claim_reconciliation_page(
         self,
@@ -2945,7 +2956,7 @@ class TicketStore:
         if not isinstance(raw, dict):
             return
         for key, entry in raw.items():
-            if not isinstance(entry, dict) or "audit_pending" not in entry:
+            if not isinstance(entry, dict):
                 continue
             try:
                 self._approval_envelope_events(ticket, key)
@@ -3368,7 +3379,7 @@ class TicketStore:
                 if seq > since_seq
             ]
             for ticket_id in deferred_ids:
-                ticket = self._load_deferred(ticket_id)
+                ticket = self._load_deferred(ticket_id, read_only=True)
                 if ticket is not None and ticket.transition_seq > since_seq:
                     tickets.append(ticket)
             for ticket in tickets:
@@ -3912,7 +3923,9 @@ class TicketStore:
             if require_durable:
                 raise
 
-    def _load_deferred(self, ticket_id: str) -> Ticket | None:
+    def _load_deferred(
+        self, ticket_id: str, *, read_only: bool = False
+    ) -> Ticket | None:
         """Load a deferred (closed) ticket from disk into memory.
 
         Called under self._lock when get_ticket finds a ticket_id
@@ -3928,6 +3941,16 @@ class TicketStore:
                 raise ValueError(
                     f"deferred ticket ID {ticket.id!r} does not match {ticket_id!r}"
                 )
+            if (
+                read_only
+                and "benchmark_validations" not in ticket.custom_fields
+                and isinstance(ticket.custom_fields.get("benchmark_validation"), dict)
+            ):
+                # Project the legacy manifest without committing a migration on GET.
+                self._validation_manifest(ticket)
+                self._deferred_paths[ticket_id] = path
+                self._deferred_transition_seqs[ticket_id] = ticket.transition_seq
+                return ticket
             self._migrate_legacy_validation(ticket)
             self._tickets[ticket.id] = ticket
             self._unreadable_ticket_paths.pop(ticket_id, None)

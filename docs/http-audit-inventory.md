@@ -44,7 +44,7 @@ A no-argument reconnect that selects an unused migrated approval replays the
 completed legacy operation. An explicit approval ID on a legacy terminal replay
 must match the ID in the operation's external IDs. Unbound terminal records
 reject explicit IDs. Each persisted approval must have a nonblank string
-`approval_request_id` matching its key in `approval_requests`. An invalid ID
+`approval_request_id` matching its key in `approval_requests`. A missing, blank or mistyped ID
 or incomplete or incorrectly typed attempt fields return `malformed_approval`
 before operation lookup.
 
@@ -109,9 +109,18 @@ read-only and return 409 if any ticket in the selected set has a mismatch.
 A single misbound ticket, including a historical closed ticket, blocks the
 full dashboard list until its marker is repaired.
 
-Emergency stop-all, webhook deduplication, SSE follow-all, and usage summary
-skip misbound tickets and log a warning identifying each skipped ticket.
-They continue processing the healthy tickets.
+Status filters apply before validation and deferred loading. Dispatch uses
+`GET /tickets/active`, which skips misbound non-closed tickets. SSE follow-all
+uses the same selection. Stop-all lists skipped dispatchable IDs and reasons
+alongside its affected count, and the dashboard displays them. Usage summary
+excludes misbound tickets and reads closed usage snapshots from the listing.
+These reads never replay pending approvals. Skip warnings identify each ticket
+once per observed conflict. Webhook deduplication checks source and key on
+every open ticket, including misbound owners, so redelivery stays a duplicate.
+
+The outer approval must carry a nonblank string `ticket_id` matching the
+containing ticket. Both that binding and the approval's map key are checked
+even after the pending audit marker clears.
 
 A ticket with a structurally malformed pending audit envelope (non-object
 `legacy_audit` or `data`, or a missing, mistyped, empty, or whitespace-only
@@ -125,3 +134,18 @@ non-object approval entry rejects execution with `malformed_approval` and
 pauses comparison for customer guidance.
 A misbound envelope rejects execution and pauses comparison with
 `approval_envelope_binding_mismatch` before operation lookup.
+
+### Manual approval repair
+
+1. Use the state-store warning to identify the ticket and approval key. Pause
+   dispatch and stop the state store before changing persisted ticket data.
+2. Back up the ticket JSON in the instance's tickets directory and its audit
+   and trace evidence. Compare the approval key, outer IDs and both pending
+   envelopes with a known-good backup and the original approval request.
+3. Restore the verified approval entry for this ticket, preserving its recorded
+   consumption state and the original event identities. If provenance cannot be
+   established, keep the ticket quarantined and seek a new authorization.
+   Editing IDs or deleting a marker can misattribute evidence or permit replay.
+4. Restart the state store. Read the individual ticket to replay verified
+   pending evidence, check its audit and trace records, and confirm the ticket
+   collection succeeds before resuming dispatch.

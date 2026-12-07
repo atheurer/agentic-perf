@@ -1993,7 +1993,11 @@ async function doStopAll(mode, btn) {
     var overlay = btn.closest('.stop-confirm-overlay');
     if (overlay) overlay.remove();
     var label = mode === 'hard' ? 'Hard stop' : 'Graceful stop';
-    alert(label + ' requested for ' + data.count + ' ticket(s).');
+    var message = label + ' requested for ' + data.count + ' ticket(s).';
+    if (data.skipped && data.skipped.length) {
+      message += '\nSkipped: ' + data.skipped.map(t => t.id + ' (' + t.reason + ')').join(', ');
+    }
+    alert(message);
   } catch (err) {
     alert('Stop all failed: ' + err.message);
   }
@@ -2015,7 +2019,10 @@ async function api(path) {
     _rateLimitedUntil = Date.now() + retryAfter * 1000;
     throw new Error('Rate limited — retrying in ' + retryAfter + 's');
   }
-  if (!r.ok) throw new Error(`API ${r.status}: ${path}`);
+  if (!r.ok) {
+    const body = await r.json().catch(() => null);
+    throw new Error(body?.detail?.message || `API ${r.status}: ${path}`);
+  }
   return r.json();
 }
 

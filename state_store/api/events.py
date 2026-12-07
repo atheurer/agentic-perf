@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import threading
 import time
 from collections import defaultdict
@@ -8,15 +7,12 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from providers.benchmark_identity import ApprovalEnvelopeBindingError
 from providers.cost import estimate_cost
 from providers.event_projection import event_order_key
 from providers.usage import summarize_usage_events
 
 from ..models import TicketStatus
 from ..store import TicketNotFound
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/tickets", tags=["events"])
 usage_router = APIRouter(prefix="/usage", tags=["usage"])
@@ -521,13 +517,8 @@ def get_usage_summary(request: Request):
         for ticket in tickets:
             cached = None
             if ticket.status == TicketStatus.CLOSED:
-                try:
-                    cached = store.get_cached_usage_summary(ticket.id)
-                except ApprovalEnvelopeBindingError as exc:
-                    logger.warning(
-                        "Excluding %s from usage summary: %s", ticket.id, exc
-                    )
-                    continue
+                snapshot = ticket.custom_fields.get("_usage_summary")
+                cached = snapshot if isinstance(snapshot, dict) else None
                 if cached is None:
                     cached = _closed_ticket_usage_cache.get(ticket.id)
                 if cached is None:

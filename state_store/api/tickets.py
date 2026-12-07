@@ -258,9 +258,10 @@ def list_tickets(
     fields: str | None = Query(None),
 ):
     store = _get_store(request)
-    tickets = store.list_tickets(status=status)
-    if exclude_status is not None:
-        tickets = [t for t in tickets if t.status != exclude_status]
+    tickets = store.list_tickets(
+        status=status,
+        exclude_status=() if exclude_status is None else (exclude_status,),
+    )
     if fields == "summary":
         result = []
         for t in tickets:
@@ -272,6 +273,14 @@ def list_tickets(
                 row["custom_fields"] = outcome_cf
             result.append(row)
         return result
+    return [_strip_heavy_fields(t.model_dump(mode="json")) for t in tickets]
+
+
+@router.get("/active")
+def active_tickets(request: Request) -> list[dict]:
+    tickets = _get_store(request).list_tickets(
+        exclude_status=(TicketStatus.CLOSED,), skip_misbound=True
+    )
     return [_strip_heavy_fields(t.model_dump(mode="json")) for t in tickets]
 
 

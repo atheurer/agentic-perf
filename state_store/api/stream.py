@@ -9,6 +9,7 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 
 from providers.event_projection import event_order_key
+from state_store.models import TicketStatus
 
 logger = logging.getLogger(__name__)
 
@@ -107,8 +108,10 @@ async def event_stream(
 def _active_ticket_ids(store: Any) -> list[str]:
     """Return IDs of non-closed tickets."""
     try:
-        tickets = store.list_tickets(skip_misbound=True)
-        return [t.id for t in tickets if t.status.value != "closed"]
+        tickets = store.list_tickets(
+            exclude_status=(TicketStatus.CLOSED,), skip_misbound=True
+        )
+        return [t.id for t in tickets]
     except Exception:
         return []
 

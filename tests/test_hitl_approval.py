@@ -323,6 +323,7 @@ def pending_audit_and_trace(tmp_path, monkeypatch):
         ticket.custom_fields["approval_requests"] = {
             approval_id: {
                 "audit_pending": pending,
+                "ticket_id": ticket.id,
                 "approval_request_id": approval_id,
                 "validation_id": "val-1",
             }
@@ -474,6 +475,7 @@ def test_approval_repair_classifies_structural_defects_as_malformed(
         ticket.custom_fields["approval_requests"] = {
             approval_id: {
                 "audit_pending": pending,
+                "ticket_id": ticket.id,
                 "approval_request_id": approval_id,
                 "validation_id": "val-1",
             }

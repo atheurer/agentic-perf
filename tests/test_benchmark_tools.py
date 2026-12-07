@@ -1019,6 +1019,7 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
         approval_id = "apr-" + "a" * 32
         fields["approval_requests"] = {
             approval_id: {
+                "ticket_id": ticket_id,
                 "approval_request_id": approval_id,
                 "validation_id": validation_id,
                 "status": "approved",

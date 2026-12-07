@@ -314,3 +314,25 @@ def test_terminal_summary_retry_handles_missing_intro_and_fetch_errors() -> None
 """
     )
     subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+
+
+def test_ticket_conflict_and_partial_stop_display_actionable_details() -> None:
+    html = INDEX.read_text(encoding="utf-8")
+    script = (
+        _function_source(html, "async function doStopAll(", "function navigate(")
+        + """
+const assert = require('node:assert/strict');
+const API = '', getAuthHeaders = () => ({});
+let message;
+const alert = text => { message = text; };
+(async () => {
+  global.fetch = async () => ({status: 409, ok: false, json: async () => ({detail: {message: 'repair instructions'}})});
+  await assert.rejects(api('/tickets'), {message: 'repair instructions'});
+  global.fetch = async () => ({ok: true, json: async () => ({count: 1, skipped: [{id: 'PERF-X', reason: 'approval_envelope_binding_mismatch'}]})});
+  await doStopAll('hard', {closest: () => null});
+  assert.match(message, /requested for 1 ticket/);
+  assert.match(message, /PERF-X .*approval_envelope_binding_mismatch/);
+})();
+"""
+    )
+    subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)

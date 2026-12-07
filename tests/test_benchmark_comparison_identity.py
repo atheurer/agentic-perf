@@ -1010,7 +1010,7 @@ async def test_arcaflow_workflow_comparison_rejected_before_engine_call(monkeypa
         ("failure", "no matching successful completion"),
         ("malformed", "malformed_approval"),
         ("invalid-container", "malformed_approval"),
-        ("mismatched-id", "malformed_approval"),
+        ("mismatched-id", "approval_envelope_binding_mismatch"),
         (404, None),
     ],
 )
@@ -1020,6 +1020,7 @@ async def test_comparison_only_searches_older_receipts_after_404(
     cf, record, older = _example()
     approval = {
         "approval_request_id": "apr-second",
+        "ticket_id": "PERF-TEST",
         "validation_id": record["validation_id"],
         "consumed_at": "today",
         "attempt_no": 2,
@@ -1071,7 +1072,7 @@ async def test_comparison_only_searches_older_receipts_after_404(
         assert keys[-1] == older["operation_key"]
         assert client.patches
     else:
-        if reason == "malformed_approval":
+        if reason in {"malformed_approval", "approval_envelope_binding_mismatch"}:
             assert not keys
         assert older["operation_key"] not in keys
         assert not client.patch_attempts
@@ -1099,6 +1100,7 @@ async def test_corrupt_approval_pauses_before_legacy_receipt_lookup(
     cf, record, older = _example()
     if isinstance(entry, dict):
         entry = {
+            "ticket_id": "PERF-TEST",
             "approval_request_id": "apr-newest",
             "validation_id": record["validation_id"],
             "consumed_at": "today",

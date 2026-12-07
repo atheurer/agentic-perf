@@ -82,6 +82,18 @@ class ApprovalEnvelopeBindingError(RuntimeError):
 def approval_audit_envelopes(
     approval: dict, approval_id: str, ticket_id: str
 ) -> dict[str, TraceEventV1]:
+    malformed_identity = False
+    for field, expected in (
+        ("ticket_id", ticket_id),
+        ("approval_request_id", approval_id),
+    ):
+        value = approval.get(field)
+        if not isinstance(value, str) or not value.strip():
+            malformed_identity = True
+        elif value != expected:
+            raise ApprovalEnvelopeBindingError(
+                f"Cannot use approval {approval_id} on {ticket_id}: {field} binding mismatch"
+            )
     pending = approval.get("audit_pending", {})
     if not isinstance(pending, dict) or not all(
         kind in {"audit", "trace"} and isinstance(raw, dict)
@@ -110,6 +122,8 @@ def approval_audit_envelopes(
             raise ApprovalEnvelopeBindingError(
                 f"Cannot use approval {approval_id} on {ticket_id}: pending {kind} envelope identity mismatch"
             )
+    if malformed_identity:
+        raise MalformedApprovalEnvelopeError()
     return events
 
 

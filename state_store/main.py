@@ -72,9 +72,9 @@ logger = logging.getLogger(__name__)
 APPROVAL_ENVELOPE_BINDING_CONFLICT: dict[str, str] = {
     "reason": ApprovalEnvelopeBindingError.reason_code,
     "message": (
-        "persisted approval audit envelope is bound to a different ticket "
-        "or approval; the approval marker was preserved — "
-        "investigate/recreate the approval request"
+        "Persisted approval identity mismatch. Check the state-store log for the "
+        "ticket and approval IDs, then follow Manual approval repair in "
+        "docs/http-audit-inventory.md."
     ),
 }
 # Ensure startup logs are visible even when uvicorn uses
