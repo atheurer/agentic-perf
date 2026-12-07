@@ -2619,26 +2619,38 @@ async def _tune_nic_one(
         channels = None
 
     if channels is not None:
-        # Read current channel count
+        # Read the current channel count. A failed read must fail closed: issuing
+        # ethtool -L without the live value can shrink a running NIC (#1536).
         r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
-        channel_info = parse_ethtool_channels(r.stdout)
-        before_channels: int | None = channel_info.get("combined", {}).get("current")
-        if before_channels is None:
-            rx_channels = channel_info.get("rx", {}).get("current")
-            tx_channels = channel_info.get("tx", {}).get("current")
-            if rx_channels is not None and tx_channels is not None:
-                before_channels = rx_channels + tx_channels
-
-        if channels != before_channels:
-            r2 = await _ssh.run(
-                host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
+        if r.exit_code != 0:
+            errors.append(
+                _diagnostic_text(
+                    f"ethtool -l failed, channels left unchanged: {r.stdout.strip()}"
+                )
             )
-            if r2.exit_code == 0:
-                applied.append(f"channels: {before_channels} → {channels}")
-            else:
-                errors.append(f"ethtool -L failed: {r2.stdout.strip()}")
         else:
-            applied.append(f"channels: already {channels}")
+            channel_info = parse_ethtool_channels(r.stdout)
+            before_channels: int | None = channel_info.get("combined", {}).get(
+                "current"
+            )
+            if before_channels is None:
+                rx_channels = channel_info.get("rx", {}).get("current")
+                tx_channels = channel_info.get("tx", {}).get("current")
+                if rx_channels is not None and tx_channels is not None:
+                    before_channels = rx_channels + tx_channels
+
+            if channels != before_channels:
+                r2 = await _ssh.run(
+                    host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
+                )
+                if r2.exit_code == 0:
+                    applied.append(f"channels: {before_channels} → {channels}")
+                else:
+                    errors.append(
+                        _diagnostic_text(f"ethtool -L failed: {r2.stdout.strip()}")
+                    )
+            else:
+                applied.append(f"channels: already {channels}")
 
     coalesce_before = None
     coalesce_after = None
@@ -2656,9 +2668,13 @@ async def _tune_nic_one(
         if not errors:
             rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
             if rb.exit_code != 0:
-                errors.append(f"ethtool -c read-back failed: {rb.stdout.strip()}")
+                errors.append(
+                    _diagnostic_text(
+                        f"ethtool -c read-back failed: {rb.stdout.strip()}"
+                    )
+                )
             else:
-                coalesce_before = parse_ethtool_coalesce(rb.stdout)
+                coalesce_before = _sanitize_coalesce(parse_ethtool_coalesce(rb.stdout))
                 rc = await _ssh.run(
                     host, f"ethtool -C {quoted} {shlex.join(parts)} 2>&1"
                 )
@@ -2668,13 +2684,20 @@ async def _tune_nic_one(
                         host, f"ethtool -c {quoted} 2>&1", mutating=False
                     )
                     if ra.exit_code == 0:
-                        coalesce_after = parse_ethtool_coalesce(ra.stdout)
+                        coalesce_after = _sanitize_coalesce(
+                            parse_ethtool_coalesce(ra.stdout)
+                        )
                     else:
                         errors.append(
-                            f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                            _diagnostic_text(
+                                "ethtool -c after-state read failed: "
+                                f"{ra.stdout.strip()}"
+                            )
                         )
                 else:
-                    errors.append(f"ethtool -C failed: {rc.stdout.strip()}")
+                    errors.append(
+                        _diagnostic_text(f"ethtool -C failed: {rc.stdout.strip()}")
+                    )
 
     # Ring buffers
     if ring_rx is not None or ring_tx is not None:
@@ -2693,7 +2716,9 @@ async def _tune_nic_one(
             if r3.exit_code == 0:
                 applied.append(f"ring buffers: {' '.join(parts)}")
             else:
-                errors.append(f"ethtool -G failed: {r3.stdout.strip()}")
+                errors.append(
+                    _diagnostic_text(f"ethtool -G failed: {r3.stdout.strip()}")
+                )
 
     # Offloads (skip if an earlier stage already failed, like coalesce/ring)
     if not errors:
@@ -2706,7 +2731,11 @@ async def _tune_nic_one(
             if r4.exit_code == 0:
                 applied.append(f"offload {flag}={value}")
             else:
-                errors.append(f"ethtool -K {flag}={value} failed: {r4.stdout.strip()}")
+                errors.append(
+                    _diagnostic_text(
+                        f"ethtool -K {flag}={value} failed: {r4.stdout.strip()}"
+                    )
+                )
 
     result = {
         "host": host,
@@ -3088,13 +3117,13 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     if r.exit_code == 0:
         result["channels"] = parse_ethtool_channels(r.stdout)
     else:
-        errors.append(f"ethtool -l failed: {r.stdout.strip()}")
+        errors.append(_diagnostic_text(f"ethtool -l failed: {r.stdout.strip()}"))
 
     r = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
     if r.exit_code == 0:
-        result["coalescing"] = parse_ethtool_coalesce(r.stdout)
+        result["coalescing"] = _sanitize_coalesce(parse_ethtool_coalesce(r.stdout))
     else:
-        errors.append(f"ethtool -c failed: {r.stdout.strip()}")
+        errors.append(_diagnostic_text(f"ethtool -c failed: {r.stdout.strip()}"))
 
     r = await _ssh.run(host, f"tc qdisc show dev {quoted} 2>&1", mutating=False)
     qdisc = parse_tc_qdisc("", strict=True)
@@ -3748,9 +3777,91 @@ def _free_mq_handle(handles: list[str]) -> str:
     raise ValueError("no free qdisc handle for mq root")
 
 
-def _qdisc_diagnostic(message: str) -> str:
+_DIAGNOSTIC_LIMIT = 500
+_COALESCE_PASSTHROUGH = frozenset({"on", "off", "n/a"})
+_VERIFICATION_RENDER_LIMIT = 8
+_VERIFICATION_STRING_LIMIT = 240
+_VERIFICATION_AGGREGATE_LIMIT = 2000
+# Keep the pass/fail verdict and its reason visible when a detail dict is too
+# large to render whole; noise like qdisc leaf lists can be elided instead.
+_VERIFICATION_PRIORITY_KEYS = ("ok", "error", "all_ok")
+
+
+def _diagnostic_text(value: Any, limit: int = _DIAGNOSTIC_LIMIT) -> str:
+    """Redact and bound one remote-derived diagnostic string.
+
+    Every tune/verify message is passed through the ticket-scoped shared
+    redactor before leaving the server, then truncated to ``limit`` characters
+    so a hostile or noisy command cannot flood the ticket. When truncation
+    happens the marker retains the original length, so operators know evidence
+    was elided rather than absent (#1536).
+    """
+    text = "" if value is None else (value if isinstance(value, str) else str(value))
     ticket = _ticket.get("id") or os.environ.get("TICKET_ID") or "unscoped"
-    return get_shared_redactor().redact_string(ticket, message)[:500]
+    redacted = get_shared_redactor().redact_string(ticket, text)
+    if len(redacted) <= limit:
+        return redacted
+    marker = f"...[truncated, {len(redacted)} chars total]"
+    keep = max(0, limit - len(marker))
+    return redacted[:keep] + marker
+
+
+def _qdisc_diagnostic(message: str) -> str:
+    return _diagnostic_text(message, limit=_DIAGNOSTIC_LIMIT)
+
+
+def _sanitize_coalesce(parsed: dict) -> dict:
+    """Sanitize remote strings in ``parse_ethtool_coalesce`` output.
+
+    The parser stays pure so it remains unit-testable; ethtool can echo
+    arbitrary driver text into non-numeric fields, so the emit path redacts and
+    bounds those values while leaving ints and on/off/n-a tokens unchanged
+    (#1536).
+    """
+    return {
+        **parsed,
+        "values": {
+            key: (
+                value
+                if not isinstance(value, str) or value in _COALESCE_PASSTHROUGH
+                else _diagnostic_text(value)
+            )
+            for key, value in parsed.get("values", {}).items()
+        },
+    }
+
+
+def _verification_diagnostic(checks: dict) -> str:
+    """Render verification checks into a redacted, size-bounded string.
+
+    Qdisc verification caps leaves at 64, but embedding the whole checks tree
+    in one error line still produced tens of kilobytes (#1536). Cap the number
+    of rendered entries and per-string length at every level, then bound the
+    aggregate, recording how many entries were elided.
+    """
+
+    def bounded(value: Any) -> Any:
+        if isinstance(value, dict):
+            items = list(value.items())
+            items.sort(key=lambda item: item[0] not in _VERIFICATION_PRIORITY_KEYS)
+            shown = items[:_VERIFICATION_RENDER_LIMIT]
+            rendered = {key: bounded(item) for key, item in shown}
+            if len(items) > _VERIFICATION_RENDER_LIMIT:
+                rendered[f"...[{len(items)} entries total, {len(shown)} shown]"] = None
+            return rendered
+        if isinstance(value, list):
+            rendered = [bounded(item) for item in value[:_VERIFICATION_RENDER_LIMIT]]
+            if len(value) > _VERIFICATION_RENDER_LIMIT:
+                rendered.append(
+                    f"...[{len(value)} items total, {_VERIFICATION_RENDER_LIMIT} shown]"
+                )
+            return rendered
+        if isinstance(value, str):
+            return _diagnostic_text(value, limit=_VERIFICATION_STRING_LIMIT)
+        return value
+
+    rendered = json.dumps(bounded(checks), default=str)
+    return _diagnostic_text(rendered, limit=_VERIFICATION_AGGREGATE_LIMIT)
 
 
 def _qdisc_command_error(result: SSHResult) -> str:
@@ -5834,6 +5945,8 @@ async def _verify_host_tuning_one(
         if r_tc.exit_code:
             raise ValueError(f"tc qdisc show failed: {_qdisc_command_error(r_tc)}")
         qdisc_parsed = parse_tc_qdisc(tc_output, strict=True)
+        if not qdisc_parsed["root"]:
+            raise ValueError("missing root qdisc")
         if "hook_records" in exp:
             _verify_hook_records(exp["hook_records"], qdisc_parsed["hook_records"])
         if "hooks" in exp and qdisc_parsed["hooks"] != exp["hooks"]:
@@ -7218,7 +7331,10 @@ async def tune_hosts(
                 applied_revisions=saved_revisions if qdisc_verified else None,
             )
             if not r.get("all_ok"):
-                errors.append(f"Verification failed: {r.get('checks', {})}")
+                errors.append(
+                    "Verification failed: "
+                    f"{_verification_diagnostic(r.get('checks', {}))}"
+                )
 
         return {
             "host": h,

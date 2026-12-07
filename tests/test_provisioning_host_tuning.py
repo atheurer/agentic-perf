@@ -18,6 +18,7 @@ from agents.provisioning.server import (
     _banned_cpu_mask,
     _cpu_settings_message,
     _device_path,
+    _diagnostic_text,
     _effective_cpu_mask,
     _format_cpu_bitmap,
     _free_mq_handle,
@@ -468,6 +469,21 @@ class TestTuneTcp:
             ]
         )
         return result["results"]["sut"]
+
+    async def test_final_verification_aggregate_is_bounded(self) -> None:
+        """Issue #1536: 64 qdisc leaves must not inflate the error line."""
+        leaves = 64
+        snapshot = "qdisc mq 8001: root\n" + "".join(
+            f"qdisc fq_codel 0: parent 8001:{index}\n" for index in range(1, leaves + 1)
+        )
+        host = await self._tune_hosts_with_final_snapshot(snapshot, leaves, 0)
+        assert host["status"] == "error"
+        error = host["errors"][0]
+        assert error.startswith("Verification failed:")
+        assert len(error) <= 2100
+        assert "64 items total" in error
+        assert "shown]" in error
+        assert "saw 64 mq leaves" in error
 
     @pytest.mark.parametrize("malformed_at_start", [False, True])
     async def test_tune_hosts_rejects_matching_malformed_readbacks(
@@ -1112,10 +1128,10 @@ class TestTuneTcp:
             assert commands == [show, recreate + " 2>&1"]
         else:
             assert tc["root_recreation_state"] == "unknown"
-            assert tc["root_recreation_readback"] == (
+            assert tc["root_recreation_readback"] == _diagnostic_text(
                 "tc qdisc readback failed: still disconnected"
                 if failure == "readback_failed"
-                else snapshot[:500]
+                else snapshot
             )
             assert (
                 "connection lost"
@@ -3085,6 +3101,8 @@ class TestVerifyHostTuning:
                 return SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)
             if "tcp_congestion_control" in command:
                 return SSHResult(stdout="bbr")
+            if "tc qdisc show" in command:
+                return SSHResult(stdout="qdisc fq 0: root")
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
@@ -3615,6 +3633,42 @@ class TestTuneNicCoalesce:
         assert not any("ethtool -L" in c["command"] for c in ssh.calls)
 
 
+class TestTuneNicDiagnostics:
+    @pytest.mark.asyncio
+    async def test_ethtool_l_output_redacted_and_bounded(self):
+        """Issue #1536: a 600-char secret-bearing -L error must not leak."""
+        secret = "S3cr3t" + "A" * 594
+        payload = f"Bearer {secret} " + "y" * 600
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -L": SSHResult(stdout=payload, exit_code=1),
+            }
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", channels=4
+        )
+        assert result["status"] == "error"
+        error = result["errors"][0]
+        assert secret not in error
+        assert "[REDACTED:" in error
+        assert "[truncated" in error
+        assert len(error) <= 500
+
+    @pytest.mark.asyncio
+    async def test_failed_channel_read_does_not_apply_channels(self):
+        """Issue #1536: a failed ethtool -l must fail closed."""
+        ssh = MockSSHExecutor(
+            results={"ethtool -l": SSHResult(stdout="boom", exit_code=1)}
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", channels=4
+        )
+        assert result["status"] == "error"
+        assert any("ethtool -l failed" in e for e in result["errors"])
+        assert not any("ethtool -L" in c["command"] for c in ssh.calls)
+
+
 # ---------------------------------------------------------------------------
 # configure_xps / get_nic_state (#1445, #1431, #1371)
 # ---------------------------------------------------------------------------
@@ -3928,6 +3982,32 @@ class TestGetNicState:
         assert result["status"] == "error"
         assert any("could not be parsed" in e for e in result["errors"])
 
+    @pytest.mark.asyncio
+    async def test_sanitizes_coalesce_remote_text(self):
+        """Issue #1536: arbitrary coalesce values must be redacted and bounded."""
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(
+                    stdout=(
+                        "Coalesce parameters for eth0:\n"
+                        "rx-usecs: 8\n"
+                        "adaptive-rx: on\n"
+                        "vendor-field: Bearer TOP_SECRET_TOKEN_1234567890\n"
+                        f"junk-field: {'x' * 600}\n"
+                    )
+                ),
+            }
+        )
+        result = await make_handlers(ssh)["get_nic_state"](host="sut", interface="eth0")
+        values = result["coalescing"]["values"]
+        assert values["rx_usecs"] == 8
+        assert values["adaptive_rx"] == "on"
+        assert "TOP_SECRET_TOKEN_1234567890" not in values["vendor_field"]
+        assert "[REDACTED:" in values["vendor_field"]
+        assert len(values["junk_field"]) <= 500
+        assert "[truncated" in values["junk_field"]
+
 
 # ---------------------------------------------------------------------------
 # Extended verify_host_tuning checks (#1371, #1445, #1446, #1447)
@@ -3935,6 +4015,19 @@ class TestGetNicState:
 
 
 class TestVerifyExtended:
+    @pytest.mark.asyncio
+    async def test_empty_tc_output_fails_qdisc_check(self) -> None:
+        """Issue #1536: zero-exit empty tc output must fail closed."""
+        ssh = MockSSHExecutor(
+            results={"tc qdisc show": SSHResult(stdout="", exit_code=0)}
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut", interface="eth0"
+        )
+        assert result["all_ok"] is False
+        assert result["checks"]["qdisc"]["ok"] is False
+        assert "missing root qdisc" in result["checks"]["qdisc"]["error"]
+
     @pytest.mark.parametrize("require_mq", [False, True])
     async def test_plain_root_requires_explicit_mq_expectation_to_fail(
         self, require_mq: bool
