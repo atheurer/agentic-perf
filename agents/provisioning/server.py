@@ -5456,11 +5456,6 @@ async def _apply_interface_qdisc(
         result["error"] = _qdisc_diagnostic(
             f"{operation}: {str(exc) or type(exc).__name__}"
         )
-        if (
-            _direct_lease.get() is None
-            and result["root_recreation_state"] != "not_attempted"
-        ):
-            result["mutation_state"] = "unknown"
         if result["root_recreation_state"] == "unknown":
             # A transport failure can follow a successful remote mutation.
             # A snapshot aids recovery but cannot prove who changed the root.
@@ -5534,8 +5529,6 @@ async def _apply_interface_qdisc(
             f"tc qdisc readback {interface}: {str(exc) or type(exc).__name__}"
         )
     if errors:
-        if _direct_lease.get() is None:
-            result["mutation_state"] = "unknown"
         result["error"] = _qdisc_diagnostic("; ".join(errors))
     else:
         result["ok"] = True
@@ -5586,12 +5579,16 @@ async def _tune_tcp_one(
         tc_result["error"] = _qdisc_diagnostic(str(exc))
 
     if tc_result and not tc_result["ok"]:
+        # Only guarded SSH writes classify dispatch failures. A tc rejection
+        # or a failed readback still invalidates verification of the settings.
+        bulk_failure = _bulk_write_failure.get()
+        if bulk_failure and "mutation_state" in bulk_failure:
+            tc_result["mutation_state"] = bulk_failure["mutation_state"]
         return {
             "host": host,
             "status": "error",
             "sysctls": {},
             "tc_qdisc": tc_result,
-            **({"mutation_state": "unknown"} if "mutation_state" in tc_result else {}),
             "errors": [tc_result["error"]],
         }
 

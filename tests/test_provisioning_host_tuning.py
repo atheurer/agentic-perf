@@ -9413,7 +9413,10 @@ async def test_failed_qdisc_reapply_invalidates_same_boot_pass(
     tuned = (await handlers["tune_hosts"](targets=[target]))["results"][host]
     assert tuned["status"] == "error"
     step = tuned["steps"][0]["tune_tcp"]
-    assert step["mutation_state"] == "unknown"
+    if failure == "readback":
+        assert "mutation_state" not in step and "recovery" not in step
+    else:
+        assert step["mutation_state"] == "unknown"
     tc = step["tc_qdisc"]
     if failure == "partial_leaf":
         assert tc["changed_parents"] == ["8001:1"] and len(writes) == 2
@@ -9426,7 +9429,7 @@ async def test_failed_qdisc_reapply_invalidates_same_boot_pass(
     history = fields[evidence_field(host, iface)]["records"]
     assert [r["ok"] for r in history] == [True, False]
     assert history[-1]["boot_id"] == boot and history[-1]["failed"] == [
-        "mutation_state:unknown"
+        "apply_failed" if failure == "readback" else "mutation_state:unknown"
     ]
     assert gate_for_ticket(fields, 1)[host]["action"] == "hold"
 
@@ -10432,6 +10435,48 @@ async def test_bulk_ambiguous_write_stops_target(
     assert verification["verify"]["evidence_recorded"]
     (record,) = fields[evidence_field(host, iface)]["records"]
     assert record["failed"] == ["mutation_state:unknown"] and not record["ok"]
+
+
+@pytest.mark.parametrize("exit_code", [1, 2, 255, -1])
+async def test_bulk_qdisc_exit_classification(
+    qdisc_ticket: tuple, exit_code: int
+) -> None:
+    from agents.provisioning.host_state import contract_field, evidence_field
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    ssh._results["tc qdisc replace"] = SSHResult(
+        exit_code=exit_code, stderr="tc failed"
+    )
+    response = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "preserve_multiqueue": False, "mtu": 9000}]
+    )
+    result = response["results"][host]
+    assert result["status"] == "error"
+    failed, verification = result["steps"]
+    payload = failed["tune_tcp"]
+    assert payload["status"] == "error"
+    assert "tc failed" in payload["tc_qdisc"]["error"]
+    assert verification["verify"]["evidence_recorded"]
+    (record,) = fields[evidence_field(host, iface)]["records"]
+    assert not record["ok"]
+    if exit_code in (1, 2):
+        assert "mutation_state" not in payload["tc_qdisc"]
+        assert "mutation_state" not in payload and "recovery" not in payload
+        assert record["failed"] == ["apply_failed"]
+    else:
+        assert (
+            payload["tc_qdisc"]["mutation_state"]
+            == payload["mutation_state"]
+            == "unknown"
+        )
+        assert payload["diagnostics"]["exit_code"] == exit_code
+        assert "verify_host_tuning" in " ".join(payload["recovery"]["steps"])
+        assert record["failed"] == ["mutation_state:unknown"]
+        assert (
+            fields[contract_field(host)]["interfaces"][iface]["apply_state"]
+            == "awaiting_proof"
+        )
 
 
 @pytest.mark.parametrize("exit_code", [-9, 2])
