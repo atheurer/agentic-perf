@@ -40,6 +40,55 @@ class TuningContractConflict(ValueError):
         )
 
 
+def _update_apply_state(
+    nic: str, item: dict, prior: dict, proof: dict, reason: object
+) -> None:
+    """Only the matching apply completion or explicit crash recovery can end applying."""
+    from agents.provisioning.host_state import verification_failure
+
+    finish = item.pop("finish_apply_id", None)
+    recover = item.pop("recover_apply_id", None)
+    if finish is not None or recover is not None:
+        if prior.get("apply_state") != "applying" or prior.get("apply_id") != (
+            finish or recover
+        ):
+            raise ValueError(f"{nic}: active apply ID changed")
+        if recover is not None:
+            if (
+                finish is not None
+                or proof
+                or not isinstance(reason, str)
+                or not reason.strip()
+                or item["elements"] != prior["elements"]
+            ):
+                raise ValueError(
+                    f"{nic}: recovery requires a reason and the original settings without evidence"
+                )
+        elif not proof:
+            raise ValueError(f"{nic}: apply completion requires evidence")
+    elif prior.get("apply_state") == "applying":
+        if item.get("apply_id", prior["apply_id"]) != prior["apply_id"]:
+            raise ValueError(f"{nic}: another apply is in progress")
+        item.update(
+            apply_id=prior["apply_id"],
+            apply_state="applying",
+            pending_verification=True,
+        )
+        return
+    elif item.get("apply_state") == "applying":
+        if not item.get("apply_id") or item.get("pending_verification") is not True:
+            raise ValueError(f"{nic}: applying requires an ID and a verification hold")
+        return
+    if prior.get("pending_verification"):
+        if verification_failure(proof, proof.get("boot_id"), item["elements"]):
+            item["pending_verification"] = True
+            if prior.get("apply_id"):
+                item.update(apply_id=prior["apply_id"], apply_state="awaiting_proof")
+        else:
+            for field in ("pending_verification", "apply_id", "apply_state"):
+                item.pop(field, None)
+
+
 def apply_tuning_updates(
     current: dict, fields: dict, expected_versions: dict, append_evidence: dict
 ) -> dict:
@@ -53,7 +102,6 @@ def apply_tuning_updates(
         retained_interfaces,
         target_boot_evidence,
         validate_contract_interfaces,
-        verification_failure,
     )
 
     evidence_updates = {}
@@ -139,14 +187,14 @@ def apply_tuning_updates(
             old, interfaces, replace=not merge, remove=remove, evidence=evidence
         )
         entry["interfaces"] = validate_contract_interfaces({**retained, **interfaces})
+        pending = {nic for nic in omitted if old[nic].get("pending_verification")}
+        for nic in omitted.intersection(remove):
+            if old[nic].get("apply_state") == "applying":
+                raise ValueError(f"{nic}: recover the active apply before removal")
         for nic, item in entry["interfaces"].items():
-            if old.get(nic, {}).get("pending_verification"):
-                # A redeclaration (or failed proof) cannot release an apply hold.
-                proof = append_evidence.get(evidence_field(host, nic), {})
-                if verification_failure(proof, proof.get("boot_id"), item["elements"]):
-                    item["pending_verification"] = True
-                else:
-                    item.pop("pending_verification", None)
+            prior = old.get(nic, {})
+            proof = append_evidence.get(evidence_field(host, nic), {})
+            _update_apply_state(nic, item, prior, proof, entry.get("reason"))
         if previous:
             entry["previous"] = {k: v for k, v in previous.items() if k != "previous"}
             interfaces = {nic: entry["interfaces"][nic] for nic in interfaces}
@@ -158,7 +206,12 @@ def apply_tuning_updates(
                     if isinstance(w, str)
                     and (
                         (merge and w.partition(": ")[0] in retained)
-                        or w.endswith(": explicitly removed verified interface")
+                        or w.endswith(
+                            (
+                                ": explicitly removed verified interface",
+                                ": explicitly removed pending interface",
+                            )
+                        )
                         or ": dropped verified " in w
                     )
                 )
@@ -170,9 +223,24 @@ def apply_tuning_updates(
                 for nic, item in interfaces.items()
                 for element in item["elements"]
             )
+            warnings.difference_update(
+                f"{nic}: explicitly removed pending interface" for nic in interfaces
+            )
+            warnings.difference_update(
+                f"{nic}: retained pending verification; verify or list in remove_interfaces"
+                for nic in old.keys() - (pending - set(remove))
+            )
             warnings.update(
                 f"{nic}: explicitly removed verified interface"
                 for nic in omitted.intersection(remove, protected)
+            )
+            warnings.update(
+                f"{nic}: retained pending verification; verify or list in remove_interfaces"
+                for nic in pending - set(remove)
+            )
+            warnings.update(
+                f"{nic}: explicitly removed pending interface"
+                for nic in pending.intersection(remove)
             )
             for rec in evidence:
                 nic = rec["interface"]

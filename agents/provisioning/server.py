@@ -41,6 +41,7 @@ from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastmcp.tools.base import ToolResult
 from pydantic import BaseModel, ConfigDict, with_config
@@ -453,6 +454,25 @@ def _resolve_host_references(tool: Any) -> Any:
                     "reason_code": "host_identity_unresolved",
                     "message": error,
                 }
+            )
+        if tool.__name__ in {
+            "tune_tcp",
+            "tune_nic",
+            "configure_xps",
+            "pin_irq",
+            "reset_irq_pinning",
+            "configure_flow_steering",
+            "reset_flow_steering",
+            "nm_set_mtu",
+            "nm_set_ip",
+            "nm_set_dhcp",
+        } and any(
+            key == "tuning_contract" or key.startswith("tuning_contract:")
+            for key in snapshot.get("custom_fields", {})
+        ):
+            return ToolResult(
+                content="Ticket has a tuning contract; use tune_hosts for tuning changes.",
+                is_error=True,
             )
         token = _call_ticket.set(snapshot if snapshot else None)
         try:
@@ -4189,6 +4209,8 @@ _BOUNDARY_PRIORITY_KEYS = (
     "reason_code",
     "all_ok",
     "evidence_recorded",
+    "pending_verification",
+    "pending_reason",
 )
 
 
@@ -4481,6 +4503,8 @@ def _enforce_host_result_budget(result: Any, checks: dict | None) -> Any:
             "ok",
             "all_ok",
             "evidence_recorded",
+            "pending_verification",
+            "pending_reason",
             "error",
             "errors",
             "interfaces",
@@ -7744,7 +7768,11 @@ async def _declare_tuning_interfaces(
                     "elements": elements,
                 }
                 if source == "tune_hosts":
-                    interfaces[iface]["pending_verification"] = True
+                    interfaces[iface].update(
+                        pending_verification=True,
+                        apply_id=str(uuid4()),
+                        apply_state="applying",
+                    )
             notes[key].extend((warnings_by_host or {}).get(host, []))
         previous = contract_records_by_host(fields)
         for host, interfaces in declarations.items():
@@ -7795,15 +7823,19 @@ async def _declare_tuning_interfaces(
                 )
                 if "field" not in response:
                     saved = response["custom_fields"]
-                    if source == "tune_hosts" and any(
-                        saved[contract_field(host)]["interfaces"][iface].get(
-                            "pending_verification"
-                        )
-                        is not True
-                        for host, requested in declarations.items()
-                        for iface in requested
-                    ):
-                        raise ValueError("store did not confirm pending verification")
+                    if source == "tune_hosts":
+                        for host, requested in declarations.items():
+                            confirmed = saved[contract_field(host)]["interfaces"]
+                            for iface, declared in requested.items():
+                                entry = confirmed.get(iface, {})
+                                if (
+                                    entry.get("pending_verification") is not True
+                                    or entry.get("apply_state") != "applying"
+                                    or entry.get("apply_id") != declared["apply_id"]
+                                ):
+                                    raise ValueError(
+                                        "store did not confirm pending verification"
+                                    )
                     if saved_revisions is not None:
                         saved_revisions.update(
                             (key, saved[key]["revision"]) for key in updates
@@ -7869,6 +7901,7 @@ async def _record_tuning_verification(
     *,
     applied_revisions: dict[str, int] | None = None,
     enrich_topology: bool = False,
+    finish_apply_id: str | None = None,
 ) -> bool:
     """Append ticket evidence and, when present, the active kernel step's audit."""
     from agents.provisioning.kernel import (
@@ -7909,14 +7942,18 @@ async def _record_tuning_verification(
         )
         key = evidence_field(host, interface)
         cf = ticket["custom_fields"]
-        if applied_revisions is None or not (record["ok"] or enrich_topology):
-            await _patch_tuning_fields(ticket_id, {}, append_evidence={key: record})
+        if applied_revisions is None:
+            response = await _patch_tuning_fields(
+                ticket_id, {}, append_evidence={key: record}
+            )
         else:
             # Bind proof to the revision observed before apply/readback. A stale
             # verification must never release a newer declaration's hold.
             field = contract_field(host)
             contract = cf[field]
             entry = dict(contract["interfaces"][interface])
+            if finish_apply_id:
+                entry["finish_apply_id"] = finish_apply_id
             if enrich_topology:
                 entry["elements"] = contract_elements(expected)
             update = {
@@ -7929,6 +7966,8 @@ async def _record_tuning_verification(
                 "updated_at": utc_timestamp(),
                 "reason": "record applied qdisc topology"
                 if enrich_topology
+                else "finish tuning apply"
+                if finish_apply_id
                 else "verify pending tuning",
             }
             response = await _patch_tuning_fields(
@@ -7940,6 +7979,19 @@ async def _record_tuning_verification(
             if "field" in response:
                 raise ValueError("tuning declaration changed during apply")
             applied_revisions[field] = response["custom_fields"][field]["revision"]
+        saved_entry = (
+            response["custom_fields"]
+            .get(contract_field(host), {})
+            .get("interfaces", {})
+            .get(interface, {})
+        )
+        if saved_entry.get("pending_verification"):
+            result.update(
+                pending_verification=True,
+                pending_reason="Apply is still in progress."
+                if saved_entry.get("apply_state") == "applying"
+                else "Full passing verification of the declared settings is required.",
+            )
     except Exception as exc:
         logger.warning("Could not record tuning verification for %s: %s", host, exc)
         error = (
@@ -8022,7 +8074,8 @@ async def verify_host_tuning(
     canonical = canonical_host(host, fields)
     contract = contract_records_by_host(fields).get(canonical, {})
     revisions = None
-    if contract.get("interfaces", {}).get(interface, {}).get("pending_verification"):
+    entry = contract.get("interfaces", {}).get(interface, {})
+    if entry.get("pending_verification") and entry.get("apply_state") != "applying":
         revisions = {contract_field(canonical): contract["revision"]}
     try:
         result = await _verify_host_tuning_one(host, interface, expected)
@@ -8502,11 +8555,17 @@ async def tune_hosts(
                     "ok": False,
                     "errors": pin_irq_result.get("errors") or ["IRQ pin failed"],
                 }
+            if ticket_id and errors and r["all_ok"]:
+                r["all_ok"] = False
+                r["checks"]["apply_failed"] = {"ok": False, "errors": list(errors)}
             await _record_tuning_verification(
                 r,
                 expected,
                 applied_revisions=saved_revisions,
                 enrich_topology=qdisc_verified,
+                finish_apply_id=resolved.get(canonical, {})
+                .get(iface, {})
+                .get("apply_id"),
             )
             if not r.get("all_ok"):
                 errors.append(
@@ -8541,26 +8600,38 @@ async def tune_hosts(
             if (
                 ticket_id
                 and (_call_ticket.get() or {}).get("status") == "awaiting_provision"
-                and any(
-                    payload.get("mutation_state") == "unknown"
-                    for step in steps
-                    for payload in step.values()
+                and result["status"] == "error"
+                and not any(
+                    "verify" in step and "all_ok" in step["verify"] for step in steps
                 )
             ):
                 target = targets[index]
                 host, iface = target["host"], target["interface"]
                 warnings = result.setdefault("warnings", [])
+                unknown = any(
+                    payload.get("mutation_state") == "unknown"
+                    for step in steps
+                    for payload in step.values()
+                )
+                failure = "mutation_state:unknown" if unknown else "apply_failed"
                 failed = {
                     "host": host,
                     "interface": iface,
                     "all_ok": False,
-                    "checks": {"mutation_state:unknown": {"ok": False}},
+                    "checks": {failure: {"ok": False}},
                     "verified_elements": [],
                     "element_values": {},
                     "boot_id": await read_boot_id(host, warnings),
                     "warnings": [],
                 }
-                await _record_tuning_verification(failed, declarations[host][iface])
+                await _record_tuning_verification(
+                    failed,
+                    declarations[host][iface],
+                    applied_revisions=saved_revisions,
+                    finish_apply_id=resolved[canonical_host(host, fields)][iface][
+                        "apply_id"
+                    ],
+                )
                 steps.append({"verify": failed})
                 warnings.extend(failed["warnings"])
                 if failed.get("error"):

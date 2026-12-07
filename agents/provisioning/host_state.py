@@ -1088,7 +1088,11 @@ def retained_interfaces(
 ) -> dict[str, dict]:
     omitted = previous.keys() - declared.keys() - set(remove)
     if replace:
-        omitted.intersection_update(rec["interface"] for rec in evidence)
+        protected = {rec["interface"] for rec in evidence}
+        protected.update(
+            nic for nic in omitted if previous[nic].get("pending_verification")
+        )
+        omitted.intersection_update(protected)
     return {nic: previous[nic] for nic in previous if nic in omitted}
 
 

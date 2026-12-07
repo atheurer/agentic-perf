@@ -1025,7 +1025,14 @@ def test_pending_verification_survives_store_restart(tmp_path) -> None:
         {
             key: {
                 **contract,
-                "interfaces": {"eno1": {**entry, "pending_verification": True}},
+                "interfaces": {
+                    "eno1": {
+                        **entry,
+                        "pending_verification": True,
+                        "apply_state": "applying",
+                        "apply_id": "apply-1",
+                    }
+                },
             }
         },
         expected_contract_versions={key: 1},
@@ -1033,8 +1040,99 @@ def test_pending_verification_survives_store_restart(tmp_path) -> None:
     )
     restored = TicketStore(persist_dir=tmp_path).get_ticket(ticket.id).custom_fields
     assert restored[evidence]["records"][-1]["ok"]
+    active = restored[key]["interfaces"]["eno1"]
+    assert active["apply_id"] == "apply-1" and active["apply_state"] == "applying"
     decision = hs.gate_for_transition(transition, [HOST], restored)[HOST]
     assert (
         decision["action"] == hs.HOLD
         and "eno1: pending verification" in decision["reason"]
     )
+
+
+def test_active_apply_transitions_require_matching_owner_and_evidence() -> None:
+    from state_store.models import apply_tuning_updates
+
+    key = hs.contract_field(HOST)
+    evidence = hs.evidence_field(HOST, "eno1")
+    active = {
+        "elements": {"qdisc": "pfifo_fast"},
+        "apply_id": "owner",
+        "apply_state": "applying",
+        "pending_verification": True,
+    }
+    contract = {
+        "version": 2,
+        "host": HOST,
+        "complete": True,
+        "interfaces": {"eno1": active},
+    }
+    current = apply_tuning_updates({}, {key: contract}, {key: 0}, {})
+
+    def update(changes: dict, proof: dict, **fields: object) -> dict:
+        payload = {**contract, "interfaces": {"eno1": {**active, **changes}}, **fields}
+        return apply_tuning_updates(current, {key: payload}, {key: 1}, proof)[key]
+
+    for missing in ("apply_id", "pending_verification"):
+        incomplete = {k: v for k, v in active.items() if k != missing}
+        with pytest.raises(ValueError, match="requires an ID and a verification hold"):
+            apply_tuning_updates(
+                {},
+                {key: {**contract, "interfaces": {"eno1": incomplete}}},
+                {key: 0},
+                {},
+            )
+    with pytest.raises(ValueError, match="recovery requires"):
+        update(
+            {"finish_apply_id": "owner", "recover_apply_id": "owner"},
+            {},
+            reason="stopped",
+        )
+    with pytest.raises(ValueError, match="requires a reason"):
+        update({"recover_apply_id": "owner"}, {}, reason=42)
+    with pytest.raises(ValueError, match="requires a reason"):
+        update({"recover_apply_id": "owner"}, {}, reason="  ")
+    with pytest.raises(ValueError, match="active apply ID changed"):
+        update({"finish_apply_id": "other"}, {evidence: verification()})
+    with pytest.raises(ValueError, match="active apply ID changed"):
+        update({"recover_apply_id": "other"}, {}, reason="stopped")
+    with pytest.raises(ValueError, match="requires evidence"):
+        update({"finish_apply_id": "owner"}, {})
+    with pytest.raises(ValueError, match="requires a reason"):
+        update({"recover_apply_id": "owner"}, {})
+    with pytest.raises(ValueError, match="without evidence"):
+        update(
+            {"recover_apply_id": "owner"}, {evidence: verification()}, reason="stopped"
+        )
+    with pytest.raises(ValueError, match="original settings"):
+        update(
+            {"recover_apply_id": "owner", "elements": {"qdisc": "fq"}},
+            {},
+            reason="stopped",
+        )
+    with pytest.raises(ValueError, match="another apply"):
+        update({"apply_id": "new"}, {})
+    with pytest.raises(ValueError, match="before removal"):
+        update(
+            {},
+            {},
+            interfaces={"eno2": {"elements": {"mtu": 1500}}},
+            remove_interfaces=["eno1"],
+        )
+    held = update(
+        {"pending_verification": False, "apply_state": "awaiting_proof"},
+        {evidence: verification()},
+    )
+    assert held["interfaces"]["eno1"] == active
+    recovered = update({"recover_apply_id": "owner"}, {}, reason="old worker stopped")
+    with pytest.raises(ValueError, match="active apply ID changed"):
+        apply_tuning_updates(
+            {key: recovered},
+            {
+                key: {
+                    **contract,
+                    "interfaces": {"eno1": {**active, "finish_apply_id": "owner"}},
+                }
+            },
+            {key: recovered["revision"]},
+            {evidence: verification()},
+        )

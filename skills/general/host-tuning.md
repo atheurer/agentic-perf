@@ -341,16 +341,31 @@ under `interfaces` in parsed specs or applied configuration, even for ambiguous
 values. The gate enforces the declared settings on every declared NIC. Resolve
 ticket prose, interface names and free-form values when making the declaration.
 
-Before changing a ticketed interface, `tune_hosts` marks it pending verification
-in the same ticket write that declares its settings. A failed declaration stops
-the apply. For a ticketed ring or offload change, include a verifiable setting
-or use an interface with an existing contract to recheck. While pending, the
-gate holds even with a pass on the current boot.
-After an interrupted apply or evidence write, run `verify_host_tuning` with the
-full interface contract. Recording a successful verification clears the hold.
+Before changing a ticketed interface, `tune_hosts` declares its settings with
+`pending_verification=true`, a unique `apply_id` and `apply_state="applying"`.
+Once a ticket has a tuning contract, individual NIC, TCP, steering, IRQ and
+NetworkManager mutation tools reject changes. Configure static IP or DHCP
+before declaration. For a ring or offload change, include a verifiable setting
+or use an interface with an existing contract to recheck.
+
+While applying, even a full passing `verify_host_tuning` leaves the gate on
+hold. Apply completion records evidence and changes the hold in one revisioned
+write. After a failed apply, `awaiting_proof` requires passing verification
+with the complete stored interface elements, including applied qdisc topology.
+
+If an apply crashes or its terminal write is lost, first confirm the worker
+and remote mutation have stopped. With operator authorization, use the
+service-authenticated provisioning claim to PATCH the ticket's `/fields`.
+In `fields` supply the current host contract with `replace=false`, the recovery
+reason, and just the affected interface entry, adding `recover_apply_id` set
+to its stored `apply_id`. Supply the host field's current revision in
+`expected_contract_versions` and omit evidence. On a revision conflict,
+inspect the current owner and state again. Recovery moves the interface to
+`awaiting_proof` and keeps the hold. Run `verify_host_tuning` with the full
+stored elements to release it.
 
 For a rename, declare the new name and pass the old one in `remove_interfaces`.
-Replacement retains omitted NICs with passing target-boot evidence. Check
+Replacement retains omitted NICs with pending verification or passing target-boot evidence. Check
 declaration warnings for retired verified settings or interfaces. The runner
 posts non-blocking warnings before completion. Verify each interface on the
 target boot. Offloads and rings lack readback (#1519). A boot change between
