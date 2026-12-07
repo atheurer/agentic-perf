@@ -24,6 +24,9 @@ cd "$REPO_DIR"
 
 AP_HOME="${AGENTIC_PERF_HOME:-$HOME/.agentic-perf}"
 export AGENTIC_PERF_HOME="$AP_HOME"
+# Keep the operator credential out of orchestrator and agent environments.
+store_reconciler_token="${AGENTIC_PERF_FENCE_RECONCILER_TOKEN:-}"
+unset AGENTIC_PERF_FENCE_RECONCILER_TOKEN
 CONFIG="$AP_HOME/config.json"
 LOG_DIR="$AP_HOME/logs"
 STORE_LOCK="$AP_HOME/state-store.lock"
@@ -480,8 +483,25 @@ write_pid_file() {
 
 read_api_token() {
     local token="${AGENTIC_PERF_API_TOKEN:-}"
-    [ -f "$AP_HOME/secrets/api-token" ] && token="$(tr -d '\n' < "$AP_HOME/secrets/api-token")"
+    [ -z "$token" ] && [ -f "$AP_HOME/secrets/api-token" ] && token="$(tr -d '\n' < "$AP_HOME/secrets/api-token")"
     printf '%s' "$token"
+}
+
+prepare_reconciler_token() {
+    local path="$AP_HOME/secrets/fence-reconciler-token"
+    if [ -z "$store_reconciler_token" ]; then
+        if [ ! -e "$path" ]; then
+            (umask 077 && mkdir -p "$AP_HOME/secrets" && openssl rand -hex 32 > "$path") || {
+                error "could not generate $path; configure AGENTIC_PERF_FENCE_RECONCILER_TOKEN"
+                return 1
+            }
+        fi
+        store_reconciler_token="$(tr -d '\n' < "$path")" || return 1
+    fi
+    if [ -z "$store_reconciler_token" ] || [ "$store_reconciler_token" = "$(read_api_token)" ]; then
+        error "set AGENTIC_PERF_FENCE_RECONCILER_TOKEN or $path to a nonempty secret distinct from the API token"
+        return 1
+    fi
 }
 
 endpoint_identity() {
@@ -891,7 +911,7 @@ start_store() {
     echo "Starting state store on port $STORE_PORT..."
     rm -f "$STORE_STATUS_FILE"
     rotate_log "$STORE_LOG"
-    STORE_PORT="$STORE_PORT" nohup python3 -m uvicorn state_store.main:app \
+    AGENTIC_PERF_FENCE_RECONCILER_TOKEN="$store_reconciler_token" STORE_PORT="$STORE_PORT" nohup python3 -m uvicorn state_store.main:app \
         --host 0.0.0.0 --port "$STORE_PORT" --log-level warning > "$STORE_LOG" 2>&1 &
     pid=$!
     write_pid_file "$STORE_PID_FILE" "$pid"
@@ -1269,6 +1289,7 @@ prepare_start() {
     validate_launch_settings || return $?
     [ -f "$CONFIG" ] || { error "config file not found: $CONFIG"; return 1; }
     validate_application_config || return $?
+    prepare_reconciler_token || return $?
 }
 
 cmd_start_locked() {
@@ -1296,10 +1317,9 @@ cmd_start_locked() {
 }
 
 cmd_start() {
-    prepare_start || return $?
     acquire_lifecycle_lock || return 1
     local status=0
-    cmd_start_locked || status=$?
+    prepare_start && cmd_start_locked || status=$?
     release_lifecycle_lock
     return "$status"
 }

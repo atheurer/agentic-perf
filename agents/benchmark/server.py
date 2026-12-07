@@ -1063,26 +1063,6 @@ def _validate_run_command(
     return True, "OK"
 
 
-# Harnesses admitted under ssh_key_management=no_changes because no
-# runfile-derived text is interpolated into a controller shell command. The
-# bar for adding one is deliberate. Most "binary-only" branches still
-# interpolate runfile fields into an unquoted remote command (kube-burner
-# config/templates, benchmark-runner container_image/kubeconfig_path/
-# artifacts_dir, zathras host_config_name, isoscale kubeconfig, vstorm
-# cli_args, forge presets/cli_args, clusterbuster kubeconfig), so a hostile
-# runfile could inject ``;``, ``$()``, or backticks and run arbitrary commands
-# (for example ssh-keygen) under no_changes. boot-time qualifies only in the
-# narrow sense that its controller-side SSH command is the fixed ``echo ALIVE``
-# probe in agents/benchmark/harnesses/boot_time.py and its install/metadata
-# subprocesses take an argv list. That is a statement about this repository's
-# command construction: the boot-time helper scripts themselves are trusted
-# external repository content and are not audited here for key mutation. This
-# set is an interpolation guarantee, not a proof that a harness never touches
-# SSH keys. isoscale runs ssh-keygen directly; Arcaflow and
-# setup_passwordless_ssh keep their own key-managing guards.
-_KEY_FREE_HARNESSES: frozenset[str] = frozenset({"boot-time"})
-
-
 async def _ssh_key_preflight(restricted: bool, harness: str) -> dict[str, str] | None:
     if not restricted:
         return None
@@ -1106,8 +1086,6 @@ async def _ssh_key_preflight(restricted: bool, harness: str) -> dict[str, str] |
             harness,
             "The controller has no verified no-key launch mode. Legacy Crucible generates a run key pair and temporarily appends the public key to controller authorized_keys.",
         )
-    if harness in _KEY_FREE_HARNESSES:
-        return None
     return ssh_key_rejection(harness)
 
 
@@ -4005,6 +3983,9 @@ async def setup_passwordless_ssh(
         return json.dumps(
             {
                 "status": "indeterminate",
+                "results": results,
+                "pending_target": target,
+                "pending_ssh_host": ssh_host,
                 "remote_pid": exc.pid,
                 "remote_run_dir": exc.run_dir,
                 "launch_fence_id": fence.launch_id,
@@ -7342,11 +7323,12 @@ async def execute_benchmark(
         if fence_handle is None:
             launch_fence_id = None
             return True
-        released = await fence_handle.release()
-        fence_release_unconfirmed = fence_handle.release_unconfirmed
-        if released:
-            launch_fence_id = None
-        return released
+        try:
+            return await fence_handle.release()
+        finally:
+            fence_release_unconfirmed = fence_handle.release_unconfirmed
+            if not fence_handle.held:
+                launch_fence_id = None
 
     async def reject_if_no_key_capability_lost() -> str | None:
         """Re-probe the controller immediately before each start_run."""
@@ -7419,6 +7401,32 @@ async def execute_benchmark(
     ) -> str:
         if launch_attempted or start_response_received:
             response.update(await record_key_evidence())
+        if (
+            fence_handle
+            and fence_handle.retained
+            and mcp_job_id
+            and outcome != "indeterminate"
+        ):
+            entry = key_evidence["controller_authorized_keys_entry"]
+            no_key_launch = (
+                require_no_keys
+                and entry == "unknown"
+                and key_evidence["authorization_added"] == "unknown"
+                and key_evidence["run_key_generation"] == "unknown"
+            )
+            if entry == "absent" or no_key_launch:
+                try:
+                    await release_launch_fence()
+                except HostBindingsLaunchFenceReleaseRejected:
+                    pass  # The handle carries the rejection details below.
+            else:
+                response["reason_code"] = "ssh_key_cleanup_unconfirmed"
+                response["message"] = (
+                    "Verify the terminal run's controller authorized_keys entry is absent before releasing the fence."
+                )
+            if launch_fence_id:
+                response["status"] = outcome = "indeterminate"
+                reconcile = True
         if approval_request_id:
             response["approval_request_id"] = approval_request_id
             response["execution_intent_id"] = execution.get("execution_intent_id")
@@ -7427,7 +7435,12 @@ async def execute_benchmark(
                 response["previous_execution_intent_id"] = approval.get(
                     "previous_execution_intent_id"
                 )
-        if fence_handle and fence_handle.retained and launch_fence_id:
+        if (
+            fence_handle
+            and fence_handle.retained
+            and launch_fence_id
+            and not (fence_handle.release_rejection or fence_release_unconfirmed)
+        ):
             response["launch_fence_id"] = launch_fence_id
             response["message"] = (
                 str(response.get("message") or "")
@@ -7610,12 +7623,6 @@ async def execute_benchmark(
                         }
                     )
 
-        # The shared launch-fence manager owns the whole start boundary:
-        # claim, final policy refresh, live capability probe, start_run,
-        # response decode, and durable job-id persistence. It releases only
-        # once the job identity is durable, and stays held when a launch may
-        # have happened but cannot be confirmed.
-        #
         # A ticket object also establishes ticket scope. Missing TICKET_ID is
         # rejected before this point, so it cannot silently skip the fence.
         launch_fence_ticket_id = str(
@@ -7623,13 +7630,12 @@ async def execute_benchmark(
             or active_check.get("id")
             or os.environ.get("TICKET_ID", "")
         )
-        boundary_completed = False
 
         async def run_crucible_start_boundary() -> str | None:
             """Run the fenced start boundary; return a final payload if any."""
             global _ticket
 
-            nonlocal plan_handle, mcp_job_id, boundary_completed
+            nonlocal plan_handle, mcp_job_id
             nonlocal launch_attempted, start_response_received
             nonlocal operation_record
 
@@ -7835,7 +7841,10 @@ async def execute_benchmark(
                             else "Reconcile the recorded job ID.",
                         }
                     )
-            boundary_completed = True
+            # Transfer the held fence to the poller. Only a terminal response
+            # and a confirmed clean authorization state permit its release.
+            if fence_handle:
+                fence_handle.retained = True
             return None
 
         if harness_name == "crucible":
@@ -7911,22 +7920,15 @@ async def execute_benchmark(
                         "indeterminate",
                     )
                 except HostBindingsLaunchFenceReleaseRejected as exc:
-                    if not boundary_completed:
-                        return await finish_execution(
-                            {"status": "indeterminate", **exc.details()},
-                            "indeterminate",
-                            reconcile=True,
-                        )
-                    # Keep monitoring the job whose ID is already durable.
+                    return await finish_execution(
+                        {"status": "indeterminate", **exc.details()},
+                        "indeterminate",
+                        reconcile=True,
+                    )
                 except HostBindingsLaunchFenceReleaseUncertain as exc:
                     fence_release_unconfirmed = True
                     launch_fence_id = exc.launch_id
-                    if boundary_completed:
-                        # The job identity is durable and the start outcome is
-                        # known, so keep monitoring; finish_execution attaches the
-                        # fence-release reconcile guidance to the final result.
-                        pass
-                    elif launch_attempted or start_response_received:
+                    if launch_attempted or start_response_received:
                         # The start outcome is known but its fence release is not;
                         # report the job and reconcile guidance.
                         return await finish_execution(
@@ -8098,11 +8100,6 @@ async def execute_benchmark(
             return True
 
         while True:
-            if launch_fence_id and fence_release_unconfirmed:
-                try:
-                    await release_launch_fence()
-                except HostBindingsLaunchFenceReleaseRejected:
-                    fence_release_unconfirmed = False
             raw_status = await _crucible_mcp.call_tool(
                 "get_run_status", {"mcp_job_id": mcp_job_id}
             )
@@ -8116,6 +8113,11 @@ async def execute_benchmark(
                 observed_run_path = status["run_directory"]
             if not await persist_status_identifiers(status):
                 response.update(await record_key_evidence())
+                if launch_fence_id:
+                    response["launch_fence_id"] = launch_fence_id
+                    response["message"] += " " + launch_fence_retained_note(
+                        launch_fence_ticket_id, launch_fence_id, "Crucible"
+                    )
                 return json.dumps(response)
 
             if state in {
@@ -8317,10 +8319,7 @@ async def execute_benchmark(
             and not fence_claim_in_flight
             and not launch_attempted
             and not (fence_handle and fence_handle.retained)
-            and (
-                not start_response_received
-                or (boundary_completed and fence_release_unconfirmed)
-            )
+            and not start_response_received
         ):
             try:
                 await asyncio.shield(release_launch_fence())

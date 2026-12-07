@@ -467,6 +467,11 @@ def benchmark_mcp(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENTIC_PERF_API_TOKEN", raising=False)
     monkeypatch.delenv("TICKET_ID", raising=False)
 
+    monkeypatch.setattr(
+        server,
+        "observe_crucible_run_keys",
+        AsyncMock(return_value=("present", "absent")),
+    )
     adapter = BenchmarkMCP()
     monkeypatch.setattr(server, "_crucible_mcp", adapter)
     monkeypatch.setattr(

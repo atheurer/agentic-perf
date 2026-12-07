@@ -120,7 +120,10 @@ registration workflows and cannot select either correction source.
 Before a validated Crucible start, and for every non-Crucible harness launch,
 state store atomically fences the exact registry fingerprint together with a
 fingerprint of the ticket's SSH key policy. Authorized corrections wait until
-the start request resolves. While any launch owns the fence, a PATCH that
+the fenced launch finishes. Crucible holds the fence through terminal job status
+and verification that the run's controller authorization is absent (or the
+controller enforced its no-key contract). Inconclusive status or cleanup
+requires reconciliation before release. While any launch owns the fence, a PATCH that
 narrows `ssh_key_management` — including clearing `directives` to drop the
 restriction — is refused with `409 Conflict`/`ValueError`, so the policy cannot
 change under a running launch. Per-side-effect rechecks are additional defense
@@ -345,15 +348,10 @@ before making any key changes, including on failure. Stock controllers that
 generate run keys cannot pass this check. An endpoint SSH profile does not
 establish this capability.
 
-Only a harness whose remote launch command is fixed — no runfile-derived text
-reaches the controller shell — is permitted under `no_changes`. Today that is
-`boot-time` alone: its only directly-issued SSH probe is a fixed `echo ALIVE`,
-and its helper scripts receive an argv list, so a hostile runfile cannot inject
-text into that command. The guarantee is exactly that: no runfile-derived shell
-interpolation. Boot-time helper scripts are trusted external repository content
-and are not key-mutation-audited by this repository; this allowlist does not
-claim they are proven key-free.
-Every other harness interpolates runfile-controlled values into a
+Boot-time requires the effective `ssh_key_management: "allow"` policy and
+holds the ticket fence while its external install, U-Boot, and measurement
+helpers run. These helpers have no verified no-key mode.
+Other harnesses interpolate runfile-controlled values into a
 remote shell command: `benchmark-runner` (container image, kubeconfig and
 artifacts paths), `clusterbuster` (kubeconfig), `forge` (presets and
 `cli_args`), `k8s-netperf` and `kube-burner` (config/templates), `vstorm`

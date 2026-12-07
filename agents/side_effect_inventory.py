@@ -153,14 +153,14 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/benchmark/server.py", "kube_mutation", "ssh"),
     ("agents/benchmark/server.py", "cleanup_k8s_netperf", "ssh"),
     ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"),
+    ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers", "filesystem"),
     (
         "agents/benchmark/harnesses/boot_time.py",
-        "run_boot_time_test",
+        "_run_boot_time_helpers",
         "mutating_http_state",
     ),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "ssh"),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "subprocess"),
+    ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers", "ssh"),
+    ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers", "subprocess"),
     ("agents/benchmark/arcaflow_plugin_server.py", "get_plugin_schema", "ssh"),
     ("agents/benchmark/arcaflow_plugin_server.py", "execute_arcaflow_plugin", "ssh"),
     ("agents/benchmark/server.py", "fetch_logs", "mcp"),
@@ -1562,32 +1562,40 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/server.py:_endpoint_failure_diagnostics",
         "2027-12-31",
     ),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"): (
+    (
+        "agents/benchmark/harnesses/boot_time.py",
+        "_run_boot_time_helpers",
+        "filesystem",
+    ): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/harnesses/boot_time.py:run_boot_time_test",
+        "agents/benchmark/harnesses/boot_time.py:_run_boot_time_helpers",
         "2027-12-31",
     ),
     (
         "agents/benchmark/harnesses/boot_time.py",
-        "run_boot_time_test",
+        "_run_boot_time_helpers",
         "mutating_http_state",
     ): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/harnesses/boot_time.py:run_boot_time_test",
+        "agents/benchmark/harnesses/boot_time.py:_run_boot_time_helpers",
         "2027-12-31",
     ),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "ssh"): (
+    ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers", "ssh"): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/harnesses/boot_time.py:run_boot_time_test",
+        "agents/benchmark/harnesses/boot_time.py:_run_boot_time_helpers",
         "2027-12-31",
     ),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "subprocess"): (
+    (
+        "agents/benchmark/harnesses/boot_time.py",
+        "_run_boot_time_helpers",
+        "subprocess",
+    ): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/harnesses/boot_time.py:run_boot_time_test",
+        "agents/benchmark/harnesses/boot_time.py:_run_boot_time_helpers",
         "2027-12-31",
     ),
     ("agents/benchmark/arcaflow_plugin_server.py", "get_plugin_schema", "ssh"): (

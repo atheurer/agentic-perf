@@ -912,3 +912,32 @@ async def test_passwordless_release_rejected_preserves_results(monkeypatch):
     )
     assert result["results"]["first.example"]["status"] == "configured"
     assert result["results"]["second.example"]["status"] == "already_accessible"
+
+
+async def test_passwordless_uncertain_second_target_preserves_first(monkeypatch):
+    from providers.ssh import SSHRemoteOutcomeUncertain
+
+    ticket = _passwordless_ticket("PERF-PW-PENDING")
+    client = _patch_passwordless_fence(monkeypatch, ticket)
+    ssh = SequenceSSH(
+        [SSHResult(exit_code=1), SSHResult(exit_code=1), SSHResult(stdout="first")],
+        _key_results("/root/.ssh/id_ed25519.pub", ED25519_KEY),
+    )
+    ssh.run_with_progress = AsyncMock(
+        side_effect=[
+            SSHResult(exit_code=0),
+            SSHRemoteOutcomeUncertain(97, "/remote/capture"),
+        ]
+    )
+    result = await _handlers(monkeypatch, ssh)["setup_passwordless_ssh"](
+        source="controller.example",
+        targets=["first", "second"],
+        target_ssh_hosts=["first.example", "second.example"],
+    )
+    assert result["status"] == "indeterminate"
+    assert result["launch_fence_id"] == client.fences[ticket["id"]]["launch_id"]
+    assert result["results"] == {
+        "first": {"status": "configured", "hostname": "first", "message": ""}
+    }
+    assert result["pending_target"] == "second"
+    assert result["pending_ssh_host"] == "second.example"

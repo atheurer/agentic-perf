@@ -3294,7 +3294,8 @@ def launch_fence_retained_note(ticket_id: str, launch_id: str, harness: str) -> 
     """Explain why a fence stays held after an indeterminate launch."""
     return (
         f"{harness} launch fence {launch_id} was retained because the external "
-        "launch outcome is indeterminate. Verify whether the run started, then "
+        "launch outcome is indeterminate. Confirm that no launch started, or verify "
+        "that it finished and any required SSH key cleanup completed, then "
         f"POST /api/v1/tickets/{ticket_id}/host-bindings/launch-fence/"
         f"{launch_id}/reconcile-release with resolution=launch_confirmed or "
         "launch_not_started and a resolution_reference."

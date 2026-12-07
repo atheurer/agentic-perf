@@ -21,9 +21,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from agents.server_utils import is_self_host
+from agents.server_utils import (
+    HostBindingsLaunchFenceClaimRejected,
+    HostBindingsLaunchFenceClaimUncertain,
+    HostBindingsLaunchFenceReleaseRejected,
+    HostBindingsLaunchFenceReleaseUncertain,
+    is_self_host,
+    launch_fence_claim_uncertain_message,
+    launch_fence_release_guidance,
+    launch_fence_retained_note,
+    launch_operation_identity,
+    ticket_launch_fence,
+)
 from providers.benchmark_identity import comparison_step_requested
-from providers.directives import ticket_directives
+from providers.directives import (
+    restricts_ssh_keys,
+    ssh_key_rejection,
+    ticket_directives,
+)
 from providers.execution import (
     AuditedFilesystem,
     AuditedSubprocessRunner,
@@ -195,9 +210,6 @@ async def run_boot_time_test(
     ticket state so the harness does not depend on module globals.
     """
     await ctx.require_tool_owner()
-    # Boot-time only reboots the SUT and reads journal/boot timings over the
-    # existing SSH session; it never creates, copies, or authorizes keys, so
-    # ssh_key_management=no_changes does not restrict this harness.
     if comparison_step_requested(ctx.ticket or {}):
         return json.dumps(
             {
@@ -210,6 +222,83 @@ async def run_boot_time_test(
             }
         )
 
+    ticket = ctx.ticket or {}
+    if restricts_ssh_keys(ticket.get("custom_fields", {})):
+        return json.dumps(ssh_key_rejection("boot-time"))
+    ticket_id = str(ticket.get("id") or os.environ.get("TICKET_ID", ""))
+    operation = launch_operation_identity(
+        ticket_id=ticket_id,
+        harness="boot-time",
+        operation_type="benchmark-launch",
+        controller=sut_host,
+        extra={
+            "samples": samples,
+            "kpi_pattern": kpi_pattern,
+            "clean_journal": clean_journal,
+            "description": description,
+            "directives": ticket_directives(ticket.get("custom_fields", {})),
+        },
+    )
+    try:
+        async with ticket_launch_fence(
+            ticket,
+            ticket_id=ticket_id,
+            harness="boot-time",
+            operation_id=operation,
+            retain_on_error=lambda exc: True,
+        ) as fence:
+            result = await _run_boot_time_helpers(
+                ctx, sut_host, samples, kpi_pattern, clean_journal, description
+            )
+            payload = json.loads(result)
+            if payload.get("uboot_config_state") == "indeterminate" and fence.launch_id:
+                fence.retained = True
+                payload.update(
+                    status="indeterminate",
+                    launch_fence_id=fence.launch_id,
+                    message=launch_fence_retained_note(
+                        ticket_id, fence.launch_id, "Boot-time"
+                    ),
+                )
+                return json.dumps(payload)
+            return result
+    except HostBindingsLaunchFenceClaimRejected as exc:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "host_bindings_launch_fence_failed",
+                "launch_fence_id": exc.launch_id,
+                "message": str(exc),
+            }
+        )
+    except HostBindingsLaunchFenceClaimUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                "launch_fence_id": exc.launch_id,
+                "message": launch_fence_claim_uncertain_message(
+                    ticket_id, exc.launch_id
+                ),
+            }
+        )
+    except HostBindingsLaunchFenceReleaseRejected as exc:
+        return json.dumps({**payload, "status": "indeterminate", **exc.details()})
+    except HostBindingsLaunchFenceReleaseUncertain as exc:
+        payload["status"] = "indeterminate"
+        return launch_fence_release_guidance(
+            json.dumps(payload), ticket_id, exc.launch_id
+        )
+
+
+async def _run_boot_time_helpers(
+    ctx: BootTimeContext,
+    sut_host: str,
+    samples: int,
+    kpi_pattern: str,
+    clean_journal: bool,
+    description: str,
+) -> str:
     # ── Guardrail: one execution per agent session ───────
     global _boot_time_executed
     if _boot_time_executed:

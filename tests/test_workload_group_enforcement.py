@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -332,6 +333,11 @@ def _wire_execute(monkeypatch, tmp_path, *, plan_ticket, record_run_file):
 
     monkeypatch.setattr(server_utils, "assert_ticket_active", active_check)
     monkeypatch.setattr(benchmark_server, "_ticket", ticket)
+    monkeypatch.setattr(
+        benchmark_server,
+        "observe_crucible_run_keys",
+        AsyncMock(return_value=("present", "absent")),
+    )
     monkeypatch.setattr(benchmark_server, "_crucible_mcp", BenchmarkMCP())
     monkeypatch.setattr(
         benchmark_server,
@@ -358,6 +364,9 @@ def _wire_execute(monkeypatch, tmp_path, *, plan_ticket, record_run_file):
 
         async def __aexit__(self, *args):
             return None
+
+        async def delete(self, url, *args, **kwargs):
+            return _Result()
 
         async def post(self, url, *args, **kwargs):
             return _Result()

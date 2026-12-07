@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
 import traceback
@@ -399,3 +400,64 @@ def test_reconciler_token_configuration(monkeypatch):
         ValueError, match="AGENTIC_PERF_FENCE_RECONCILER_TOKEN is required"
     ):
         main.create_app(initialize_immediately=True)
+
+
+@pytest.mark.parametrize("source", ["generated", "file", "env", "equal"])
+def test_launcher_reconciler_token_initializes_store(
+    tmp_path: Path, source: str
+) -> None:
+    secret_file = tmp_path / "secrets" / "fence-reconciler-token"
+    secret_file.parent.mkdir()
+    if source in {"file", "env"}:
+        secret_file.write_text("configured-file-secret")
+    env = dict(
+        os.environ,
+        AGENTIC_PERF_HOME=str(tmp_path),
+        AGENTIC_PERF_API_TOKEN="service-test-secret",
+        STORE_PORT="18909",
+    )
+    env.pop("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", None)
+    if source in {"env", "equal"}:
+        env["AGENTIC_PERF_FENCE_RECONCILER_TOKEN"] = (
+            "configured-env-secret"
+            if source == "env"
+            else env["AGENTIC_PERF_API_TOKEN"]
+        )
+    (tmp_path / "config.json").write_text("{}")
+    script = """
+source scripts/start-bg.sh status >/dev/null
+endpoint_identity() { return 1; }
+nohup() {
+    python3 - <<'PY'
+from state_store.main import create_app, _close_runtime
+from pathlib import Path
+import os
+app = create_app(initialize_immediately=True)
+try:
+    home = Path(os.environ["AGENTIC_PERF_HOME"])
+    expected = os.environ.get("EXPECTED_TOKEN") or (home / "secrets/fence-reconciler-token").read_text().strip()
+    assert app.state.fence_reconciler_token == expected
+finally:
+    _close_runtime(app)
+PY
+}
+wait_for_store() { wait "$1"; }
+prepare_start && start_store
+"""
+    if source == "env":
+        env["EXPECTED_TOKEN"] = env["AGENTIC_PERF_FENCE_RECONCILER_TOKEN"]
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30
+    )
+    if source == "equal":
+        assert result.returncode
+        assert "distinct from the API token" in result.stderr
+        assert "service-test-secret" not in result.stdout + result.stderr
+        assert not (tmp_path / "logs/state-store.pid").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        if source == "generated":
+            assert len(bytes.fromhex(secret_file.read_text().strip())) == 32
+            assert secret_file.stat().st_mode & 0o777 == 0o600
+        else:
+            assert secret_file.read_text() == "configured-file-secret"

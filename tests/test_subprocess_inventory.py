@@ -76,7 +76,7 @@ def test_no_unexplained_local_subprocess_calls() -> None:
     allowed = {"providers/execution/subprocess.py", "providers/ssh.py"}
     findings: list[str] = []
     exceptions = {
-        ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test"),
+        ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers"),
         ("agents/infra/server.py", "transfer_file"),
         ("agents/provisioning/agent.py", "_ssh_run"),
     }

@@ -89,6 +89,11 @@ def _crucible_fixture(
         },
     }
     _set_crucible_context(monkeypatch, ticket)
+    monkeypatch.setattr(
+        benchmark_server,
+        "observe_crucible_run_keys",
+        AsyncMock(return_value=("present", "absent")),
+    )
     calls = []
 
     class TicketBenchmarkMCP(BenchmarkMCP):
@@ -1656,7 +1661,7 @@ async def test_precreated_successors_race_one_job_then_retry(
             await _wait_for_event_or_producer(
                 polling, next(iter(pending)), operation="winner poll"
             )
-            assert not (await case.active())["custom_fields"].get(
+            assert (await case.active())["custom_fields"].get(
                 "host_bindings_launch_fence"
             )
             patch.setattr(_BenchmarkOperation, "acquire", acquire)
@@ -1768,7 +1773,7 @@ async def test_failed_run_reauthorization_and_receipt(
                 "execution_intent_id": record["execution_intent_id"],
             }
         cf = store.get_ticket(ticket.id).custom_fields
-        assert not cf.get("host_bindings_launch_fence")
+        assert cf.get("host_bindings_launch_fence")
         assert (await execute(**first_args))["reason_code"] == "existing_operation"
         (first_id,) = cf["approval_requests"]
         while_running = (
@@ -1776,7 +1781,7 @@ async def test_failed_run_reauthorization_and_receipt(
         )
         assert (await execute(**while_running))["reason_code"] == "attempt_in_progress"
         assert len(calls) == 1
-        assert not store.get_ticket(ticket.id).custom_fields.get(
+        assert store.get_ticket(ticket.id).custom_fields.get(
             "host_bindings_launch_fence"
         )
     finally:
@@ -3556,7 +3561,7 @@ async def test_rejected_release_keeps_monitoring_without_retry(tmp_path, monkeyp
     delete = AsyncMock(return_value=FenceTestResponse(403))
     monkeypatch.setattr(execution.AuditedAsyncHTTPClient, "delete", delete)
     result = await _execute()
-    assert result["status"] == "completed"
+    assert result["status"] == "indeterminate"
     assert result["crucible_mcp_job_id"] == "mcp-job-1"
     assert result["launch_fence_cleanup"] == "rejected"
     delete.assert_awaited_once()
@@ -3583,3 +3588,37 @@ async def test_early_release_rejection_propagates_once():
                 raise
     assert observed == [rejected]
     release.assert_awaited_once()
+
+
+@pytest.mark.parametrize("entry", ["absent", "unknown", "present"])
+async def test_crucible_holds_fence_until_terminal_cleanup(
+    tmp_path, monkeypatch, entry
+):
+    from providers import execution
+
+    record, _ = _crucible_fixture(tmp_path, monkeypatch)
+    fence_id = _crucible_fence_id(record)
+    adapter = benchmark_server._crucible_mcp
+    call = adapter.call_tool
+
+    async def poll(name, args):
+        if name == "get_run_status":
+            assert fence_id in execution.AuditedAsyncHTTPClient.fences
+        return await call(name, args)
+
+    async def observe(*args):
+        assert fence_id in execution.AuditedAsyncHTTPClient.fences
+        return "present", entry
+
+    monkeypatch.setattr(adapter, "call_tool", poll)
+    monkeypatch.setattr(benchmark_server, "observe_crucible_run_keys", observe)
+    result = await _execute()
+    if entry == "absent":
+        assert result["status"] == "completed"
+        assert not execution.AuditedAsyncHTTPClient.fences
+    else:
+        assert result["status"] == "indeterminate"
+        assert result["reason_code"] == "ssh_key_cleanup_unconfirmed"
+        assert fence_id == result["launch_fence_id"]
+        assert fence_id in execution.AuditedAsyncHTTPClient.fences
+        assert "reconcile-release" in result["message"]
