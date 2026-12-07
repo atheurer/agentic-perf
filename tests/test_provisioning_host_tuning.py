@@ -3985,6 +3985,98 @@ class TestTuneNicDiagnostics:
         assert all(len(error) <= 500 for error in result["errors"])
         assert not any("ethtool -L" in call["command"] for call in ssh.calls)
 
+    @pytest.mark.asyncio
+    async def test_unknown_offload_flag_and_value_rejected_before_mutation(
+        self, monkeypatch
+    ):
+        """Issue #1536 review B1: offload flags/values are a finite domain."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/offload-domain", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        ssh = MockSSHExecutor()
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut",
+            interface="eth0",
+            offloads={secret: "on", "gro": secret},
+        )
+        assert result["status"] == "error"
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert "[unsupported-offload-flag]" in rendered
+        assert "[invalid-offload-value]" in rendered
+        assert not any("ethtool -K" in call["command"] for call in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_offload_cardinality_capped_before_mutation(self):
+        """Issue #1536 review B1: cap offload cardinality."""
+        ssh = MockSSHExecutor()
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut",
+            interface="eth0",
+            offloads={f"flag-{index}": "on" for index in range(65)},
+        )
+        assert result["status"] == "error"
+        assert any("at most 64" in error for error in result["errors"])
+        assert not any("ethtool -K" in call["command"] for call in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_ring_buffer_upper_bound_rejected_before_write(self):
+        """Issue #1536 review B1: an absurd ring value never reaches -G or the
+        applied summary."""
+        huge = int("9" * 1000)
+        ssh = MockSSHExecutor(results={"ethtool -G": SSHResult(stdout="", exit_code=0)})
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", ring_rx=huge
+        )
+        assert result["status"] == "error"
+        assert result["applied"] == []
+        assert any("must be <=" in error for error in result["errors"])
+        assert not any("ethtool -G" in call["command"] for call in ssh.calls)
+        rendered = json.dumps(result)
+        assert "9" * 1000 not in rendered
+        assert len(rendered) < 4096
+
+    @pytest.mark.asyncio
+    async def test_many_unsupported_coalesce_keys_collapse_to_one_marker(self):
+        """Issue #1536 review B5: 1000 unknown keys yield one counted marker."""
+        ssh = MockSSHExecutor()
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut",
+            interface="eth0",
+            coalesce={f"k{index}": 1 for index in range(1000)},
+        )
+        assert result["status"] == "error"
+        assert len(result["errors"]) == 1
+        assert "(1000 keys)" in result["errors"][0]
+        assert "[unsupported-coalesce-key]" in result["errors"][0]
+        assert not any("ethtool -C" in call["command"] for call in ssh.calls)
+        assert len(json.dumps(result)) < 4096
+
+    @pytest.mark.asyncio
+    async def test_channel_table_with_appended_garbage_fails_closed(self):
+        """Issue #1536 review B4: valid table + appended garbage is not usable."""
+        stdout = ETHTOOL_L_ONE_QUEUE + "garbage line\n"
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=stdout),
+                "ethtool -L": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", channels=4
+        )
+        assert result["status"] == "error"
+        assert result["applied"] == []
+        assert any("could not be parsed" in error for error in result["errors"])
+        assert not any("ethtool -L" in call["command"] for call in ssh.calls)
+
 
 # ---------------------------------------------------------------------------
 # configure_xps / get_nic_state (#1445, #1431, #1371)
@@ -4557,6 +4649,103 @@ class TestVerifyExtended:
         )
         assert not result["all_ok"]
         assert error in result["checks"]["qdisc"]["error"]
+
+    @pytest.mark.asyncio
+    async def test_invalid_expected_coalesce_error_is_redacted(self, monkeypatch):
+        """Issue #1536 review B2: invalid:* errors must not echo the secret."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/invalid-coalesce", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        result = await make_handlers(self._base())["verify_host_tuning"](
+            host="sut",
+            interface="eth0",
+            expected={"coalesce": {"rx_usecs": secret}},
+        )
+        check = result["checks"]["invalid:coalesce"]
+        assert check["ok"] is False
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert len(check["error"]) <= 240
+
+    @pytest.mark.asyncio
+    async def test_unsupported_expected_key_is_redacted(self, monkeypatch):
+        """Issue #1536 review B2: unknown expectation keys must not leak."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/unsupported-key", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        result = await make_handlers(self._base())["verify_host_tuning"](
+            host="sut", interface="eth0", expected={secret: 1}
+        )
+        assert result["all_ok"] is False
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert any(name.startswith("unsupported:") for name in result["checks"])
+
+    @pytest.mark.asyncio
+    async def test_invalid_expected_ip_error_is_redacted(self, monkeypatch):
+        """Issue #1536 review B2: ip is canonicalized and its error sanitized."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/invalid-ip", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        result = await make_handlers(self._base())["verify_host_tuning"](
+            host="sut", interface="eth0", expected={"ip": secret}
+        )
+        assert "invalid:ip" in result["checks"]
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+
+    @pytest.mark.asyncio
+    async def test_expected_flow_rule_list_is_size_bounded(self):
+        """Issue #1536 review B2/B3: a 2000-rule expectation is capped with an
+        explicit marker instead of inflating the verification payload."""
+        rules = [{"flow_type": "tcp4", "queue": index % 4} for index in range(2000)]
+        ssh = self._base(
+            {"ethtool -u": SSHResult(stdout="8 RX rings available\nTotal 0 rules\n")}
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut", interface="eth0", expected={"flow_steering_rules": rules}
+        )
+        expected = result["checks"]["flow_steering_rules"]["expected"]
+        assert isinstance(expected, list)
+        assert any(
+            isinstance(item, str) and "2000 items total" in item for item in expected
+        )
+        assert len(json.dumps(result)) < 64 * 1024
+
+    @pytest.mark.asyncio
+    async def test_verify_channel_table_with_appended_garbage_fails(self):
+        """Issue #1536 review B4: verification rejects a valid table with junk."""
+        ssh = self._base(
+            {"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE + "garbage line\n")}
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut", interface="eth0", expected={"channels": 1}
+        )
+        check = result["checks"]["channels"]
+        assert check["ok"] is False
+        assert "error" in check
+        assert result["all_ok"] is False
 
     def _base(self, extra=None):
         results = {
@@ -8257,3 +8446,143 @@ async def test_malformed_irqbalance_config_has_bounded_tool_diagnostic(
     error = next(e for e in result["errors"] if "irqbalance ban_cpu failed" in e)
     assert len(error) <= 530 and "IRQBALANCE_BANNED_CPULIST" in error
     assert "Traceback" not in error and "YWFh" not in error
+
+
+class TestTuneHostsBoundary:
+    """Systemic tune_hosts boundary sanitizer + per-host byte budget (#1536)."""
+
+    @staticmethod
+    def _redactor(monkeypatch, scope: str, secret: str):
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        redactor = Redactor()
+        redactor.register("unscoped", scope, secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+
+    @pytest.mark.asyncio
+    async def test_bounds_ethtool_u_20kb_secret(self, monkeypatch):
+        secret = "AbCdEfGhIjKlMnOp"
+        self._redactor(monkeypatch, "tests/tune-hosts-ethtool-u", secret)
+        payload = f"Bearer {secret} " + "u" * 20000
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -u": SSHResult(stdout=payload, exit_code=1),
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
+            }
+        )
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[
+                {
+                    "host": "10.0.0.1",
+                    "interface": "eth0",
+                    "flow_steering_rules": [],
+                }
+            ]
+        )
+        target = result["results"]["10.0.0.1"]
+        rendered = json.dumps(result)
+        assert target["status"] == "error"
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert "u" * 20000 not in rendered
+        assert len(rendered) < 64 * 1024
+
+    @pytest.mark.asyncio
+    async def test_bounds_nmcli_20kb_error(self, monkeypatch):
+        secret = "AbCdEfGhIjKlMnOp"
+        self._redactor(monkeypatch, "tests/tune-hosts-nmcli", secret)
+        payload = f"Bearer {secret} " + "n" * 20000
+        ssh = MockSSHExecutor(
+            results={
+                "nmcli connection modify": SSHResult(stdout=payload, exit_code=1),
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
+            }
+        )
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[{"host": "10.0.0.1", "interface": "eth0", "mtu": 9000}]
+        )
+        target = result["results"]["10.0.0.1"]
+        rendered = json.dumps(result)
+        assert target["status"] == "error"
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert "n" * 20000 not in rendered
+        assert len(rendered) < 64 * 1024
+
+    @pytest.mark.asyncio
+    async def test_bounds_xps_20kb_write_error(self, monkeypatch):
+        secret = "AbCdEfGhIjKlMnOp"
+        self._redactor(monkeypatch, "tests/tune-hosts-xps", secret)
+        payload = f"Bearer {secret} " + "x" * 20000
+        ssh = MockSSHExecutor(
+            results={
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-3"),
+                "cat /sys/devices/system/cpu/online": SSHResult(stdout="0-3"),
+                "ls /sys/class/net/eth0/queues/": SSHResult(stdout="tx-0"),
+                "cat /sys/class/net/eth0/device/numa_node": SSHResult(stdout="-1"),
+                "printf": SSHResult(stdout=payload, exit_code=1),
+                "for d in": SSHResult(stdout=_xps_readback({0: [1]})),
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
+            }
+        )
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[{"host": "10.0.0.1", "interface": "eth0", "xps": {"0": [1]}}]
+        )
+        target = result["results"]["10.0.0.1"]
+        rendered = json.dumps(result)
+        assert target["status"] == "error"
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert "x" * 20000 not in rendered
+        assert len(rendered) < 64 * 1024
+
+    @pytest.mark.asyncio
+    async def test_bounds_2000_flow_rule_expectation(self):
+        rules = [{"flow_type": "tcp4", "queue": index % 4} for index in range(2000)]
+        ssh = MockSSHExecutor(
+            results={"tc qdisc show": SSHResult(stdout="qdisc fq 0: root")}
+        )
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[
+                {
+                    "host": "10.0.0.1",
+                    "interface": "eth0",
+                    "flow_steering_rules": rules,
+                }
+            ]
+        )
+        rendered = json.dumps(result)
+        assert result["results"]["10.0.0.1"]["status"] == "error"
+        assert "2000 items total" in rendered
+        assert len(rendered) < 64 * 1024
+
+
+def test_host_result_budget_preserves_verdict_and_marks_truncation() -> None:
+    """Issue #1536 review B3: the per-host budget keeps status/ok/error."""
+    from agents.provisioning.server import _sanitize_host_result
+
+    result = {
+        "host": "10.0.0.1",
+        "status": "error",
+        "ok": False,
+        "error": "boom",
+        "steps": [
+            {
+                "verify": {
+                    "status": "error",
+                    "ok": False,
+                    "error": "boom",
+                    "evidence": ["z" * 2000 for _ in range(200)],
+                }
+            }
+        ],
+    }
+    bounded = _sanitize_host_result(result)
+    assert bounded["status"] == "error"
+    assert bounded["ok"] is False
+    assert bounded["error"] == "boom"
+    assert len(json.dumps(bounded)) <= 64 * 1024
+    assert "truncated" in bounded

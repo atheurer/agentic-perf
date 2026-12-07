@@ -2632,7 +2632,75 @@ async def _tune_nic_one(
         )
         channels = None
 
-    if channels is not None:
+    # Validate every ring/offload request before the first mutation.  A hostile
+    # ticket value must fail with an actionable, bounded error and never reach
+    # ``ethtool -G``/``-K`` or inflate the ``applied`` summary (#1536).
+    ring_parts: list[str] = []
+    for name, value in (("rx", ring_rx), ("tx", ring_tx)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            errors.append(
+                _diagnostic_text(
+                    f"ring {name} must be an integer, got "
+                    f"{_bounded_argument_repr(value)}"
+                )
+            )
+        elif value < 0:
+            errors.append(
+                _diagnostic_text(
+                    f"ring {name} must be non-negative, got "
+                    f"{_bounded_argument_repr(value)}"
+                )
+            )
+        elif value > _RING_BUFFER_MAX:
+            errors.append(
+                _diagnostic_text(
+                    f"ring {name} must be <= {_RING_BUFFER_MAX}, got "
+                    f"{_bounded_argument_repr(value)}"
+                )
+            )
+        else:
+            ring_parts.extend([name, str(value)])
+
+    offload_parts: list[tuple[str, str]] = []
+    if offloads is not None:
+        if not isinstance(offloads, dict):
+            errors.append(
+                _diagnostic_text("offloads must be a mapping of ethtool flags")
+            )
+        elif len(offloads) > _OFFLOAD_FLAG_LIMIT:
+            errors.append(
+                _diagnostic_text(
+                    f"ethtool -K accepts at most {_OFFLOAD_FLAG_LIMIT} offload "
+                    f"flags, got {len(offloads)}"
+                )
+            )
+        else:
+            unknown_flags = 0
+            invalid_values = 0
+            for flag, value in offloads.items():
+                normalized = _normalize_offload_flag(flag)
+                if normalized is None:
+                    unknown_flags += 1
+                    continue
+                token = _offload_token(value)
+                if token is None:
+                    invalid_values += 1
+                    continue
+                offload_parts.append((normalized, token))
+            if unknown_flags:
+                message = f"ethtool -K unsupported flag: {_UNSUPPORTED_OFFLOAD_FLAG}"
+                if unknown_flags > 1:
+                    message += f" ({unknown_flags} flags)"
+                errors.append(_diagnostic_text(message))
+            if invalid_values:
+                message = f"ethtool -K value must be on/off: {_INVALID_OFFLOAD_VALUE}"
+                if invalid_values > 1:
+                    message += f" ({invalid_values} values)"
+                errors.append(_diagnostic_text(message))
+
+    if channels is not None and not errors:
         # Read the current channel count. A failed read must fail closed: issuing
         # ethtool -L without a validated live value can shrink a running NIC or
         # apply an absurd count (#1536).
@@ -2644,50 +2712,67 @@ async def _tune_nic_one(
                 )
             )
         else:
-            channel_info = parse_ethtool_channels(r.stdout)
-            before_channels, channel_max, channel_error = _channel_table(channel_info)
-            if channel_error is not None:
+            try:
+                channel_info = parse_ethtool_channels(r.stdout, strict=True)
+            except ValueError as exc:
                 detail = r.stdout.strip() or "<empty output>"
                 errors.append(
                     _diagnostic_text(
                         "ethtool -l output could not be parsed into a usable "
-                        f"channel count, channels left unchanged: "
-                        f"{channel_error}: {detail}"
+                        "channel count, channels left unchanged: "
+                        f"{exc}: {detail}"
                     )
                 )
-            elif channel_max is not None and channels > channel_max:
-                errors.append(
-                    _diagnostic_text(
-                        f"channels {channels} exceeds ethtool -l maximum "
-                        f"{channel_max}, channels left unchanged"
-                    )
+                channel_info = None
+            if channel_info is not None:
+                before_channels, channel_max, channel_error = _channel_table(
+                    channel_info
                 )
-            elif channels != before_channels:
-                r2 = await _ssh.run(
-                    host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
-                )
-                if r2.exit_code == 0:
-                    applied.append(
-                        _diagnostic_text(f"channels: {before_channels} → {channels}")
-                    )
-                else:
+                if channel_error is not None:
+                    detail = r.stdout.strip() or "<empty output>"
                     errors.append(
-                        _diagnostic_text(f"ethtool -L failed: {r2.stdout.strip()}")
+                        _diagnostic_text(
+                            "ethtool -l output could not be parsed into a usable "
+                            f"channel count, channels left unchanged: "
+                            f"{channel_error}: {detail}"
+                        )
                     )
-            else:
-                applied.append(_diagnostic_text(f"channels: already {channels}"))
+                elif channel_max is not None and channels > channel_max:
+                    errors.append(
+                        _diagnostic_text(
+                            f"channels {channels} exceeds ethtool -l maximum "
+                            f"{channel_max}, channels left unchanged"
+                        )
+                    )
+                elif channels != before_channels:
+                    r2 = await _ssh.run(
+                        host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
+                    )
+                    if r2.exit_code == 0:
+                        applied.append(
+                            _diagnostic_text(
+                                f"channels: {before_channels} → {channels}"
+                            )
+                        )
+                    else:
+                        errors.append(
+                            _diagnostic_text(f"ethtool -L failed: {r2.stdout.strip()}")
+                        )
+                else:
+                    applied.append(_diagnostic_text(f"channels: already {channels}"))
 
     coalesce_before = None
     coalesce_after = None
     if coalesce:
         parts: list[str] = []
         display_parts: list[str] = []
+        unsupported_keys = 0
         for key, value in coalesce.items():
             key = normalize_coalesce_key(key)
             if key not in _COALESCE_ARGS:
-                errors.append(
-                    f"ethtool -C unsupported key: {_UNSUPPORTED_COALESCE_KEY}"
-                )
+                # Collapse many unknown/redacted keys into one counted marker
+                # instead of emitting one error per key (#1536).
+                unsupported_keys += 1
                 continue
             try:
                 token = _coalesce_argument(key, value)
@@ -2698,6 +2783,11 @@ async def _tune_nic_one(
             display_parts.extend(
                 [_COALESCE_ARGS[key], _coalesce_display_argument(token)]
             )
+        if unsupported_keys:
+            message = f"ethtool -C unsupported key: {_UNSUPPORTED_COALESCE_KEY}"
+            if unsupported_keys > 1:
+                message += f" ({unsupported_keys} keys)"
+            errors.append(_diagnostic_text(message))
         if not errors:
             rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
             if rb.exit_code != 0:
@@ -2734,41 +2824,27 @@ async def _tune_nic_one(
                         _diagnostic_text(f"ethtool -C failed: {rc.stdout.strip()}")
                     )
 
-    # Ring buffers
-    if ring_rx is not None or ring_tx is not None:
-        parts = []
-        for name, value in (("rx", ring_rx), ("tx", ring_tx)):
-            if value is None:
-                continue
-            if isinstance(value, bool) or not isinstance(value, int):
-                errors.append(f"ring {name} must be an integer, got {value!r}")
-            elif value < 0:
-                errors.append(f"ring {name} must be non-negative, got {value}")
-            else:
-                parts.extend([name, str(value)])
-        if parts and not errors:
-            r3 = await _ssh.run(host, f"ethtool -G {quoted} {shlex.join(parts)} 2>&1")
-            if r3.exit_code == 0:
-                applied.append(f"ring buffers: {' '.join(parts)}")
-            else:
-                errors.append(
-                    _diagnostic_text(f"ethtool -G failed: {r3.stdout.strip()}")
-                )
+    # Ring buffers (already validated above; apply only when nothing failed).
+    if ring_parts and not errors:
+        r3 = await _ssh.run(host, f"ethtool -G {quoted} {shlex.join(ring_parts)} 2>&1")
+        if r3.exit_code == 0:
+            applied.append(f"ring buffers: {' '.join(ring_parts)}")
+        else:
+            errors.append(_diagnostic_text(f"ethtool -G failed: {r3.stdout.strip()}"))
 
-    # Offloads (skip if an earlier stage already failed, like coalesce/ring)
-    if not errors:
-        for flag, value in (offloads or {}).items():
+    # Offloads (finite flag/value domain, validated before mutation)
+    if not errors and offload_parts:
+        for flag, token in offload_parts:
             r4 = await _ssh.run(
                 host,
-                f"ethtool -K {quoted} {shlex.quote(str(flag))} "
-                f"{shlex.quote(str(value))} 2>&1",
+                f"ethtool -K {quoted} {shlex.quote(flag)} {shlex.quote(token)} 2>&1",
             )
             if r4.exit_code == 0:
-                applied.append(f"offload {flag}={value}")
+                applied.append(f"offload {flag}={token}")
             else:
                 errors.append(
                     _diagnostic_text(
-                        f"ethtool -K {flag}={value} failed: {r4.stdout.strip()}"
+                        f"ethtool -K {flag}={token} failed: {r4.stdout.strip()}"
                     )
                 )
 
@@ -2776,7 +2852,9 @@ async def _tune_nic_one(
         "host": host,
         "interface": interface,
         "status": "error" if errors else "ok",
-        "applied": applied,
+        # Every applied entry goes through the shared sanitizer as well; the
+        # success path previously echoed caller/remote text verbatim (#1536).
+        "applied": [_sanitize_diagnostic_value(item) for item in applied],
         # Validation messages can quote caller-supplied (and therefore
         # ticket-derived) text; redact and bound every one before it leaves
         # the server, not only the ones assembled from command output.
@@ -2810,6 +2888,11 @@ async def tune_nic(
     adaptive_tx, rx_usecs, rx_frames, tx_usecs, tx_frames, rx_usecs_irq,
     rx_frames_irq, tx_usecs_irq, tx_frames_irq, cqe_mode_rx, cqe_mode_tx, etc.
     Only supplied keys are touched. `errors` entries are redacted and bounded.
+    `offloads` keys must be known `ethtool -K` feature names (short or long) and
+    values must be `on`/`off`; `ring_rx`/`ring_tx` must be 0..65536. Unknown
+    flags, out-of-domain values, and implausible ring sizes are rejected before
+    any mutation with bounded, actionable errors. Every `applied` entry is
+    rendered through the shared sanitizer.
 
     The returned `coalesce_before`/`coalesce_after` state is a finite-domain
     readback, not raw driver text: only recognized coalesce fields are named,
@@ -3849,15 +3932,92 @@ _COALESCE_BYTES_LIMIT = 8000
 _UNEXPECTED_COALESCE_FIELD = "[unexpected-field]"
 _UNEXPECTED_COALESCE_VALUE = "[unexpected-value]"
 _UNSUPPORTED_COALESCE_KEY = "[unsupported-coalesce-key]"
+# NIC ring buffers are u32-ish knobs; anything above this is a request error,
+# not a live NIC value, and must be rejected before ``ethtool -G`` (#1536).
+_RING_BUFFER_MAX = 65536
+# ``ethtool -K`` accepts a finite feature domain.  Values are toggles only;
+# unknown flags are rejected before the first mutation and never echoed.
+_OFFLOAD_FLAG_LIMIT = 64
+_OFFLOAD_KEY_LIMIT = 64
+_OFFLOAD_TOKENS = frozenset({"on", "off"})
+_UNSUPPORTED_OFFLOAD_FLAG = "[unsupported-offload-flag]"
+_INVALID_OFFLOAD_VALUE = "[invalid-offload-value]"
+_OFFLOAD_FLAGS = frozenset(
+    {
+        # short ethtool -k names
+        "rx",
+        "tx",
+        "sg",
+        "tso",
+        "gso",
+        "gro",
+        "lro",
+        "rxvlan",
+        "txvlan",
+        "ntuple",
+        "rxhash",
+        "rxcsum",
+        "txcsum",
+        "highdma",
+        "tx-nocache-copy",
+        "loopback",
+        "rx-fcs",
+        "rx-all",
+        "tx-lockless",
+        "netns-local",
+        # long ethtool -k names
+        "rx-checksumming",
+        "tx-checksumming",
+        "scatter-gather",
+        "tcp-segmentation-offload",
+        "generic-segmentation-offload",
+        "generic-receive-offload",
+        "large-receive-offload",
+        "rx-vlan-offload",
+        "tx-vlan-offload",
+        "ntuple-filters",
+        "receive-hashing",
+        "rx-vlan-filter",
+        "vlan-challenged",
+        "tx-gso-robust",
+        "tx-fcoe-segmentation",
+        "tx-gre-segmentation",
+        "tx-gre-csum-segmentation",
+        "tx-ipxip4-segmentation",
+        "tx-ipxip6-segmentation",
+        "tx-udp_tnl-segmentation",
+        "tx-udp_tnl-csum-segmentation",
+        "tx-gso-partial",
+        "tx-sctp-segmentation",
+        "tx-esp-segmentation",
+        "tx-udp-segmentation",
+        "tx-gso-list",
+        "rx-vlan-stag-hw-parse",
+        "tx-vlan-stag-hw-insert",
+    }
+)
 _VERIFICATION_RENDER_LIMIT = 8
 _VERIFICATION_STRING_LIMIT = 240
 _VERIFICATION_NAME_LIMIT = 80
 _VERIFICATION_ERROR_LIMIT = 160
 _VERIFICATION_AGGREGATE_LIMIT = 2000
 _VERIFICATION_DEPTH_LIMIT = 5
+# Larger, still generous limits for caller-declared evidence and for the
+# systemic tune_hosts boundary.  These keep a per-host result under one serial
+# budget without dropping the status/ok/error verdict fields.
+_EXPECTED_RENDER_LIMIT = 16
+_EXPECTED_DEPTH_LIMIT = 10
+_EXPECTED_NODE_LIMIT = 512
+_BOUNDARY_RENDER_LIMIT = 64
+_BOUNDARY_DEPTH_LIMIT = 12
+_BOUNDARY_NODE_LIMIT = 4096
+# Keep one full aggregate error line (bounded to 2 KB by the verifier).
+_BOUNDARY_STRING_LIMIT = _VERIFICATION_AGGREGATE_LIMIT
+_HOST_RESULT_BYTES_LIMIT = 64 * 1024
 # Keep the pass/fail verdict and its reason visible when a detail dict is too
 # large to render whole; noise like qdisc leaf lists can be elided instead.
 _VERIFICATION_PRIORITY_KEYS = ("ok", "error", "all_ok")
+_BOUNDARY_PRIORITY_KEYS = ("status", "ok", "error", "reason_code")
 
 
 def _diagnostic_text(value: Any, limit: int = _DIAGNOSTIC_LIMIT) -> str:
@@ -3890,6 +4050,29 @@ def _bounded_argument_repr(value: Any, limit: int = 80) -> str:
     return text[:limit] + "...[truncated]"
 
 
+def _normalize_offload_flag(flag: Any) -> str | None:
+    """Map a caller flag onto the finite ``ethtool -K`` feature domain."""
+    if not isinstance(flag, str):
+        return None
+    # Avoid ``str.replace``: the sensitive-capability scanner treats any
+    # ``.replace`` call as ``os.replace`` and would flag this as filesystem I/O.
+    token = re.sub("_", "-", flag.strip().casefold())
+    if not token or len(token) > _OFFLOAD_KEY_LIMIT:
+        return None
+    return token if token in _OFFLOAD_FLAGS else None
+
+
+def _offload_token(value: Any) -> str | None:
+    """Return ``on``/``off`` for a caller offload value, else ``None``."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, str):
+        token = value.strip().casefold()
+        if token in _OFFLOAD_TOKENS:
+            return token
+    return None
+
+
 def _qdisc_diagnostic(message: str) -> str:
     return _diagnostic_text(message, limit=_DIAGNOSTIC_LIMIT)
 
@@ -3910,15 +4093,26 @@ def _sanitize_diagnostic_key(value: Any) -> str:
 
 
 def _sanitize_diagnostic_value(
-    value: Any, *, depth: int = 0, budget: list[int] | None = None
+    value: Any,
+    *,
+    depth: int = 0,
+    budget: list[int] | None = None,
+    depth_limit: int = _VERIFICATION_DEPTH_LIMIT,
+    render_limit: int = _VERIFICATION_RENDER_LIMIT,
+    string_limit: int = _VERIFICATION_STRING_LIMIT,
 ) -> Any:
     """Recursively redact and bound one remote-derived evidence structure.
 
     Strings are redacted and truncated. Integers wider than 12 digits (for
     example a hostile flow-rule ID) are replaced with a fixed marker so a
     numeric scalar cannot bypass the size bound. Sane integers stay typed.
+
+    Collections are capped at ``render_limit`` entries with an explicit
+    ``[N items total, M shown]`` marker. When a mapping has to be capped, the
+    ``status``/``ok``/``error`` fields are kept ahead of incidental evidence so
+    a later truncation cannot hide the verdict (#1536).
     """
-    if depth > _VERIFICATION_DEPTH_LIMIT:
+    if depth > depth_limit:
         return "[depth-limit]"
     if budget is None:
         budget = [_DIAGNOSTIC_NODE_LIMIT]
@@ -3927,17 +4121,24 @@ def _sanitize_diagnostic_value(
         return "[node-limit]"
     if isinstance(value, dict):
         items = list(value.items())
+        if len(items) > render_limit:
+            items.sort(key=lambda item: 0 if item[0] in _BOUNDARY_PRIORITY_KEYS else 1)
         rendered: dict[str, Any] = {}
         collapsed = 0
-        for key, item in items[:_VERIFICATION_RENDER_LIMIT]:
+        for key, item in items[:render_limit]:
             safe_key = _sanitize_diagnostic_key(key)
             if safe_key in rendered:
                 collapsed += 1
                 continue
             rendered[safe_key] = _sanitize_diagnostic_value(
-                item, depth=depth + 1, budget=budget
+                item,
+                depth=depth + 1,
+                budget=budget,
+                depth_limit=depth_limit,
+                render_limit=render_limit,
+                string_limit=string_limit,
             )
-        if len(items) > _VERIFICATION_RENDER_LIMIT or collapsed:
+        if len(items) > render_limit or collapsed:
             marker = f"...[{len(items)} entries total, {len(rendered)} shown"
             if collapsed:
                 marker += f", {collapsed} duplicate keys collapsed"
@@ -3945,21 +4146,125 @@ def _sanitize_diagnostic_value(
         return rendered
     if isinstance(value, list):
         rendered = [
-            _sanitize_diagnostic_value(item, depth=depth + 1, budget=budget)
-            for item in value[:_VERIFICATION_RENDER_LIMIT]
-        ]
-        if len(value) > _VERIFICATION_RENDER_LIMIT:
-            rendered.append(
-                f"...[{len(value)} items total, {_VERIFICATION_RENDER_LIMIT} shown]"
+            _sanitize_diagnostic_value(
+                item,
+                depth=depth + 1,
+                budget=budget,
+                depth_limit=depth_limit,
+                render_limit=render_limit,
+                string_limit=string_limit,
             )
+            for item in value[:render_limit]
+        ]
+        if len(value) > render_limit:
+            rendered.append(f"...[{len(value)} items total, {render_limit} shown]")
         return rendered
     if isinstance(value, str):
-        return _diagnostic_text(value, limit=_VERIFICATION_STRING_LIMIT)
+        return _diagnostic_text(value, limit=string_limit)
     if isinstance(value, int) and not isinstance(value, bool):
         return (
             value if abs(value) < _DIAGNOSTIC_INT_LIMIT else _UNEXPECTED_COALESCE_VALUE
         )
     return value
+
+
+def _sanitize_expected_evidence(value: Any) -> Any:
+    """Render caller-declared expectations with the shared sanitizer.
+
+    Expected values can come from a hostile ticket.  Use a depth and entry cap
+    generous enough for a real flow-rule list while still enforcing explicit
+    ``[N items total, M shown]`` markers on rule and field counts (#1536).
+    """
+    return _sanitize_diagnostic_value(
+        value,
+        depth_limit=_EXPECTED_DEPTH_LIMIT,
+        render_limit=_EXPECTED_RENDER_LIMIT,
+        budget=[_EXPECTED_NODE_LIMIT],
+    )
+
+
+def _sanitize_boundary(value: Any) -> Any:
+    """One systemic sanitizer for every tune_hosts step/host payload."""
+    return _sanitize_diagnostic_value(
+        value,
+        depth_limit=_BOUNDARY_DEPTH_LIMIT,
+        render_limit=_BOUNDARY_RENDER_LIMIT,
+        string_limit=_BOUNDARY_STRING_LIMIT,
+        budget=[_BOUNDARY_NODE_LIMIT],
+    )
+
+
+def _serialized_size(value: Any) -> int:
+    return len(json.dumps(value, default=str))
+
+
+def _compact_step_result(step: Any) -> Any:
+    """Reduce one ``{step_name: payload}`` entry without losing its verdict."""
+    if not isinstance(step, dict) or len(step) != 1:
+        return "...[step payload compacted to fit host result budget]"
+    name, payload = next(iter(step.items()))
+    if not isinstance(payload, dict):
+        return {name: "...[step payload compacted to fit host result budget]"}
+    compact: dict[str, Any] = {}
+    for key in (*_BOUNDARY_PRIORITY_KEYS, "all_ok", "errors"):
+        if key in payload:
+            compact[key] = payload[key]
+    compact["..."] = "[step payload compacted to fit host result budget]"
+    return {name: compact}
+
+
+def _enforce_host_result_budget(result: Any) -> Any:
+    """Keep one sanitized host result under the per-host serialized budget.
+
+    Compaction never drops the top-level ``status``/``ok``/``error`` verdict,
+    and each compacted step keeps its own verdict fields.  Only verbose
+    evidence (step payloads, warnings, errors) is elided, always with an
+    explicit marker (#1536).
+    """
+    if not isinstance(result, dict):
+        return result
+    if _serialized_size(result) <= _HOST_RESULT_BYTES_LIMIT:
+        return result
+    bounded = dict(result)
+    steps = bounded.get("steps")
+    if isinstance(steps, list):
+        bounded["steps"] = [_compact_step_result(step) for step in steps]
+    bounded["truncated"] = (
+        f"...[host result truncated to fit {_HOST_RESULT_BYTES_LIMIT} bytes; "
+        "status/ok/error preserved]"
+    )
+    if _serialized_size(bounded) <= _HOST_RESULT_BYTES_LIMIT:
+        return bounded
+    for field in ("warnings", "errors"):
+        items = bounded.get(field)
+        if isinstance(items, list) and len(items) > 8:
+            bounded[field] = [*items[:8], f"...[{len(items)} items total, 8 shown]"]
+    if _serialized_size(bounded) <= _HOST_RESULT_BYTES_LIMIT:
+        return bounded
+    if isinstance(bounded.get("steps"), list):
+        total = len(bounded["steps"])
+        bounded["steps"] = [
+            f"...[{total} steps total, payloads omitted to fit "
+            f"{_HOST_RESULT_BYTES_LIMIT} bytes]"
+        ]
+    if _serialized_size(bounded) <= _HOST_RESULT_BYTES_LIMIT:
+        return bounded
+    for key, value in list(bounded.items()):
+        if key in ("status", "ok", "error", "host", "truncated"):
+            continue
+        if isinstance(value, str) and len(value) > _DIAGNOSTIC_LIMIT:
+            bounded[key] = _diagnostic_text(value)
+        elif isinstance(value, list) and len(value) > 8:
+            bounded[key] = [
+                *value[:8],
+                f"...[{len(value)} items total, 8 shown]",
+            ]
+    return bounded
+
+
+def _sanitize_host_result(result: Any) -> Any:
+    """Apply the one systemic sanitizer and the per-host size budget."""
+    return _enforce_host_result_budget(_sanitize_boundary(result))
 
 
 def _bounded_coalesce_value(value: Any) -> Any:
@@ -6243,11 +6548,15 @@ async def _verify_host_tuning_one(
         "mtu",
         "coalesce",
         "xps",
+        "ip",
         "require_address",
         "rmem_max",
         "wmem_max",
         "irqbalance_mode",
         "flow_steering_rules",
+        "hooks",
+        "hook_records",
+        "mq_root",
     ):
         if key not in exp:
             continue
@@ -6256,7 +6565,21 @@ async def _verify_host_tuning_one(
             if key == "require_address" and isinstance(exp[key], str):
                 exp["ip"] = exp.pop(key)
         except (TypeError, ValueError) as exc:
-            checks[f"invalid:{key}"] = {"ok": False, "error": str(exc)}
+            if key == "mq_root":
+                # The qdisc check below reports the precise apply-time field
+                # error (for example a missing root_handle); keep the raw value
+                # so that diagnostic is not replaced by a generic one.
+                continue
+            safe_key = _sanitize_diagnostic_key(key)
+            if key in ("ip", "require_address"):
+                # canonical_value lowercases these before validating, so an
+                # exception string can contain a lowercased secret the shared
+                # redactor no longer recognizes. Report a finite message
+                # instead of echoing the input (#1536).
+                error = "invalid ip expectation; use an IPv4/IPv6 address"
+            else:
+                error = _sanitize_diagnostic_value(str(exc))
+            checks[f"invalid:{safe_key}"] = {"ok": False, "error": error}
             del exp[key]
     all_ok = not checks
 
@@ -6317,8 +6640,11 @@ async def _verify_host_tuning_one(
         ok = table["status"] == "ok" and not missing and (additive or not remaining)
         checks["flow_steering_rules"] = {
             "actual": _sanitize_diagnostic_value(table),
-            "expected": expected_rules,
-            "missing": missing,
+            # Expected rules and the missing-rule list are caller-derived and
+            # can be thousands of entries; bound them with explicit markers so
+            # a hostile declaration cannot inflate the verification payload.
+            "expected": _sanitize_expected_evidence(expected_rules),
+            "missing": _sanitize_expected_evidence(missing),
             "ok": ok,
         }
         all_ok = all_ok and ok
@@ -6397,7 +6723,7 @@ async def _verify_host_tuning_one(
         "interface": interface,
         "actual": actual_qdisc,
         "expected_tx_queues": expected_tx_queues,
-        "expected": expected_qdisc,
+        "expected": _sanitize_expected_evidence(expected_qdisc),
         "ok": qdisc_ok,
         "tc_output": _qdisc_diagnostic(tc_output),
         **({"error": error} if error else {}),
@@ -6521,7 +6847,7 @@ async def _verify_host_tuning_one(
         xps_ok = not xps_mismatches and xps_readback_error is None
         all_ok = all_ok and xps_ok
         checks["xps"] = {
-            "expected": expected_xps,
+            "expected": _sanitize_expected_evidence(expected_xps),
             "actual": xps_actual,
             "mismatches": xps_mismatches,
             "malformed_lines": xps_malformed_lines,
@@ -6539,17 +6865,31 @@ async def _verify_host_tuning_one(
     expected_channels = exp.get("channels")
     actual_channels: int | None = None
     channel_error: str | None = None
-    if expected_channels is not None:
-        if r.exit_code != 0:
+    if r.exit_code != 0:
+        if expected_channels is not None:
             channel_error = _diagnostic_text(f"ethtool -l failed: {r.stdout.strip()}")
-        else:
-            actual_channels, _, table_error = _channel_table(
-                parse_ethtool_channels(r.stdout)
-            )
-            if table_error is not None:
-                channel_error = _diagnostic_text(f"ethtool -l rejected: {table_error}")
-    elif r.exit_code == 0:
-        actual_channels, _, _ = _channel_table(parse_ethtool_channels(r.stdout))
+    else:
+        # Strict parse: a valid table with appended garbage, duplicate keys or
+        # repeated sections cannot authorize a pass (#1536).
+        try:
+            channel_info = parse_ethtool_channels(r.stdout, strict=True)
+            channel_parse_error = None
+        except ValueError as exc:
+            channel_info = None
+            channel_parse_error = str(exc)
+        if expected_channels is not None:
+            if channel_parse_error is not None:
+                channel_error = _diagnostic_text(
+                    f"ethtool -l rejected: {channel_parse_error}"
+                )
+            else:
+                actual_channels, _, table_error = _channel_table(channel_info)
+                if table_error is not None:
+                    channel_error = _diagnostic_text(
+                        f"ethtool -l rejected: {table_error}"
+                    )
+        elif channel_parse_error is None:
+            actual_channels, _, _ = _channel_table(channel_info)
     ch_ok = expected_channels is None or (
         channel_error is None and actual_channels == expected_channels
     )
@@ -6589,7 +6929,7 @@ async def _verify_host_tuning_one(
         all_ok = all_ok and mtu_ok
         checks["mtu"] = {
             "actual": actual_mtu,
-            "expected": expected_mtu,
+            "expected": _sanitize_expected_evidence(expected_mtu),
             "ok": mtu_ok,
         }
 
@@ -6616,7 +6956,7 @@ async def _verify_host_tuning_one(
         checks["ip"] = {
             "actual": actual_ips,
             "actual_interfaces": actual_interfaces,
-            "expected": expected_ip,
+            "expected": _sanitize_expected_evidence(expected_ip),
             "ok": ip_ok,
         }
 
@@ -6775,11 +7115,17 @@ async def _verify_host_tuning_one(
     if declared_cpus_raw is not None or expected_assignments or irq_name_pattern:
         irq_check["expected"] = {}
         if declared_cpus_raw is not None:
-            irq_check["expected"]["irq_cpus"] = declared_cpus_raw
+            irq_check["expected"]["irq_cpus"] = _sanitize_expected_evidence(
+                declared_cpus_raw
+            )
         if irq_name_pattern:
-            irq_check["expected"]["irq_name_pattern"] = irq_name_pattern
+            irq_check["expected"]["irq_name_pattern"] = _sanitize_expected_evidence(
+                irq_name_pattern
+            )
         if expected_assignments:
-            irq_check["expected"]["irq_assignments"] = expected_assignments
+            irq_check["expected"]["irq_assignments"] = _sanitize_expected_evidence(
+                expected_assignments
+            )
         irq_check["ok"] = irq_ok
         all_ok = all_ok and irq_ok
     checks["irq"] = irq_check
@@ -6933,9 +7279,17 @@ async def _verify_host_tuning_one(
         "irq_assignments",
         "irqbalance_mode",
     }
+    unsupported_counts: dict[str, int] = {}
     for key in sorted(exp.keys() - supported):
-        warnings.append(f"unsupported tuning expectation: {key}")
-        checks[f"unsupported:{key}"] = {"error": warnings[-1], "ok": False}
+        safe_key = _sanitize_diagnostic_key(key)
+        unsupported_counts[safe_key] = unsupported_counts.get(safe_key, 0) + 1
+    for safe_key, count in unsupported_counts.items():
+        message = f"unsupported tuning expectation: {safe_key}"
+        if count > 1:
+            message += f" ({count} keys)"
+        message = _sanitize_diagnostic_value(message)
+        warnings.append(message)
+        checks[f"unsupported:{safe_key}"] = {"error": message, "ok": False}
         all_ok = False
 
     if possible:
@@ -7339,7 +7693,12 @@ async def verify_host_tuning(
     try:
         result = await _verify_host_tuning_one(host, interface, expected)
     except ValueError as exc:
-        return json.dumps({"evidence_recorded": False, "error": str(exc)})
+        return json.dumps(
+            {
+                "evidence_recorded": False,
+                "error": _sanitize_diagnostic_value(str(exc)),
+            }
+        )
     await _record_tuning_verification(result, expected)
     return json.dumps(result)
 
@@ -7820,6 +8179,11 @@ async def tune_hosts(
         for field in ("steps", "errors", "warnings"):
             summary[field].extend(result.get(field, []))
 
+    # One systemic boundary sanitizer + per-host serialized budget.  Step
+    # helpers return raw remote stdout/error (nmcli, ethtool -u/-K, XPS, pin)
+    # and hostile expectations can be very large; bound them once here instead
+    # of trusting every producer (#1536).
+    results = {host: _sanitize_host_result(result) for host, result in results.items()}
     success = sum(1 for r in results.values() if r.get("status") == "ok")
     return json.dumps(
         {

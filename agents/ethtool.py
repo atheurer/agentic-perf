@@ -616,26 +616,60 @@ def parse_ethtool_flow_rules(output: str) -> list[dict[str, Any]]:
 _CHANNEL_KEYS = ("rx", "tx", "other", "combined")
 
 
-def parse_ethtool_channels(output: str) -> dict[str, dict[str, int | None]]:
-    """Parse ``ethtool -l`` text into per-type current and maximum values."""
+def parse_ethtool_channels(
+    output: str, *, strict: bool = False
+) -> dict[str, dict[str, int | None]]:
+    """Parse ``ethtool -l`` text into per-type current and maximum values.
+
+    In *strict* mode (used for the reads that authorize ``ethtool -L`` and for
+    verification), any nonblank line outside the recognized preamble/sections,
+    a duplicate key within a section, a repeated section header, a setting
+    outside a section, or a non-integer value fails closed with ``ValueError``.
+    That stops a valid table with appended garbage, duplicate keys or repeated
+    sections from being treated as a usable channel table (#1536). Mixed
+    combined-vs-rx/tx forms are accepted here; their consistency is validated
+    by the caller's channel-table check.
+    """
     result: dict[str, dict[str, int | None]] = {}
     section: str | None = None
+    seen_sections: set[str] = set()
+    seen_keys: dict[str, set[str]] = {}
     for raw in output.splitlines():
         line = raw.strip()
         if not line:
             continue
         if line.startswith("Pre-set maximums:"):
+            if strict and "max" in seen_sections:
+                raise ValueError("duplicate Pre-set maximums section")
+            seen_sections.add("max")
             section = "max"
             continue
         if line.startswith("Current hardware settings:"):
+            if strict and "current" in seen_sections:
+                raise ValueError("duplicate Current hardware settings section")
+            seen_sections.add("current")
             section = "current"
             continue
+        if strict and line.startswith("Channel parameters for ") and line.endswith(":"):
+            continue
         if ":" not in line:
+            if strict:
+                raise ValueError(f"unrecognized ethtool channel line: {line}")
             continue
         key, val = line.split(":", 1)
         key = key.strip().lower()
         if key not in _CHANNEL_KEYS:
+            if strict:
+                raise ValueError(f"unrecognized ethtool channel line: {line}")
             continue
+        if strict:
+            if section is None:
+                raise ValueError(f"channel setting {key!r} outside a section")
+            if key in seen_keys.setdefault(section, set()):
+                raise ValueError(f"duplicate {key} {section} setting")
+            seen_keys[section].add(key)
+            if not re.fullmatch(r"-?[0-9]+", val.strip()):
+                raise ValueError(f"invalid {key} {section} value")
         try:
             number: int | None = int(val.strip())
         except ValueError:

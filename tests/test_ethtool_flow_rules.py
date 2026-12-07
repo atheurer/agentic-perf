@@ -10,6 +10,7 @@ from agents.ethtool import (
     canonical_flow_rules,
     flow_rule_is_verifiable,
     flow_rule_matches_config,
+    parse_ethtool_channels,
     parse_ethtool_flow_rules,
     same_parsed_flow_rule,
 )
@@ -43,6 +44,59 @@ def _tcp4_table(
         f"{extra_qualifier}"
         f"{action}\n"
     )
+
+
+_CHANNEL_TABLE_COMBINED = """\
+Channel parameters for eth0:
+Pre-set maximums:
+Combined:    16
+Current hardware settings:
+Combined:    4
+"""
+
+_CHANNEL_TABLE_RX_TX = """\
+Channel parameters for eth0:
+Pre-set maximums:
+RX:          8
+TX:          8
+Current hardware settings:
+RX:          4
+TX:          4
+"""
+
+
+def test_strict_channel_parser_accepts_consistent_forms() -> None:
+    assert parse_ethtool_channels(_CHANNEL_TABLE_COMBINED, strict=True) == {
+        "combined": {"current": 4, "max": 16}
+    }
+    assert parse_ethtool_channels(_CHANNEL_TABLE_RX_TX, strict=True) == {
+        "rx": {"current": 4, "max": 8},
+        "tx": {"current": 4, "max": 8},
+    }
+
+
+def test_non_strict_channel_parser_still_tolerates_extra_lines() -> None:
+    parsed = parse_ethtool_channels(_CHANNEL_TABLE_COMBINED + "garbage line\n")
+    assert parsed == {"combined": {"current": 4, "max": 16}}
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        pytest.param("garbage line\n", id="appended-garbage"),
+        pytest.param("Combined:    8\n", id="duplicate-combined"),
+        pytest.param(
+            "Current hardware settings:\nCombined:    4\n",
+            id="repeated-section",
+        ),
+        pytest.param("RX:          n/a\n", id="malformed-value"),
+    ],
+)
+def test_strict_channel_parser_rejects_garbage_duplicates_and_repeats(
+    suffix: str,
+) -> None:
+    with pytest.raises(ValueError):
+        parse_ethtool_channels(_CHANNEL_TABLE_COMBINED + suffix, strict=True)
 
 
 def _ether_table() -> str:
