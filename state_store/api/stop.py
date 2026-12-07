@@ -108,7 +108,7 @@ def stop_all(body: StopRequest, request: Request):
         require_admin(principal)
 
     store = request.app.state.store
-    tickets = store.list_tickets()
+    tickets = store.list_tickets(skip_misbound=True)
     affected = []
     for ticket in tickets:
         if ticket.status in NON_DISPATCHABLE_STATUSES:

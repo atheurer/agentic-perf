@@ -67,15 +67,21 @@ def approval_creation_time(approval: dict) -> datetime | None:
 class MalformedApprovalEnvelopeError(ValueError):
     """A persisted approval entry or its audit marker is malformed."""
 
+    reason_code = "malformed_approval"
+
     def __init__(self) -> None:
-        super().__init__("malformed_approval")
+        super().__init__(self.reason_code)
 
 
 class ApprovalEnvelopeBindingError(RuntimeError):
     """A persisted approval audit envelope is bound to another identity."""
 
+    reason_code = "approval_envelope_binding_mismatch"
 
-def approval_audit_envelopes(approval: dict) -> dict[str, TraceEventV1]:
+
+def approval_audit_envelopes(
+    approval: dict, approval_id: str, ticket_id: str
+) -> dict[str, TraceEventV1]:
     pending = approval.get("audit_pending", {})
     if not isinstance(pending, dict) or not all(
         kind in {"audit", "trace"} and isinstance(raw, dict)
@@ -83,19 +89,34 @@ def approval_audit_envelopes(approval: dict) -> dict[str, TraceEventV1]:
     ):
         raise MalformedApprovalEnvelopeError()
     try:
-        return {kind: TraceEventV1.model_validate(raw) for kind, raw in pending.items()}
+        events = {
+            kind: TraceEventV1.model_validate(raw) for kind, raw in pending.items()
+        }
     except ValidationError as exc:
         raise MalformedApprovalEnvelopeError() from exc
+    for kind, event in events.items():
+        attributes = event.attributes
+        if kind == "audit":
+            legacy = (
+                attributes.get("legacy_audit") if isinstance(attributes, dict) else None
+            )
+            attributes = legacy.get("data") if isinstance(legacy, dict) else None
+        if not isinstance(attributes, dict):
+            raise MalformedApprovalEnvelopeError()
+        bound_approval_id = attributes.get("approval_request_id")
+        if not isinstance(bound_approval_id, str) or not bound_approval_id.strip():
+            raise MalformedApprovalEnvelopeError()
+        if event.ticket_id != ticket_id or bound_approval_id != approval_id:
+            raise ApprovalEnvelopeBindingError(
+                f"Cannot use approval {approval_id} on {ticket_id}: pending {kind} envelope identity mismatch"
+            )
+    return events
 
 
-def valid_attempt_approval(approval: object, approval_key: str | None = None) -> bool:
-    if not isinstance(approval, dict):
-        return False
-    try:
-        approval_audit_envelopes(approval)
-    except MalformedApprovalEnvelopeError:
-        return False
-    return _valid_attempt_identity(approval, approval_key)
+def validate_attempt_approval(approval: object, ticket_id: str) -> None:
+    if not isinstance(approval, dict) or not _valid_attempt_identity(approval):
+        raise MalformedApprovalEnvelopeError()
+    approval_audit_envelopes(approval, approval["approval_request_id"], ticket_id)
 
 
 def _valid_attempt_identity(approval: dict, approval_key: str | None = None) -> bool:
@@ -140,7 +161,9 @@ def _valid_attempt_identity(approval: dict, approval_key: str | None = None) -> 
     )
 
 
-def validation_approvals(fields: dict, validation_id: str | None) -> dict[str, dict]:
+def validation_approvals(
+    fields: dict, validation_id: str | None, ticket_id: str
+) -> dict[str, dict]:
     """Validate the approvals for this run file before selecting any attempt."""
     requests = fields.get("approval_requests", {})
     if not isinstance(requests, dict):
@@ -149,7 +172,7 @@ def validation_approvals(fields: dict, validation_id: str | None) -> dict[str, d
     for key, item in requests.items():
         if not isinstance(key, str) or not isinstance(item, dict):
             raise MalformedApprovalEnvelopeError()
-        approval_audit_envelopes(item)
+        approval_audit_envelopes(item, key, ticket_id)
         if (
             item.get("validation_id") == validation_id
             and item.get("kind", "benchmark_run_file") == "benchmark_run_file"

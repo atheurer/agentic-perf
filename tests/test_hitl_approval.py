@@ -255,7 +255,7 @@ def test_resolution_preserves_pending_approval_audit(
     if malformed:
         assert fields["approval_requests"][approval_id]["audit_pending"] == "broken"
         with pytest.raises(MalformedApprovalEnvelopeError):
-            validation_approvals(fields, approval.validation_id)
+            validation_approvals(fields, approval.validation_id, ticket_id)
     else:
         assert "audit_pending" not in fields["approval_requests"][approval_id]
         store.get_ticket(ticket_id)
@@ -294,11 +294,8 @@ def test_get_ticket_propagates_approval_audit_write_failure(
     ) == 1
 
 
-@pytest.mark.parametrize("kind", ["audit", "trace"])
-@pytest.mark.parametrize("field", ["ticket_id", "approval_request_id"])
-def test_approval_repair_rejects_misbound_envelopes(
-    tmp_path, monkeypatch, kind, field
-) -> None:
+@pytest.fixture
+def pending_audit_and_trace(tmp_path, monkeypatch):
     from providers.tracing import new_trace_context
     from state_store.audit import AuditLog
     from state_store.trace_store import TraceStore
@@ -323,35 +320,83 @@ def test_approval_repair_rejects_misbound_envelopes(
                 ticket.id, "approval_requested", attributes=data
             ).model_dump(mode="json"),
         }
-        envelope = pending[kind]
-        if field == "ticket_id":
-            envelope[field] = "other-ticket"
-        elif kind == "audit":
-            envelope["attributes"]["legacy_audit"]["data"][field] = "other-approval"
-        else:
-            envelope["attributes"][field] = "other-approval"
         ticket.custom_fields["approval_requests"] = {
-            approval_id: {"audit_pending": pending}
+            approval_id: {
+                "audit_pending": pending,
+                "approval_request_id": approval_id,
+                "validation_id": "val-1",
+            }
         }
         store._persist_ticket(ticket)
-        with pytest.raises(
-            ApprovalEnvelopeBindingError,
-            match=f"pending {kind} envelope identity mismatch",
-        ):
-            store._record_approval_requested(ticket, approval_id)
-        persisted = json.loads((tmp_path / "tickets" / f"{ticket.id}.json").read_text())
-        assert (
-            persisted["custom_fields"]["approval_requests"][approval_id][
-                "audit_pending"
-            ]
-            == pending
+        yield store, audit, traces, ticket, approval_id, pending
+
+
+@pytest.mark.parametrize("reader", ["list_tickets", "get_tickets_since"])
+def test_collection_read_preserves_pending_audit_and_trace(
+    pending_audit_and_trace, tmp_path, reader
+) -> None:
+    store, audit, traces, ticket, approval_id, pending = pending_audit_and_trace
+    path = tmp_path / "tickets" / f"{ticket.id}.json"
+    before = path.read_bytes()
+
+    listed = (
+        store.list_tickets() if reader == "list_tickets" else store.get_tickets_since(0)
+    )
+
+    assert [t.id for t in listed] == [ticket.id]
+    assert (
+        store._tickets[ticket.id].custom_fields["approval_requests"][approval_id][
+            "audit_pending"
+        ]
+        == pending
+    )
+    assert path.read_bytes() == before
+    assert (
+        json.loads(before)["custom_fields"]["approval_requests"][approval_id][
+            "audit_pending"
+        ]
+        == pending
+    )
+    assert all(e["mutation"] != "approval_requested" for e in audit.read(ticket.id))
+    assert all(
+        e.action.target != "approval_requested"
+        and e.action.phase != "approval_requested"
+        for e in traces.list_events(ticket.id)
+    )
+
+
+@pytest.mark.parametrize("kind", ["audit", "trace"])
+@pytest.mark.parametrize("field", ["ticket_id", "approval_request_id"])
+def test_approval_repair_rejects_misbound_envelopes(
+    pending_audit_and_trace, tmp_path, kind, field
+) -> None:
+    store, _, traces, ticket, approval_id, pending = pending_audit_and_trace
+    envelope = pending[kind]
+    if field == "ticket_id":
+        envelope[field] = "other-ticket"
+    elif kind == "audit":
+        envelope["attributes"]["legacy_audit"]["data"][field] = "other-approval"
+    else:
+        envelope["attributes"][field] = "other-approval"
+    store._persist_ticket(ticket)
+    with pytest.raises(ApprovalEnvelopeBindingError):
+        validation_approvals(ticket.custom_fields, "val-1", ticket.id)
+    with pytest.raises(
+        ApprovalEnvelopeBindingError,
+        match=f"pending {kind} envelope identity mismatch",
+    ):
+        store._record_approval_requested(ticket, approval_id)
+    persisted = json.loads((tmp_path / "tickets" / f"{ticket.id}.json").read_text())
+    assert (
+        persisted["custom_fields"]["approval_requests"][approval_id]["audit_pending"]
+        == pending
+    )
+    for candidate in (ticket.id, "other-ticket"):
+        assert all(
+            e.action.target != "approval_requested"
+            and e.action.phase != "approval_requested"
+            for e in traces.list_events(candidate)
         )
-        for candidate in (ticket.id, "other-ticket"):
-            assert all(
-                e.action.target != "approval_requested"
-                and e.action.phase != "approval_requested"
-                for e in traces.list_events(candidate)
-            )
 
 
 @pytest.mark.parametrize(
@@ -427,11 +472,17 @@ def test_approval_repair_classifies_structural_defects_as_malformed(
             else:
                 envelope["attributes"]["approval_request_id"] = blank
         ticket.custom_fields["approval_requests"] = {
-            approval_id: {"audit_pending": pending}
+            approval_id: {
+                "audit_pending": pending,
+                "approval_request_id": approval_id,
+                "validation_id": "val-1",
+            }
         }
         store._persist_ticket(ticket)
         with pytest.raises(MalformedApprovalEnvelopeError):
             store._record_approval_requested(ticket, approval_id)
+        with pytest.raises(MalformedApprovalEnvelopeError):
+            validation_approvals(ticket.custom_fields, "val-1", ticket.id)
         # A structurally malformed marker stays readable and is never emitted.
         fields = store.get_ticket(ticket.id).custom_fields
         assert fields["approval_requests"][approval_id]["audit_pending"] == pending

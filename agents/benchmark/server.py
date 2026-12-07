@@ -73,12 +73,13 @@ from agents.tool_ownership import (
 )
 from providers.benchmark_identity import (
     AUTOMATIC_APPROVAL_SUMMARY,
+    ApprovalEnvelopeBindingError,
     MalformedApprovalEnvelopeError,
     attempt_record,
     comparison_fingerprint,
     comparison_step_requested,
     legacy_automatic_approval,
-    valid_attempt_approval,
+    validate_attempt_approval,
     validation_approvals,
 )
 from providers.benchmark_identity import (
@@ -1760,8 +1761,11 @@ async def _lookup_attempt_operation(
     owner = os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname())
     if approval is None:
         approval = {}  # Legacy validation-only replay.
-    elif not valid_attempt_approval(approval):
-        return reject("", "malformed_approval")
+    else:
+        try:
+            validate_attempt_approval(approval, os.environ.get("TICKET_ID", ""))
+        except (MalformedApprovalEnvelopeError, ApprovalEnvelopeBindingError) as exc:
+            return reject("", exc.reason_code)
     key, digest = identity(attempt_record(validation, approval))
     guard = _BenchmarkOperation(key, digest, owner)
     legacy = approval.get("legacy_execution_intent_id")
@@ -4730,9 +4734,11 @@ async def execute_benchmark(
     if not validation and validation_id and not os.environ.get("TICKET_ID"):
         validation = _validation_records.get(validation_id, {})
     try:
-        approvals = validation_approvals(fields, validation_id)
-    except MalformedApprovalEnvelopeError:
-        return json.dumps({"status": "rejected", "reason_code": "malformed_approval"})
+        approvals = validation_approvals(
+            fields, validation_id, os.environ.get("TICKET_ID", "")
+        )
+    except (MalformedApprovalEnvelopeError, ApprovalEnvelopeBindingError) as exc:
+        return json.dumps({"status": "rejected", "reason_code": exc.reason_code})
     automatic = (fields.get("directives") or {}).get("user_pre_run_approval") is False
     automatic_attempt_no = 1
     if approval_request_id:
@@ -5163,10 +5169,10 @@ async def execute_benchmark(
                 }
             )
         approval = minted["approval"]
-        if not valid_attempt_approval(approval):
-            return json.dumps(
-                {"status": "rejected", "reason_code": "malformed_approval"}
-            )
+        try:
+            validate_attempt_approval(approval, os.environ.get("TICKET_ID", ""))
+        except (MalformedApprovalEnvelopeError, ApprovalEnvelopeBindingError) as exc:
+            return json.dumps({"status": "rejected", "reason_code": exc.reason_code})
         execution = attempt_record(record, approval)
     predecessor_id = approval.get("previous_execution_intent_id")
     if predecessor_id:

@@ -2487,6 +2487,97 @@ async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
     assert len(case.calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("bound_ticket", "bound_approval", "reason"),
+    [
+        ("T-788", "  ", "malformed_approval"),
+        ("T-788", "other-approval", "approval_envelope_binding_mismatch"),
+        ("other-ticket", "approval-1", "approval_envelope_binding_mismatch"),
+    ],
+)
+async def test_nested_approval_identity_blocks_execution_and_comparison(
+    tmp_path, monkeypatch, bound_ticket, bound_approval, reason
+) -> None:
+    from providers.event_projection import audit_to_trace
+    from tests.test_benchmark_comparison_identity import _advance, _example
+
+    record, calls = _crucible_fixture(tmp_path, monkeypatch)
+    envelope = audit_to_trace(
+        bound_ticket,
+        "approval_requested",
+        "deployment",
+        {"approval_request_id": bound_approval},
+    )
+    entry = {
+        "approval_request_id": "approval-1",
+        "validation_id": record["validation_id"],
+        "status": "approved",
+        "audit_pending": {"audit": envelope.model_dump(mode="json")},
+    }
+    benchmark_server._ticket["custom_fields"]["approval_requests"] = {
+        "approval-1": entry
+    }
+
+    def unexpected_operation(*args, **kwargs) -> None:
+        pytest.fail("invalid envelope reached the operation registry")
+
+    monkeypatch.setattr(benchmark_server, "_BenchmarkOperation", unexpected_operation)
+    assert await _execute() == {"status": "rejected", "reason_code": reason}
+    _, operation, rejection = await benchmark_server._lookup_attempt_operation(
+        record, entry, "controller", "crucible", replay=True
+    )
+    assert operation is None
+    assert json.loads(rejection)["reason_code"] == reason
+    assert not calls
+
+    fields, validation, older = _example()
+    fields["approval_requests"] = {
+        "approval-1": {**entry, "validation_id": validation["validation_id"]}
+    }
+    client = await _advance(monkeypatch, fields, older, ticket_id="T-788")
+    assert client.operation_reads == 0
+    assert not client.patch_attempts
+    pause = client.posts[0][1]["json"]
+    assert pause["status"] == "awaiting_customer_guidance"
+    assert reason in pause["comment"]
+
+
+async def test_automatically_minted_misbound_approval_rejected_before_acquire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from providers.event_projection import audit_to_trace
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    mint = benchmark_server._autoconsume_runfile_approval
+
+    async def mint_with_misbound_marker(*args, **kwargs) -> dict:
+        result = await mint(*args, **kwargs)
+        approval = result["approval"]
+        event = audit_to_trace(
+            "other-ticket",
+            "approval_requested",
+            "deployment",
+            {"approval_request_id": approval["approval_request_id"]},
+        )
+        approval["audit_pending"] = {"audit": event.model_dump(mode="json")}
+        return result
+
+    def unexpected_acquire(*args, **kwargs) -> None:
+        pytest.fail("misbound minted approval reached operation acquisition")
+
+    monkeypatch.setattr(
+        benchmark_server, "_autoconsume_runfile_approval", mint_with_misbound_marker
+    )
+    monkeypatch.setattr(benchmark_server, "_validation_operation", unexpected_acquire)
+    assert await case.execute() == {
+        "status": "rejected",
+        "reason_code": "approval_envelope_binding_mismatch",
+    }
+    assert not case.calls
+
+
 async def test_execute_uses_typed_approval_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2498,7 +2589,7 @@ async def test_execute_uses_typed_approval_rejection(
     error = MalformedApprovalEnvelopeError()
     error.args = ("internal decoder detail",)
 
-    def fail_validation(fields: dict, validation_id: str) -> dict:
+    def fail_validation(fields: dict, validation_id: str, ticket_id: str) -> dict:
         raise error
 
     monkeypatch.setattr(benchmark_server, "validation_approvals", fail_validation)

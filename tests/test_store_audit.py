@@ -8,6 +8,8 @@ and the GET /api/v1/audit query endpoint.
 from __future__ import annotations
 
 import json
+import logging
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -282,13 +284,20 @@ class TestAuditReload:
         log2.close()
 
 
-def _create_misbound_ticket(client) -> str:
+def _create_misbound_ticket(client: TestClient, *, closed: bool = False) -> str:
     """Persist a valid audit envelope whose ticket identity is another ticket."""
     response = client.post(
         "/api/v1/tickets",
         json={"summary": "misbound approval", "description": "desc"},
     )
     ticket_id = response.json()["id"]
+    if closed:
+        client.app.state.store.force_close(ticket_id)
+    _persist_misbound_marker(client, ticket_id)
+    return ticket_id
+
+
+def _persist_misbound_marker(client: TestClient, ticket_id: str) -> None:
     approval_id = "apr-" + "a" * 32
     audit = client.app.state.audit_log
     event = audit.prepare_event(
@@ -302,7 +311,6 @@ def _create_misbound_ticket(client) -> str:
         approval_id: {"audit_pending": {"audit": event.model_dump(mode="json")}}
     }
     store._persist_ticket(ticket)
-    return ticket_id
 
 
 def _create_malformed_pending_ticket(client) -> str:
@@ -325,6 +333,14 @@ def _create_malformed_pending_ticket(client) -> str:
 def _assert_binding_conflict(response) -> None:
     assert response.status_code == 409
     assert response.json() == {"detail": APPROVAL_ENVELOPE_BINDING_CONFLICT}
+
+
+def _assert_skip_warning(caplog: pytest.LogCaptureFixture, ticket_id: str) -> None:
+    assert any(
+        record.levelno == logging.WARNING
+        and f"Excluding {ticket_id} from listing" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 class TestAuditEndpoint:
@@ -394,7 +410,7 @@ class TestAuditEndpoint:
         _assert_binding_conflict(response)
 
     def test_misbound_approval_marker_conflicts_on_ticket_collection(self, client):
-        _create_misbound_ticket(client)
+        _create_misbound_ticket(client, closed=True)
         client.post(
             "/api/v1/tickets",
             json={"summary": "healthy ticket", "description": "desc"},
@@ -412,8 +428,45 @@ class TestAuditEndpoint:
 
         listing = client.get("/api/v1/tickets")
         assert listing.status_code == 200
-        assert ticket_id in [t["id"] for t in listing.json()]
+        ticket = next(t for t in listing.json() if t["id"] == ticket_id)
+        marker = ticket["custom_fields"]["approval_requests"]["apr-" + "b" * 32]
+        assert marker["audit_pending"] == {"audit": {"attributes": "broken"}}
         assert client.get("/api/v1/tickets/since/0").status_code == 200
+
+    def test_stop_all_skips_misbound_ticket(self, client, caplog) -> None:
+        poisoned_id = _create_misbound_ticket(client)
+        healthy_id = client.post(
+            "/api/v1/tickets", json={"summary": "healthy", "description": "desc"}
+        ).json()["id"]
+
+        response = client.post("/api/v1/stop-all", json={"mode": "hard"})
+
+        assert response.status_code == 200
+        assert [ticket["id"] for ticket in response.json()["affected"]] == [healthy_id]
+        healthy = client.get(f"/api/v1/tickets/{healthy_id}").json()
+        assert healthy["custom_fields"]["stop_requested"]["mode"] == "hard"
+        _assert_skip_warning(caplog, poisoned_id)
+
+    def test_horreum_webhook_skips_misbound_ticket(self, client, caplog) -> None:
+        poisoned_id = _create_misbound_ticket(client)
+        response = client.post("/api/v1/webhooks/horreum", json={"change": {"id": 42}})
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "created"
+        created = client.get(f"/api/v1/tickets/{response.json()['ticket_id']}").json()
+        assert created["custom_fields"]["webhook_dedup_key"] == "horreum:change:42"
+        _assert_skip_warning(caplog, poisoned_id)
+
+    def test_sse_follow_all_skips_misbound_ticket(self, client, caplog) -> None:
+        from state_store.api.stream import _active_ticket_ids
+
+        poisoned_id = _create_misbound_ticket(client)
+        healthy_id = client.post(
+            "/api/v1/tickets", json={"summary": "healthy", "description": "desc"}
+        ).json()["id"]
+
+        assert _active_ticket_ids(client.app.state.store) == [healthy_id]
+        _assert_skip_warning(caplog, poisoned_id)
 
     def test_ticket_collection_and_usage_summary_without_misbound_marker(self, client):
         from state_store.api import events as events_mod
@@ -433,7 +486,9 @@ class TestAuditEndpoint:
         assert summary.status_code == 200
         assert summary.json()["global"]["llm_calls"] == 0
 
-    def test_usage_summary_excludes_misbound_approval_ticket(self, client, monkeypatch):
+    def test_usage_summary_excludes_misbound_approval_ticket(
+        self, client, monkeypatch, caplog
+    ) -> None:
         from state_store.api import events as events_mod
 
         events_mod.invalidate_summary_cache()
@@ -443,19 +498,17 @@ class TestAuditEndpoint:
         ).json()["id"]
         poisoned_id = _create_misbound_ticket(client)
 
+        store = client.app.state.store
+        list_tickets = Mock(wraps=store.list_tickets)
+        monkeypatch.setattr(store, "list_tickets", list_tickets)
         bus = client.app.state.event_bus
-        monkeypatch.setattr(
-            bus,
-            "get_usage_events",
-            lambda ticket_ids=None: [
-                {
-                    "ticket_id": ticket_id,
-                    "event_type": "llm_usage",
-                    "data": {"input_tokens": 10, "output_tokens": 1},
-                }
-                for ticket_id in sorted(ticket_ids or [])
-            ],
-        )
+        for ticket_id, tokens in ((healthy_id, 10), (poisoned_id, 1000)):
+            bus.emit(
+                ticket_id,
+                "bench",
+                "llm_usage",
+                {"input_tokens": tokens, "output_tokens": 1},
+            )
 
         response = client.get("/api/v1/usage/summary")
 
@@ -463,6 +516,44 @@ class TestAuditEndpoint:
         body = response.json()
         assert healthy_id in body["by_ticket"]
         assert poisoned_id not in body["by_ticket"]
+        assert body["global"]["total_tokens"] == 11
+        assert body["global"]["llm_calls"] == 1
+        list_tickets.assert_called_once()
+        _assert_skip_warning(caplog, poisoned_id)
+
+    def test_usage_summary_skips_ticket_poisoned_after_listing(
+        self, client, monkeypatch, caplog
+    ) -> None:
+        from state_store.api import events as events_mod
+
+        events_mod.invalidate_summary_cache()
+        store = client.app.state.store
+        closed = store.create_ticket(
+            CreateTicketRequest(summary="closed", description="")
+        )
+        healthy = store.create_ticket(
+            CreateTicketRequest(summary="healthy", description="")
+        )
+        bus = client.app.state.event_bus
+        bus.emit(closed.id, "bench", "llm_usage", {"input_tokens": 1000})
+        bus.emit(healthy.id, "bench", "llm_usage", {"input_tokens": 10})
+        store.force_close(closed.id)
+        cached_usage = store.get_cached_usage_summary
+
+        def poison_then_read(ticket_id: str) -> dict | None:
+            assert ticket_id == closed.id
+            _persist_misbound_marker(client, ticket_id)
+            return cached_usage(ticket_id)
+
+        monkeypatch.setattr(store, "get_cached_usage_summary", poison_then_read)
+        response = client.get("/api/v1/usage/summary")
+        assert response.status_code == 200
+        assert set(response.json()["by_ticket"]) == {healthy.id}
+        assert response.json()["global"]["total_tokens"] == 10
+        assert any(
+            record.levelno == logging.WARNING and closed.id in record.getMessage()
+            for record in caplog.records
+        )
 
     def test_audit_filter_by_ticket(self, client):
         r1 = client.post(

@@ -107,7 +107,7 @@ async def event_stream(
 def _active_ticket_ids(store: Any) -> list[str]:
     """Return IDs of non-closed tickets."""
     try:
-        tickets = store.list_tickets()
+        tickets = store.list_tickets(skip_misbound=True)
         return [t.id for t in tickets if t.status.value != "closed"]
     except Exception:
         return []

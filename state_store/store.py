@@ -2928,28 +2928,11 @@ class TicketStore:
         ticket or approval raises ApprovalEnvelopeBindingError.  The marker is
         never repaired or cleared here.
         """
-        events = approval_audit_envelopes(
-            ticket.custom_fields["approval_requests"][approval_id]
+        return approval_audit_envelopes(
+            ticket.custom_fields["approval_requests"][approval_id],
+            approval_id,
+            ticket.id,
         )
-        for kind, event in events.items():
-            attributes = event.attributes
-            if kind == "audit":
-                legacy = (
-                    attributes.get("legacy_audit")
-                    if isinstance(attributes, dict)
-                    else None
-                )
-                attributes = legacy.get("data") if isinstance(legacy, dict) else None
-            if not isinstance(attributes, dict):
-                raise MalformedApprovalEnvelopeError()
-            bound_approval_id = attributes.get("approval_request_id")
-            if not isinstance(bound_approval_id, str) or not bound_approval_id.strip():
-                raise MalformedApprovalEnvelopeError()
-            if event.ticket_id != ticket.id or bound_approval_id != approval_id:
-                raise ApprovalEnvelopeBindingError(
-                    f"Cannot use approval {approval_id} on {ticket.id}: pending {kind} envelope identity mismatch"
-                )
-        return events
 
     def _validate_pending_approval_envelopes(self, ticket: Ticket) -> None:
         """Read-only binding validation of pending approval markers.

@@ -25,6 +25,7 @@ from agents.base import AgentAbortedError, HITLDriftError
 from agents.server_utils import build_skill_provider_async
 from paths import AGENTIC_PERF_HOME, LOCK_FILE, TRACE_SPOOL_DIR, resolve_state_store
 from providers.benchmark_identity import (
+    ApprovalEnvelopeBindingError,
     MalformedApprovalEnvelopeError,
     attempt_record,
     benchmark_intent_identity,
@@ -748,7 +749,9 @@ def _comparison_attempts(
 ) -> Iterator[tuple[str, str, dict]]:
     """Check consumed approvals newest first, including pre-upgrade executions."""
     _, _, record = legacy_identity
-    approvals = validation_approvals(fields, record["validation_id"]).values()
+    approvals = validation_approvals(
+        fields, record["validation_id"], ticket_id
+    ).values()
     seen = set()
     for approval in sorted(
         (item for item in approvals if item.get("consumed_at")),
@@ -1347,8 +1350,11 @@ async def _advance_plan(
                     blocker = (
                         f"Benchmark operation lookup failed ({type(exc).__name__})."
                     )
-                except MalformedApprovalEnvelopeError:
-                    blocker = "Invalid benchmark attempt evidence (malformed_approval)."
+                except (
+                    MalformedApprovalEnvelopeError,
+                    ApprovalEnvelopeBindingError,
+                ) as exc:
+                    blocker = f"Invalid benchmark attempt evidence ({exc.reason_code})."
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     blocker = "Invalid benchmark operation response."
             if comparison_receipt is None:

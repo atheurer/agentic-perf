@@ -145,7 +145,7 @@ def _find_dedup(
     """Check open tickets for a matching dedup key.  Returns ticket ID or None."""
     if dedup_key_value is None:
         return None
-    for ticket in store.list_tickets():
+    for ticket in store.list_tickets(skip_misbound=True):
         if ticket.status in {TicketStatus.CLOSED}:
             continue
         cf = ticket.custom_fields

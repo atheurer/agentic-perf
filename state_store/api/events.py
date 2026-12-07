@@ -500,16 +500,7 @@ def get_usage_summary(request: Request):
 
         event_bus = getattr(request.app.state, "event_bus", None)
         store = request.app.state.store
-        try:
-            tickets = store.list_tickets()
-        except ApprovalEnvelopeBindingError as exc:
-            # One misbound marker must not hide the whole aggregate: drop the
-            # offending ticket from the stats and keep the summary readable.
-            logger.warning(
-                "Usage summary excludes tickets with misbound approval audit markers: %s",
-                exc,
-            )
-            tickets = store.list_tickets(skip_misbound=True)
+        tickets = store.list_tickets(skip_misbound=True)
 
         empty_global = {
             "total_tokens": 0,
@@ -526,18 +517,24 @@ def get_usage_summary(request: Request):
         usage_by_ticket: dict[str, list[dict]] = defaultdict(list)
         uncached_closed: set[str] = set()
         active_ticket_ids: set[str] = set()
-        cached_by_ticket: dict[str, dict] = {}
+        cached_by_ticket: dict[str, dict | None] = {}
         for ticket in tickets:
+            cached = None
             if ticket.status == TicketStatus.CLOSED:
-                cached = store.get_cached_usage_summary(ticket.id)
+                try:
+                    cached = store.get_cached_usage_summary(ticket.id)
+                except ApprovalEnvelopeBindingError as exc:
+                    logger.warning(
+                        "Excluding %s from usage summary: %s", ticket.id, exc
+                    )
+                    continue
                 if cached is None:
                     cached = _closed_ticket_usage_cache.get(ticket.id)
-                if cached is not None:
-                    cached_by_ticket[ticket.id] = cached
-                else:
+                if cached is None:
                     uncached_closed.add(ticket.id)
             else:
                 active_ticket_ids.add(ticket.id)
+            cached_by_ticket[ticket.id] = cached
 
         live_ticket_ids = active_ticket_ids | uncached_closed
         for event in (
@@ -552,14 +549,13 @@ def get_usage_summary(request: Request):
         g_calls = 0
         g_cost = 0.0
 
-        for ticket in tickets:
-            tu = cached_by_ticket.get(ticket.id)
+        for ticket_id, tu in cached_by_ticket.items():
             if tu is None:
-                tu = _summarize_usage_events(usage_by_ticket.get(ticket.id, []))
-                if ticket.id in uncached_closed:
-                    _closed_ticket_usage_cache[ticket.id] = tu
+                tu = _summarize_usage_events(usage_by_ticket.get(ticket_id, []))
+                if ticket_id in uncached_closed:
+                    _closed_ticket_usage_cache[ticket_id] = tu
             if tu["llm_calls"] > 0:
-                by_ticket[ticket.id] = tu
+                by_ticket[ticket_id] = tu
                 g_tokens += tu["total_tokens"]
                 g_calls += tu["llm_calls"]
                 g_cost += tu["estimated_cost_usd"]

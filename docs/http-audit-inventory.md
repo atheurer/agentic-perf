@@ -99,20 +99,19 @@ marker after emission. If an event write fails, the next ticket lookup
 ticket lock before returning the approval. Repair validates the ticket and
 approval IDs on both envelopes before writing either. An identity mismatch
 (a valid, present ticket or approval ID differing from the ticket) leaves the
-marker in place and, from any route that reads the ticket
-(`GET /tickets/{id}`, `GET /tickets`, `GET /tickets/since/{seq}`, the approval
-and comment routes, `PATCH /fields`, `POST /transition`, ...), returns HTTP
-409 with one static structured detail, wrapped in FastAPI's standard error
-envelope: `{"detail": {"reason": "approval_envelope_binding_mismatch",
-"message": "..."}}`. The message names the ticket/approval identity mismatch
-(not the individual envelope) so callers can reconcile without parsing prose.
-Collection reads validate persisted markers read-only; they never repair,
-rewrite, or clear them.
+marker in place. Ticket reads and mutations that resolve the ticket (including
+approval and comment routes) return HTTP 409. Callers can branch on the status
+and the static `detail.reason` value `approval_envelope_binding_mismatch`.
+The server logs identify the ticket and approval.
 
-The aggregate `GET /usage/summary` must stay available, so it does not fail on
-an identity mismatch: the affected ticket is excluded from the aggregate and a
-warning is logged. Direct ticket reads still report the 409, so the conflict
-stays visible without taking the dashboard aggregate down.
+Both `GET /tickets` and `GET /tickets/since/{seq}` validate pending markers
+read-only and return 409 if any ticket in the selected set has a mismatch.
+A single misbound ticket, including a historical closed ticket, blocks the
+full dashboard list until its marker is repaired.
+
+Emergency stop-all, webhook deduplication, SSE follow-all, and usage summary
+skip misbound tickets and log a warning identifying each skipped ticket.
+They continue processing the healthy tickets.
 
 A ticket with a structurally malformed pending audit envelope (non-object
 `legacy_audit` or `data`, or a missing, mistyped, empty, or whitespace-only
@@ -124,3 +123,5 @@ repair succeeds. Execution and comparison validate the stored envelopes and
 approval entries before looking up any operation. A malformed envelope or
 non-object approval entry rejects execution with `malformed_approval` and
 pauses comparison for customer guidance.
+A misbound envelope rejects execution and pauses comparison with
+`approval_envelope_binding_mismatch` before operation lookup.

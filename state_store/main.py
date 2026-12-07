@@ -70,7 +70,7 @@ logger = logging.getLogger(__name__)
 # is bound to another ticket/approval. Every ticket-reading route maps the
 # underlying ApprovalEnvelopeBindingError to this exact body.
 APPROVAL_ENVELOPE_BINDING_CONFLICT: dict[str, str] = {
-    "reason": "approval_envelope_binding_mismatch",
+    "reason": ApprovalEnvelopeBindingError.reason_code,
     "message": (
         "persisted approval audit envelope is bound to a different ticket "
         "or approval; the approval marker was preserved — "
