@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -15,6 +16,7 @@ import pytest
 from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce, parse_tc_qdisc
 from agents.provisioning.server import (
     _HOST_RESULT_BYTES_LIMIT,
+    _OFFLOAD_FLAGS,
     _VERIFICATION_AGGREGATE_LIMIT,
     _awk_regex_escape,
     _banned_cpu_mask,
@@ -28,6 +30,7 @@ from agents.provisioning.server import (
     _irqbalance_socket_command,
     _parse_cpu_bitmap,
     _sanitize_host_result,
+    _truncate_json_prefix,
     _verification_diagnostic,
     tune_tcp,
 )
@@ -728,7 +731,7 @@ class TestTuneTcp:
             host="sut", interface="eth0", congestion_control="bbr", qdisc=kind
         )
         assert result["status"] == "error"
-        assert f"unsupported requested qdisc {kind!r}" in result["tc_qdisc"]["error"]
+        assert "unsupported requested qdisc;" in result["tc_qdisc"]["error"]
         assert not ssh.calls
 
     @pytest.mark.parametrize(
@@ -749,7 +752,7 @@ class TestTuneTcp:
             host="sut", interface=interface, qdisc=kind, preserve_multiqueue=preserve
         )
         assert result["status"] == "error"
-        assert f"unsupported requested qdisc {kind!r}" in result["errors"][0]
+        assert "unsupported requested qdisc;" in result["errors"][0]
         assert not ssh.calls
 
     async def test_extra_default_qdisc_validated_before_live_change(self) -> None:
@@ -1306,7 +1309,7 @@ class TestTuneTcp:
             "sut"
         ]
         nic_calls = (
-            ["ethtool -l eth0 2>&1", "ethtool -L eth0 combined 2 2>&1"]
+            ["ethtool -l eth0", "ethtool -L eth0 combined 2 2>&1"]
             if "channels" in nic
             else ["ethtool -G eth0 tx 256 2>&1"]
         )
@@ -1398,8 +1401,7 @@ class TestTuneTcp:
             ]
         )
         assert (
-            result.is_error
-            and "unsupported requested qdisc 'htb'" in result.content[0].text
+            result.is_error and "unsupported requested qdisc;" in result.content[0].text
         )
         assert not ssh.calls
 
@@ -1448,7 +1450,7 @@ class TestTuneTcp:
         self, initial_queues: int, live_queues: int
     ) -> None:
         show = "tc qdisc show dev eth0 2>&1"
-        channels = "ethtool -l eth0 2>&1"
+        channels = "ethtool -l eth0"
         resize = "ethtool -L eth0 combined 4 2>&1"
         queues = {f"8001:{i}": "fq_codel" for i in range(1, initial_queues + 1)}
         commands = []
@@ -8744,9 +8746,404 @@ def test_host_result_budget_hard_recheck_bounds_adversarial_shape() -> None:
         "warnings": [],
         "errors": [],
     }
+    result.update(errors=["read failed"], all_ok=False, interfaces={"eno1": "error"})
     for index in range(60):
         result[f"blob_{index}"] = [{"evidence": "A" * 2000} for _ in range(8)]
     bounded = _sanitize_host_result(result)
     assert bounded["status"] == "ok"
     assert "truncated" in bounded
     assert len(json.dumps(bounded, default=str)) <= _HOST_RESULT_BYTES_LIMIT
+    assert "hard" in bounded["truncated"]
+    assert bounded["errors"] == ["read failed"]
+    assert bounded["all_ok"] is False
+    assert bounded["interfaces"] == {"eno1": "error"}
+
+
+@pytest.mark.parametrize("cut", range(2, 6))
+def test_json_prefix_inside_unicode_escape(cut: int) -> None:
+    encoded = json.dumps("xé")
+    keep = encoded.index("\\") + cut
+    out = _truncate_json_prefix(encoded, keep)
+    assert re.search(r"\\u[0-9a-fA-F]{0,3}$", out) is None
+    assert out == '"x'
+
+
+@pytest.mark.parametrize("key", ["congestion_control", "qdisc"])
+async def test_tcp_rejects_casefolded_secret_before_ssh(monkeypatch, key: str) -> None:
+    secret = "ZzTopSecret"
+    TestTuneHostsBoundary._redactor(monkeypatch, "tests/tcp-token", secret)
+    ssh = MockSSHExecutor()
+    result = await make_handlers(ssh)["tune_tcp"](
+        host="sut", interface="eth0", **{"qdisc": "fq", key: secret}
+    )
+    assert result["status"] == "error" and not ssh.calls
+    assert secret.casefold() not in json.dumps(result).casefold()
+
+
+@pytest.mark.parametrize("tool", ["tune_nic", "tune_hosts", "verify_host_tuning"])
+async def test_long_registered_argument_never_exposes_prefix(
+    monkeypatch, tool: str
+) -> None:
+    secret = "ZzLongSecret" * 50
+    TestTuneHostsBoundary._redactor(monkeypatch, "tests/invalid-arg", secret)
+    pair = {"host": "sut", "interface": "eth0"}
+    args = {**pair, "ring_rx": secret}
+    if tool == "tune_hosts":
+        args = {"targets": [args]}
+    elif tool == "verify_host_tuning":
+        args = {**pair, "expected": {"coalesce": {"rx_usecs": secret}}}
+    result = await make_handlers(MockSSHExecutor())[tool](**args)
+    rendered = json.dumps(result)
+    assert "integer" in rendered
+    for fragment in (secret, secret[:32], secret[:64]):
+        assert fragment not in rendered
+
+
+async def test_long_invalid_contract_value_no_prefix(tuning_ticket) -> None:
+    secret = "ZzLongSecret" * 50
+    result = await make_handlers(MockSSHExecutor())["declare_tuning_contract"](
+        host="10.0.0.1",
+        interfaces={"eno1": {"coalesce": {"rx_usecs": secret}}},
+        reason="test",
+    )
+    assert result.is_error
+    error = result.content[0].text
+    assert "integer" in error and secret[:32] not in error
+
+
+async def test_offload_kernel_feature_spellings() -> None:
+    flags = {flag for flag in _OFFLOAD_FLAGS if "_" in flag} | {
+        "tx-udp_tnl-segmentation",
+        "tx-udp_tnl-csum-segmentation",
+        "rx-udp_tunnel-port-offload",
+        "tx-tcp-accecn-segmentation",
+        "tx-tunnel-remcsum-segmentation",
+        "rx-vlan-stag-filter",
+        "macsec-hw-offload",
+    }
+    ssh = MockSSHExecutor()
+    result = await make_handlers(ssh)["tune_nic"](
+        host="sut", interface="eth0", offloads=dict.fromkeys(flags, "on")
+    )
+    assert result["status"] == "ok"
+    assert {call["command"] for call in ssh.calls} == {
+        f"ethtool -K eth0 {flag} on 2>&1" for flag in flags
+    }
+
+
+@pytest.mark.parametrize("value", [1, 2, "bad"])
+async def test_coalesce_aliases_have_one_outcome(value: object) -> None:
+    ssh = MockSSHExecutor()
+    aliases = {"rx_usecs": 1, "RX-USECS": value, "rx-usecs": value}
+    result = await make_handlers(ssh)["tune_nic"](
+        host="sut", interface="eth0", coalesce=aliases
+    )
+    writes = [c["command"] for c in ssh.calls if "ethtool -C" in c["command"]]
+    if value == 1:
+        assert result["status"] == "ok" and writes == [
+            "ethtool -C eth0 rx-usecs 1 2>&1"
+        ]
+    else:
+        assert result["status"] == "error" and not writes
+        assert len(result["errors"]) == 1
+        assert ("integer" if value == "bad" else "conflicting") in result["errors"][0]
+
+
+@pytest.mark.parametrize("next_setting", [{"ring_rx": 32}, {"mtu": 9000}, {}])
+async def test_partial_channel_mutation_survives_transport_error(
+    next_setting: dict,
+) -> None:
+    ssh = MockSSHExecutor(results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)})
+    run = ssh.run
+    snapshots = []
+
+    async def interrupted(host: str, command: str, **kwargs) -> SSHResult:
+        if command.startswith(("ethtool -G", "nmcli connection modify")) or (
+            not next_setting and command.startswith("sysctl -n")
+        ):
+            raise ConnectionError("connection lost")
+        if command == "ethtool -l eth0" and kwargs.get("timeout") == 5:
+            snapshots.append(kwargs["mutating"])
+            return SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE)
+        return await run(host, command, **kwargs)
+
+    ssh.run = interrupted
+    result = await make_handlers(ssh)["tune_hosts"](
+        targets=[{"host": "sut", "interface": "eth0", "channels": 4, **next_setting}]
+    )
+    target = result["results"]["sut"]
+    assert target["status"] == "error" and "connection lost" in target["errors"]
+    assert target["steps"][0]["tune_nic"]["applied"] == ["channels: 1 → 4"]
+    failed = next(iter(target["steps"][-1].values()))
+    assert failed["mutation_state"] == "unknown"
+    assert failed["channels_after_failure"]["combined"]["current"] == 4
+    assert snapshots == [False]
+
+
+@pytest.mark.parametrize("tool", ["tune_nic", "verify_host_tuning"])
+async def test_channel_table_is_stdout_only(tool: str) -> None:
+    ssh = MockSSHExecutor()
+    run = ssh.run
+
+    async def separate_streams(host: str, command: str, **kwargs) -> SSHResult:
+        if command.startswith("ethtool -l "):
+            warning = "driver warning"
+            return SSHResult(
+                stdout=ETHTOOL_L_ONE_QUEUE + (warning if "2>&1" in command else ""),
+                stderr=warning,
+            )
+        return await run(host, command, **kwargs)
+
+    ssh.run = separate_streams
+    args = {"channels": 1} if tool == "tune_nic" else {"expected": {"channels": 1}}
+    result = await make_handlers(ssh)[tool](host="sut", interface="eth0", **args)
+    if tool == "tune_nic":
+        assert result["status"] == "ok"
+    else:
+        assert result["all_ok"] is True
+
+
+@pytest.mark.parametrize("kind", ["teql", "dualpi2"])
+async def test_diagnostic_only_qdisc_kinds(kind: str) -> None:
+    ssh = MockSSHExecutor(
+        results={"tc qdisc show": SSHResult(stdout=f"qdisc {kind} 0: root")}
+    )
+    handlers = make_handlers(ssh)
+    proof = await handlers["verify_host_tuning"](
+        host="sut", interface="eth0", expected={"qdisc": kind}
+    )
+    assert proof["all_ok"] and proof["checks"]["qdisc"]["expected"] == kind
+    assert (await handlers["tune_tcp"](host="sut", qdisc=kind))["status"] == "error"
+
+
+async def test_large_contract_records_full_gate_evidence(tuning_ticket) -> None:
+    from agents.provisioning.host_state import (
+        contract_hash,
+        evidence_field,
+        gate_for_ticket,
+    )
+    from tests.fake_rhel import FakeKernelStore
+    from tests.test_ethtool_flow_rules import _tcp4_table
+
+    host, iface = "10.0.0.1", "eno1"
+    queues = range(24)
+    xps = {q: [q] for q in queues}
+    rules = [{"flow_type": "tcp4", "queue": q, "dst_port": 443} for q in queues]
+    pattern = "eno1" + "(?:)" * 64
+    expected = {
+        "irq_cpus": list(range(32)),
+        "irq_name_pattern": pattern,
+        "irqbalance_mode": "ban_irq",
+        "xps": {str(q): cpus for q, cpus in xps.items()},
+        "flow_steering_rules": rules,
+    }
+    table = "Total 24 rules\n" + "".join(
+        _tcp4_table(action=f"Action: Direct to queue {q}")
+        .split("\n", 1)[1]
+        .replace("Filter: 5", f"Filter: {q}")
+        for q in queues
+    )
+    ssh = MockSSHExecutor(
+        results={
+            "basename $(readlink": SSHResult(stdout=""),
+            "awk -v pat": SSHResult(stdout="42\tPCI-MSI\teno1-TxRx-0\n"),
+            "/proc/irq/42/smp_affinity_list": SSHResult(stdout="0-31"),
+            "is-active irqbalance": SSHResult(stdout="inactive", exit_code=3),
+            "ls /sys/class/net/eno1/queues/": SSHResult(
+                stdout=" ".join(f"tx-{q}" for q in queues)
+            ),
+            "for d in": SSHResult(stdout=_xps_readback(xps)),
+            "ethtool -u": SSHResult(stdout=table),
+        }
+    )
+    handlers = make_handlers(ssh)
+    assert (
+        await handlers["declare_tuning_contract"](
+            host=host, interfaces={iface: expected}, reason="test"
+        )
+    )["status"] == "ok"
+    result = await handlers["verify_host_tuning"](
+        host=host, interface=iface, expected=expected
+    )
+    assert result["all_ok"] and result["evidence_recorded"], {
+        k: v for k, v in result["checks"].items() if v.get("ok") is False
+    }
+    assert "24 items total" in str(result["checks"]["flow_steering_rules"]["expected"])
+    cf = FakeKernelStore.custom_fields()
+    record = cf[evidence_field(host, iface)]["records"][-1]
+    assert record["contract_hash"] == contract_hash(expected)
+    cf["kernel_transitions"] = {
+        "1": {"hosts": {host: {"post_boot_id": record["boot_id"]}}}
+    }
+    decision = gate_for_ticket(cf, 1)[host]
+    assert decision["action"] == "ok", decision
+
+
+@pytest.mark.parametrize(
+    ("count", "write_fails"), [(1, False), (60, False), (60, True)]
+)
+async def test_direct_verification_bounds_irq_evidence(
+    monkeypatch, tuning_ticket, count: int, write_fails: bool
+) -> None:
+    from agents.provisioning import server
+    from providers.redaction import Redactor
+
+    secret = "ZzTopSecret"
+    redactor = Redactor()
+    redactor.register("PERF-TEST", "tests/affinity", secret)
+    monkeypatch.setattr(server, "get_shared_redactor", lambda: redactor)
+    ssh = MockSSHExecutor(
+        results={
+            "msi_irqs/": SSHResult(stdout=" ".join(map(str, range(1, count + 1)))),
+            "smp_affinity_list": SSHResult(stdout=secret + "q" * 2500),
+        }
+    )
+    if write_fails:
+
+        async def failed_patch(*args, **kwargs):
+            raise ValueError("store unavailable")
+
+        monkeypatch.setattr(server, "_patch_tuning_fields", failed_patch)
+    result = await make_handlers(ssh)["verify_host_tuning"](
+        host="10.0.0.1", interface="eno1", expected={"irq_cpus": [0]}
+    )
+    if write_fails:
+        assert result.is_error
+        result = json.loads(result.content[0].text)
+        assert "Evidence write failed" in result["error"]
+    rendered = json.dumps(result)
+    assert result["all_ok"] is False and result["evidence_recorded"] is (
+        not write_fails
+    )
+    assert secret.casefold() not in rendered.casefold()
+    assert len(rendered) <= _HOST_RESULT_BYTES_LIMIT
+    if count == 1:
+        assert "[REDACTED:" in result["checks"]["irq"]["cpu_affinity"]["1"]
+    else:
+        assert "truncated" in result
+
+
+@pytest.mark.parametrize("tool", ["tune_nic", "tune_tcp", "get_nic_state"])
+async def test_direct_tool_redacts_result_fields(monkeypatch, tool: str) -> None:
+    secret = "ZzSensitiveField"
+    TestTuneHostsBoundary._redactor(monkeypatch, "tests/direct", secret)
+    ssh = MockSSHExecutor(
+        results={"ip -o addr": SSHResult(stdout=f"2: eth0 inet {secret}")}
+    )
+    args = {"host": "sut", "interface": "eth0"}
+    if tool == "tune_nic":
+        args["interface"] = secret
+    elif tool == "tune_tcp":
+        args["extra_sysctls"] = {secret: "ok"}
+    result = await make_handlers(ssh)[tool](**args)
+    assert secret not in json.dumps(result)
+    assert "[REDACTED:" in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    ("key", "secret"), [("qdisc", "PfiFo_Fast"), ("congestion_control", "HighSpeed")]
+)
+async def test_registered_tcp_token_is_rejected_before_normalization(
+    monkeypatch, key, secret
+) -> None:
+    TestTuneHostsBoundary._redactor(monkeypatch, "tests/registered-token", secret)
+    ssh = MockSSHExecutor()
+    result = await make_handlers(ssh)["tune_tcp"](host="sut", **{key: secret})
+    assert result["status"] == "error" and not ssh.calls
+
+
+def test_argument_repr_redacts_before_escaping(monkeypatch) -> None:
+    from agents.provisioning.server import _bounded_argument_repr
+
+    secret = "AbCdSecret" * 12 + "\\tail"
+    TestTuneHostsBoundary._redactor(monkeypatch, "tests/escaping", secret)
+    for value in (secret, [secret], {"setting": secret}):
+        rendered = _bounded_argument_repr(value)
+        assert secret[:32] not in rendered and len(rendered) <= 80
+
+
+@pytest.mark.parametrize(
+    "response",
+    [SSHResult(exit_code=1, stderr="read failed"), SSHResult(stdout="garbage")],
+)
+async def test_failed_channel_snapshot_keeps_original_error(
+    monkeypatch, response
+) -> None:
+    from agents.provisioning import server
+
+    ssh = MockSSHExecutor(results={"ethtool -l": response})
+    monkeypatch.setattr(server, "_ssh", ssh)
+    snapshot = await server._channel_failure_snapshot("sut", "eth0")
+    assert ("read failed" if response.exit_code else "preamble") in snapshot["error"]
+
+
+def test_hard_budget_limits_nested_verdict_fields() -> None:
+    nested = {f"field{i}": ["😀" * 2000] * 4 for i in range(4)}
+    result = {
+        "status": "error",
+        "ok": False,
+        "errors": [nested] * 4,
+        "interfaces": nested,
+        "checks": ["x" * 2000] * 64,
+    }
+    bounded = _sanitize_host_result(result)
+    assert bounded["status"] == "error" and bounded["ok"] is False
+    assert len(json.dumps(bounded)) <= _HOST_RESULT_BYTES_LIMIT
+    assert bounded["interfaces"] == "[field omitted to fit host result budget]"
+
+
+def test_verdict_precedes_node_exhaustion() -> None:
+    result = {
+        "checks": {str(i): list(range(64)) for i in range(64)},
+        "all_ok": False,
+        "evidence_recorded": True,
+        "errors": ["failed"],
+        "interfaces": {"eth0": "error"},
+    }
+    bounded = _sanitize_host_result(result)
+    assert bounded["all_ok"] is False and bounded["evidence_recorded"] is True
+    assert bounded["errors"] == ["failed"] and bounded["interfaces"] == {
+        "eth0": "error"
+    }
+
+
+async def test_boot_warning_redacted_at_construction(monkeypatch) -> None:
+    from agents.provisioning import server
+
+    secret = "SecretInBootWarning"
+    TestTuneHostsBoundary._redactor(monkeypatch, "tests/boot", secret)
+    ssh = MockSSHExecutor()
+    run = ssh.run
+
+    async def fail_boot(host: str, command: str, **kwargs) -> SSHResult:
+        if "random/boot_id" in command:
+            raise ConnectionError(secret + "x" * 3000)
+        return await run(host, command, **kwargs)
+
+    ssh.run = fail_boot
+    make_handlers(ssh)
+    proof = await server._verify_host_tuning_one("sut", "eno1")
+    assert proof["warnings"]
+    assert all(secret not in w and len(w) <= 500 for w in proof["warnings"])
+
+
+@pytest.mark.parametrize("flag", ["-l", "-L"])
+async def test_channel_transport_failure_before_or_during_write(flag: str) -> None:
+    ssh = MockSSHExecutor(results={"ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)})
+    run = ssh.run
+
+    async def interrupted(host: str, command: str, **kwargs) -> SSHResult:
+        if command.startswith(f"ethtool {flag} ") and kwargs.get("timeout") != 5:
+            raise ConnectionError("connection lost")
+        return await run(host, command, **kwargs)
+
+    ssh.run = interrupted
+    result = await make_handlers(ssh)["tune_nic"](
+        host="sut", interface="eth0", channels=4
+    )
+    assert result["status"] == "error" and result["applied"] == []
+    if flag == "-L":
+        assert result["mutation_state"] == "unknown"
+        assert result["channels_after_failure"]["combined"]["current"] == 1
+    else:
+        assert "mutation_state" not in result and "channels_after_failure" not in result

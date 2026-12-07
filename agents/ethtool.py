@@ -631,9 +631,8 @@ def parse_ethtool_channels(
     duplicate key within a section, a repeated section header, a repeated or
     arbitrary preamble line, a setting outside a section, or a malformed number
     fails closed with ``ValueError``. One standard ``Channel parameters for
-    <dev>:`` preamble is accepted because the real tool emits it. That stops a
-    valid table with appended garbage, duplicate keys or repeated sections from
-    being treated as a usable channel table (#1536). Mixed combined-vs-rx/tx
+    <dev>:`` preamble must precede the sections. Pass stdout separately from stderr
+    so driver warnings cannot invalidate a successful table. Mixed combined-vs-rx/tx
     forms are accepted here; their consistency is validated by the caller's
     channel-table check.
     """
@@ -646,6 +645,12 @@ def parse_ethtool_channels(
         line = raw.strip()
         if not line:
             continue
+        if (
+            strict
+            and not preamble_seen
+            and not line.startswith("Channel parameters for ")
+        ):
+            raise ValueError("missing channel parameters preamble before table")
         if line.startswith("Pre-set maximums:"):
             if strict:
                 if line != "Pre-set maximums:":
@@ -703,6 +708,8 @@ def parse_ethtool_channels(
         entry = result.setdefault(key, {"current": None, "max": None})
         if section is not None:
             entry[section] = number
+    if strict and not preamble_seen:
+        raise ValueError("missing channel parameters preamble")
     return result
 
 

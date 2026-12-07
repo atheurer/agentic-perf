@@ -70,6 +70,7 @@ KNOWN_QDISCS = frozenset(
         "codel",
         "drr",
         "dsmark",
+        "dualpi2",
         "etf",
         "ets",
         "fq",
@@ -98,6 +99,7 @@ KNOWN_QDISCS = frozenset(
         "skbprio",
         "taprio",
         "tbf",
+        "teql",
     }
 )
 KNOWN_CONGESTION_CONTROLS = frozenset(
@@ -453,12 +455,11 @@ COALESCE_ARG_MAX = 10**12
 CHANNEL_COUNT_MAX = 65536
 
 
-def _bounded_repr(value: Any, limit: int = 80) -> str:
-    """Return a short repr for error messages without echoing hostile input."""
-    text = repr(value)
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "...[truncated]"
+def _value_descriptor(value: Any) -> str:
+    """Describe invalid JSON input without access to ticket-scoped redaction."""
+    if isinstance(value, (str, list, dict)):
+        return f"<{type(value).__name__} of length {len(value)}>"
+    return f"<{type(value).__name__} value>"
 
 
 def coalesce_argument(key: str, value: Any) -> str:
@@ -469,17 +470,19 @@ def coalesce_argument(key: str, value: Any) -> str:
         if isinstance(value, str) and value.strip().lower() in ("on", "off"):
             return value.strip().lower()
         raise ValueError(
-            f"{key} must be 'on'/'off' or a boolean, got {_bounded_repr(value)}"
+            f"{key} must be 'on'/'off' or a boolean, got {_value_descriptor(value)}"
         )
     if isinstance(value, bool):
-        raise ValueError(f"{key} must be an integer, got {_bounded_repr(value)}")
+        raise ValueError(f"{key} must be an integer, got {_value_descriptor(value)}")
     if isinstance(value, int):
         if value < 0:
-            raise ValueError(f"{key} must be non-negative, got {_bounded_repr(value)}")
+            raise ValueError(
+                f"{key} must be non-negative, got {_value_descriptor(value)}"
+            )
         if value >= COALESCE_ARG_MAX:
             raise ValueError(
                 f"{key} must be less than {COALESCE_ARG_MAX}, "
-                f"got {_bounded_repr(value)}"
+                f"got {_value_descriptor(value)}"
             )
         return str(value)
     if isinstance(value, str):
@@ -487,17 +490,19 @@ def coalesce_argument(key: str, value: Any) -> str:
             number = int(value.strip())
         except ValueError:
             raise ValueError(
-                f"{key} must be an integer, got {_bounded_repr(value)}"
+                f"{key} must be an integer, got {_value_descriptor(value)}"
             ) from None
         if number < 0:
-            raise ValueError(f"{key} must be non-negative, got {_bounded_repr(number)}")
+            raise ValueError(
+                f"{key} must be non-negative, got {_value_descriptor(number)}"
+            )
         if number >= COALESCE_ARG_MAX:
             raise ValueError(
                 f"{key} must be less than {COALESCE_ARG_MAX}, "
-                f"got {_bounded_repr(number)}"
+                f"got {_value_descriptor(number)}"
             )
         return str(number)
-    raise ValueError(f"{key} must be an integer, got {_bounded_repr(value)}")
+    raise ValueError(f"{key} must be an integer, got {_value_descriptor(value)}")
 
 
 def _integer(value: Any) -> int:

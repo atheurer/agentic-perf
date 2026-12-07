@@ -546,7 +546,8 @@ async def test_sysctl_and_final_verification_reads_are_audited_and_redacted(
         ):
             assert call.kwargs.get("mutating") is False, command
     assert commands.count("ethtool -c eth0 2>&1") == 4
-    assert commands.count("ethtool -l eth0 2>&1") == 3
+    assert commands.count("ethtool -l eth0") == 2
+    assert commands.count("ethtool -l eth0 2>&1") == 1
     assert commands.count("ip -o addr show dev eth0 2>/dev/null") == 2
     assert {
         "ip link show dev eth0 2>/dev/null",

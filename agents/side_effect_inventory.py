@@ -277,6 +277,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/provisioning/server.py", "_reset_irq_pinning_one", "ssh"),
     ("agents/provisioning/server.py", "_resolve_target_cpus", "ssh"),
     ("agents/provisioning/server.py", "_select_default_kernel_one", "ssh"),
+    ("agents/provisioning/server.py", "_channel_failure_snapshot", "ssh"),
     ("agents/provisioning/server.py", "_tune_nic_one", "ssh"),
     ("agents/provisioning/server.py", "_tune_tcp_one", "ssh"),
     ("agents/provisioning/server.py", "_update_install_one", "ssh"),
@@ -2315,6 +2316,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/provisioning/server.py:_select_default_kernel_one",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_channel_failure_snapshot", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_channel_failure_snapshot",
         "2027-12-31",
     ),
     ("agents/provisioning/server.py", "_tune_nic_one", "ssh"): (

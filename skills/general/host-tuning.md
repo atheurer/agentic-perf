@@ -15,6 +15,11 @@ Settings scoped to a specific network interface via ethtool:
   keys are touched and the result carries parsed before/after blocks. Fields a
   driver reports as `n/a` mean "not applicable", not "failed".
 
+Channel changes and verification parse the channel table from stdout. A successful
+read may also emit driver warnings on stderr. If a tuning command loses its
+connection, inspect the completed steps and `channels_after_failure` before
+retrying a result marked `mutation_state="unknown"`.
+
 **XPS (TX packet steering)** is not an ethtool knob: it is per-tx-queue
 `/sys/class/net/<if>/queues/tx-N/xps_cpus`. Use `configure_xps` after the
 channel count is set. It does the CPU->bitmap math server-side, decodes every

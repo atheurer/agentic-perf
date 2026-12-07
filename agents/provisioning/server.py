@@ -36,7 +36,7 @@ import re
 import shlex
 import sys
 import textwrap
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from pathlib import Path
@@ -2622,6 +2622,21 @@ async def open_firewall_port(
     )
 
 
+async def _channel_failure_snapshot(host: str, interface: str) -> dict:
+    """One time-limited read after an ambiguous mutation. Never retry a write."""
+    try:
+        read = await _ssh.run(
+            host, f"ethtool -l {shlex.quote(interface)}", timeout=5, mutating=False
+        )
+        if read.exit_code:
+            return {"error": _diagnostic_text(read.stderr or read.stdout)}
+        return _sanitize_diagnostic_value(
+            parse_ethtool_channels(read.stdout, strict=True)
+        )
+    except Exception as exc:
+        return {"error": _diagnostic_text(str(exc) or type(exc).__name__)}
+
+
 async def _tune_nic_one(
     host: str,
     interface: str,
@@ -2751,6 +2766,9 @@ async def _tune_nic_one(
             errors.append(_diagnostic_text("coalesce must be a mapping"))
         else:
             unsupported_keys = 0
+            fields: dict[str, str] = {}
+            invalid_fields: dict[str, str] = {}
+            conflict = False
             for key, value in coalesce.items():
                 if not isinstance(key, str):
                     unsupported_keys += 1
@@ -2764,8 +2782,16 @@ async def _tune_nic_one(
                 try:
                     token = _coalesce_argument(normalized_key, value)
                 except ValueError as exc:
-                    errors.append(_diagnostic_text(str(exc)))
+                    invalid_fields.setdefault(
+                        normalized_key, _diagnostic_text(str(exc))
+                    )
                     continue
+                if fields.setdefault(normalized_key, token) != token:
+                    conflict = True
+            errors.extend(invalid_fields.values())
+            if conflict:
+                errors.append("ethtool -C conflicting values for one coalesce field")
+            for normalized_key, token in fields.items():
                 coalesce_parts.extend([_COALESCE_ARGS[normalized_key], token])
                 coalesce_display_parts.extend(
                     [
@@ -2779,123 +2805,154 @@ async def _tune_nic_one(
                     message += f" ({unsupported_keys} keys)"
                 errors.append(_diagnostic_text(message))
 
-    if channels is not None and not errors:
-        # Read the current channel count. A failed read must fail closed: issuing
-        # ethtool -L without a validated live value can shrink a running NIC or
-        # apply an absurd count (#1536).
-        r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
-        if r.exit_code != 0:
-            errors.append(
-                _diagnostic_text(
-                    f"ethtool -l failed, channels left unchanged: {r.stdout.strip()}"
-                )
-            )
-        else:
-            try:
-                channel_info = parse_ethtool_channels(r.stdout, strict=True)
-            except ValueError as exc:
-                detail = r.stdout.strip() or "<empty output>"
+    failure = {}
+    mutation_attempted = False
+    try:
+        if channels is not None and not errors:
+            # Read the current channel count. A failed read must fail closed: issuing
+            # ethtool -L without a validated live value can shrink a running NIC or
+            # apply an absurd count (#1536).
+            r = await _ssh.run(host, f"ethtool -l {quoted}", mutating=False)
+            if r.exit_code != 0:
                 errors.append(
                     _diagnostic_text(
-                        "ethtool -l output could not be parsed into a usable "
-                        "channel count, channels left unchanged: "
-                        f"{exc}: {detail}"
+                        f"ethtool -l failed, channels left unchanged: {(r.stderr or r.stdout).strip()}"
                     )
                 )
-                channel_info = None
-            if channel_info is not None:
-                before_channels, channel_max, channel_error = _channel_table(
-                    channel_info
-                )
-                if channel_error is not None:
+            else:
+                try:
+                    channel_info = parse_ethtool_channels(r.stdout, strict=True)
+                except ValueError as exc:
                     detail = r.stdout.strip() or "<empty output>"
                     errors.append(
                         _diagnostic_text(
                             "ethtool -l output could not be parsed into a usable "
-                            f"channel count, channels left unchanged: "
-                            f"{channel_error}: {detail}"
+                            "channel count, channels left unchanged: "
+                            f"{exc}: {detail}"
                         )
                     )
-                elif channel_max is not None and channels > channel_max:
-                    errors.append(
-                        _diagnostic_text(
-                            f"channels {channels} exceeds ethtool -l maximum "
-                            f"{channel_max}, channels left unchanged"
-                        )
+                    channel_info = None
+                if channel_info is not None:
+                    before_channels, channel_max, channel_error = _channel_table(
+                        channel_info
                     )
-                elif channels != before_channels:
-                    r2 = await _ssh.run(
-                        host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
-                    )
-                    if r2.exit_code == 0:
-                        applied.append(
+                    if channel_error is not None:
+                        detail = r.stdout.strip() or "<empty output>"
+                        errors.append(
                             _diagnostic_text(
-                                f"channels: {before_channels} → {channels}"
+                                "ethtool -l output could not be parsed into a usable "
+                                f"channel count, channels left unchanged: "
+                                f"{channel_error}: {detail}"
                             )
+                        )
+                    elif channel_max is not None and channels > channel_max:
+                        errors.append(
+                            _diagnostic_text(
+                                f"channels {channels} exceeds ethtool -l maximum "
+                                f"{channel_max}, channels left unchanged"
+                            )
+                        )
+                    elif channels != before_channels:
+                        mutation_attempted = True
+                        r2 = await _ssh.run(
+                            host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
+                        )
+                        if r2.exit_code == 0:
+                            applied.append(
+                                _diagnostic_text(
+                                    f"channels: {before_channels} → {channels}"
+                                )
+                            )
+                        else:
+                            errors.append(
+                                _diagnostic_text(
+                                    f"ethtool -L failed: {r2.stdout.strip()}"
+                                )
+                            )
+                    else:
+                        applied.append(
+                            _diagnostic_text(f"channels: already {channels}")
+                        )
+
+        if coalesce_parts and not errors:
+            rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
+            if rb.exit_code != 0:
+                errors.append(
+                    _diagnostic_text(
+                        f"ethtool -c read-back failed: {rb.stdout.strip()}"
+                    )
+                )
+            else:
+                coalesce_before = _sanitize_coalesce(parse_ethtool_coalesce(rb.stdout))
+                mutation_attempted = True
+                rc = await _ssh.run(
+                    host, f"ethtool -C {quoted} {shlex.join(coalesce_parts)} 2>&1"
+                )
+                if rc.exit_code == 0:
+                    applied.append(
+                        _diagnostic_text(
+                            f"coalesce: {' '.join(coalesce_display_parts)}"
+                        )
+                    )
+                    ra = await _ssh.run(
+                        host, f"ethtool -c {quoted} 2>&1", mutating=False
+                    )
+                    if ra.exit_code == 0:
+                        coalesce_after = _sanitize_coalesce(
+                            parse_ethtool_coalesce(ra.stdout)
                         )
                     else:
                         errors.append(
-                            _diagnostic_text(f"ethtool -L failed: {r2.stdout.strip()}")
+                            _diagnostic_text(
+                                f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                            )
                         )
                 else:
-                    applied.append(_diagnostic_text(f"channels: already {channels}"))
-
-    if coalesce_parts and not errors:
-        rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
-        if rb.exit_code != 0:
-            errors.append(
-                _diagnostic_text(f"ethtool -c read-back failed: {rb.stdout.strip()}")
-            )
-        else:
-            coalesce_before = _sanitize_coalesce(parse_ethtool_coalesce(rb.stdout))
-            rc = await _ssh.run(
-                host, f"ethtool -C {quoted} {shlex.join(coalesce_parts)} 2>&1"
-            )
-            if rc.exit_code == 0:
-                applied.append(
-                    _diagnostic_text(f"coalesce: {' '.join(coalesce_display_parts)}")
-                )
-                ra = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
-                if ra.exit_code == 0:
-                    coalesce_after = _sanitize_coalesce(
-                        parse_ethtool_coalesce(ra.stdout)
+                    errors.append(
+                        _diagnostic_text(f"ethtool -C failed: {rc.stdout.strip()}")
                     )
+
+        # Ring buffers (already validated above; apply only when nothing failed).
+        if ring_parts and not errors:
+            mutation_attempted = True
+            r3 = await _ssh.run(
+                host, f"ethtool -G {quoted} {shlex.join(ring_parts)} 2>&1"
+            )
+            if r3.exit_code == 0:
+                applied.append(f"ring buffers: {' '.join(ring_parts)}")
+            else:
+                errors.append(
+                    _diagnostic_text(f"ethtool -G failed: {r3.stdout.strip()}")
+                )
+
+        # Offloads (finite flag/value domain, validated before mutation)
+        if not errors and offload_parts:
+            for flag, token in offload_parts:
+                mutation_attempted = True
+                r4 = await _ssh.run(
+                    host,
+                    f"ethtool -K {quoted} {shlex.quote(flag)} {shlex.quote(token)} 2>&1",
+                )
+                if r4.exit_code == 0:
+                    applied.append(f"offload {flag}={token}")
                 else:
                     errors.append(
                         _diagnostic_text(
-                            f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                            f"ethtool -K {flag}={token} failed: {r4.stdout.strip()}"
                         )
                     )
-            else:
-                errors.append(
-                    _diagnostic_text(f"ethtool -C failed: {rc.stdout.strip()}")
-                )
-
-    # Ring buffers (already validated above; apply only when nothing failed).
-    if ring_parts and not errors:
-        r3 = await _ssh.run(host, f"ethtool -G {quoted} {shlex.join(ring_parts)} 2>&1")
-        if r3.exit_code == 0:
-            applied.append(f"ring buffers: {' '.join(ring_parts)}")
-        else:
-            errors.append(_diagnostic_text(f"ethtool -G failed: {r3.stdout.strip()}"))
-
-    # Offloads (finite flag/value domain, validated before mutation)
-    if not errors and offload_parts:
-        for flag, token in offload_parts:
-            r4 = await _ssh.run(
-                host,
-                f"ethtool -K {quoted} {shlex.quote(flag)} {shlex.quote(token)} 2>&1",
-            )
-            if r4.exit_code == 0:
-                applied.append(f"offload {flag}={token}")
-            else:
-                errors.append(
-                    _diagnostic_text(
-                        f"ethtool -K {flag}={token} failed: {r4.stdout.strip()}"
-                    )
-                )
+    except Exception as exc:
+        errors.append(_diagnostic_text(str(exc) or type(exc).__name__))
+        if mutation_attempted:
+            failure = {
+                "mutation_state": "unknown",
+                "channels_after_failure": await _channel_failure_snapshot(
+                    host, interface
+                ),
+            }
 
     result = {
+        **failure,
         "host": host,
         "interface": interface,
         "status": "error" if errors else "ok",
@@ -2950,8 +3007,10 @@ async def tune_nic(
     size cap."""
     await _ensure_init()
     return json.dumps(
-        await _tune_nic_one(
-            host, interface, channels, ring_rx, ring_tx, offloads, coalesce
+        _sanitize_host_result(
+            await _tune_nic_one(
+                host, interface, channels, ring_rx, ring_tx, offloads, coalesce
+            )
         )
     )
 
@@ -3378,7 +3437,12 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
             if family in fields:
                 index = fields.index(family)
                 if index + 1 < len(fields):
-                    addresses.append({"family": family, "address": fields[index + 1]})
+                    addresses.append(
+                        {
+                            "family": family,
+                            "address": _diagnostic_text(fields[index + 1]),
+                        }
+                    )
                 break
     result["addresses"] = addresses
     result["warnings"] = warnings
@@ -4070,6 +4134,10 @@ _OFFLOAD_FLAGS = frozenset(
         "tx-udp-segmentation",
         "tx-sctp-segmentation",
         "tx-esp-segmentation",
+        "tx-tcp-accecn-segmentation",
+        "tx-tunnel-remcsum-segmentation",
+        "rx-vlan-stag-filter",
+        "macsec-hw-offload",
         "fcoe-mtu",
         "l2-fwd-offload",
         "hw-tc-offload",
@@ -4114,7 +4182,14 @@ _HOST_RESULT_BYTES_LIMIT = 64 * 1024
 # Keep the pass/fail verdict and its reason visible when a detail dict is too
 # large to render whole; noise like qdisc leaf lists can be elided instead.
 _VERIFICATION_PRIORITY_KEYS = ("ok", "error", "all_ok")
-_BOUNDARY_PRIORITY_KEYS = ("status", "ok", "error", "reason_code")
+_BOUNDARY_PRIORITY_KEYS = (
+    "status",
+    "ok",
+    "error",
+    "reason_code",
+    "all_ok",
+    "evidence_recorded",
+)
 
 
 def _diagnostic_text(value: Any, limit: int = _DIAGNOSTIC_LIMIT) -> str:
@@ -4166,10 +4241,12 @@ def _bounded_json_text(text: str, limit: int) -> str:
 
 def _bounded_argument_repr(value: Any, limit: int = 80) -> str:
     """Return a short repr for caller-supplied arguments in error messages."""
-    text = repr(value)
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "...[truncated]"
+    # repr can escape a quote or backslash inside a registered string.
+    if isinstance(value, str):
+        value = _diagnostic_text(value, limit=limit)
+    elif isinstance(value, (dict, list)):
+        return f"<{type(value).__name__} of length {len(value)}>"
+    return _diagnostic_text(repr(value), limit=limit)
 
 
 def _normalize_offload_flag(flag: Any) -> str | None:
@@ -4178,7 +4255,10 @@ def _normalize_offload_flag(flag: Any) -> str | None:
         return None
     # Avoid ``str.replace``: the sensitive-capability scanner treats any
     # ``.replace`` call as ``os.replace`` and would flag this as filesystem I/O.
-    token = re.sub("_", "-", flag.strip().casefold())
+    token = flag.strip().casefold()
+    if token in _OFFLOAD_FLAGS:
+        return token
+    token = re.sub("_", "-", token)
     if not token or len(token) > _OFFLOAD_KEY_LIMIT:
         return None
     return token if token in _OFFLOAD_FLAGS else None
@@ -4211,6 +4291,8 @@ def _sanitize_diagnostic_key(value: Any) -> str:
     sanitized = _diagnostic_text(raw, limit=_DIAGNOSTIC_KEY_LIMIT)
     # Different raw keys can redact to different registered paths. Collapse
     # them to one stable marker so callers can de-duplicate deterministically.
+    if sanitized == "unsupported:[REDACTED:key]":
+        return sanitized
     return "[REDACTED:key]" if "[REDACTED:" in sanitized else sanitized
 
 
@@ -4328,7 +4410,7 @@ def _compact_step_result(step: Any) -> Any:
     if not isinstance(payload, dict):
         return {name: "...[step payload compacted to fit host result budget]"}
     compact: dict[str, Any] = {}
-    for key in (*_BOUNDARY_PRIORITY_KEYS, "all_ok", "errors"):
+    for key in (*_BOUNDARY_PRIORITY_KEYS, "errors", "mutation_state"):
         if key in payload:
             compact[key] = payload[key]
     compact["..."] = "[step payload compacted to fit host result budget]"
@@ -4388,37 +4470,38 @@ def _enforce_host_result_budget(result: Any) -> Any:
     # short list of huge dicts). Keep only a bounded verdict skeleton, always
     # with a marker, so the returned payload can never exceed the budget no
     # matter how the input is shaped (#1536).
-    skeleton: dict[str, Any] = {}
-    for key in ("host", "status", "ok", "error"):
-        if key not in bounded:
-            continue
-        value = bounded[key]
-        if isinstance(value, str):
-            value = _diagnostic_text(value)
-        elif isinstance(value, list):
-            value = [
-                _diagnostic_text(item) if isinstance(item, str) else item
-                for item in value[:8]
-            ]
-        elif isinstance(value, dict):
-            value = _sanitize_diagnostic_value(value, depth_limit=2, render_limit=8)
-        skeleton[key] = value
+    skeleton = {
+        key: _sanitize_diagnostic_value(
+            bounded[key], depth_limit=2, render_limit=4, string_limit=120
+        )
+        for key in (
+            "host",
+            "interface",
+            "status",
+            "ok",
+            "all_ok",
+            "evidence_recorded",
+            "error",
+            "errors",
+            "interfaces",
+        )
+        if key in bounded
+    }
+    for key, value in skeleton.items():
+        if _serialized_size(value) > 4096:
+            skeleton[key] = "[field omitted to fit host result budget]"
     skeleton["truncated"] = (
-        f"...[host result truncated to hard {_HOST_RESULT_BYTES_LIMIT} byte "
-        "limit; status/ok/error preserved]"
+        f"...[host result truncated to hard {_HOST_RESULT_BYTES_LIMIT} byte limit]"
     )
-    if _serialized_size(skeleton) > _HOST_RESULT_BYTES_LIMIT:
-        # Scalar verdicts above are bounded; this only triggers for a truly
-        # pathological shape, so keep just the status and the marker.
-        skeleton = {
-            "status": bounded.get("status"),
-            "truncated": skeleton["truncated"],
-        }
     return skeleton
 
 
 def _sanitize_host_result(result: Any) -> Any:
     """Apply the one systemic sanitizer and the per-host size budget."""
+    if isinstance(result, dict):
+        # Render verdicts before verbose evidence can exhaust the shared node budget.
+        priority = (*_BOUNDARY_PRIORITY_KEYS, "interfaces", "errors")
+        result = {**{k: result[k] for k in priority if k in result}, **result}
     return _enforce_host_result_budget(_sanitize_boundary(result))
 
 
@@ -4783,7 +4866,7 @@ def _known_expectation_token(key: str, value: object) -> str | None:
 def _validate_tcp_qdisc(qdisc: object) -> None:
     if not isinstance(qdisc, str) or qdisc not in _SUPPORTED_TCP_QDISCS:
         raise ValueError(
-            f"unsupported requested qdisc {qdisc!r}; "
+            f"unsupported requested qdisc; "
             f"supported kinds: {', '.join(sorted(_SUPPORTED_TCP_QDISCS))}"
         )
 
@@ -5142,11 +5225,16 @@ async def _tune_tcp_one(
 
     tc_result: dict = {}
     try:
+        if congestion_control is not None:
+            congestion_control = _known_expectation_token(
+                "congestion_control", congestion_control
+            )
+            if congestion_control is None:
+                raise ValueError("unsupported requested congestion control")
         if extra_sysctls and "net.core.default_qdisc" in extra_sysctls:
             _validate_tcp_qdisc(extra_sysctls["net.core.default_qdisc"])
         if qdisc is not None:
-            if isinstance(qdisc, str):
-                qdisc = qdisc.strip().casefold()
+            qdisc = _known_expectation_token("qdisc", qdisc)
             _validate_tcp_qdisc(qdisc)
             preserve = _parse_preserve_multiqueue(preserve_multiqueue)
             if interface:
@@ -5174,7 +5262,6 @@ async def _tune_tcp_one(
 
     sysctls: dict[str, str] = {}
     if congestion_control:
-        congestion_control = congestion_control.strip().casefold()
         sysctls["net.ipv4.tcp_congestion_control"] = congestion_control
     if qdisc:
         # net.core.default_qdisc only affects newly-created interfaces;
@@ -5260,15 +5347,17 @@ async def tune_tcp(
     """
     await _ensure_init()
     return json.dumps(
-        await _tune_tcp_one(
-            host,
-            interface,
-            congestion_control,
-            qdisc,
-            rmem_max,
-            wmem_max,
-            extra_sysctls,
-            preserve_multiqueue=preserve_multiqueue,
+        _sanitize_host_result(
+            await _tune_tcp_one(
+                host,
+                interface,
+                congestion_control,
+                qdisc,
+                rmem_max,
+                wmem_max,
+                extra_sysctls,
+                preserve_multiqueue=preserve_multiqueue,
+            )
         )
     )
 
@@ -6784,7 +6873,7 @@ async def _verify_host_tuning_one(
                 host, "cat /proc/sys/kernel/random/boot_id 2>&1", mutating=False
             )
         except Exception as exc:
-            warnings.append(f"boot id read failed: {exc}")
+            warnings.append(_diagnostic_text(f"boot id read failed: {exc}"))
             return None
         value = result.stdout.strip().lower()
         return value if result.exit_code == 0 and valid_boot_id(value) else None
@@ -7053,15 +7142,15 @@ async def _verify_host_tuning_one(
     # NIC channel count. Enforce max/current consistency only when the ticket
     # declares channels; keep the read best-effort otherwise so a failed probe
     # cannot turn an unrelated verification into a channel failure.
-    r = await _ssh.run(
-        host, f"ethtool -l {shlex.quote(interface)} 2>&1", mutating=False
-    )
+    r = await _ssh.run(host, f"ethtool -l {shlex.quote(interface)}", mutating=False)
     expected_channels = exp.get("channels")
     actual_channels: int | None = None
     channel_error: str | None = None
     if r.exit_code != 0:
         if expected_channels is not None:
-            channel_error = _diagnostic_text(f"ethtool -l failed: {r.stdout.strip()}")
+            channel_error = _diagnostic_text(
+                f"ethtool -l failed: {(r.stderr or r.stdout).strip()}"
+            )
     else:
         # Strict parse: a valid table with appended garbage, duplicate keys or
         # repeated sections cannot authorize a pass (#1536).
@@ -7421,7 +7510,9 @@ async def _verify_host_tuning_one(
                         banned = sorted(_mask_cpus(mask))
                         if configured != set(banned):
                             warnings.append(
-                                f"irqbalance config CPUs {sorted(configured)} differ from effective CPUs {banned}"
+                                _diagnostic_text(
+                                    f"irqbalance config CPUs {sorted(configured)} differ from effective CPUs {banned}"
+                                )
                             )
                         ib_check["banned_cpus"] = banned
                         required = declared_cpus
@@ -7456,16 +7547,19 @@ async def _verify_host_tuning_one(
         "address": "require_address",
         "irqbalance": "irqbalance_mode",
     }
+    # Display expectations may contain truncation markers. Only the full
+    # contract values can establish coverage in the durable record.
     for name, check in checks.items():
         if check.get("expected") is None:
             continue
         if name == "irqbalance" and not check["ok"]:
             continue
         if name == "irq":
-            element_values.update(check["expected"])
+            element_values.update((key, exp[key]) for key in check["expected"])
         else:
             # An exact address assertion is stronger than address presence.
-            element_values.setdefault(aliases.get(name, name), check["expected"])
+            key = aliases.get(name, name)
+            element_values.setdefault(key, exp[key])
     supported = set(element_values) | {
         *QDISC_TOPOLOGY_KEYS,
         "require_address",
@@ -7757,7 +7851,9 @@ async def _record_tuning_verification(
         if phase != "awaiting_provision":
             result["evidence_recorded"] = False
             result["warnings"].append(
-                f"Live verification only in {phase}; evidence is recorded during provisioning."
+                _diagnostic_text(
+                    f"Live verification only in {phase}; evidence is recorded during provisioning."
+                )
             )
             return True
         host = canonical_host(host, ticket["custom_fields"])
@@ -7808,13 +7904,13 @@ async def _record_tuning_verification(
             applied_revisions[field] = response["custom_fields"][field]["revision"]
     except Exception as exc:
         logger.warning("Could not record tuning verification for %s: %s", host, exc)
-        result.update(all_ok=False, evidence_recorded=False)
-        result["checks"]["evidence_recorded"] = {
-            "ok": False,
-            "error": "Topology contract write failed; retry tune_hosts."
+        error = (
+            "Topology contract write failed; retry tune_hosts."
             if applied_revisions is not None
-            else "Evidence write failed; retry verification.",
-        }
+            else "Evidence write failed; retry verification."
+        )
+        result.update(all_ok=False, evidence_recorded=False, error=error)
+        result["checks"]["evidence_recorded"] = {"ok": False, "error": error}
         return False
     result["evidence_recorded"] = True
     try:
@@ -7894,7 +7990,7 @@ async def verify_host_tuning(
             }
         )
     await _record_tuning_verification(result, expected)
-    return json.dumps(result)
+    return json.dumps(_sanitize_host_result(result))
 
 
 @mcp.tool()
@@ -8137,7 +8233,7 @@ async def tune_hosts(
             return json.dumps(declaration)
         declaration_warnings = declaration["warnings"]
 
-    async def _tune_one(t: dict) -> dict:
+    async def _tune_one(t: dict, steps: list, errors: list) -> dict:
         h = t.get("host", "")
         iface = t.get("interface", "")
         qdisc = t.get("qdisc")
@@ -8178,38 +8274,67 @@ async def tune_hosts(
                 "errors": [error],
             }
         expected = dict(retained or declarations[h][iface])
-        steps = []
-        errors = []
+
+        async def run_step(name: str, operation: Awaitable[dict]) -> dict:
+            try:
+                payload = await operation
+            except Exception as exc:
+                failed = {
+                    "status": "error",
+                    "error": _diagnostic_text(str(exc) or type(exc).__name__),
+                }
+                if name != "verify" or steps:
+                    failed.update(
+                        mutation_state="unknown",
+                        channels_after_failure=await _channel_failure_snapshot(
+                            h, iface
+                        ),
+                    )
+                steps.append({name: failed})
+                raise
+            steps.append({name: payload})
+            return payload
 
         if tune_nic_requested:
-            r = await _tune_nic_one(
-                host=h,
-                interface=iface,
-                channels=t.get("channels"),
-                ring_rx=t.get("ring_rx"),
-                ring_tx=t.get("ring_tx"),
-                offloads=t.get("offloads"),
-                coalesce=t.get("coalesce"),
+            r = await run_step(
+                "tune_nic",
+                _tune_nic_one(
+                    host=h,
+                    interface=iface,
+                    channels=t.get("channels"),
+                    ring_rx=t.get("ring_rx"),
+                    ring_tx=t.get("ring_tx"),
+                    offloads=t.get("offloads"),
+                    coalesce=t.get("coalesce"),
+                ),
             )
-            steps.append({"tune_nic": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
+                if r.get("mutation_state") == "unknown":
+                    return {
+                        "host": h,
+                        "status": "error",
+                        "steps": steps,
+                        "errors": errors,
+                    }
 
         if any(
             t.get(k) is not None
             for k in ("congestion_control", "qdisc", "rmem_max", "wmem_max")
         ):
-            r = await _tune_tcp_one(
-                host=h,
-                interface=iface,
-                congestion_control=t.get("congestion_control"),
-                qdisc=qdisc,
-                rmem_max=t.get("rmem_max"),
-                wmem_max=t.get("wmem_max"),
-                preserve_multiqueue=t.get("preserve_multiqueue"),
-                require_mq=require_mq,
+            r = await run_step(
+                "tune_tcp",
+                _tune_tcp_one(
+                    host=h,
+                    interface=iface,
+                    congestion_control=t.get("congestion_control"),
+                    qdisc=qdisc,
+                    rmem_max=t.get("rmem_max"),
+                    wmem_max=t.get("wmem_max"),
+                    preserve_multiqueue=t.get("preserve_multiqueue"),
+                    require_mq=require_mq,
+                ),
             )
-            steps.append({"tune_tcp": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
                 if r["tc_qdisc"] and not r["tc_qdisc"]["ok"]:
@@ -8231,62 +8356,72 @@ async def tune_hosts(
 
         # Flow steering — must run after tune_nic, before pin_irq
         if t.get("flow_steering_rules") is not None:
-            r = await _configure_flow_steering_one(
-                host=h,
-                interface=iface,
-                rules=t["flow_steering_rules"],
-                clear_existing=t.get("flow_steering_clear_existing", True),
+            r = await run_step(
+                "configure_flow_steering",
+                _configure_flow_steering_one(
+                    host=h,
+                    interface=iface,
+                    rules=t["flow_steering_rules"],
+                    clear_existing=t.get("flow_steering_clear_existing", True),
+                ),
             )
-            steps.append({"configure_flow_steering": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
         pin_irq_result = None
         if "irq_cpus" in declarations[h][iface]:
-            pin_irq_result = await _pin_irq_one(
-                host=h,
-                interface=iface,
-                pci=t.get("irq_pci", ""),
-                cpus=t.get("irq_cpus"),
-                numa_node=t.get("irq_numa_node"),
-                irqbalance_mode=declarations[h][iface]["irqbalance_mode"],
-                name_pattern=t.get("irq_name_pattern", ""),
+            pin_irq_result = await run_step(
+                "pin_irq",
+                _pin_irq_one(
+                    host=h,
+                    interface=iface,
+                    pci=t.get("irq_pci", ""),
+                    cpus=t.get("irq_cpus"),
+                    numa_node=t.get("irq_numa_node"),
+                    irqbalance_mode=declarations[h][iface]["irqbalance_mode"],
+                    name_pattern=t.get("irq_name_pattern", ""),
+                ),
             )
-            steps.append({"pin_irq": pin_irq_result})
             if pin_irq_result.get("status") == "error":
                 errors.extend(pin_irq_result.get("errors", []))
 
         elif t.get("irqbalance_mode") is not None:
-            r = await _set_irqbalance_service(h, t["irqbalance_mode"])
-            steps.append({"irqbalance": r})
+            r = await run_step(
+                "irqbalance", _set_irqbalance_service(h, t["irqbalance_mode"])
+            )
             errors.extend(r.get("errors", []))
 
         # XPS depends on the queue count (set by tune_nic) and is wiped by a
         # channel change, so it is applied after the pin and before traffic.
         if t.get("xps") is not None:
-            r = await _configure_xps_one(
-                host=h,
-                interface=iface,
-                mapping=[
-                    {"queue": int(queue), "cpus": cpus}
-                    for queue, cpus in declarations[h][iface]["xps"].items()
-                ],
-                workload_cpus=t.get("xps_workload_cpus"),
+            r = await run_step(
+                "configure_xps",
+                _configure_xps_one(
+                    host=h,
+                    interface=iface,
+                    mapping=[
+                        {"queue": int(queue), "cpus": cpus}
+                        for queue, cpus in declarations[h][iface]["xps"].items()
+                    ],
+                    workload_cpus=t.get("xps_workload_cpus"),
+                ),
             )
-            steps.append({"configure_xps": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
         if t.get("mtu") is not None:
-            r = await _nm_set_mtu_one(host=h, interface=iface, mtu=t["mtu"])
-            steps.append({"nm_set_mtu": r})
+            r = await run_step(
+                "nm_set_mtu", _nm_set_mtu_one(host=h, interface=iface, mtu=t["mtu"])
+            )
             if r.get("status") == "error":
                 errors.append(r.get("error", "nm_set_mtu failed"))
 
         if t.get("disable_firewall"):
-            r_json = await disable_firewall(host=h)
-            r = json.loads(r_json)
-            steps.append({"disable_firewall": r})
+
+            async def firewall_step() -> dict:
+                return json.loads(await disable_firewall(host=h))
+
+            r = await run_step("disable_firewall", firewall_step())
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
@@ -8298,8 +8433,9 @@ async def tune_hosts(
         if pin_irq_result and pin_irq_result.get("assignments"):
             expected["irq_assignments"] = pin_irq_result["assignments"]
         if expected:
-            r = await _verify_host_tuning_one(
-                host=h, interface=iface, expected=expected
+            r = await run_step(
+                "verify",
+                _verify_host_tuning_one(host=h, interface=iface, expected=expected),
             )
             qdisc_verified = qdisc is not None and r["checks"]["qdisc"]["ok"]
             if pin_irq_result and pin_irq_result.get("status") == "error":
@@ -8308,7 +8444,6 @@ async def tune_hosts(
                     "ok": False,
                     "errors": pin_irq_result.get("errors") or ["IRQ pin failed"],
                 }
-            steps.append({"verify": r})
             await _record_tuning_verification(
                 r,
                 expected,
@@ -8334,15 +8469,17 @@ async def tune_hosts(
     for index, target in enumerate(targets):
         groups.setdefault(canonical_host(target["host"], fields), []).append(index)
 
-    async def tune_group(indices: list[int]) -> list[tuple[int, dict | Exception]]:
+    async def tune_group(indices: list[int]) -> list[tuple[int, dict]]:
         completed = []
         for index in indices:
+            steps: list = []
+            errors: list = []
             try:
-                result = await _tune_one(targets[index])
+                result = await _tune_one(targets[index], steps, errors)
             except Exception as exc:
-                completed.append((index, exc))
-            else:
-                completed.append((index, result))
+                errors.append(_diagnostic_text(str(exc) or type(exc).__name__))
+                result = {"status": "error", "steps": steps, "errors": errors}
+            completed.append((index, result))
         return completed
 
     batches = await asyncio.gather(
@@ -8352,13 +8489,6 @@ async def tune_hosts(
     results: dict[str, dict] = {}
     for target, result in zip(targets, raw):
         host = target["host"]
-        if isinstance(result, Exception):
-            result = {
-                "status": "error",
-                "steps": [],
-                "warnings": [],
-                "errors": [_qdisc_diagnostic(str(result))],
-            }
         summary = results.setdefault(
             host,
             {

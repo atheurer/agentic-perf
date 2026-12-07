@@ -154,7 +154,10 @@ def test_strict_channel_parser_rejects_garbage_duplicates_and_repeats(
 def test_strict_channel_parser_rejects_near_miss_section_header() -> None:
     """Issue #1536 G4: a header with trailing junk is outside the grammar."""
     with pytest.raises(ValueError):
-        parse_ethtool_channels("Pre-set maximums: extra\nCombined: 8\n", strict=True)
+        parse_ethtool_channels(
+            "Channel parameters for eth0:\nPre-set maximums: extra\nCombined: 8\n",
+            strict=True,
+        )
 
 
 def _ether_table() -> str:
@@ -699,3 +702,12 @@ async def test_flow_contract_compares_the_table_as_a_rule_set(monkeypatch) -> No
             "h1", "eno1", {"flow_steering_rules": rules}
         )
         assert result["all_ok"] == ok, result
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_channel_preamble_precedes_every_section(late: bool) -> None:
+    preamble, table = _CHANNEL_TABLE_COMBINED.split("\n", 1)
+    with pytest.raises(ValueError, match="preamble"):
+        parse_ethtool_channels(table + (preamble if late else ""), strict=True)
+    with pytest.raises(ValueError, match="preamble"):
+        parse_ethtool_channels("", strict=True)
