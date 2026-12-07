@@ -48,6 +48,11 @@ class SSHKeyResolutionError(Exception):
     """
 
 
+def ambiguous_ssh_exit(exit_code: int) -> bool:
+    """A lost SSH session cannot confirm the remote command's outcome."""
+    return exit_code < 0 or exit_code == 255
+
+
 class SSHNotDispatched(RuntimeError):
     """The remote command could not have passed its dispatch gate."""
 
@@ -441,6 +446,7 @@ class SSHExecutor:
                 raise SSHNotDispatched(str(exc)) from exc
             raise
 
+        unknown_write = {"mutation_state": "unknown"} if guard_dispatch else {}
         try:
             if guard_dispatch:
                 assert proc.stdin is not None
@@ -459,6 +465,7 @@ class SSHExecutor:
                 LifecycleState.TIMED_OUT,
                 exit_code=-1,
                 timeout=True,
+                **unknown_write,
                 duration_ms=(time.monotonic() - started) * 1000,
             )
             return result
@@ -467,11 +474,14 @@ class SSHExecutor:
                 LifecycleState.CANCELLED,
                 local_pid=proc.pid,
                 cancelled=True,
+                **unknown_write,
                 duration_ms=(time.monotonic() - started) * 1000,
             )
             raise
         except Exception as exc:
-            trace.terminal(LifecycleState.FAILED, error_type=type(exc).__name__)
+            trace.terminal(
+                LifecycleState.FAILED, error_type=type(exc).__name__, **unknown_write
+            )
             raise
 
         finally:
@@ -507,6 +517,7 @@ class SSHExecutor:
             duration_ms=(time.monotonic() - started) * 1000,
             stdout_digest=self._digest(result.stdout),
             stderr_digest=self._digest(result.stderr),
+            **(unknown_write if ambiguous_ssh_exit(result.exit_code) else {}),
         )
 
         return result

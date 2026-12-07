@@ -1948,7 +1948,7 @@ def _pin_handlers(tracking_run):
     ssh = MockSSHExecutor()
     read_topology = ssh.run
 
-    async def run(host, command, timeout=300, mutating=None):
+    async def run(host, command, timeout=300, mutating=None, **_kwargs):
         if command in CPU_TOPOLOGY_READS:
             return await read_topology(host, command, timeout, mutating=mutating)
         return await tracking_run(host, command, timeout)
@@ -10326,3 +10326,208 @@ async def test_read_failure_releases_direct_lease(
     assert result.is_error and "SSH read failed" in result.content[0].text
     assert read.removeprefix("second ") in ssh.calls[-1]["command"]
     assert fields[TUNING_LEASE] is None
+
+
+@pytest.mark.parametrize(
+    ("step", "options", "command_fragment"),
+    [
+        ("tune_nic", {"channels": 4, "congestion_control": "cubic"}, "ethtool -L"),
+        ("tune_tcp", {"rmem_max": 4096}, "sysctl -w net.core.rmem_max"),
+        ("tune_tcp", {"qdisc": "fq"}, "tc qdisc replace"),
+        ("configure_flow_steering", {"flow_steering_rules": []}, "ethtool -K"),
+        ("irqbalance", {"irqbalance_mode": "enable"}, "systemctl unmask"),
+        ("pin_irq", {"irq_cpus": [0], "irqbalance_mode": "disable"}, "> /proc/irq/42/"),
+        (
+            "configure_xps",
+            {"xps": [{"queue": 0, "cpus": [0]}]},
+            "> /sys/class/net/eno1/queues/tx-0/xps_cpus",
+        ),
+        ("nm_set_mtu", {"mtu": 9000}, "nmcli connection modify"),
+        ("disable_firewall", {"channels": 1}, "iptables -F"),
+    ],
+)
+async def test_bulk_ambiguous_write_stops_target(
+    qdisc_ticket,
+    monkeypatch,
+    tmp_path: Path,
+    step: str,
+    options: dict,
+    command_fragment: str,
+) -> None:
+    from agents.provisioning import server
+    from agents.provisioning.host_state import contract_field, evidence_field
+    from providers.redaction import Redactor
+    from providers.ssh import SSHExecutor
+    from providers.tracing import LifecycleState, new_trace_context
+    from state_store.trace_store import TraceStore
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    ssh._results.update(
+        {
+            "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+            "msi_irqs/": SSHResult(stdout="42 43"),
+            "queues/ 2>": SSHResult(stdout="tx-0 tx-1"),
+        }
+    )
+    secret = "bulk-write-secret"
+    redactor = Redactor()
+    redactor.register("PERF-TEST", "tests/bulk", secret)
+    monkeypatch.setattr(server, "get_shared_redactor", lambda: redactor)
+    output = secret + "x" * 3000
+    writes = []
+    run = ssh.run
+    with TraceStore(tmp_path / "trace.db") as store:
+        executor = SSHExecutor(
+            trace_context=new_trace_context(ticket_id="PERF-TEST"), trace_recorder=store
+        )
+        # Emulate the remote endpoint locally. Consume the dispatch gate, then
+        # lose the session with a sensitive diagnostic in each stream.
+        monkeypatch.setattr(
+            executor,
+            "_ssh_args",
+            lambda *a, **kw: [
+                "sh",
+                "-c",
+                f"read gate; echo {output}; echo {output} >&2; exit 255",
+            ],
+        )
+
+        async def interrupt(host: str, command: str, **kwargs) -> SSHResult:
+            if kwargs.get("mutating") is not False:
+                writes.append(command)
+                if command_fragment in command:
+                    return await executor.run(host, command, **kwargs)
+            return await run(host, command, **kwargs)
+
+        monkeypatch.setattr(ssh, "run", interrupt)
+        response = await handlers["tune_hosts"](
+            targets=[{**pair, **options, "disable_firewall": True}]
+        )
+        events = store.list_events("PERF-TEST")
+    assert [event.lifecycle.state for event in events] == [
+        LifecycleState.REQUESTED,
+        LifecycleState.LAUNCHED,
+        LifecycleState.FAILED,
+    ], response
+    assert events[-1].attributes["mutation_state"] == "unknown"
+    assert all(secret not in event.model_dump_json() for event in events)
+    assert command_fragment in writes[-1]
+    assert sum(command_fragment in command for command in writes) == 1
+    result = response["results"][host]
+    assert result["status"] == "error" and secret not in json.dumps(response)
+    failed, verification = result["steps"][-2:]
+    payload = failed[step]
+    assert payload["mutation_state"] == "unknown"
+    diagnostics = payload["diagnostics"]
+    assert diagnostics["exit_code"] == 255
+    assert diagnostics["command_digest"] == events[0].attributes["command_digest"]
+    for stream in ("stdout", "stderr"):
+        assert "[REDACTED:tests/bulk]" in diagnostics[stream]
+        assert len(diagnostics[stream]) <= server._DIAGNOSTIC_LIMIT
+    assert "verify_host_tuning" in " ".join(payload["recovery"]["steps"])
+    entry = fields[contract_field(host)]["interfaces"][iface]
+    assert entry["apply_id"] == payload["apply_id"]
+    assert entry["apply_state"] == "awaiting_proof" and entry["pending_verification"]
+    assert verification["verify"]["evidence_recorded"]
+    (record,) = fields[evidence_field(host, iface)]["records"]
+    assert record["failed"] == ["mutation_state:unknown"] and not record["ok"]
+
+
+@pytest.mark.parametrize("exit_code", [-9, 2])
+async def test_bulk_channel_exit_classification(qdisc_ticket, exit_code: int) -> None:
+    from agents.provisioning.host_state import evidence_field
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    ssh._results["ethtool -l"] = SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)
+    ssh._results["ethtool -L"] = SSHResult(exit_code=exit_code, stdout="driver error")
+    response = await handlers["tune_hosts"](
+        targets=[{**pair, "channels": 4, "congestion_control": "cubic"}]
+    )
+    result = response["results"][pair["host"]]
+    assert result["status"] == "error"
+    nic = result["steps"][0]["tune_nic"]
+    assert (nic.get("mutation_state") == "unknown") == (exit_code < 0)
+    assert any(c["command"].startswith("sysctl -w") for c in ssh.calls) == (
+        exit_code == 2
+    )
+    (record,) = fields[evidence_field(pair["host"], pair["interface"])]["records"]
+    assert ("mutation_state:unknown" in record["failed"]) == (exit_code < 0)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cancelled", "lost", "not_dispatched"])
+async def test_bulk_dispatch_exception(qdisc_ticket, monkeypatch, failure: str) -> None:
+    from unittest.mock import Mock
+
+    from agents.provisioning.host_state import evidence_field
+    from providers import ssh as transport
+    from providers.tracing import LifecycleState, new_trace_context
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    recorder = Mock()
+    executor = transport.SSHExecutor(
+        trace_context=new_trace_context(ticket_id="PERF-TEST"), trace_recorder=recorder
+    )
+    monkeypatch.setattr(executor, "_ssh_args", lambda *a, **kw: ["sh", "-c", "cat"])
+
+    async def disconnect(*args: object) -> None:
+        raise {
+            "timeout": TimeoutError,
+            "cancelled": asyncio.CancelledError,
+            "lost": ConnectionError,
+        }[failure]("interrupted")
+
+    if failure == "not_dispatched":
+        monkeypatch.setattr(
+            transport.subprocess, "Popen", Mock(side_effect=OSError("no ssh"))
+        )
+    else:
+        monkeypatch.setattr(transport, "_capture_command", disconnect)
+    writes = []
+    run = ssh.run
+
+    async def dispatch(host: str, command: str, **kwargs) -> SSHResult:
+        if kwargs.get("guard_dispatch"):
+            writes.append(command)
+            return await executor.run(host, command, **kwargs)
+        return await run(host, command, **kwargs)
+
+    monkeypatch.setattr(ssh, "run", dispatch)
+    request = handlers["tune_hosts"](targets=[{**pair, "rmem_max": 4096, "mtu": 9000}])
+    dispatched = failure != "not_dispatched"
+    if failure == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    else:
+        response = await request
+        payload = response["results"][pair["host"]]["steps"][0]["tune_tcp"]
+        assert payload["mutation_state"] == (
+            "unknown" if dispatched else "not_dispatched"
+        )
+        diagnostics = payload["diagnostics"]
+        if dispatched:
+            assert diagnostics["exit_code"] == (-1 if failure == "timeout" else None)
+            assert (
+                "timed out" in diagnostics["stderr"]
+                if failure == "timeout"
+                else diagnostics["stderr"] == "interrupted"
+            )
+        else:
+            assert diagnostics["error"] == "no ssh"
+    assert len(writes) == 1 and writes[0].startswith("sysctl -w")
+    events = [call.args[0] for call in recorder.record_critical.call_args_list]
+    assert [event.lifecycle.state for event in events] == [
+        LifecycleState.REQUESTED,
+        *([LifecycleState.LAUNCHED] if dispatched else []),
+        {
+            "timeout": LifecycleState.TIMED_OUT,
+            "cancelled": LifecycleState.CANCELLED,
+        }.get(failure, LifecycleState.FAILED),
+    ]
+    assert events[-1].attributes.get("mutation_state") == (
+        "unknown" if dispatched else None
+    )
+    (record,) = fields[evidence_field(pair["host"], pair["interface"])]["records"]
+    assert record["failed"] == [
+        "mutation_state:unknown" if dispatched else "apply_failed"
+    ]

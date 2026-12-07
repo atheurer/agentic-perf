@@ -150,6 +150,7 @@ from providers.ssh import (
     SSHExecutor,
     SSHNotDispatched,
     SSHResult,
+    ambiguous_ssh_exit,
     annotate_host_key_error,
 )
 
@@ -455,10 +456,9 @@ class _DirectWriteNotDispatched(_DirectTuningConflict):
         }
 
 
-class _DirectWriteUnknown(_DirectTuningConflict):
+class _TuningWriteUnknown(_DirectTuningConflict):
     def __init__(
         self,
-        lease: tuple[str, str],
         host: str,
         command: str,
         *,
@@ -468,7 +468,6 @@ class _DirectWriteUnknown(_DirectTuningConflict):
         capture_truncated: bool = False,
     ) -> None:
         super().__init__("SSH write outcome unknown")
-        self.lease = lease
         self.diagnostics = {
             "host": _diagnostic_text(host),
             "command_digest": SSHExecutor._digest(command),
@@ -481,6 +480,13 @@ class _DirectWriteUnknown(_DirectTuningConflict):
 
 _direct_lease: ContextVar[tuple[str, str] | None] = ContextVar(
     "direct_tuning_lease", default=None
+)
+
+
+# Each bulk step owns its dispatch evidence, including when a helper catches
+# the transport error to report partial NIC or qdisc progress.
+_bulk_write_failure: ContextVar[dict | None] = ContextVar(
+    "bulk_tuning_write_failure", default=None
 )
 
 
@@ -522,7 +528,7 @@ async def _finish_before_cancelling(operation: Any) -> Any:
 
 
 class _ProvisioningSSH:
-    """Fence command dispatch for the direct tool executing in this task."""
+    """Classify tuning writes at dispatch and fence direct writes by lease."""
 
     def __init__(self, executor: SSHExecutor) -> None:
         self.executor = executor
@@ -534,11 +540,63 @@ class _ProvisioningSSH:
         self, host: str, command: str, *args: Any, **kwargs: Any
     ) -> SSHResult:
         lease = _direct_lease.get()
-        if lease is None or kwargs.get("mutating") is False:
+        bulk_failure = _bulk_write_failure.get()
+        if (lease is None and bulk_failure is None) or kwargs.get("mutating") is False:
             return await self.executor.run(host, command, *args, **kwargs)
 
         owner = asyncio.current_task()
         assert owner is not None
+
+        async def checked_write() -> SSHResult:
+            try:
+                result = await self.executor.run(
+                    host,
+                    command,
+                    *args,
+                    guard_dispatch=True,
+                    dispatch_cancelled=lambda: bool(owner.cancelling()),
+                    **kwargs,
+                )
+            except SSHNotDispatched:
+                raise
+            except (Exception, asyncio.CancelledError) as exc:
+                raise _TuningWriteUnknown(
+                    host,
+                    command,
+                    exit_code=None,
+                    stdout="",
+                    stderr=str(exc) or type(exc).__name__,
+                ) from exc
+            if ambiguous_ssh_exit(result.exit_code):
+                raise _TuningWriteUnknown(
+                    host,
+                    command,
+                    exit_code=result.exit_code,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    capture_truncated=getattr(result, "capture_truncated", False),
+                )
+            return result
+
+        if lease is None:
+            assert bulk_failure is not None
+            try:
+                return await checked_write()
+            except _TuningWriteUnknown as exc:
+                bulk_failure.update(
+                    mutation_state="unknown", diagnostics=exc.diagnostics
+                )
+                if isinstance(exc.__cause__, asyncio.CancelledError):
+                    raise exc.__cause__
+                raise RuntimeError(exc.diagnostics["stderr"] or str(exc)) from exc
+            except SSHNotDispatched as exc:
+                failure = _DirectWriteNotDispatched(host, command, exc)
+                bulk_failure.update(
+                    mutation_state="not_dispatched", diagnostics=failure.diagnostics
+                )
+                if isinstance(exc.__cause__, asyncio.CancelledError):
+                    raise exc.__cause__
+                raise RuntimeError(str(failure)) from exc
 
         async def dispatch() -> SSHResult:
             try:
@@ -549,14 +607,7 @@ class _ProvisioningSSH:
                     raise SSHNotDispatched("lease begin cancelled") from exc
                 if owner.cancelling():
                     raise SSHNotDispatched("caller cancelled before SSH dispatch")
-                result = await self.executor.run(
-                    host,
-                    command,
-                    *args,
-                    guard_dispatch=True,
-                    dispatch_cancelled=lambda: bool(owner.cancelling()),
-                    **kwargs,
-                )
+                result = await checked_write()
             except SSHNotDispatched as exc:
                 try:
                     await _transition_direct_lease(lease, "end")
@@ -564,23 +615,6 @@ class _ProvisioningSSH:
                     if isinstance(exc.__cause__, asyncio.CancelledError):
                         raise exc.__cause__
                 raise _DirectWriteNotDispatched(host, command, exc) from exc
-            except _DirectTuningConflict:
-                raise
-            except Exception as exc:
-                # Guarded SSH wraps all pre-gate failures in SSHNotDispatched.
-                raise _DirectWriteUnknown(
-                    lease, host, command, exit_code=None, stdout="", stderr=str(exc)
-                ) from exc
-            if result.exit_code < 0 or result.exit_code == 255:
-                raise _DirectWriteUnknown(
-                    lease,
-                    host,
-                    command,
-                    exit_code=result.exit_code,
-                    stdout=result.stdout,
-                    stderr=result.stderr,
-                    capture_truncated=getattr(result, "capture_truncated", False),
-                )
             await _transition_direct_lease(lease, "end")
             return result
 
@@ -592,17 +626,19 @@ async def _direct_tuning_read(host: str, command: str) -> SSHResult:
     result = await _ssh.run(host, command, mutating=False)
     # A lost prerequisite read must not turn an empty reply into a setting
     # (for example, the default IRQ mask or NetworkManager connection name).
-    if _direct_lease.get() and (result.exit_code < 0 or result.exit_code == 255):
+    if _direct_lease.get() and ambiguous_ssh_exit(result.exit_code):
         raise _DirectTuningConflict(
             f"Direct tuning SSH read failed (exit {result.exit_code})."
         )
     return result
 
 
-async def _direct_recovery_result(outcome: _DirectWriteUnknown) -> str:
+async def _direct_recovery_result(
+    lease: tuple[str, str], outcome: _TuningWriteUnknown
+) -> str:
     from state_store.models import TUNING_LEASE
 
-    ticket_id, lease_id = outcome.lease
+    ticket_id, lease_id = lease
     conflict = _DirectTuningConflict(
         "Direct tuning lease unavailable or changed; inspect direct_tuning_lease before retrying."
     )
@@ -676,9 +712,10 @@ def _resolve_host_references(tool: Any) -> Any:
                         _transition_direct_lease(lease, "acquire")
                     )
                 result = await tool(*resolved_args, **resolved_kwargs)
-            except _DirectWriteUnknown as outcome:
+            except _TuningWriteUnknown as outcome:
+                assert lease is not None
                 dispatch_error = True
-                result = await _direct_recovery_result(outcome)
+                result = await _direct_recovery_result(lease, outcome)
             except _DirectWriteNotDispatched as outcome:
                 assert lease is not None
                 await _finish_before_cancelling(
@@ -2835,7 +2872,7 @@ async def disable_firewall(host: str, user: str = "root") -> str:
         else:
             errors.append(f"{label}: {r.stdout.strip()}")
 
-    r_verify = await _ssh.run(host, "iptables -L INPUT -n | head -5")
+    r_verify = await _ssh.run(host, "iptables -L INPUT -n | head -5", mutating=False)
     return json.dumps(
         {
             "host": host,
@@ -4445,6 +4482,8 @@ _VERIFICATION_PRIORITY_KEYS = ("ok", "error", "all_ok")
 _BOUNDARY_PRIORITY_KEYS = (
     "mutation_state",
     "lease_id",
+    "apply_id",
+    "diagnostics",
     "recovery",
     "status",
     "ok",
@@ -8359,6 +8398,7 @@ async def tune_hosts(
     abort that target before mutation. To drop an unsafe queue, shrink channels
     in a separate call first, then apply the qdisc. NIC tuning can recreate
     queues, so the tool inspects the layout again before applying the qdisc.
+    An ambiguous SSH write stops that target and returns recovery steps.
     A qdisc failure skips the remaining steps, including final verification.
     By default an mq root is preserved, with one SSH replacement per TX queue
     (64–128 on some NICs). An interface with a declared mq root must still show
@@ -8642,23 +8682,55 @@ async def tune_hosts(
         expected = dict(retained or declarations[h][iface])
 
         async def run_step(name: str, operation: Awaitable[dict]) -> dict:
+            failure: dict = {}
+            token = _bulk_write_failure.set(failure if name != "verify" else None)
             try:
                 payload = await operation
+            except asyncio.CancelledError:
+                if failure:
+                    steps.append({name: {"status": "error", **failure}})
+                raise
             except Exception as exc:
-                failed = {
+                payload = {
                     "status": "error",
                     "error": _diagnostic_text(str(exc) or type(exc).__name__),
                 }
                 if name != "verify" or steps:
-                    failed.update(
+                    payload.update(
                         mutation_state="unknown",
                         channels_after_failure=await _channel_failure_snapshot(
                             h, iface
                         ),
                     )
-                steps.append({name: failed})
-                raise
+                if not failure and "mutation_state" not in payload:
+                    steps.append({name: payload})
+                    raise
+            finally:
+                _bulk_write_failure.reset(token)
             steps.append({name: payload})
+            payload.update(failure)
+            if "mutation_state" in payload:
+                payload["interface"] = iface
+                recovery = [
+                    "Confirm the worker and remote command stopped before retrying."
+                    if payload["mutation_state"] == "unknown"
+                    else "Correct the SSH dispatch failure and check any earlier changes."
+                ]
+                apply_id = resolved.get(canonical, {}).get(iface, {}).get("apply_id")
+                if apply_id:
+                    payload["apply_id"] = apply_id
+                    recovery.append(
+                        "If still applying, use the claim-fenced PATCH in general/host-tuning.md with the current revision, stored elements, recover_apply_id and reason."
+                    )
+                recovery.append(
+                    "Verify the full declared settings with verify_host_tuning before retrying."
+                )
+                payload["recovery"] = {"steps": recovery}
+                raise RuntimeError(
+                    payload.get("error")
+                    or "; ".join(payload.get("errors", []))
+                    or "SSH write failed"
+                )
             return payload
 
         if tune_nic_requested:
@@ -8676,13 +8748,6 @@ async def tune_hosts(
             )
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
-                if r.get("mutation_state") == "unknown":
-                    return {
-                        "host": h,
-                        "status": "error",
-                        "steps": steps,
-                        "errors": errors,
-                    }
 
         if any(
             t.get(k) is not None
@@ -8847,9 +8912,17 @@ async def tune_hosts(
         for index in indices:
             steps: list = []
             errors: list = []
+            cancelled = None
             try:
                 result = await _tune_one(targets[index], steps, errors)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    if not steps or not any(
+                        "mutation_state" in p for p in steps[-1].values()
+                    ):
+                        raise
+                    # Finish the interrupted apply before propagating cancellation.
+                    cancelled = exc
                 errors.append(_diagnostic_text(str(exc) or type(exc).__name__))
                 result = {"status": "error", "steps": steps, "errors": errors}
             if (
@@ -8891,6 +8964,8 @@ async def tune_hosts(
                 warnings.extend(failed["warnings"])
                 if failed.get("error"):
                     errors.append(failed["error"])
+            if cancelled is not None:
+                raise cancelled
             completed.append((index, result))
         return completed
 
