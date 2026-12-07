@@ -7,6 +7,7 @@ import re
 import time
 import traceback
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -45,6 +46,10 @@ class SSHKeyResolutionError(Exception):
     the provider.  Silently falling back to no key would let SSH try
     default identity files, which is a security risk.
     """
+
+
+class SSHNotDispatched(RuntimeError):
+    """The remote command could not have passed its dispatch gate."""
 
 
 @dataclass
@@ -248,50 +253,69 @@ class SSHExecutor:
         key_path: str | None = None,
         stdin_data: bytes | None = None,
         mutating: bool | None = None,
+        *,
+        guard_dispatch: bool = False,
     ) -> SSHResult:
-        args = self._ssh_args(host, key_path=key_path) + [command]
-        started = time.monotonic()
-        trace = _SSHTraceAction(self, "ssh", host)
-        resolved_mutating = self._resolved_mutation(trace, mutating)
-        trace.record(
-            LifecycleState.REQUESTED,
-            user=self.user,
-            timeout=timeout,
-            command_digest=self._digest(command),
-            stdin=PayloadDescriptor(
-                digest=self._digest(stdin_data),
-                digest_kind="sha256",
-                size_bytes=len(stdin_data),
-            )
-            if stdin_data is not None
-            else None,
-            key_identity=self._digest(key_path or self.key_path),
-            resolved_mutating=resolved_mutating,
-        )
-        logger.info(f"[ssh] {self.user}@{host}: {command[:120]}")
-
+        proc = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                # SSH is an automation child, never an interactive terminal.
-                # Do not let a long-lived child inherit the service's stdin;
-                # explicit payloads still use a pipe below.
-                stdin=(
-                    asyncio.subprocess.PIPE
-                    if stdin_data is not None
-                    else asyncio.subprocess.DEVNULL
-                ),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            args = self._ssh_args(host, key_path=key_path)
+            started = time.monotonic()
+            trace = _SSHTraceAction(self, "ssh", host)
+            resolved_mutating = self._resolved_mutation(trace, mutating)
+            trace.record(
+                LifecycleState.REQUESTED,
+                user=self.user,
+                timeout=timeout,
+                command_digest=self._digest(command),
+                stdin=PayloadDescriptor(
+                    digest=self._digest(stdin_data),
+                    digest_kind="sha256",
+                    size_bytes=len(stdin_data),
+                )
+                if stdin_data is not None
+                else None,
+                key_identity=self._digest(key_path or self.key_path),
+                resolved_mutating=resolved_mutating,
             )
-        except BaseException as exc:
-            trace.terminal(
-                LifecycleState.FAILED,
-                launch_failed=True,
-                error_type=type(exc).__name__,
-            )
+            logger.info(f"[ssh] {self.user}@{host}: {command[:120]}")
+            # asyncio can start ssh and still fail while connecting its pipes.
+            # A leased command must wait until communicate() sends the newline.
+            if guard_dispatch:
+                command = "IFS= read -r _agentic_start || exit 1\n" + command
+                stdin_data = b"\n" + (stdin_data or b"")
+            args.append(command)
+
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    # SSH is an automation child, never an interactive terminal.
+                    # Do not let a long-lived child inherit the service's stdin;
+                    # explicit payloads still use a pipe below.
+                    stdin=(
+                        asyncio.subprocess.PIPE
+                        if stdin_data is not None
+                        else asyncio.subprocess.DEVNULL
+                    ),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+            except BaseException as exc:
+                trace.terminal(
+                    LifecycleState.FAILED,
+                    launch_failed=True,
+                    error_type=type(exc).__name__,
+                )
+                raise
+            trace.record(LifecycleState.LAUNCHED, local_pid=proc.pid)
+        except Exception as exc:
+            if guard_dispatch:
+                if proc is not None:
+                    # No gate byte was sent. Close the waiting SSH child and pipes.
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.communicate()
+                raise SSHNotDispatched(str(exc)) from exc
             raise
-        trace.record(LifecycleState.LAUNCHED, local_pid=proc.pid)
 
         try:
             coro = proc.communicate(input=stdin_data)

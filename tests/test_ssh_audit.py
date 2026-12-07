@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from providers.ssh import SSHExecutor, SSHResult
+from providers.ssh import SSHExecutor, SSHNotDispatched, SSHResult
 from providers.tracing import LifecycleState, new_trace_context
 from state_store.trace_store import TraceStore
 
@@ -642,6 +642,44 @@ async def test_ssh_run_timeout_cancellation_and_launch_failure_are_terminal(
             with pytest.raises(OSError, match="spawn failed"):
                 await executor.run("host", "command")
         assert events[-1].lifecycle.state == expected
+
+
+@pytest.mark.parametrize("failure", ["pipe setup", "launch receipt"])
+async def test_guarded_ssh_waits_for_dispatch_before_running_command(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    spawn = asyncio.create_subprocess_exec
+    fail_setup = True
+
+    class Recorder:
+        def record_critical(self, event) -> None:
+            if (
+                fail_setup
+                and failure == "launch receipt"
+                and event.lifecycle.state == LifecycleState.LAUNCHED
+            ):
+                raise RuntimeError("launch receipt failed")
+
+    async def local_shell(*args: str, **pipes: object) -> asyncio.subprocess.Process:
+        child = await spawn("sh", "-c", args[-1], **pipes)
+        if fail_setup and failure == "pipe setup":
+            # A child exists, but the executor never received the pipe handles.
+            stdout, _ = await child.communicate(b"")
+            assert child.returncode == 1 and stdout == b""
+            raise OSError("pipe setup failed")
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", local_shell)
+    executor = SSHExecutor(
+        trace_context=new_trace_context(ticket_id="PERF-SSH"), trace_recorder=Recorder()
+    )
+    args = {"guard_dispatch": True, "stdin_data": b"payload"}
+    with pytest.raises(SSHNotDispatched, match=f"{failure} failed"):
+        await executor.run("host", "echo dispatched && cat", **args)
+    fail_setup = False
+    result = await executor.run("host", "echo dispatched && cat", **args)
+    assert result.exit_code == 0 and result.stdout == "dispatched\npayload"
 
 
 @pytest.mark.parametrize("method", ["copy_to", "copy_from"])

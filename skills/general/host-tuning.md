@@ -359,9 +359,24 @@ An idle lease is released on return, error or cancellation and expires after
 five minutes without a write. Cancellation during SSH waits for the command
 to finish. A lost SSH reply, worker crash during a write, or lost completion
 receipt can leave a durable `writing` lease. Before recovering it, confirm
-both the old worker and its remote command have stopped. With the current
-service-authenticated provisioning claim, PATCH the ticket's `/fields` with
-`{"fields":{"direct_tuning_lease":{"action":"recover","id":"<stored UUID>","reason":"<how the stop was confirmed>"}}}`.
+both the old worker and its remote command have stopped. Both lease and apply
+recovery require the ticket to still be `awaiting_provision`. PATCH the
+ticket's `/fields` with service authentication and the active provisioning
+claim's session, epoch and claim ID headers. For a lease, use its stored UUID
+and describe how you confirmed the stop.
+
+```json
+{
+  "fields": {
+    "direct_tuning_lease": {
+      "action": "recover",
+      "id": "d42e5ce5-74ea-46e4-929c-b8d8e397afb1",
+      "reason": "Operator confirmed the worker and remote SSH command stopped"
+    }
+  }
+}
+```
+
 Then retry the declaration and verify the affected settings.
 
 While applying, even a full passing `verify_host_tuning` leaves the gate on
@@ -371,11 +386,34 @@ with the complete stored interface elements, including applied qdisc topology.
 
 If an apply crashes or its terminal write is lost, first confirm the worker
 and remote mutation have stopped. With operator authorization, use the
-service-authenticated provisioning claim to PATCH the ticket's `/fields`.
-In `fields` supply the current host contract with `replace=false`, the recovery
-reason, and just the affected interface entry, adding `recover_apply_id` set
-to its stored `apply_id`. Supply the host field's current revision in
-`expected_contract_versions` and omit evidence. On a revision conflict,
+same claim-fenced PATCH. Copy the current host, contract field key, revision,
+affected interface's stored elements and apply ID into the body. For example,
+for host `sut` at revision 7 with one applying MTU setting, send
+
+```json
+{
+  "fields": {
+    "tuning_contract:9e5ebbe8be1494a2c8c76b6f16416959d234a272d2630e0ba0704e0153887612": {
+      "host": "sut",
+      "version": 2,
+      "complete": true,
+      "replace": false,
+      "reason": "Operator confirmed the worker and remote MTU change stopped",
+      "interfaces": {
+        "eno1": {
+          "elements": {"mtu": 9000},
+          "recover_apply_id": "35e0bb32-d133-49f5-931a-f657fe409506"
+        }
+      }
+    }
+  },
+  "expected_contract_versions": {
+    "tuning_contract:9e5ebbe8be1494a2c8c76b6f16416959d234a272d2630e0ba0704e0153887612": 7
+  }
+}
+```
+
+On a revision conflict,
 inspect the current owner and state again. Recovery moves the interface to
 `awaiting_proof` and keeps the hold. Run `verify_host_tuning` with the full
 stored elements to release it.

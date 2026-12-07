@@ -9044,6 +9044,48 @@ async def test_direct_tool_redacts_result_fields(monkeypatch, tool: str) -> None
 
 
 @pytest.mark.parametrize(
+    "tool,options,command",
+    [
+        ("tune_nic", {"ring_rx": 64}, "ethtool -G"),
+        ("tune_tcp", {"rmem_max": 65536}, "sysctl -w"),
+        (
+            "configure_xps",
+            {"mapping": []},
+            "> /sys/class/net/eth0/queues/tx-0/xps_cpus",
+        ),
+        (
+            "pin_irq",
+            {"irqs": [42], "cpus": [1], "irqbalance_mode": "disable"},
+            "> /proc/irq/42/smp_affinity_list",
+        ),
+        ("reset_irq_pinning", {"irqs": [42]}, "> /proc/irq/42/smp_affinity "),
+        ("configure_flow_steering", {"rules": []}, "ethtool -u"),
+        ("reset_flow_steering", {}, "ethtool -u"),
+        ("nm_set_mtu", {"mtu": 1500}, "nmcli connection modify"),
+        ("nm_set_ip", {"ip_cidr": "192.0.2.1/24"}, "nmcli connection modify"),
+        ("nm_set_dhcp", {}, "nmcli connection modify"),
+    ],
+)
+async def test_direct_tool_bounds_ssh_streams(
+    monkeypatch, tool: str, options: dict, command: str
+) -> None:
+    secret = "ZzSensitiveField" * 4
+    TestTuneHostsBoundary._redactor(monkeypatch, "tests/direct-streams", secret)
+    output = secret + "!" * _HOST_RESULT_BYTES_LIMIT
+    ssh = MockSSHExecutor(
+        results={
+            command: SSHResult(exit_code=1, stdout=output, stderr=output),
+            "queues/ 2>": SSHResult(stdout="tx-0"),
+        }
+    )
+    result = await make_handlers(ssh)[tool](host="sut", interface="eth0", **options)
+    rendered = json.dumps(result)
+    assert result["status"] == "error"
+    assert secret not in rendered and "[REDACTED:" in rendered
+    assert len(rendered) <= _HOST_RESULT_BYTES_LIMIT
+
+
+@pytest.mark.parametrize(
     ("key", "secret"), [("qdisc", "PfiFo_Fast"), ("congestion_control", "HighSpeed")]
 )
 async def test_registered_tcp_token_is_rejected_before_normalization(
@@ -9744,9 +9786,75 @@ async def test_contract_revokes_direct_writer_between_commands(
     assert completed == prior_dispatches
 
 
+@pytest.mark.parametrize("failure", ["readiness", "requested", "spawn"])
+async def test_direct_lease_releases_before_spawn(
+    qdisc_ticket, monkeypatch, failure: str
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from agents.provisioning import server
+    from providers.ssh import SSHExecutor
+    from providers.tracing import new_trace_context
+    from state_store.models import TUNING_LEASE
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    recorder = Mock()
+    if failure == "requested":
+        recorder.record_critical.side_effect = RuntimeError("trace unavailable")
+    executor = SSHExecutor(
+        trace_context=new_trace_context(ticket_id="PERF-TEST"),
+        trace_recorder=None if failure == "readiness" else recorder,
+    )
+    spawn = AsyncMock(side_effect=FileNotFoundError("ssh unavailable"))
+    monkeypatch.setattr("providers.ssh.asyncio.create_subprocess_exec", spawn)
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "_ssh", server._ProvisioningSSH(executor))
+        rejected = await handlers["nm_set_dhcp"](**pair)
+    assert rejected.is_error and "could not be dispatched" in rejected.content[0].text
+    assert spawn.await_count == int(failure == "spawn")
+    assert fields[TUNING_LEASE] is None
+    assert (await handlers["nm_set_dhcp"](**pair))["status"] == "ok"
+
+
+@pytest.mark.parametrize("setting", ["qdisc", "congestion_control"])
+async def test_merge_retains_legacy_tuning_token(qdisc_ticket, setting: str) -> None:
+    from agents.provisioning.host_state import contract_field
+
+    handlers, _, pair, fields = qdisc_ticket
+    host = pair["host"]
+    key = contract_field(host)
+    legacy = {"elements": {setting: "vendor_mode"}}
+    fields[key] = {
+        "host": host,
+        "complete": True,
+        "version": 2,
+        "revision": 1,
+        "interfaces": {"eno1": legacy, "eno2": {"elements": {"mtu": 1500}}},
+    }
+    args = {"host": host, "replace": False, "reason": "replace eno2"}
+    result = await handlers["declare_tuning_contract"](
+        **args, interfaces={"eno3": {"mtu": 9000}}, remove_interfaces=["eno2"]
+    )
+    assert result["status"] == "ok"
+    assert fields[key]["interfaces"].keys() == {"eno1", "eno3"}
+    assert fields[key]["interfaces"]["eno1"] == legacy
+    invalid = await handlers["declare_tuning_contract"](
+        **args, interfaces={"eno3": {setting: "vendor_mode"}}
+    )
+    assert invalid.is_error and f"invalid {setting}" in invalid.content[0].text
+
+
 @pytest.mark.parametrize(
     "cancel,exit_code",
-    [(False, 0), (False, 1), (True, 0), (False, 255), (False, -1), (True, 255)],
+    [
+        (False, 0),
+        (False, 1),
+        (True, 0),
+        (False, 255),
+        (False, -1),
+        (False, -9),
+        (True, 255),
+    ],
 )
 async def test_direct_lease_covers_inflight_ssh(
     qdisc_ticket, monkeypatch, cancel, exit_code
@@ -9794,11 +9902,11 @@ async def test_direct_lease_covers_inflight_ssh(
             await direct
     else:
         result = await direct
-        if exit_code in (-1, 255):
+        if exit_code in (-9, -1, 255):
             assert result.is_error
         else:
             assert result["status"] == ("error" if exit_code else "ok")
-    if exit_code in (-1, 255):
+    if exit_code in (-9, -1, 255):
         assert fields[TUNING_LEASE] == lease
         await server._patch_tuning_fields(
             "PERF-TEST",

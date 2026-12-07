@@ -244,7 +244,9 @@ def apply_tuning_updates(
         retained = retained_interfaces(
             old, interfaces, replace=not merge, remove=remove, evidence=evidence
         )
-        entry["interfaces"] = validate_contract_interfaces({**retained, **interfaces})
+        entry["interfaces"] = validate_contract_interfaces(
+            {**retained, **interfaces}, retained=retained.keys()
+        )
         pending = {nic for nic in omitted if old[nic].get("pending_verification")}
         for nic in omitted.intersection(remove):
             if old[nic].get("apply_state") == "applying":

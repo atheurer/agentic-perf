@@ -7,7 +7,7 @@ import ipaddress
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping
+from typing import Any, Collection, Iterable, Mapping
 from uuid import uuid4
 
 from agents.ethtool import canonical_flow_rules, normalize_coalesce_key
@@ -669,7 +669,10 @@ def _canonical_equal(key: str, left: Any, right: Any, *, stored: bool = False) -
 
 
 def validate_host_global_settings(
-    interfaces: Mapping[str, dict], *, stored: bool = False
+    interfaces: Mapping[str, dict],
+    *,
+    stored: bool = False,
+    retained: Collection[str] = (),
 ) -> None:
     """Check even partial target specifications before SSH-based CPU discovery."""
     seen: dict[str, tuple[str, Any]] = {}
@@ -677,11 +680,15 @@ def validate_host_global_settings(
         for key in HOST_GLOBAL_KEYS:
             if key not in elements:
                 continue
-            value = canonical_value(key, elements[key], stored=stored)
+            value = canonical_value(
+                key, elements[key], stored=stored or nic in retained
+            )
             first, other = seen.setdefault(key, (nic, value))
             if other != value:
                 if stored:
                     raise ValueError(f"conflicting stored host-global {key} settings")
+                if nic in retained or first in retained:
+                    raise ValueError(f"host-global {key}: {first} conflicts with {nic}")
                 raise ValueError(
                     f"{key}: {first}={other!r} conflicts with {nic}={value!r}. "
                     "Declare one host-global value, the same on every interface "
@@ -690,14 +697,19 @@ def validate_host_global_settings(
 
 
 def validate_contract_interfaces(
-    interfaces: Mapping[str, dict], *, stored: bool = False
+    interfaces: Mapping[str, dict],
+    *,
+    stored: bool = False,
+    retained: Collection[str] = (),
 ) -> dict[str, dict]:
     normalized = {}
     for nic, entry in interfaces.items():
         if not isinstance(nic, str) or not nic.strip() or not isinstance(entry, dict):
             raise ValueError("invalid interface declaration")
         try:
-            elements = validated_elements(entry.get("elements"), stored=stored)
+            elements = validated_elements(
+                entry.get("elements"), stored=stored or nic in retained
+            )
         except (ValueError, TypeError) as exc:
             raise ValueError(f"{nic}: invalid declared elements: {exc}") from exc
         mode = elements.get("irqbalance_mode")
@@ -715,7 +727,9 @@ def validate_contract_interfaces(
             )
         normalized[nic] = {**entry, "elements": elements}
     validate_host_global_settings(
-        {nic: entry["elements"] for nic, entry in normalized.items()}, stored=stored
+        {nic: entry["elements"] for nic, entry in normalized.items()},
+        stored=stored,
+        retained=retained,
     )
     return normalized
 

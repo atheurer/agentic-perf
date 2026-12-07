@@ -146,7 +146,12 @@ from providers.llm.base import ToolDefinition
 from providers.redaction import get_shared_redactor
 from providers.rhel_kernel import KernelSpec
 from providers.skills.multi import DEFAULT_HARNESS
-from providers.ssh import SSHExecutor, SSHResult, annotate_host_key_error
+from providers.ssh import (
+    SSHExecutor,
+    SSHNotDispatched,
+    SSHResult,
+    annotate_host_key_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -486,8 +491,16 @@ class _ProvisioningSSH:
         await _transition_direct_lease(lease, "begin")
 
         async def dispatch() -> SSHResult:
-            result = await self.executor.run(host, command, *args, **kwargs)
-            if result.exit_code in (-1, 255):
+            try:
+                result = await self.executor.run(
+                    host, command, *args, guard_dispatch=True, **kwargs
+                )
+            except SSHNotDispatched as exc:
+                await _transition_direct_lease(lease, "end")
+                raise _DirectTuningConflict(
+                    "SSH command could not be dispatched: " + _diagnostic_text(str(exc))
+                ) from exc
+            if result.exit_code < 0 or result.exit_code == 255:
                 raise _DirectTuningConflict(
                     "SSH outcome unknown; confirm the writer stopped before recovering its lease."
                 )
@@ -568,11 +581,11 @@ def _resolve_host_references(tool: Any) -> Any:
             payload = json.loads(result)
         except (TypeError, ValueError):
             return _redact_resolved_host_refs(result, resolved_to_ref)
-        content = (
-            json.dumps(_redact_resolved_host_refs(payload, resolved_to_ref))
-            if resolved_to_ref
-            else result
-        )
+        if resolved_to_ref:
+            payload = _redact_resolved_host_refs(payload, resolved_to_ref)
+        if direct:
+            payload = _sanitize_host_result(payload)
+        content = json.dumps(payload) if direct or resolved_to_ref else result
         if isinstance(payload, dict) and (
             payload.get("status") == "guidance_required"
             or payload.get("reason_code") == "package_mutation_restricted"
@@ -3110,10 +3123,8 @@ async def tune_nic(
     size cap."""
     await _ensure_init()
     return json.dumps(
-        _sanitize_host_result(
-            await _tune_nic_one(
-                host, interface, channels, ring_rx, ring_tx, offloads, coalesce
-            )
+        await _tune_nic_one(
+            host, interface, channels, ring_rx, ring_tx, offloads, coalesce
         )
     )
 
@@ -5472,17 +5483,15 @@ async def tune_tcp(
     """
     await _ensure_init()
     return json.dumps(
-        _sanitize_host_result(
-            await _tune_tcp_one(
-                host,
-                interface,
-                congestion_control,
-                qdisc,
-                rmem_max,
-                wmem_max,
-                extra_sysctls,
-                preserve_multiqueue=preserve_multiqueue,
-            )
+        await _tune_tcp_one(
+            host,
+            interface,
+            congestion_control,
+            qdisc,
+            rmem_max,
+            wmem_max,
+            extra_sysctls,
+            preserve_multiqueue=preserve_multiqueue,
         )
     )
 
@@ -7866,7 +7875,9 @@ async def _declare_tuning_interfaces(
                 remove=remove_interfaces or [],
                 evidence=target_boot_evidence(fields, host),
             )
-            validate_contract_interfaces({**inherited, **interfaces})
+            validate_contract_interfaces(
+                {**inherited, **interfaces}, retained=inherited.keys()
+            )
         for host, requested in targets.items():
             for iface in requested:
                 if not await _interface_exists(host, iface):
@@ -8257,7 +8268,8 @@ async def tune_hosts(
                 {
                     **{nic: item["elements"] for nic, item in inherited.items()},
                     **requested,
-                }
+                },
+                retained=inherited.keys(),
             )
     except Exception as exc:
         return json.dumps(
