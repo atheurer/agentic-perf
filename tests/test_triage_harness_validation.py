@@ -890,6 +890,8 @@ async def test_no_key_changes_extracted_and_preserved():
     ]
     assert schema["enum"] == ["no_changes"]
     assert "copying" in schema["description"]
+    assert "benchmark launch" in schema["description"]
+    assert "Provisioning-time" in schema["description"]
     assert "do not generate/replace/copy SSH keys on the controller" in (
         TRIAGE_SYSTEM_PROMPT
     )

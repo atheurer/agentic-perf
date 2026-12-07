@@ -1073,7 +1073,7 @@ async def test_default_directive_keeps_the_hard_gate(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("directives", [None, ["bad"], "bad"])
+@pytest.mark.parametrize("directives", [["bad"], "bad"])
 async def test_malformed_directives_block_automatic_launch(
     tmp_path, monkeypatch, directives: object
 ) -> None:
@@ -1084,6 +1084,22 @@ async def test_malformed_directives_block_automatic_launch(
     )
     assert result["status"] == "rejected"
     assert result["reason_code"] == "ssh_key_management_restricted"
+    assert api.calls == []
+    assert not [call for call in calls if call[0] == "launch"]
+
+
+@pytest.mark.asyncio
+async def test_explicit_null_directives_does_not_restrict_launch(
+    tmp_path, monkeypatch
+) -> None:
+    """JSON null is "no directives"; the launch may proceed (and here fails
+    the approval gate, not the SSH key policy)."""
+    _, calls, api = _wire(monkeypatch, tmp_path, directives=None)
+
+    result = json.loads(
+        await benchmark_server.execute_benchmark("controller", validation_id="val-788")
+    )
+    assert result["reason_code"] == "approval_required"
     assert api.calls == []
     assert not [call for call in calls if call[0] == "launch"]
 

@@ -296,16 +296,21 @@ async def receive_webhook(
         description=ticket_fields.get("description", ""),
         custom_fields=custom_fields,
     )
-    existing_id, ticket = await asyncio.to_thread(
-        _dedup_or_create_ticket,
-        store,
-        getattr(request.app.state, "event_bus", None),
-        create_req,
-        trigger_source=trigger_source,
-        source=source,
-        username=username,
-        dedup_key_value=dedup_key_value,
-    )
+    try:
+        existing_id, ticket = await asyncio.to_thread(
+            _dedup_or_create_ticket,
+            store,
+            getattr(request.app.state, "event_bus", None),
+            create_req,
+            trigger_source=trigger_source,
+            source=source,
+            username=username,
+            dedup_key_value=dedup_key_value,
+        )
+    except ValueError as exc:
+        # Reject malformed translated fields at ingestion instead of
+        # persisting a ticket the orchestrator can never normalize.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if existing_id:
         logger.info(
             "Dedup hit for source=%s key=%s ticket=%s",

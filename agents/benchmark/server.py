@@ -1088,43 +1088,42 @@ def _validate_run_command(
     return True, "OK"
 
 
-# Harnesses whose execution branches in this module only invoke an
-# already-installed benchmark binary/container over the existing controller SSH
-# session. None of those branches call ssh-keygen, write authorized_keys, or
-# copy an identity: see the kube-burner/zathras/vstorm/forge/clusterbuster/
-# k8s-netperf/benchmark-runner branches below and boot_time in
-# agents/benchmark/harnesses/boot_time.py. isoscale is deliberately excluded:
-# it runs ``ssh-keygen`` and creates a VM key secret. Arcaflow and
-# setup_passwordless_ssh keep their own key-managing guards.
-_KEY_FREE_HARNESSES: frozenset[str] = frozenset(
-    {
-        "benchmark-runner",
-        "boot-time",
-        "clusterbuster",
-        "forge",
-        "k8s-netperf",
-        "kube-burner",
-        "vstorm",
-        "zathras",
-    }
-)
+# Harnesses that may run without SSH key changes because every remote command
+# they build is a fixed script: no runfile-derived text ever reaches the
+# controller shell. The bar for adding a harness here is deliberate. Most
+# "binary-only" branches still interpolate runfile fields into an unquoted
+# remote command (kube-burner config/templates, benchmark-runner
+# container_image/kubeconfig_path/artifacts_dir, zathras host_config_name,
+# isoscale kubeconfig, vstorm cli_args, forge presets/cli_args, clusterbuster
+# kubeconfig), so a hostile runfile could inject ``;``, ``$()``, or backticks
+# and run arbitrary commands (for example ssh-keygen) under no_changes.
+# boot-time qualifies: its only SSHExecutor command is the fixed
+# ``echo ALIVE`` probe in agents/benchmark/harnesses/boot_time.py, and its
+# install/metadata subprocesses take an argv list, not a remote shell command.
+# isoscale also runs ssh-keygen directly. Arcaflow and setup_passwordless_ssh
+# keep their own key-managing guards.
+_KEY_FREE_HARNESSES: frozenset[str] = frozenset({"boot-time"})
 
 
 async def _ssh_key_preflight(restricted: bool, harness: str) -> dict[str, str] | None:
     if not restricted:
         return None
     if harness == "crucible":
-        if _crucible_mcp is not None:
-            try:
-                await _crucible_mcp.health_check()
-            except Exception:
-                logger.warning(
-                    "Could not verify Crucible SSH key management capability",
-                    exc_info=True,
-                )
-                return ssh_key_capability_unverified(harness)
-            if supports_no_key_launch(_crucible_mcp.contract_info):
-                return None
+        if _crucible_mcp is None:
+            # Without an MCP adapter we cannot observe or enforce the
+            # controller's no-key contract for this validation. This is a
+            # controller capability gap, not a reason to relax the directive.
+            return ssh_key_capability_unverified(harness)
+        try:
+            await _crucible_mcp.health_check()
+        except Exception:
+            logger.warning(
+                "Could not verify Crucible SSH key management capability",
+                exc_info=True,
+            )
+            return ssh_key_capability_unverified(harness)
+        if supports_no_key_launch(_crucible_mcp.contract_info):
+            return None
         return ssh_key_rejection(
             harness,
             "The controller has no verified no-key launch mode. Legacy Crucible generates a run key pair and temporarily appends the public key to controller authorized_keys.",
@@ -5281,6 +5280,11 @@ async def execute_benchmark(
         and automatic
     )
     if autoapproval_eligible and validation_id and needs_mint:
+        # Minting an automatic approval is an external side effect. Re-read the
+        # ticket and its key policy immediately before it, so a no_changes
+        # PATCH that landed after the initial preflight stops the launch here.
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         minted = await _autoconsume_runfile_approval(
             active_check,
             validation_id,
@@ -5516,6 +5520,11 @@ async def execute_benchmark(
             if operation_record
             else None
         )
+        # Creating and resolving an automatic approval are external side
+        # effects. Re-read the ticket and key policy immediately before them;
+        # a rejection releases the prepared fence via the shared helper.
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         autoapproval = await _autoconsume_runfile_approval(
             active_check, validation_id, persisted_approval_id, automatic_attempt_no
         )
@@ -6167,6 +6176,12 @@ async def execute_benchmark(
         return json.dumps(response)
 
     if harness_name == "ioscale":
+        # This branch runs ssh-keygen and publishes an authorized VM key. The
+        # initial preflight may be stale by now, so re-read the ticket policy
+        # before any key side effect; a no_changes PATCH that landed after the
+        # first check must stop the launch with zero SSH calls.
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         try:
             import yaml
 

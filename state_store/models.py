@@ -586,9 +586,9 @@ class HostBindingsLaunchFenceRequest(BaseModel):
     controller_assignment_fingerprint: StrictStr | None = Field(
         default=None, pattern=r"^[a-f0-9]{64}$"
     )
-    directives_fingerprint: StrictStr | None = Field(
-        default=None, pattern=r"^[a-f0-9]{64}$"
-    )
+    # Required: the fence must bind the SSH key policy the caller validated.
+    # A claim without it could silently skip the key-policy recheck.
+    directives_fingerprint: StrictStr = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class HostBindingsLaunchFenceReconciliationRequest(BaseModel):

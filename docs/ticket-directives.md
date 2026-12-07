@@ -7,10 +7,13 @@ use, what image to flash, and how to execute the benchmark.
 
 Directives you provide are stored under `custom_fields.directives` and take
 precedence over triage's inferred values. Omitted directives use defaults or
-are inferred from the description. An explicit JSON `null` is treated as "no
-directives"; malformed non-null containers are rejected by the API. The CLI
-has no `--directive` option; use the API example below (or describe the
-requirement in the ticket text).
+are inferred from the description. An explicit JSON `null` means "no
+directives" everywhere: create and update accept it, triage treats it as
+absent, and reads never interpret it as a restriction. Persisted directives
+are either absent or a JSON object; any other non-null value (a list, string,
+or number) is rejected with a 4xx instead of being stored. The CLI has no
+`--directive` option; use the API example below (or describe the requirement
+in the ticket text).
 
 ### Field placement and precedence
 
@@ -308,15 +311,25 @@ the controller into a contract to enforce `ssh_key_management: "no_changes"` on
 controllers that generate run keys cannot pass this check. An endpoint SSH
 profile does not establish this capability.
 
-Harnesses whose execution path only runs an already-installed benchmark binary
-over the existing controller SSH session are permitted, because they do not
-manage keys: `benchmark-runner`, `boot-time`, `clusterbuster`, `forge`,
-`k8s-netperf`, `kube-burner`, `vstorm`, and `zathras`. Harnesses that create or
-authorize keys remain rejected under `no_changes`: `ioscale` generates a VM
-key, Arcaflow owns its key handling, and `setup_passwordless_ssh` copies
-authorizations. If the controller's capability probe cannot be reached, the
-launch fails closed with `ssh_key_capability_unverified`; retry after the
-controller service recovers rather than relaxing the directive.
+Only a harness whose remote command is a fixed script — no runfile-derived
+text ever reaches the controller shell — is permitted under `no_changes`.
+Today that is `boot-time` alone: its SSH probe is a fixed `echo ALIVE` and its
+helper scripts receive an argv list, so a hostile runfile cannot influence the
+command. Every other harness interpolates runfile-controlled values into a
+remote shell command: `benchmark-runner` (container image, kubeconfig and
+artifacts paths), `clusterbuster` (kubeconfig), `forge` (presets and
+`cli_args`), `k8s-netperf` and `kube-burner` (config/templates), `vstorm`
+(`cli_args`), and `zathras` (`host_config_name`). A no_changes ticket therefore
+rejects all of them with `ssh_key_management_restricted`, because a crafted
+value could smuggle `;`, `$(...)`, or backticks into the SSH command. The same
+applies to harnesses that create keys directly: `ioscale` runs `ssh-keygen`
+for a VM key, Arcaflow owns its key handling, and `setup_passwordless_ssh`
+copies authorizations. If the controller's capability probe cannot be reached,
+the launch fails closed with `ssh_key_capability_unverified`; retry after the
+controller service recovers rather than relaxing the directive. The directive
+is launch-scoped: it governs key changes made by agents and harnesses during
+benchmark launch. Provisioning-time key setup (for example provisioning's
+`ssh-keygen` and the QUADS provider's access setup) is outside its scope.
 
 For a Crucible launch the ticket comment and execution result report observed
 run key files and the run-specific controller authorization entry. Cleanup is

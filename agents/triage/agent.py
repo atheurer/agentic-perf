@@ -995,7 +995,7 @@ _LOCAL_TOOLS = [
                         "ssh_key_management": {
                             "type": "string",
                             "enum": ["no_changes"],
-                            "description": "Extract restrictions on generating, copying, replacing, or authorizing SSH keys. They cover both agent and harness actions.",
+                            "description": "Extract restrictions on generating, copying, replacing, or authorizing SSH keys during benchmark launch (agent and harness actions after the ticket is validated). Provisioning-time key setup is outside this directive.",
                         },
                         "package_mutation": {
                             "type": "object",

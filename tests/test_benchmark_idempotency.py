@@ -2750,3 +2750,77 @@ async def test_launch_rechecks_new_restriction_before_each_side_effect(
         for name, _arguments in benchmark_server._crucible_mcp.calls
         if name == "start_run"
     ] == []
+
+
+@pytest.mark.asyncio
+async def test_restriction_landing_before_autoapproval_mint_stops_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A no_changes PATCH after the initial check must stop approval minting."""
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    flipped = False
+    original_preflight = benchmark_server._ssh_key_preflight
+
+    async def preflight(restricted: bool, harness: str):
+        nonlocal flipped
+        if not restricted and not flipped:
+            flipped = True
+            case.store.update_fields(
+                case.ticket.id,
+                {
+                    "directives": {
+                        "user_pre_run_approval": False,
+                        "ssh_key_management": "no_changes",
+                    }
+                },
+            )
+        return await original_preflight(restricted, harness)
+
+    monkeypatch.setattr(benchmark_server, "_ssh_key_preflight", preflight)
+
+    result = await case.execute()
+
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert benchmark_server._crucible_mcp.calls == []
+    assert (
+        "approval_requests" not in case.store.get_ticket(case.ticket.id).custom_fields
+    )
+    assert not [call for call in case.calls if call[0] in {"launch", "pause"}]
+
+
+@pytest.mark.asyncio
+async def test_restriction_landing_before_autoapproval_resolve_stops_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A no_changes PATCH after the operation claim must stop create/resolve."""
+    case = await _setup_retry_ticket(tmp_path, monkeypatch, automatic=True, legacy=True)
+    flipped = False
+    original_transition = benchmark_server._BenchmarkOperation.transition
+
+    async def transition(self, action: str, operation: dict, **kwargs):
+        nonlocal flipped
+        if action == "prepared" and not flipped:
+            flipped = True
+            case.store.update_fields(
+                case.ticket.id,
+                {
+                    "directives": {
+                        "user_pre_run_approval": False,
+                        "ssh_key_management": "no_changes",
+                    }
+                },
+            )
+        return await original_transition(self, action, operation, **kwargs)
+
+    monkeypatch.setattr(benchmark_server._BenchmarkOperation, "transition", transition)
+
+    result = await case.execute()
+
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert benchmark_server._crucible_mcp.calls == []
+    assert (
+        "approval_requests" not in case.store.get_ticket(case.ticket.id).custom_fields
+    )
+    assert not [call for call in case.calls if call[0] in {"launch", "pause"}]

@@ -335,3 +335,76 @@ def test_generic_directive_replacement_cannot_relax_key_policy(
         ]
         == retained
     )
+
+
+@pytest.mark.parametrize("malformed", [[], "allow", 7])
+def test_create_ticket_rejects_malformed_directives(
+    store: TicketStore, malformed: object
+) -> None:
+    """The store boundary rejects non-object directives (webhook path)."""
+    from state_store.models import CreateTicketRequest
+
+    with pytest.raises(ValueError, match="directives must be a JSON object or null"):
+        store.create_ticket(
+            CreateTicketRequest(
+                summary="malformed directives",
+                description="test",
+                custom_fields={"directives": malformed},
+            )
+        )
+
+
+def test_create_ticket_stores_explicit_null_directives_as_absence(
+    store: TicketStore,
+) -> None:
+    from providers.directives import restricts_ssh_keys
+    from state_store.models import CreateTicketRequest
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="null directives",
+            description="test",
+            custom_fields={"directives": None},
+        )
+    )
+    assert "directives" not in ticket.custom_fields
+    assert not restricts_ssh_keys(ticket.custom_fields)
+
+
+def test_launch_fence_claim_requires_directives_fingerprint(
+    store: TicketStore,
+) -> None:
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(summary="fingerprint required", description="test")
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id, bindings, {}, source="ticket_allocation", actor="service"
+    )
+    with pytest.raises(ValueError, match="SSH key policy fingerprint"):
+        store.claim_host_bindings_launch_fence(
+            ticket.id,
+            launch_id="launch-no-fingerprint",
+            validation_id="val-no-fingerprint",
+            expected_fingerprint=host_bindings_fingerprint(bindings),
+        )
+    assert "host_bindings_launch_fence" not in store.get_ticket(ticket.id).custom_fields
+
+
+def test_null_directives_cannot_drop_package_restriction(store: TicketStore) -> None:
+    from state_store.models import CreateTicketRequest
+
+    restricted = {"package_mutation": {"controller": "read_only"}}
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="package policy",
+            description="test",
+            custom_fields={"directives": restricted},
+        )
+    )
+    with pytest.raises(ValueError, match="package_mutation"):
+        store.update_fields(ticket.id, {"directives": None})
+    assert store.get_ticket(ticket.id).custom_fields["directives"] == restricted

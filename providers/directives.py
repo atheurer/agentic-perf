@@ -195,8 +195,18 @@ def get_recognized_directives() -> set[str]:
 
 
 def restricts_ssh_keys(fields: dict[str, Any]) -> bool:
+    """Whether the ticket prohibits SSH key changes.
+
+    An explicit JSON ``null`` is the documented "no directives" value, so it
+    does not restrict. Any other non-object container is malformed and fails
+    closed (normalization already rejects it on write).
+    """
     directives = fields.get("directives", {})
-    return not isinstance(directives, dict) or any(
+    if directives is None:
+        return False
+    if not isinstance(directives, dict):
+        return True
+    return any(
         key in directives and directives[key] != "allow"
         for key in ("ssh_key_management", "ssh-key-management")
     )

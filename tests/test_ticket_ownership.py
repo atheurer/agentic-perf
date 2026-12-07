@@ -636,6 +636,7 @@ class TestLegacyMode:
 
 class TestHostBindingsRegistry:
     def test_operator_correction_stamps_only_changes_and_obeys_fences(self):
+        from providers.directives import ssh_key_policy_fingerprint
         from providers.host_identity import host_bindings_fingerprint
 
         app = create_app(initialize_immediately=True)
@@ -689,6 +690,7 @@ class TestHostBindingsRegistry:
                 "launch_id": "launch-1",
                 "validation_id": "val-1",
                 "host_bindings_fingerprint": host_bindings_fingerprint(initial),
+                "directives_fingerprint": ssh_key_policy_fingerprint({}),
             },
         ).raise_for_status()
         blocked = client.patch(path, json=body)
@@ -796,6 +798,8 @@ class TestHostBindingsRegistry:
     def test_user_correction_requires_ticket_write_access_and_is_audited(
         self, admin_client, app
     ):
+        from providers.directives import ssh_key_policy_fingerprint
+
         owner_token = _create_user(admin_client, "registry-owner")
         owner = _user_client(app, owner_token)
         ticket_id = _create_ticket(owner)
@@ -850,6 +854,7 @@ class TestHostBindingsRegistry:
                 "launch_id": "agent-or-user-forgery",
                 "validation_id": "val-a",
                 "host_bindings_fingerprint": "a" * 64,
+                "directives_fingerprint": ssh_key_policy_fingerprint({}),
             },
         )
         assert user_claim.status_code == 403
@@ -898,6 +903,7 @@ class TestHostBindingsRegistry:
     def test_launch_fence_blocks_correction_after_final_registry_check(
         self, admin_client, app
     ):
+        from providers.directives import ssh_key_policy_fingerprint
         from providers.host_identity import host_bindings_fingerprint
         from state_store.store import HostBindingsChangedError
 
@@ -921,6 +927,7 @@ class TestHostBindingsRegistry:
             launch_id="launch-1",
             validation_id="val-a",
             expected_fingerprint=checked_digest,
+            expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
         )
         with pytest.raises(HostBindingsChangedError, match="fenced"):
             store.update_host_bindings(
@@ -949,6 +956,7 @@ class TestHostBindingsRegistry:
     def test_launch_fence_survives_restart_and_has_trusted_reconciliation(
         self, admin_client, app, monkeypatch
     ):
+        from providers.directives import ssh_key_policy_fingerprint
         from providers.host_identity import host_bindings_fingerprint
         from state_store.store import HostBindingsChangedError, TicketStore
 
@@ -982,6 +990,7 @@ class TestHostBindingsRegistry:
             launch_id="launch-before-crash",
             validation_id="val-a",
             expected_fingerprint=host_bindings_fingerprint(bindings),
+            expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
         )
         assert claim_audit[-1][0] == "host_bindings_launch_fenced"
         assert claim_audit[-1][2]["controller_assignment_fingerprint"]
@@ -1002,6 +1011,7 @@ class TestHostBindingsRegistry:
             launch_id="launch-before-crash",
             validation_id="val-a",
             expected_fingerprint=host_bindings_fingerprint(bindings),
+            expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
         )
         assert (
             reclaimed.custom_fields["host_bindings_launch_fence"]["launch_id"]
@@ -1045,6 +1055,7 @@ class TestHostBindingsRegistry:
     def test_launch_fence_binds_controller_assignment_and_blocks_generic_updates(
         self, admin_client, app
     ):
+        from providers.directives import ssh_key_policy_fingerprint
         from providers.host_identity import (
             controller_assignment_fingerprint,
             host_bindings_fingerprint,
@@ -1084,6 +1095,7 @@ class TestHostBindingsRegistry:
                 validation_id="val-assignment",
                 expected_fingerprint=host_bindings_fingerprint(bindings),
                 expected_controller_assignment_fingerprint=assignment_digest,
+                expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
             )
 
         current = store.get_ticket(ticket_id)
@@ -1095,6 +1107,7 @@ class TestHostBindingsRegistry:
             expected_controller_assignment_fingerprint=(
                 controller_assignment_fingerprint(current.model_dump(mode="json"))
             ),
+            expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
         )
         with pytest.raises(ValueError, match="controller assignment fields are fenced"):
             store.update_fields(
@@ -1103,6 +1116,7 @@ class TestHostBindingsRegistry:
             )
 
     def test_launch_fence_api_serializes_late_correction(self, admin_client):
+        from providers.directives import ssh_key_policy_fingerprint
         from providers.host_identity import (
             controller_assignment_fingerprint,
             host_bindings_fingerprint,
@@ -1127,6 +1141,7 @@ class TestHostBindingsRegistry:
                 "launch_id": "launch-after-final-check",
                 "validation_id": "val-a",
                 "host_bindings_fingerprint": host_bindings_fingerprint(bindings),
+                "directives_fingerprint": ssh_key_policy_fingerprint({}),
                 "controller_assignment_fingerprint": controller_assignment_fingerprint(
                     ticket_snapshot
                 ),
@@ -1184,6 +1199,7 @@ class TestHostBindingsRegistry:
     def test_failed_fence_persistence_does_not_publish_live_claim(
         self, admin_client, app, monkeypatch
     ):
+        from providers.directives import ssh_key_policy_fingerprint
         from providers.host_identity import host_bindings_fingerprint
 
         ticket_id = _create_ticket(admin_client)
@@ -1201,6 +1217,7 @@ class TestHostBindingsRegistry:
                 launch_id="launch-persist-failure",
                 validation_id="val-a",
                 expected_fingerprint=host_bindings_fingerprint(bindings),
+                expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
             )
         assert (
             "host_bindings_launch_fence"
@@ -1271,7 +1288,7 @@ class TestAbortGating:
         assert r.status_code == 403
 
 
-@pytest.mark.parametrize("malformed", [None, [], "allow"])
+@pytest.mark.parametrize("malformed", [[], "allow", 7])
 def test_create_rejects_malformed_directives(
     admin_client: TestClient, malformed: object
 ) -> None:
@@ -1285,6 +1302,21 @@ def test_create_rejects_malformed_directives(
     )
     assert response.status_code == 422
     assert response.json()["detail"] == "directives must be an object"
+
+
+def test_create_accepts_explicit_null_directives(admin_client: TestClient) -> None:
+    """JSON null means "no directives" and is stored as absence."""
+    response = admin_client.post(
+        "/api/v1/tickets",
+        json={
+            "summary": "policy",
+            "description": "test",
+            "custom_fields": {"directives": None},
+        },
+    )
+    assert response.status_code == 200
+    fields = response.json()["custom_fields"]
+    assert "directives" not in fields
 
 
 async def test_chat_and_api_preserve_key_restriction(
@@ -1330,3 +1362,25 @@ async def test_chat_and_api_preserve_key_restriction(
         )
     fields = admin_client.get(f"/api/v1/tickets/{ticket_id}").json()["custom_fields"]
     assert fields["directives"] == {**restricted, "release": "fixture"}
+
+
+def test_update_accepts_null_directives_when_unrestricted(
+    admin_client: TestClient,
+) -> None:
+    created = admin_client.post(
+        "/api/v1/tickets",
+        json={
+            "summary": "clear directives",
+            "description": "test",
+            "custom_fields": {"directives": {"release": "monthly"}},
+        },
+    )
+    assert created.status_code == 200
+    ticket_id = created.json()["id"]
+
+    response = admin_client.patch(
+        f"/api/v1/tickets/{ticket_id}/fields",
+        json={"fields": {"directives": None}},
+    )
+    assert response.status_code == 200
+    assert "directives" not in response.json()["custom_fields"]

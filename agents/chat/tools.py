@@ -1644,6 +1644,8 @@ async def _update_ticket_fields(
             )
             r.raise_for_status()
             existing = r.json().get("custom_fields", {}).get("directives", {})
+        if existing is None:
+            existing = {}
         if not isinstance(existing, dict):
             return json.dumps({"error": "directives must be an object"})
         update["directives"] = {**existing, **directives_update}

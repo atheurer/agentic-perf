@@ -188,21 +188,28 @@ def create_ticket(body: CreateTicketRequest, request: Request):
     quota_warning = _check_creation_quota(request, created_by)
 
     # Normalize directives at creation time so tickets always
-    # start with canonical keys regardless of user terminology.
+    # start with canonical keys regardless of user terminology. An explicit
+    # JSON null means "no directives" and is stored as absence; non-null
+    # values must be objects (normalize_directives enforces that).
     normalization_report: str | None = None
     if body.custom_fields and "directives" in body.custom_fields:
         try:
-            import providers.skills.boot_time  # noqa: F401 — register aliases
-            from providers.directives import (
-                format_normalization_report,
-                normalize_directives,
-            )
+            if body.custom_fields["directives"] is None:
+                body.custom_fields.pop("directives")
+            else:
+                import providers.skills.boot_time  # noqa: F401 — register aliases
+                from providers.directives import (
+                    format_normalization_report,
+                    normalize_directives,
+                )
 
-            normalized, applied, unrecognized = normalize_directives(
-                body.custom_fields["directives"]
-            )
-            body.custom_fields["directives"] = normalized
-            normalization_report = format_normalization_report(applied, unrecognized)
+                normalized, applied, unrecognized = normalize_directives(
+                    body.custom_fields["directives"]
+                )
+                body.custom_fields["directives"] = normalized
+                normalization_report = format_normalization_report(
+                    applied, unrecognized
+                )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -409,7 +416,7 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
             detail="Provisioning host snapshots require service authentication",
         )
     normalization_report: str | None = None
-    if "directives" in fields:
+    if "directives" in fields and fields["directives"] is not None:
         try:
             import providers.skills.boot_time  # noqa: F401 — register aliases
             from providers.directives import (
@@ -604,6 +611,8 @@ def claim_host_bindings_launch_fence(
             status_code=409,
             detail={"reason": exc.reason, "message": str(exc)},
         ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.delete("/{ticket_id}/host-bindings/launch-fence/{launch_id}")

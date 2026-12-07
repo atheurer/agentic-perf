@@ -533,3 +533,41 @@ class TestHorreumAnomalyContext:
         ctx = result["custom_fields"]["anomaly_context"]
         assert ctx["metric"] == ""
         assert ctx["variable_name"] == ""
+
+
+class TestMalformedWebhookDirectives:
+    def test_translated_malformed_directives_are_rejected_at_ingestion(
+        self, webhook_env, monkeypatch
+    ) -> None:
+        """A malformed directives container must not create a ticket that the
+        orchestrator would retry forever."""
+        from types import SimpleNamespace
+
+        import state_store.api.webhooks as webhooks_api
+
+        app, _, deploy_token = webhook_env
+
+        def translate(_payload):
+            return {
+                "summary": "hostile directives",
+                "description": "test",
+                "custom_fields": {"directives": ["allow"]},
+            }
+
+        def dedup_key(_payload):
+            return None
+
+        monkeypatch.setattr(
+            webhooks_api,
+            "get_translator",
+            lambda _source: SimpleNamespace(translate=translate, dedup_key=dedup_key),
+        )
+        c = TestClient(app)
+        response = c.post(
+            "/api/v1/webhooks/generic",
+            json={},
+            headers={"Authorization": f"Bearer {deploy_token}"},
+        )
+        assert response.status_code == 422
+        assert "directives" in response.json()["detail"]
+        assert app.state.store.list_tickets() == []

@@ -342,12 +342,20 @@ def test_ssh_key_alias_cannot_shadow_restriction():
         }
 
 
-@pytest.mark.parametrize("directives", [None, ["unexpected"], "unexpected"])
+@pytest.mark.parametrize("directives", [["unexpected"], "unexpected"])
 def test_malformed_directives_container_fails_closed(directives: object) -> None:
     assert not restricts_ssh_keys({})
     assert restricts_ssh_keys({"directives": directives})
     with pytest.raises(ValueError, match="directives must be an object"):
         normalize_directives(directives)
+
+
+def test_explicit_null_directives_does_not_restrict() -> None:
+    """JSON null means "no directives", not "restriction"."""
+    assert not restricts_ssh_keys({"directives": None})
+    assert not restricts_ssh_keys({"directives": {"ssh_key_management": "allow"}})
+    assert restricts_ssh_keys({"directives": {"ssh_key_management": "no_changes"}})
+    assert restricts_ssh_keys({"directives": ["unexpected"]})
 
 
 def test_triage_gate_treats_explicit_null_directives_as_absent() -> None:
@@ -359,3 +367,33 @@ def test_triage_gate_treats_explicit_null_directives_as_absent() -> None:
     # Malformed non-null containers still flow through normalization and fail
     # there instead of being mistaken for "no directives".
     assert not _explicit_null_directives({"directives": []})
+
+
+@pytest.mark.asyncio
+async def test_malformed_persisted_directives_park_ticket_for_guidance(
+    monkeypatch,
+) -> None:
+    """A legacy malformed directives row must not be retried forever."""
+    from unittest.mock import AsyncMock
+
+    import orchestrator.main as orch
+
+    transition = AsyncMock()
+    monkeypatch.setattr(orch, "_transition_to_guidance", transition)
+    delivery_states = {"PERF-1": {"fingerprint": "old"}}
+
+    await orch._redirect_malformed_directives(
+        "http://store",
+        "PERF-1",
+        ValueError("directives must be an object"),
+        object(),
+        delivery_states,
+    )
+
+    assert delivery_states == {}
+    transition.assert_awaited_once()
+    args = transition.await_args.args
+    assert args[0] == "http://store"
+    assert args[1] == "PERF-1"
+    assert "custom_fields.directives" in args[2]
+    assert "JSON object" in args[2]

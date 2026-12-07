@@ -941,6 +941,16 @@ class TicketStore:
             protected = _VALIDATION_RESERVED_FIELDS.intersection(custom_fields)
             if protected:
                 raise ValueError("benchmark validation fields are reserved")
+            # Enforce the directives shape at the store boundary too: the
+            # webhook create path bypasses API normalization, and a malformed
+            # container there makes triage retry normalization forever.
+            # An explicit JSON null is the documented "no directives" value;
+            # persist it as absence so every reader sees a plain mapping.
+            if "directives" in custom_fields:
+                if custom_fields["directives"] is None:
+                    custom_fields.pop("directives")
+                elif not isinstance(custom_fields["directives"], dict):
+                    raise ValueError("directives must be a JSON object or null")
             verbatim_errors = validate_verbatim_targets(request.description)
             if verbatim_errors:
                 # An unsupported agent:<target> fence is stored verbatim by the
@@ -1759,13 +1769,22 @@ class TicketStore:
             self._validate_mutation_fence(
                 ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
+            directives_cleared = "directives" in fields and (
+                fields["directives"] is None
+            )
             if "directives" in fields:
-                if not isinstance(fields["directives"], dict):
-                    raise ValueError("directives must be an object")
+                if not isinstance(fields["directives"], (dict, type(None))):
+                    raise ValueError("directives must be a JSON object or null")
+                # Null means "no directives": compare the resulting policy as
+                # an empty mapping so dropping a restriction is still refused.
+                incoming = {
+                    **fields,
+                    "directives": {} if directives_cleared else fields["directives"],
+                }
                 if (
                     ticket.custom_fields.get("host_bindings_launch_fence")
                     and not restricts_ssh_keys(ticket.custom_fields)
-                    and restricts_ssh_keys(fields)
+                    and restricts_ssh_keys(incoming)
                 ):
                     raise ValueError(
                         "ssh_key_management cannot be narrowed while a benchmark "
@@ -1773,7 +1792,7 @@ class TicketStore:
                         "launch completes or reconcile the launch."
                     )
                 if restricts_ssh_keys(ticket.custom_fields) and not restricts_ssh_keys(
-                    fields
+                    incoming
                 ):
                     raise ValueError(
                         "To relax ssh_key_management, create a new ticket with the intended policy."
@@ -1788,7 +1807,7 @@ class TicketStore:
                     if package_policy.restriction(
                         ticket.custom_fields, role, planned_kernel=kernel
                     ) and not package_policy.restriction(
-                        fields, role, planned_kernel=kernel
+                        incoming, role, planned_kernel=kernel
                     ):
                         raise ValueError(
                             "Generic field updates cannot widen package_mutation permissions. "
@@ -1964,6 +1983,10 @@ class TicketStore:
                     working["max_iterations_override"] = desired
                     ticket.custom_fields = working
             ticket.custom_fields.update(fields)
+            if directives_cleared:
+                # Null means "no directives"; store absence rather than a
+                # null that older readers indexed as a mapping.
+                ticket.custom_fields.pop("directives", None)
             ticket.updated_at = datetime.now(timezone.utc)
             if durable_grant or evidence_write:
                 self._persist_iteration_ticket(ticket)
@@ -2072,6 +2095,11 @@ class TicketStore:
             if host_bindings_fingerprint(bindings) != expected_fingerprint:
                 raise HostBindingsChangedError(
                     "ticket host bindings changed after benchmark validation"
+                )
+            if expected_directives_fingerprint is None:
+                raise ValueError(
+                    "a launch fence claim must bind the ticket SSH key policy "
+                    "fingerprint"
                 )
             current_assignment_fingerprint = controller_assignment_fingerprint(
                 ticket.model_dump(mode="json")

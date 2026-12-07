@@ -115,6 +115,31 @@ def _directives_for_triage(
     return result
 
 
+async def _redirect_malformed_directives(
+    store_url: str,
+    ticket_id: str,
+    error: ValueError,
+    event_bus: Any,
+    delivery_states: dict[str, dict[str, Any]],
+) -> None:
+    """Stop retrying a ticket whose persisted directives cannot be normalized.
+
+    The store rejects malformed directives on writes, so this covers legacy or
+    externally seeded rows. Parking the ticket in guidance with an explicit
+    fix instruction is better than polling and logging the same failure
+    forever.
+    """
+    delivery_states.pop(ticket_id, None)
+    await _transition_to_guidance(
+        store_url,
+        ticket_id,
+        "Ticket directives could not be normalized: "
+        f"{error}. Set custom_fields.directives to a JSON object (or null) "
+        "using recognized directive names, then resume the ticket.",
+        event_bus,
+    )
+
+
 async def _normalize_ticket_directives(
     store_url: str,
     ticket_id: str,
@@ -4718,6 +4743,23 @@ async def _poll_loop_after_lease(
                                     events,
                                     normalization_delivery_states,
                                 )
+                            except ValueError as exc:
+                                # A malformed persisted container can never
+                                # normalize. Park it for the customer instead
+                                # of retrying triage on every poll.
+                                logger.warning(
+                                    "Directive normalization rejected for %s: %s",
+                                    tid,
+                                    exc,
+                                )
+                                await _redirect_malformed_directives(
+                                    config.state_store_url,
+                                    tid,
+                                    exc,
+                                    dispatcher.events,
+                                    normalization_delivery_states,
+                                )
+                                continue
                             except Exception:
                                 logger.warning(
                                     "Directive normalization failed for %s",
