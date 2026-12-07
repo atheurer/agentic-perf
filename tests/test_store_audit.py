@@ -655,8 +655,12 @@ class TestAuditEndpoint:
         }
         assert persisted.read_bytes() == before
 
-    def test_lease_takeover_reports_malformed_approval_container(
-        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        "fault",
+        ["container", "deferred-container", "ambiguous-container", "marker", None],
+    )
+    def test_lease_takeover_preflights_all_approvals(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch, fault: str | None
     ) -> None:
         acquire = "/api/v1/control/orchestrator-lease/acquire"
         lease = {
@@ -670,14 +674,71 @@ class TestAuditEndpoint:
             client.post(acquire, json={**lease, "session_id": str(uuid4())}).status_code
             == 200
         )
-        ticket_id = _create_malformed_pending_ticket(client)
         store = client.app.state.store
-        store._tickets[ticket_id].custom_fields["approval_requests"] = None
+        healthy = store.create_ticket(
+            CreateTicketRequest(summary="healthy", description="")
+        )
+        key = "apr-" + "a" * 32
+        healthy = store._tickets[healthy.id]
+        healthy.custom_fields["approval_requests"] = {
+            key: {
+                "approval_request_id": key,
+                "ticket_id": healthy.id,
+                "status": "pending",
+                "validation_id": "val-1",
+                "presented_run_file_digest": "a" * 64,
+                "execution_intent_digest": "b" * 64,
+            }
+        }
+        store._persist_ticket(healthy)
+        path = store._persist_dir / f"{healthy.id}.json"
+        before = path.read_bytes()
+        snapshot = healthy.model_copy(deep=True)
+        if fault:
+            ticket_id = _create_malformed_pending_ticket(client)
+            damaged = store._tickets[ticket_id]
+            if fault != "marker":
+                damaged.custom_fields["approval_requests"] = None
+            if fault == "ambiguous-container":
+                candidate = damaged.model_copy(deep=True)
+                store._persist_ticket(candidate)
+                damaged.custom_fields["approval_requests"] = {}
+                store._pending_iteration_writes[ticket_id] = candidate, None
+            if fault == "deferred-container":
+                damaged.status = TicketStatus.CLOSED
+                store._persist_ticket(damaged)
+                store = TicketStore(
+                    persist_dir=store._persist_dir, audit_log=client.app.state.audit_log
+                )
+                client.app.state.store = store
+                assert ticket_id in store._deferred_paths
         later = store._lease_now() + timedelta(minutes=2)
         monkeypatch.setattr(store, "_clock", lambda: later)
         takeover = client.post(acquire, json={**lease, "session_id": str(uuid4())})
-        assert takeover.status_code == 409
-        assert takeover.json() == {"detail": {"reason": "malformed_approval"}}
+        mutations = [
+            event["mutation"] for event in client.app.state.audit_log.read(limit=100)
+        ]
+        if fault:
+            assert takeover.status_code == 409
+            assert takeover.json() == {"detail": {"reason": "malformed_approval"}}
+            assert path.read_bytes() == before
+            assert store._tickets[healthy.id] == snapshot
+            if fault == "deferred-container":
+                assert ticket_id in store._deferred_paths
+            if fault == "ambiguous-container":
+                assert ticket_id in store._pending_iteration_writes
+            assert "approval_cancelled" not in mutations
+            assert "orchestrator_lease_expire" not in mutations
+        else:
+            assert takeover.status_code == 200
+            assert (
+                store._tickets[healthy.id].custom_fields["approval_requests"][key][
+                    "status"
+                ]
+                == "cancelled"
+            )
+            assert mutations.count("approval_cancelled") == 1
+            assert mutations.count("orchestrator_lease_expire") == 1
 
     def test_malformed_pending_marker_stays_listable(self, client):
         ticket_id = _create_malformed_pending_ticket(client)

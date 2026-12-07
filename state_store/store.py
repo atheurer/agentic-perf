@@ -371,12 +371,8 @@ class TicketStore:
                 )
             epoch = (current.epoch + 1) if current is not None else 1
             if current is not None:
-                if self._audit is not None:
-                    self._audit.log_required(
-                        "orchestrator_lease_expire", "-", {"epoch": current.epoch}
-                    )
                 self._cancel_pending_approvals_unlocked_all(
-                    reason="orchestrator lease takeover"
+                    reason="orchestrator lease takeover", expired_epoch=current.epoch
                 )
             lease = OrchestratorLease(
                 session_id=request.session_id,
@@ -451,11 +447,45 @@ class TicketStore:
         for ticket_id in list(self._tickets):
             self._expire_pending_approvals_unlocked(self._resolve(ticket_id))
 
-    def _cancel_pending_approvals_unlocked_all(self, *, reason: str) -> None:
-        for ticket_id in list(self._tickets):
+    def _cancel_pending_approvals_unlocked_all(
+        self, *, reason: str, expired_epoch: int | None = None
+    ) -> None:
+        pending = self._preflight_lease_takeover()
+        if expired_epoch is not None and self._audit is not None:
+            self._audit.log_required(
+                "orchestrator_lease_expire", "-", {"epoch": expired_epoch}
+            )
+        for ticket_id in pending:
             self._cancel_pending_approvals_unlocked(
                 self._resolve(ticket_id), reason=reason
             )
+
+    def _preflight_lease_takeover(self) -> list[str]:
+        """Inspect the entire batch under the lease lock before any side effects."""
+        pending = []
+        for ticket_id in self._ticket_ids:
+            if ticket_id in self._deferred_paths:
+                ticket = Ticket.model_validate_json(
+                    self._deferred_paths[ticket_id].read_bytes()
+                )
+            elif ticket_id in self._pending_iteration_writes:
+                # _resolve will reconcile this ambiguous write against disk.
+                ticket = Ticket.model_validate_json(
+                    (self._persist_dir / f"{ticket_id}.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+            else:
+                ticket = self._tickets.get(ticket_id)
+                if ticket is None:
+                    continue
+            self._check_approval_envelopes(ticket, strict_pending=True)
+            if any(
+                entry.get("status") == "pending"
+                for entry in ticket.custom_fields.get("approval_requests", {}).values()
+            ):
+                pending.append(ticket_id)
+        return pending
 
     def _pending_approval_requests_unlocked(
         self, ticket: Ticket
@@ -2980,6 +3010,12 @@ class TicketStore:
     def _validate_pending_approval_envelopes(
         self, ticket: Ticket, *, strict_pending: bool = False
     ) -> None:
+        self._check_approval_envelopes(ticket, strict_pending=strict_pending)
+        self._warned_misbound.pop(ticket.id, None)
+
+    def _check_approval_envelopes(
+        self, ticket: Ticket, *, strict_pending: bool
+    ) -> None:
         """Validate persisted approvals before reading or mutating the ticket.
 
         Structurally malformed markers stay readable (and are rejected by
@@ -3004,7 +3040,6 @@ class TicketStore:
                     raise MalformedApprovalEntryError(
                         ticket.id, key, "audit_pending"
                     ) from exc
-        self._warned_misbound.pop(ticket.id, None)
 
     def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
         # Resubmit the exact committed envelopes. Either insert and the final
