@@ -30,10 +30,14 @@ def has_tuning_fields(fields: dict[str, Any]) -> bool:
 
 
 class TuningContractConflict(ValueError):
-    def __init__(self, key: str, current: dict | None) -> None:
+    def __init__(self, key: str, current: dict | None, expected_revision: int) -> None:
         self.key = key
         self.current = current
-        super().__init__("tuning contract revision changed")
+        stored = current.get("revision", 0) if isinstance(current, dict) else 0
+        super().__init__(
+            f"tuning contract revision changed: expected {expected_revision}, "
+            f"stored {stored}"
+        )
 
 
 def apply_tuning_updates(
@@ -112,7 +116,7 @@ def apply_tuning_updates(
         previous = contract_records_by_host(current).get(host)
         revision = previous.get("revision", 0) if previous else 0
         if expected_versions[key] != revision:
-            raise TuningContractConflict(key, previous)
+            raise TuningContractConflict(key, previous, expected_versions[key])
         entry["revision"] = revision + 1
         if not isinstance(entry.get("warnings", []), list) or not all(
             isinstance(w, str) for w in entry.get("warnings", [])

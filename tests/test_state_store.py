@@ -35,6 +35,26 @@ def ticket_in_benchmark(store):
     return store.get_ticket(tid)
 
 
+def test_tuning_contract_conflict_reports_expected_and_stored_revisions():
+    from agents.provisioning.host_state import contract_field
+    from state_store.models import TuningContractConflict, apply_tuning_updates
+
+    host = "10.0.0.1"
+    key = contract_field(host)
+    contract = {
+        "version": 2,
+        "complete": True,
+        "host": host,
+        "interfaces": {"eno1": {"elements": {"qdisc": "fq"}}},
+    }
+    current = apply_tuning_updates({}, {key: contract}, {key: 0}, {})
+    with pytest.raises(TuningContractConflict) as excinfo:
+        apply_tuning_updates(current, {key: contract}, {key: 2}, {})
+    message = str(excinfo.value)
+    assert "expected 2" in message
+    assert "stored 1" in message
+
+
 class TestDoubleRequestClarification:
     def test_preparing_platform_can_return_to_resource_reconciliation(self, store):
         from state_store.models import CreateTicketRequest

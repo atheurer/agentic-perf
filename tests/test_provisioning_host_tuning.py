@@ -3666,6 +3666,46 @@ class TestConfigureXps:
         assert '"cpus":"%s"' in xps_cmd
 
     @pytest.mark.asyncio
+    async def test_numa_preflight_reads_are_non_mutating(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        ssh = MockSSHExecutor(
+            results={
+                "for d in": SSHResult(stdout=_xps_readback({0: [192]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "cat /sys/class/net/eno16695np0/device/numa_node": SSHResult(
+                    stdout="1"
+                ),
+                "node1/cpulist": SSHResult(stdout="192-767"),
+                "ls /sys/class/net/eno16695np0/queues/": SSHResult(stdout="tx-0\n"),
+            }
+        )
+        run = AsyncMock(wraps=ssh.run)
+        monkeypatch.setattr(ssh, "run", run)
+        result = await make_handlers(ssh)["configure_xps"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            mapping=[{"queue": 0, "cpus": [192]}],
+        )
+        assert result["status"] == "ok", result
+
+        calls = [(call.args[1], call.kwargs) for call in run.await_args_list]
+        reads = [
+            kwargs
+            for command, kwargs in calls
+            if "numa_node" in command or "cpulist" in command
+        ]
+        assert len(reads) == 2
+        assert all(kwargs.get("mutating") is False for kwargs in reads)
+        writes = [
+            kwargs
+            for command, kwargs in calls
+            if command.startswith("printf") and "xps_cpus" in command
+        ]
+        assert writes
+        assert all(kwargs.get("mutating") is not False for kwargs in writes)
+
+    @pytest.mark.asyncio
     async def test_counts_partially_malformed_readback_lines(self):
         ssh = MockSSHExecutor(
             results={
@@ -4979,6 +5019,43 @@ async def test_applied_qdisc_topology_reboot_gate(
         checked = await handlers["verify_host_tuning"](**pair, expected={"qdisc": "fq"})
         assert checked["all_ok"]
         assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
+
+
+async def test_deliberate_flatten_drops_retained_mq_root(qdisc_ticket) -> None:
+    from agents.provisioning.host_state import contract_field
+    from tests.fake_rhel import FakeKernelStore
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    first = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert first["results"][host]["status"] == "ok", first
+    key = contract_field(host)
+    assert "mq_root" in cf[key]["interfaces"][iface]["elements"]
+
+    hook = "qdisc clsact ffff: parent ffff:fff1"
+    ssh._results["tc qdisc show"] = SSHResult(stdout="qdisc fq 8001: root\n" + hook)
+    FakeKernelStore.patches.clear()
+    result = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "preserve_multiqueue": False}]
+    )
+    tuned = result["results"][host]
+    assert tuned["status"] == "ok", tuned
+    verify = next(step["verify"] for step in tuned["steps"] if "verify" in step)
+    assert verify["all_ok"] and verify["checks"]["qdisc"]["ok"]
+    elements = cf[key]["interfaces"][iface]["elements"]
+    assert "mq_root" not in elements
+
+    # The declaration itself must not re-add the mq identity that the flatten
+    # deliberately removed, even before the verified evidence update lands.
+    declared = [
+        body["fields"][field]["interfaces"][iface]["elements"]
+        for body in FakeKernelStore.patches
+        for field in body.get("fields", {})
+        if field.startswith("tuning_contract:")
+        and "interfaces" in body["fields"][field]
+    ]
+    assert declared
+    assert all("mq_root" not in written for written in declared)
 
 
 async def test_firewall_failure_preserves_applied_qdisc_topology_for_reboot_gate(

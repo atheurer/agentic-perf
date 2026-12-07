@@ -2957,6 +2957,7 @@ async def _configure_xps_one(
     node_r = await _ssh.run(
         host,
         f"cat /sys/class/net/{shlex.quote(interface)}/device/numa_node 2>/dev/null",
+        mutating=False,
     )
     node_text = node_r.stdout.strip()
     device_node: int | None = int(node_text) if node_text.isdigit() else None
@@ -2965,6 +2966,7 @@ async def _configure_xps_one(
         rn = await _ssh.run(
             host,
             f"cat /sys/devices/system/node/node{device_node}/cpulist 2>/dev/null",
+            mutating=False,
         )
         if rn.stdout.strip():
             try:
@@ -6465,16 +6467,27 @@ async def _interface_exists(host: str, interface: str) -> bool:
     return result.exit_code == 0
 
 
-def _retain_applied_topology(interfaces: dict, previous: dict) -> dict:
-    """Keep the last applied identity until a re-apply proves its replacement."""
+def _retain_applied_topology(
+    interfaces: dict, previous: dict, *, flatten: set[str] | None = None
+) -> dict:
+    """Keep the last applied identity until a re-apply proves its replacement.
+
+    An explicit flatten replaces the root, so carrying the prior mq identity
+    into the new declaration would make the declaration contradict the request
+    and fail verification as soon as the live root becomes non-mq.
+    """
     requested = dict(interfaces)
+    flatten = flatten or set()
     for nic, entry in interfaces.items():
         old = previous.get("interfaces", {}).get(nic)
         if "qdisc" not in entry["elements"] or not isinstance(old, dict):
             continue
         prior = old.get("elements")
         if isinstance(prior, dict):
-            topology = {k: prior[k] for k in prior.keys() & QDISC_TOPOLOGY_KEYS}
+            keys = prior.keys() & QDISC_TOPOLOGY_KEYS
+            if nic in flatten:
+                keys = {key for key in keys if not key.startswith("mq_")}
+            topology = {k: prior[k] for k in keys}
             requested[nic] = {**entry, "elements": {**entry["elements"], **topology}}
     return requested
 
@@ -6489,6 +6502,7 @@ async def _declare_tuning_interfaces(
     warnings_by_host: dict[str, list[str]] | None = None,
     fields: dict | None = None,
     saved_revisions: dict[str, int] | None = None,
+    flatten: set[tuple[str, str]] | None = None,
 ) -> dict:
     ticket_id = os.environ.get("TICKET_ID", "").strip()
     try:
@@ -6566,11 +6580,20 @@ async def _declare_tuning_interfaces(
                 contract_field(h): previous.get(h, {}).get("revision", 0)
                 for h in declarations
             }
+            flattened = flatten or set()
             for _ in range(len(updates) + 4):
                 if source == "tune_hosts":
                     for host, interfaces in declarations.items():
                         updates[contract_field(host)]["interfaces"] = (
-                            _retain_applied_topology(interfaces, previous.get(host, {}))
+                            _retain_applied_topology(
+                                interfaces,
+                                previous.get(host, {}),
+                                flatten={
+                                    nic
+                                    for nic in interfaces
+                                    if (host, nic) in flattened
+                                },
+                            )
                         )
                 response = await _patch_tuning_fields(
                     ticket_id, updates, expected_contract_versions=versions
@@ -6818,6 +6841,7 @@ async def tune_hosts(
     # batch first so a later conflict cannot partially execute a request.
     try:
         global_targets: dict[str, dict[str, dict]] = {}
+        flatten_targets: set[tuple[str, str]] = set()
         ticket_id = os.environ.get("TICKET_ID", "").strip()
         fields = (await fetch_ticket(ticket_id))["custom_fields"] if ticket_id else {}
         stored = contracts_by_host(fields)
@@ -6828,7 +6852,13 @@ async def tune_hosts(
                         "host-level qdisc verification requires an interface"
                     )
                 _validate_tcp_qdisc(canonical_value("qdisc", target["qdisc"]))
-                _parse_preserve_multiqueue(target.get("preserve_multiqueue"))
+                if not _parse_preserve_multiqueue(target.get("preserve_multiqueue")):
+                    flatten_targets.add(
+                        (
+                            canonical_host(target["host"], fields),
+                            target["interface"],
+                        )
+                    )
             pin_requested = target.get("pin_irq") or any(
                 target.get(k) is not None
                 for k in ("irq_cpus", "irq_numa_node", "irq_name_pattern")
@@ -7011,6 +7041,7 @@ async def tune_hosts(
             warnings_by_host=warnings_by_host,
             saved_revisions=saved_revisions,
             fields=fields,
+            flatten=flatten_targets,
         )
         if declaration.get("error"):
             return json.dumps(declaration)
@@ -7089,6 +7120,9 @@ async def tune_hosts(
             if qdisc is not None:
                 expected["qdisc"] = qdisc
                 expected.update(_qdisc_topology(r["tc_qdisc"]))
+                if r["tc_qdisc"].get("root") != "mq":
+                    # A deliberate flatten no longer has an mq identity to assert.
+                    expected.pop("mq_root", None)
 
         # Flow steering — must run after tune_nic, before pin_irq
         if t.get("flow_steering_rules") is not None:
