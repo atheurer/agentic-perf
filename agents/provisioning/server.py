@@ -8,6 +8,17 @@ boundary.
 
 Run directly:  python agents/provisioning/server.py
 Connected via: AgentMCPClient (agents/mcp_client.py)
+
+Tuning diagnostics are untrusted remote text. They flow through one
+ticket-scoped redactor and a hard size budget before they leave the server.
+Caller-supplied ``offloads`` are validated against a finite domain: the
+standard kernel ``netdev_features_strings`` long names plus the legacy
+short/alias names accepted by ``ethtool -K`` (``rx``/``tx``/``sg``/``tso``/
+``gso``/``gro``/``lro``/``rxvlan``/``txvlan``/``ntuple``/``rxhash``/
+``rxcsum``/``txcsum``/``highdma``/``ufo``/``fcoe-*`` and long forms such as
+``tx-checksum-ip-generic`` and ``tx-gso-list``). Values are ``on``/``off``
+only, and a value outside that domain is rejected before any mutation rather
+than being echoed.
 """
 
 from __future__ import annotations
@@ -90,6 +101,12 @@ from agents.provisioning.host_state import (
     valid_boot_id,
     validate_contract_interfaces,
     validate_host_global_settings,
+)
+from agents.provisioning.host_state import (
+    KNOWN_CONGESTION_CONTROLS as _KNOWN_CONGESTION_CONTROLS,
+)
+from agents.provisioning.host_state import (
+    KNOWN_QDISCS as _DIAGNOSTIC_QDISCS,
 )
 from agents.provisioning.host_state import (
     blocking as tuning_blocking,
@@ -2669,16 +2686,14 @@ async def _tune_nic_one(
             errors.append(
                 _diagnostic_text("offloads must be a mapping of ethtool flags")
             )
-        elif len(offloads) > _OFFLOAD_FLAG_LIMIT:
-            errors.append(
-                _diagnostic_text(
-                    f"ethtool -K accepts at most {_OFFLOAD_FLAG_LIMIT} offload "
-                    f"flags, got {len(offloads)}"
-                )
-            )
         else:
+            # Normalize (casefold + trim + underscore→dash) and de-duplicate
+            # before cardinality accounting: case variants of one feature are
+            # one mutation, not one `ethtool -K` per variant (#1536).
+            normalized_flags: dict[str, str] = {}
             unknown_flags = 0
             invalid_values = 0
+            conflicting_values = 0
             for flag, value in offloads.items():
                 normalized = _normalize_offload_flag(flag)
                 if normalized is None:
@@ -2688,7 +2703,24 @@ async def _tune_nic_one(
                 if token is None:
                     invalid_values += 1
                     continue
-                offload_parts.append((normalized, token))
+                previous = normalized_flags.get(normalized)
+                if previous is not None:
+                    if previous != token:
+                        conflicting_values += 1
+                    continue
+                normalized_flags[normalized] = token
+            # Unknown names count once each; known names count only after
+            # de-dupe so variant spellings cannot inflate the apply loop.
+            cardinality = len(normalized_flags) + unknown_flags
+            if cardinality > _OFFLOAD_FLAG_LIMIT:
+                errors.append(
+                    _diagnostic_text(
+                        f"ethtool -K accepts at most {_OFFLOAD_FLAG_LIMIT} offload "
+                        f"flags, got {cardinality}"
+                    )
+                )
+            else:
+                offload_parts = list(normalized_flags.items())
             if unknown_flags:
                 message = f"ethtool -K unsupported flag: {_UNSUPPORTED_OFFLOAD_FLAG}"
                 if unknown_flags > 1:
@@ -2698,6 +2730,53 @@ async def _tune_nic_one(
                 message = f"ethtool -K value must be on/off: {_INVALID_OFFLOAD_VALUE}"
                 if invalid_values > 1:
                     message += f" ({invalid_values} values)"
+                errors.append(_diagnostic_text(message))
+            if conflicting_values:
+                message = (
+                    "ethtool -K conflicting values for one flag: "
+                    f"{_CONFLICTING_OFFLOAD_VALUE}"
+                )
+                if conflicting_values > 1:
+                    message += f" ({conflicting_values} flags)"
+                errors.append(_diagnostic_text(message))
+
+    # Validate coalesce before any mutation so an invalid coalesce request can
+    # never follow a successful `ethtool -L`/`-G`/`-K` (#1536).
+    coalesce_before = None
+    coalesce_after = None
+    coalesce_parts: list[str] = []
+    coalesce_display_parts: list[str] = []
+    if coalesce:
+        if not isinstance(coalesce, dict):
+            errors.append(_diagnostic_text("coalesce must be a mapping"))
+        else:
+            unsupported_keys = 0
+            for key, value in coalesce.items():
+                if not isinstance(key, str):
+                    unsupported_keys += 1
+                    continue
+                normalized_key = normalize_coalesce_key(key)
+                if normalized_key not in _COALESCE_ARGS:
+                    # Collapse many unknown/redacted keys into one counted
+                    # marker instead of emitting one error per key (#1536).
+                    unsupported_keys += 1
+                    continue
+                try:
+                    token = _coalesce_argument(normalized_key, value)
+                except ValueError as exc:
+                    errors.append(_diagnostic_text(str(exc)))
+                    continue
+                coalesce_parts.extend([_COALESCE_ARGS[normalized_key], token])
+                coalesce_display_parts.extend(
+                    [
+                        _COALESCE_ARGS[normalized_key],
+                        _coalesce_display_argument(token),
+                    ]
+                )
+            if unsupported_keys:
+                message = f"ethtool -C unsupported key: {_UNSUPPORTED_COALESCE_KEY}"
+                if unsupported_keys > 1:
+                    message += f" ({unsupported_keys} keys)"
                 errors.append(_diagnostic_text(message))
 
     if channels is not None and not errors:
@@ -2761,68 +2840,36 @@ async def _tune_nic_one(
                 else:
                     applied.append(_diagnostic_text(f"channels: already {channels}"))
 
-    coalesce_before = None
-    coalesce_after = None
-    if coalesce:
-        parts: list[str] = []
-        display_parts: list[str] = []
-        unsupported_keys = 0
-        for key, value in coalesce.items():
-            key = normalize_coalesce_key(key)
-            if key not in _COALESCE_ARGS:
-                # Collapse many unknown/redacted keys into one counted marker
-                # instead of emitting one error per key (#1536).
-                unsupported_keys += 1
-                continue
-            try:
-                token = _coalesce_argument(key, value)
-            except ValueError as exc:
-                errors.append(_diagnostic_text(str(exc)))
-                continue
-            parts.extend([_COALESCE_ARGS[key], token])
-            display_parts.extend(
-                [_COALESCE_ARGS[key], _coalesce_display_argument(token)]
+    if coalesce_parts and not errors:
+        rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
+        if rb.exit_code != 0:
+            errors.append(
+                _diagnostic_text(f"ethtool -c read-back failed: {rb.stdout.strip()}")
             )
-        if unsupported_keys:
-            message = f"ethtool -C unsupported key: {_UNSUPPORTED_COALESCE_KEY}"
-            if unsupported_keys > 1:
-                message += f" ({unsupported_keys} keys)"
-            errors.append(_diagnostic_text(message))
-        if not errors:
-            rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
-            if rb.exit_code != 0:
-                errors.append(
-                    _diagnostic_text(
-                        f"ethtool -c read-back failed: {rb.stdout.strip()}"
-                    )
+        else:
+            coalesce_before = _sanitize_coalesce(parse_ethtool_coalesce(rb.stdout))
+            rc = await _ssh.run(
+                host, f"ethtool -C {quoted} {shlex.join(coalesce_parts)} 2>&1"
+            )
+            if rc.exit_code == 0:
+                applied.append(
+                    _diagnostic_text(f"coalesce: {' '.join(coalesce_display_parts)}")
                 )
-            else:
-                coalesce_before = _sanitize_coalesce(parse_ethtool_coalesce(rb.stdout))
-                rc = await _ssh.run(
-                    host, f"ethtool -C {quoted} {shlex.join(parts)} 2>&1"
-                )
-                if rc.exit_code == 0:
-                    applied.append(
-                        _diagnostic_text(f"coalesce: {' '.join(display_parts)}")
+                ra = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
+                if ra.exit_code == 0:
+                    coalesce_after = _sanitize_coalesce(
+                        parse_ethtool_coalesce(ra.stdout)
                     )
-                    ra = await _ssh.run(
-                        host, f"ethtool -c {quoted} 2>&1", mutating=False
-                    )
-                    if ra.exit_code == 0:
-                        coalesce_after = _sanitize_coalesce(
-                            parse_ethtool_coalesce(ra.stdout)
-                        )
-                    else:
-                        errors.append(
-                            _diagnostic_text(
-                                "ethtool -c after-state read failed: "
-                                f"{ra.stdout.strip()}"
-                            )
-                        )
                 else:
                     errors.append(
-                        _diagnostic_text(f"ethtool -C failed: {rc.stdout.strip()}")
+                        _diagnostic_text(
+                            f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                        )
                     )
+            else:
+                errors.append(
+                    _diagnostic_text(f"ethtool -C failed: {rc.stdout.strip()}")
+                )
 
     # Ring buffers (already validated above; apply only when nothing failed).
     if ring_parts and not errors:
@@ -3889,17 +3936,9 @@ _CLASSFUL_QDISCS = {
     "atm",
 }
 _PROTECTED_LEAF_QDISCS = _CLASSFUL_QDISCS | {"mq"}
-# Finite domain for diagnostic rendering. A remote qdisc kind is casefolded by
-# the parser before redaction, so unknown kinds collapse to one marker (#1536).
-_DIAGNOSTIC_QDISCS = (
-    _KNOWN_CLASSLESS_QDISCS
-    | _CLASSFUL_QDISCS
-    | {
-        "mq",
-        "clsact",
-        "ingress",
-    }
-)
+# Finite domain for diagnostic rendering (imported as ``_DIAGNOSTIC_QDISCS``).
+# A remote qdisc kind is casefolded by the parser before redaction, so unknown
+# kinds collapse to one marker (#1536).
 _UNEXPECTED_QDISC = "[unexpected-qdisc]"
 
 
@@ -3942,9 +3981,15 @@ _OFFLOAD_KEY_LIMIT = 64
 _OFFLOAD_TOKENS = frozenset({"on", "off"})
 _UNSUPPORTED_OFFLOAD_FLAG = "[unsupported-offload-flag]"
 _INVALID_OFFLOAD_VALUE = "[invalid-offload-value]"
+_CONFLICTING_OFFLOAD_VALUE = "[conflicting-offload-value]"
+# Finite ``ethtool -K`` feature domain. This is the standard kernel
+# ``netdev_features_strings`` long-name set plus the legacy short/alias names
+# the tool accepts, so a legitimate offload request is never rejected while a
+# hostile or misspelled name still cannot reach ``ethtool -K`` or the applied
+# summary. Keep this list finite and documented in the module docstring.
 _OFFLOAD_FLAGS = frozenset(
     {
-        # short ethtool -k names
+        # legacy short/alias names accepted by ``ethtool -K``
         "rx",
         "tx",
         "sg",
@@ -3959,24 +4004,14 @@ _OFFLOAD_FLAGS = frozenset(
         "rxcsum",
         "txcsum",
         "highdma",
+        "ufo",
+        "fcoe-crc",
         "tx-nocache-copy",
         "loopback",
         "rx-fcs",
         "rx-all",
         "tx-lockless",
         "netns-local",
-        # long ethtool -k names
-        "rx-checksumming",
-        "tx-checksumming",
-        "scatter-gather",
-        "tcp-segmentation-offload",
-        "generic-segmentation-offload",
-        "generic-receive-offload",
-        "large-receive-offload",
-        "rx-vlan-offload",
-        "tx-vlan-offload",
-        "ntuple-filters",
-        "receive-hashing",
         "rx-vlan-filter",
         "vlan-challenged",
         "tx-gso-robust",
@@ -3992,8 +4027,67 @@ _OFFLOAD_FLAGS = frozenset(
         "tx-esp-segmentation",
         "tx-udp-segmentation",
         "tx-gso-list",
+        "tx-generic-segmentation",
+        "udp-fragmentation-offload",
+        # long ``ethtool -k`` / kernel ``netdev_features_strings`` names
+        "rx-checksumming",
+        "tx-checksumming",
+        "scatter-gather",
+        "scatter-gather-fraglist",
+        "tx-scatter-gather",
+        "tx-scatter-gather-fraglist",
+        "tcp-segmentation-offload",
+        "generic-segmentation-offload",
+        "generic-receive-offload",
+        "large-receive-offload",
+        "rx-vlan-offload",
+        "tx-vlan-offload",
+        "ntuple-filters",
+        "receive-hashing",
+        "rx-hashing",
+        "rx-vlan-filter",
+        "vlan-challenged",
+        "tx-checksum-ipv4",
+        "tx-checksum-ipv6",
+        "tx-checksum-ip-generic",
+        "tx-checksum-unneeded",
+        "tx-checksum-fcoe-crc",
+        "tx-checksum-sctp",
+        "tx-tcp-segmentation",
+        "tx-tcp-ecn-segmentation",
+        "tx-tcp-mangleid-segmentation",
+        "tx-tcp6-segmentation",
+        "tx-gso-robust",
+        "tx-gso-partial",
+        "tx-gso-list",
+        "tx-fcoe-segmentation",
+        "tx-gre-segmentation",
+        "tx-gre-csum-segmentation",
+        "tx-ipxip4-segmentation",
+        "tx-ipxip6-segmentation",
+        "tx-udp_tnl-segmentation",
+        "tx-udp_tnl-csum-segmentation",
+        "tx-udp-segmentation",
+        "tx-sctp-segmentation",
+        "tx-esp-segmentation",
+        "fcoe-mtu",
+        "l2-fwd-offload",
+        "hw-tc-offload",
+        "esp-hw-offload",
+        "esp-tx-csum-hw-offload",
+        "rx-gro-hw",
+        "rx-gro-list",
+        "rx-udp-gro-forwarding",
+        "rx-udp_tunnel-port-offload",
         "rx-vlan-stag-hw-parse",
         "tx-vlan-stag-hw-insert",
+        "tls-hw-tx-offload",
+        "tls-hw-rx-offload",
+        "tls-hw-record",
+        "hsr-tag-ins-offload",
+        "hsr-tag-rm-offload",
+        "hsr-fwd-offload",
+        "hsr-dup-offload",
     }
 )
 _VERIFICATION_RENDER_LIMIT = 8
@@ -4001,6 +4095,9 @@ _VERIFICATION_STRING_LIMIT = 240
 _VERIFICATION_NAME_LIMIT = 80
 _VERIFICATION_ERROR_LIMIT = 160
 _VERIFICATION_AGGREGATE_LIMIT = 2000
+# Reserve at most half of the aggregate for the count/name header so a run of
+# maximum-length failing names can never starve the full-error section (#1536).
+_VERIFICATION_HEADER_LIMIT = _VERIFICATION_AGGREGATE_LIMIT // 2
 _VERIFICATION_DEPTH_LIMIT = 5
 # Larger, still generous limits for caller-declared evidence and for the
 # systemic tune_hosts boundary.  These keep a per-host result under one serial
@@ -4040,6 +4137,31 @@ def _diagnostic_text(value: Any, limit: int = _DIAGNOSTIC_LIMIT) -> str:
     marker = f"...[truncated, {len(redacted)} chars after sanitization]"
     keep = max(0, limit - len(marker))
     return redacted[:keep] + marker
+
+
+def _truncate_json_prefix(text: str, keep: int) -> str:
+    """Cut ``text`` at a code-point boundary without splitting a JSON escape.
+
+    Slicing a JSON-encoded string can leave a dangling backslash or an
+    incomplete ``\\uXXXX`` sequence, which is invalid text downstream.
+    Back off to the start of that escape when it straddles the cut (#1536).
+    """
+    prefix = text[:keep]
+    match = re.search(r"\\u[0-9a-fA-F]{0,3}$", prefix)
+    if match is not None:
+        return prefix[: match.start()]
+    if (len(prefix) - len(prefix.rstrip("\\"))) % 2:
+        return prefix[:-1]
+    return prefix
+
+
+def _bounded_json_text(text: str, limit: int) -> str:
+    """Bound already-redacted JSON text with an explicit truncation marker."""
+    if len(text) <= limit:
+        return text
+    marker = "...[truncated]"
+    keep = max(0, limit - len(marker))
+    return _truncate_json_prefix(text, keep) + marker
 
 
 def _bounded_argument_repr(value: Any, limit: int = 80) -> str:
@@ -4259,7 +4381,40 @@ def _enforce_host_result_budget(result: Any) -> Any:
                 *value[:8],
                 f"...[{len(value)} items total, 8 shown]",
             ]
-    return bounded
+    if _serialized_size(bounded) <= _HOST_RESULT_BYTES_LIMIT:
+        return bounded
+    # Final hard re-check: the compaction above can still leave arbitrarily
+    # large nested values (for example many top-level keys that each hold a
+    # short list of huge dicts). Keep only a bounded verdict skeleton, always
+    # with a marker, so the returned payload can never exceed the budget no
+    # matter how the input is shaped (#1536).
+    skeleton: dict[str, Any] = {}
+    for key in ("host", "status", "ok", "error"):
+        if key not in bounded:
+            continue
+        value = bounded[key]
+        if isinstance(value, str):
+            value = _diagnostic_text(value)
+        elif isinstance(value, list):
+            value = [
+                _diagnostic_text(item) if isinstance(item, str) else item
+                for item in value[:8]
+            ]
+        elif isinstance(value, dict):
+            value = _sanitize_diagnostic_value(value, depth_limit=2, render_limit=8)
+        skeleton[key] = value
+    skeleton["truncated"] = (
+        f"...[host result truncated to hard {_HOST_RESULT_BYTES_LIMIT} byte "
+        "limit; status/ok/error preserved]"
+    )
+    if _serialized_size(skeleton) > _HOST_RESULT_BYTES_LIMIT:
+        # Scalar verdicts above are bounded; this only triggers for a truly
+        # pathological shape, so keep just the status and the marker.
+        skeleton = {
+            "status": bounded.get("status"),
+            "truncated": skeleton["truncated"],
+        }
+    return skeleton
 
 
 def _sanitize_host_result(result: Any) -> Any:
@@ -4489,51 +4644,60 @@ def _verification_diagnostic(checks: dict) -> str:
     if not total:
         return _diagnostic_text(rendered, limit=_VERIFICATION_AGGREGATE_LIMIT)
 
-    def header_for(count: int, error_limit: int) -> str:
-        names = [json.dumps(name) for name, _ in failed[:count]]
-        header = "failed: [" + ", ".join(names)
-        if total > count:
-            header += f", ...[{total - count} more failing checks]"
-        header += "]"
-        lines = []
-        for name, error in failed[:count]:
-            if error is None:
-                continue
-            safe_error = _diagnostic_text(error, limit=error_limit)
-            lines.append(f"{json.dumps(name)}: {json.dumps(safe_error)}")
-        if lines:
-            header += "\n" + "\n".join(lines)
-        return header
+    def header_for(selected: int, omitted: int) -> str:
+        names = [json.dumps(name) for name, _ in failed[:selected]]
+        header = f"failed: {total} ["
+        header += ", ".join(names)
+        if omitted:
+            if names:
+                header += ", "
+            header += f"(+{omitted} more failing checks)"
+        return header + "]"
 
-    # Budget the header, not a fixed line count: include every failing name and
-    # its error when they fit, and guarantee at least 12 when the evidence is
-    # reasonable. Only elide with an explicit marker when the hard aggregate
-    # limit cannot hold them (#1536).
-    required = min(12, total)
-    error_limit = _VERIFICATION_ERROR_LIMIT
-    while (
-        error_limit > 16
-        and len(header_for(required, error_limit)) > _VERIFICATION_AGGREGATE_LIMIT
-    ):
-        error_limit = max(16, error_limit // 2)
-    count = required
-    while (
-        count < total
-        and len(header_for(count + 1, error_limit)) <= _VERIFICATION_AGGREGATE_LIMIT
-    ):
-        count += 1
-    while count > 0 and len(header_for(count, error_limit)) > (
-        _VERIFICATION_AGGREGATE_LIMIT
-    ):
-        count -= 1
-    header = header_for(count, error_limit)
-    budget = _VERIFICATION_AGGREGATE_LIMIT - len(header) - 1
-    if budget <= _VERIFICATION_ERROR_LIMIT:
-        return _diagnostic_text(header, limit=_VERIFICATION_AGGREGATE_LIMIT)
-    verbose = _diagnostic_text(rendered, limit=budget)
-    return _diagnostic_text(
-        header + "\n" + verbose, limit=_VERIFICATION_AGGREGATE_LIMIT
-    )
+    # Prefer all failing names, but cap the count/name header at a fixed
+    # sub-budget. The elision count is deterministic and the escaped length is
+    # measured, so name escaping cannot push the header past its budget (#1536).
+    selected = 0
+    header = header_for(0, total)
+    while selected < total:
+        candidate = header_for(selected + 1, total - selected - 1)
+        if len(candidate) > _VERIFICATION_HEADER_LIMIT:
+            break
+        selected += 1
+        header = candidate
+    if selected == 0:
+        header = f"failed: {total} [(+{total} more failing checks)]"
+
+    # Reserve the rest for whole ``name: error`` lines. Each line is added only
+    # when it fits, so no combination of maximum-length names and errors can
+    # exceed the aggregate limit or truncate a line mid-escape (#1536).
+    error_lines: list[str] = []
+    omitted_errors = 0
+    remaining = _VERIFICATION_AGGREGATE_LIMIT - len(header) - 1
+    for name, error in failed[:selected]:
+        if error is None:
+            continue
+        line = f"{json.dumps(name)}: {json.dumps(error)}"
+        addition = ("\n" if error_lines else "") + line
+        if len(addition) > remaining:
+            omitted_errors += 1
+            continue
+        error_lines.append(line)
+        remaining -= len(addition)
+    if omitted_errors:
+        marker = f"...[{omitted_errors} error line(s) omitted]"
+        addition = ("\n" if error_lines else "") + marker
+        if len(addition) <= remaining:
+            error_lines.append(marker)
+            remaining -= len(addition)
+    header_block = header
+    if error_lines:
+        header_block += "\n" + "\n".join(error_lines)
+    budget = _VERIFICATION_AGGREGATE_LIMIT - len(header_block) - 1
+    if budget <= _DIAGNOSTIC_KEY_LIMIT:
+        return header_block
+    verbose = _bounded_json_text(rendered, budget)
+    return header_block + "\n" + verbose
 
 
 def _qdisc_command_error(result: SSHResult) -> str:
@@ -4595,6 +4759,25 @@ def _check_mq_leaf_kinds(parsed: dict, expected: str) -> None:
                 f"parent {leaf['parent']}: expected {expected}, "
                 f"saw {_qdisc_kind_diagnostic(leaf['kind'])}"
             )
+
+
+def _known_expectation_token(key: str, value: object) -> str | None:
+    """Return a canonical member of a finite expectation domain.
+
+    ``qdisc`` and ``congestion_control`` are rendered in verification output.
+    Restrict them to documented sets *before* casefolding so an arbitrary or
+    secret-bearing string can never be emitted merely lowercased (#1536).
+    """
+    if not isinstance(value, str):
+        return None
+    # Redact the raw value before casefolding: the shared redactor is
+    # case-sensitive, and ``canonical_value`` would otherwise lowercase a
+    # flagged expectation into a form the redactor no longer recognises.
+    if "[REDACTED" in _diagnostic_text(value):
+        return None
+    token = value.strip().casefold()
+    allowed = _DIAGNOSTIC_QDISCS if key == "qdisc" else _KNOWN_CONGESTION_CONTROLS
+    return token if token in allowed else None
 
 
 def _validate_tcp_qdisc(qdisc: object) -> None:
@@ -6560,6 +6743,17 @@ async def _verify_host_tuning_one(
     ):
         if key not in exp:
             continue
+        if key in ("qdisc", "congestion_control"):
+            token = _known_expectation_token(key, exp[key])
+            if token is None:
+                checks[f"invalid:{_sanitize_diagnostic_key(key)}"] = {
+                    "ok": False,
+                    "error": f"invalid {key} expectation; not a known value",
+                }
+                del exp[key]
+                continue
+            exp[key] = token
+            continue
         try:
             exp[key] = canonical_value(key, exp[key], diagnostic=True)
             if key == "require_address" and isinstance(exp[key], str):
@@ -7742,7 +7936,10 @@ async def tune_hosts(
                     raise ValueError(
                         "host-level qdisc verification requires an interface"
                     )
-                _validate_tcp_qdisc(canonical_value("qdisc", target["qdisc"]))
+                qdisc_token = _known_expectation_token("qdisc", target["qdisc"])
+                if qdisc_token is None:
+                    raise ValueError("unsupported requested qdisc")
+                _validate_tcp_qdisc(qdisc_token)
                 if not _parse_preserve_multiqueue(target.get("preserve_multiqueue")):
                     flatten_targets.add(
                         (

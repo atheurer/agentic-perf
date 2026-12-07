@@ -54,6 +54,75 @@ TUNING_CONFIGURATION_KEYS = {
     "nm_set_mtu",
 }
 
+# Finite domains for qdisc and congestion-control values. `canonical_value`
+# casefolds both, so they are validated against these documented sets *before*
+# any case-folded form can be rendered. A value outside the set is rejected
+# with a fixed message rather than echoed (#1536).
+KNOWN_QDISCS = frozenset(
+    {
+        "atm",
+        "bfifo",
+        "cake",
+        "cbq",
+        "cbs",
+        "choke",
+        "clsact",
+        "codel",
+        "drr",
+        "dsmark",
+        "etf",
+        "ets",
+        "fq",
+        "fq_codel",
+        "fq_pie",
+        "gred",
+        "hhf",
+        "hfsc",
+        "htb",
+        "ingress",
+        "mq",
+        "mqprio",
+        "multiq",
+        "netem",
+        "noqueue",
+        "pfifo",
+        "pfifo_fast",
+        "pfifo_head_drop",
+        "pie",
+        "plug",
+        "prio",
+        "qfq",
+        "red",
+        "sfb",
+        "sfq",
+        "skbprio",
+        "taprio",
+        "tbf",
+    }
+)
+KNOWN_CONGESTION_CONTROLS = frozenset(
+    {
+        "bbr",
+        "bbr2",
+        "bic",
+        "cdg",
+        "cubic",
+        "dctcp",
+        "highspeed",
+        "htcp",
+        "hybla",
+        "illinois",
+        "lp",
+        "nv",
+        "reno",
+        "scalable",
+        "vegas",
+        "veno",
+        "westwood",
+        "yeah",
+    }
+)
+
 _TRUTHY = ("true", "yes", "1", "on")
 _FALSY = ("false", "no", "0", "off")
 
@@ -541,12 +610,11 @@ def canonical_value(key: str, value: Any, *, diagnostic: bool = False) -> Any:
             token = coalesce_argument(field, setting)
             fields[field] = token if field in COALESCE_TOGGLE_KEYS else int(token)
         return fields
-    if (
-        key in ("qdisc", "congestion_control")
-        and isinstance(value, str)
-        and re.fullmatch(r"[\w-]+", value.strip())
-    ):
-        return value.strip().casefold()
+    if key in ("qdisc", "congestion_control") and isinstance(value, str):
+        token = value.strip().casefold()
+        allowed = KNOWN_QDISCS if key == "qdisc" else KNOWN_CONGESTION_CONTROLS
+        if token in allowed:
+            return token
     if key == "irq_name_pattern" and isinstance(value, str) and value.strip():
         try:
             re.compile(value)

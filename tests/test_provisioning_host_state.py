@@ -958,3 +958,12 @@ def test_gate_requires_possible_declared_cpus(
         values["possible_cpus"] = possible
     record = dict(verification(), verified_elements=list(values), element_values=values)
     assert gate([record], {"eno1": required})["action"] == action
+
+
+def test_canonical_value_uses_finite_qdisc_and_cc_domains() -> None:
+    """Issue #1536 G5: casefolding happens only after finite-domain validation."""
+    assert hs.canonical_value("qdisc", "FQ_CODEL") == "fq_codel"
+    assert hs.canonical_value("congestion_control", "BBR") == "bbr"
+    for key in ("qdisc", "congestion_control"):
+        with pytest.raises(ValueError):
+            hs.canonical_value(key, "ZzTopSecret")

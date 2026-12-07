@@ -621,36 +621,56 @@ def parse_ethtool_channels(
 ) -> dict[str, dict[str, int | None]]:
     """Parse ``ethtool -l`` text into per-type current and maximum values.
 
+    Real drivers report an unsupported direction as the ``n/a`` sentinel (for
+    example ``RX: n/a`` on mlx5 or virtio), so strict mode maps that token to
+    ``None`` instead of treating it as malformed (#1536). Plausibility of the
+    resulting counts is decided by the caller's channel-table check, not here.
+
     In *strict* mode (used for the reads that authorize ``ethtool -L`` and for
-    verification), any nonblank line outside the recognized preamble/sections,
-    a duplicate key within a section, a repeated section header, a setting
-    outside a section, or a non-integer value fails closed with ``ValueError``.
-    That stops a valid table with appended garbage, duplicate keys or repeated
-    sections from being treated as a usable channel table (#1536). Mixed
-    combined-vs-rx/tx forms are accepted here; their consistency is validated
-    by the caller's channel-table check.
+    verification), any nonblank line outside the recognized grammar, a
+    duplicate key within a section, a repeated section header, a repeated or
+    arbitrary preamble line, a setting outside a section, or a malformed number
+    fails closed with ``ValueError``. One standard ``Channel parameters for
+    <dev>:`` preamble is accepted because the real tool emits it. That stops a
+    valid table with appended garbage, duplicate keys or repeated sections from
+    being treated as a usable channel table (#1536). Mixed combined-vs-rx/tx
+    forms are accepted here; their consistency is validated by the caller's
+    channel-table check.
     """
     result: dict[str, dict[str, int | None]] = {}
     section: str | None = None
     seen_sections: set[str] = set()
     seen_keys: dict[str, set[str]] = {}
+    preamble_seen = False
     for raw in output.splitlines():
         line = raw.strip()
         if not line:
             continue
         if line.startswith("Pre-set maximums:"):
-            if strict and "max" in seen_sections:
-                raise ValueError("duplicate Pre-set maximums section")
+            if strict:
+                if line != "Pre-set maximums:":
+                    raise ValueError(f"unrecognized ethtool channel line: {line}")
+                if "max" in seen_sections:
+                    raise ValueError("duplicate Pre-set maximums section")
             seen_sections.add("max")
             section = "max"
             continue
         if line.startswith("Current hardware settings:"):
-            if strict and "current" in seen_sections:
-                raise ValueError("duplicate Current hardware settings section")
+            if strict:
+                if line != "Current hardware settings:":
+                    raise ValueError(f"unrecognized ethtool channel line: {line}")
+                if "current" in seen_sections:
+                    raise ValueError("duplicate Current hardware settings section")
             seen_sections.add("current")
             section = "current"
             continue
-        if strict and line.startswith("Channel parameters for ") and line.endswith(":"):
+        if line.startswith("Channel parameters for "):
+            if strict:
+                if re.fullmatch(r"Channel parameters for \S+:", line) is None:
+                    raise ValueError(f"unrecognized ethtool channel line: {line}")
+                if preamble_seen:
+                    raise ValueError("duplicate channel parameters preamble")
+                preamble_seen = True
             continue
         if ":" not in line:
             if strict:
@@ -658,6 +678,7 @@ def parse_ethtool_channels(
             continue
         key, val = line.split(":", 1)
         key = key.strip().lower()
+        text = val.strip()
         if key not in _CHANNEL_KEYS:
             if strict:
                 raise ValueError(f"unrecognized ethtool channel line: {line}")
@@ -668,12 +689,17 @@ def parse_ethtool_channels(
             if key in seen_keys.setdefault(section, set()):
                 raise ValueError(f"duplicate {key} {section} setting")
             seen_keys[section].add(key)
-            if not re.fullmatch(r"-?[0-9]+", val.strip()):
+            if text.lower() == "n/a":
+                number: int | None = None
+            elif re.fullmatch(r"-?[0-9]+", text):
+                number = int(text)
+            else:
                 raise ValueError(f"invalid {key} {section} value")
-        try:
-            number: int | None = int(val.strip())
-        except ValueError:
-            number = None
+        else:
+            try:
+                number = int(text)
+            except ValueError:
+                number = None
         entry = result.setdefault(key, {"current": None, "max": None})
         if section is not None:
             entry[section] = number

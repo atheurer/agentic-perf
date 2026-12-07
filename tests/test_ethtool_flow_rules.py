@@ -64,6 +64,37 @@ RX:          4
 TX:          4
 """
 
+# Real mlx5 output: the combined mode is in use, so the per-direction counts
+# are reported as the ``n/a`` sentinel.
+_CHANNEL_TABLE_MLX5_NA = """\
+Channel parameters for eth0:
+Pre-set maximums:
+RX:             n/a
+TX:             n/a
+Other:          1
+Combined:       8
+Current hardware settings:
+RX:             n/a
+TX:             n/a
+Other:          1
+Combined:       1
+"""
+
+# Real virtio output uses the same sentinel; mixed case is accepted.
+_CHANNEL_TABLE_VIRTIO_NA = """\
+Channel parameters for eno1:
+Pre-set maximums:
+RX:             N/A
+TX:             N/A
+Other:          1
+Combined:       2
+Current hardware settings:
+RX:             n/a
+TX:             n/a
+Other:          1
+Combined:       1
+"""
+
 
 def test_strict_channel_parser_accepts_consistent_forms() -> None:
     assert parse_ethtool_channels(_CHANNEL_TABLE_COMBINED, strict=True) == {
@@ -73,6 +104,19 @@ def test_strict_channel_parser_accepts_consistent_forms() -> None:
         "rx": {"current": 4, "max": 8},
         "tx": {"current": 4, "max": 8},
     }
+
+
+def test_strict_channel_parser_accepts_real_na_sentinels() -> None:
+    """Issue #1536 D1: real mlx5/virtio NICs report RX/TX as ``n/a``."""
+    mlx5 = parse_ethtool_channels(_CHANNEL_TABLE_MLX5_NA, strict=True)
+    assert mlx5["combined"] == {"current": 1, "max": 8}
+    assert mlx5["rx"] == {"current": None, "max": None}
+    assert mlx5["tx"] == {"current": None, "max": None}
+
+    virtio = parse_ethtool_channels(_CHANNEL_TABLE_VIRTIO_NA, strict=True)
+    assert virtio["combined"] == {"current": 1, "max": 2}
+    assert virtio["rx"] == {"current": None, "max": None}
+    assert virtio["tx"] == {"current": None, "max": None}
 
 
 def test_non_strict_channel_parser_still_tolerates_extra_lines() -> None:
@@ -89,7 +133,15 @@ def test_non_strict_channel_parser_still_tolerates_extra_lines() -> None:
             "Current hardware settings:\nCombined:    4\n",
             id="repeated-section",
         ),
-        pytest.param("RX:          n/a\n", id="malformed-value"),
+        pytest.param("RX:          12x\n", id="malformed-value"),
+        pytest.param(
+            "Channel parameters for eth1:\n",
+            id="duplicate-preamble",
+        ),
+        pytest.param(
+            "Channel parameters for eth1: extra\n",
+            id="malformed-preamble",
+        ),
     ],
 )
 def test_strict_channel_parser_rejects_garbage_duplicates_and_repeats(
@@ -97,6 +149,12 @@ def test_strict_channel_parser_rejects_garbage_duplicates_and_repeats(
 ) -> None:
     with pytest.raises(ValueError):
         parse_ethtool_channels(_CHANNEL_TABLE_COMBINED + suffix, strict=True)
+
+
+def test_strict_channel_parser_rejects_near_miss_section_header() -> None:
+    """Issue #1536 G4: a header with trailing junk is outside the grammar."""
+    with pytest.raises(ValueError):
+        parse_ethtool_channels("Pre-set maximums: extra\nCombined: 8\n", strict=True)
 
 
 def _ether_table() -> str:

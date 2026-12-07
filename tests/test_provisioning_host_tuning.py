@@ -14,6 +14,7 @@ import pytest
 
 from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce, parse_tc_qdisc
 from agents.provisioning.server import (
+    _HOST_RESULT_BYTES_LIMIT,
     _VERIFICATION_AGGREGATE_LIMIT,
     _awk_regex_escape,
     _banned_cpu_mask,
@@ -26,6 +27,7 @@ from agents.provisioning.server import (
     _irqbalance_cpu_command,
     _irqbalance_socket_command,
     _parse_cpu_bitmap,
+    _sanitize_host_result,
     _verification_diagnostic,
     tune_tcp,
 )
@@ -77,6 +79,9 @@ TX:          4
 Other:       1
 """
 
+
+# Number of case-variant spellings used by the offload de-dupe regression.
+_OFFLOAD_VARIANTS = 64
 
 CPU_TOPOLOGY_READS = (
     "cat /sys/devices/system/cpu/possible",
@@ -4077,6 +4082,56 @@ class TestTuneNicDiagnostics:
         assert any("could not be parsed" in error for error in result["errors"])
         assert not any("ethtool -L" in call["command"] for call in ssh.calls)
 
+    @pytest.mark.asyncio
+    async def test_offload_case_variants_collapse_to_one_invocation(self):
+        """Issue #1536 G2: normalize before de-dupe/cardinality accounting."""
+        base = "tx-checksumming"
+        variants: set[str] = {base.replace("-", "_")}
+        mask = 0
+        while len(variants) < _OFFLOAD_VARIANTS:
+            variants.add(
+                "".join(
+                    char.upper() if (mask >> bit) & 1 else char
+                    for bit, char in enumerate(base)
+                )
+            )
+            mask += 1
+        offloads = {variant: "on" for variant in sorted(variants)}
+        assert len(offloads) == _OFFLOAD_VARIANTS
+        ssh = MockSSHExecutor(results={"ethtool -K": SSHResult(stdout="", exit_code=0)})
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", offloads=offloads
+        )
+        assert result["status"] == "ok", result
+        k_calls = [c for c in ssh.calls if "ethtool -K" in c["command"]]
+        assert len(k_calls) == 1
+        assert result["applied"] == ["offload tx-checksumming=on"]
+
+    @pytest.mark.asyncio
+    async def test_invalid_coalesce_blocks_all_mutations(self):
+        """Issue #1536 G3: a bad coalesce input must not follow a mutation."""
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -L": SSHResult(stdout="", exit_code=0),
+                "ethtool -G": SSHResult(stdout="", exit_code=0),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut",
+            interface="eth0",
+            channels=4,
+            ring_rx=128,
+            coalesce={"not_a_real_coalesce_key": 1},
+        )
+        assert result["status"] == "error"
+        assert result["applied"] == []
+        commands = [call["command"] for call in ssh.calls]
+        assert not any("ethtool -L" in command for command in commands)
+        assert not any("ethtool -G" in command for command in commands)
+        assert not any("ethtool -C" in command for command in commands)
+
 
 # ---------------------------------------------------------------------------
 # configure_xps / get_nic_state (#1445, #1431, #1371)
@@ -5317,7 +5372,7 @@ class TestVerifyExtended:
         for index in range(12):
             checks[f"pass_{index:02d}"] = {"ok": True}
         rendered = _verification_diagnostic(checks)
-        assert rendered.startswith("failed: [")
+        assert rendered.startswith("failed: 12 [")
         for index in range(12):
             name = f"fail_{index:02d}"
             assert f'"{name}"' in rendered
@@ -5336,9 +5391,43 @@ class TestVerifyExtended:
             for index in range(100)
         }
         rendered = _verification_diagnostic(checks)
-        assert rendered.startswith("failed: [")
-        assert "more failing checks]" in rendered
+        assert rendered.startswith("failed: 100 [")
+        assert "more failing checks" in rendered
         assert len(rendered) <= _VERIFICATION_AGGREGATE_LIMIT
+
+    def test_verification_diagnostic_bounded_with_max_length_names_and_errors(self):
+        """Issue #1536 G1: max-length names/errors stay bounded, keep a count
+        header, and still reserve space for at least one full error."""
+        prefix = "N" * 76
+        checks: dict[str, dict] = {}
+        for index in range(12):
+            checks[f"{prefix}{index:04d}"] = {
+                "ok": False,
+                "error": ("E" * 156) + f"{index:04d}",
+            }
+        rendered = _verification_diagnostic(checks)
+        lines = rendered.split("\n")
+        assert lines[0].startswith("failed: 12 [")
+        assert "more failing checks" in lines[0]
+        assert len(rendered) <= _VERIFICATION_AGGREGATE_LIMIT
+        # The reserved error section is separate from the verbose evidence.
+        error_lines = [line for line in lines[1:] if line.startswith('"')]
+        assert error_lines
+        assert any(
+            json.dumps(("E" * 156) + f"{index:04d}") in line
+            for line in error_lines
+            for index in range(12)
+        )
+        assert not rendered.endswith("\\")
+
+    def test_verification_diagnostic_bounded_for_escaped_utf8_errors(self):
+        """Issue #1536 G1: truncation never yields an invalid escape suffix."""
+        checks = {
+            f"f{index}": {"ok": False, "error": ("\u00e9" * 400)} for index in range(12)
+        }
+        rendered = _verification_diagnostic(checks)
+        assert len(rendered) <= _VERIFICATION_AGGREGATE_LIMIT
+        rendered.encode("utf-8")
 
     def test_verification_diagnostic_keeps_late_failure_with_large_evidence(self):
         """Issue #1536 I1: verbose truncation cannot hide a later failure."""
@@ -5397,6 +5486,64 @@ class TestVerifyExtended:
             nested = {"nested": nested}
         rendered = _verification_diagnostic({"deep": nested})
         assert "[depth-limit]" in rendered
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["qdisc", "congestion_control"])
+    async def test_case_variant_secret_expectation_rejected(self, monkeypatch, key):
+        """Issue #1536 G5: a case variant of a registered secret in a qdisc or
+        congestion-control expectation is redacted before casefolding."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = {"qdisc": "Fq_Codel", "congestion_control": "Westwood"}[key]
+        redactor = Redactor()
+        redactor.register("unscoped", f"tests/g5-{key}", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "tc qdisc show": SSHResult(stdout="qdisc noqueue 0: root"),
+            }
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut", interface="eth0", expected={key: secret}
+        )
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert f"invalid:{key}" in result["checks"]
+        assert result["checks"][f"invalid:{key}"]["ok"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key", ["qdisc", "congestion_control"])
+    async def test_arbitrary_case_variant_secret_rejected_by_allowlist(
+        self, monkeypatch, key
+    ):
+        """Issue #1536 G5: the finite allowlist rejects an arbitrary
+        case-variant secret that the case-sensitive redactor cannot see."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "ZzTopSecret"
+        redactor = Redactor()
+        redactor.register("unscoped", f"tests/g5-arb-{key}", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "tc qdisc show": SSHResult(stdout="qdisc noqueue 0: root"),
+            }
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut", interface="eth0", expected={key: secret.upper()}
+        )
+        rendered = json.dumps(result)
+        assert secret.lower() not in rendered
+        assert f"invalid:{key}" in result["checks"]
 
 
 class TestDeviceHelpers:
@@ -8562,7 +8709,6 @@ class TestTuneHostsBoundary:
 
 def test_host_result_budget_preserves_verdict_and_marks_truncation() -> None:
     """Issue #1536 review B3: the per-host budget keeps status/ok/error."""
-    from agents.provisioning.server import _sanitize_host_result
 
     result = {
         "host": "10.0.0.1",
@@ -8586,3 +8732,21 @@ def test_host_result_budget_preserves_verdict_and_marks_truncation() -> None:
     assert bounded["error"] == "boom"
     assert len(json.dumps(bounded)) <= 64 * 1024
     assert "truncated" in bounded
+
+
+def test_host_result_budget_hard_recheck_bounds_adversarial_shape() -> None:
+    """Issue #1536 D2: the final hard re-check bounds a ~940 KB shape."""
+
+    result: dict = {
+        "host": "10.0.0.1",
+        "status": "ok",
+        "steps": [],
+        "warnings": [],
+        "errors": [],
+    }
+    for index in range(60):
+        result[f"blob_{index}"] = [{"evidence": "A" * 2000} for _ in range(8)]
+    bounded = _sanitize_host_result(result)
+    assert bounded["status"] == "ok"
+    assert "truncated" in bounded
+    assert len(json.dumps(bounded, default=str)) <= _HOST_RESULT_BYTES_LIMIT
