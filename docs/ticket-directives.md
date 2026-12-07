@@ -147,7 +147,7 @@ Use the service API for this procedure. There is no CLI release command.
    the exit-status file) to the launch time and command digest in the trace.
    A live PID alone can belong to a different process. Record the verified outcome. Keep the fence held while the outcome is unknown.
 3. POST to the reconcile-release URL above with the service bearer token and
-   the separate `X-Fence-Reconciler-Token` capability. Configure its value
+   the separate `X-Fence-Reconciler-Token` capability. Before starting the state store, configure its value
    through `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` on the state-store process
    and supply it only to trusted reconcilers. Supply a JSON `resolution` and
    `resolution_reference` pointing to the verification record. Choose

@@ -150,10 +150,8 @@ def _initialize_runtime(app: FastAPI, port: int, cfg: dict) -> None:
     token = load_or_generate_token()
     reconciler_token = os.environ.get("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "")
     if not reconciler_token:
-        logger.warning(
-            "AGENTIC_PERF_FENCE_RECONCILER_TOKEN is unset; fence reconciliation is disabled"
-        )
-    elif reconciler_token == token:
+        raise ValueError("AGENTIC_PERF_FENCE_RECONCILER_TOKEN is required")
+    if reconciler_token == token:
         raise ValueError(
             "Fence reconciler token must differ from the service API token"
         )

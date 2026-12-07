@@ -2791,7 +2791,10 @@ def test_run_command_requires_exact_harness_executable(command):
     assert not _validate_run_command(command, "crucible")[0]
 
 
-async def test_ioscale_key_setup_failure_stops_before_vm_creation(monkeypatch) -> None:
+@pytest.mark.parametrize("failed_command", ["ssh-keygen", "oc apply -f /tmp/ioscale-"])
+async def test_ioscale_setup_failure_stops_execution(
+    monkeypatch, failed_command
+) -> None:
     import agents.benchmark.server as server
     import agents.server_utils
     from tests.conftest import SSHResult
@@ -2804,7 +2807,7 @@ async def test_ioscale_key_setup_failure_stops_before_vm_creation(monkeypatch) -
     )
     claim, release = _pin_non_crucible_fence(monkeypatch, server)
     ssh = MockSSHExecutor(
-        {"ssh-keygen": SSHResult(exit_code=1, stdout="key setup failed")}
+        {failed_command: SSHResult(exit_code=1, stdout="setup failed")}
     )
     provider = MockSkillProvider()
     provider.generic_execution_supported = True
@@ -2815,7 +2818,160 @@ async def test_ioscale_key_setup_failure_stops_before_vm_creation(monkeypatch) -
         run_file={"vm_config": {"storage_class": "storage"}},
     )
     assert result["status"] == "failed"
-    assert result["message"] == "key setup failed"
-    assert "ssh-keygen" in ssh.calls[-1]["command"]
+    assert result["message"] == "setup failed"
+    assert failed_command in ssh.calls[-1]["command"]
     claim.assert_awaited_once()
     release.assert_awaited_once()
+
+
+async def test_provider_run_command_contract(tmp_zathras_repo):
+    from agents.server_utils import build_skill_provider
+
+    registry = build_skill_provider(
+        catalog_only=True, zathras_home=str(tmp_zathras_repo)
+    )
+    for harness in registry.list_harnesses():
+        config = await registry.get_provider(harness).get_default_config()
+        command = config.get("execution", {}).get("run_command")
+        if command is None:
+            continue
+        if (
+            harness in {"arcaflow-plugins", "arcaflow-workflows"}
+            and command == "podman run"
+        ):
+            # Arcaflow assembles container arguments in its dedicated adapter.
+            continue
+        allowed, reason = _validate_run_command(command, harness)
+        assert allowed, (harness, command, reason)
+
+
+@pytest.mark.parametrize(
+    "harness,mutation",
+    [
+        ("ioscale", "oc apply -f /tmp/ioscale-"),
+        ("k8s-netperf", "kubectl label node/worker node-role.kubernetes.io/worker-"),
+        ("k8s-netperf", "kubectl delete namespace"),
+        ("k8s-netperf", "kubectl create namespace"),
+        ("k8s-netperf", "kubectl create serviceaccount"),
+        ("k8s-netperf", "kubectl label node/worker node-role.kubernetes.io/worker="),
+    ],
+)
+async def test_committed_kube_mutation_lost_response_blocks_patch(
+    monkeypatch, harness, mutation
+):
+    from unittest.mock import Mock
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    import agents.benchmark.server as server
+    import agents.server_utils as utils
+    from providers.ssh import SSHExecutor, SSHResult
+    from providers.tracing import new_trace_context
+    from state_store.main import create_app
+    from state_store.models import CreateTicketRequest
+
+    app = create_app()
+    with TestClient(app) as api:
+        headers = {"Authorization": f"Bearer {app.state.api_token}"}
+        monkeypatch.setattr(
+            "providers.execution.AuditedAsyncHTTPClient",
+            lambda **kwargs: httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), headers=headers
+            ),
+        )
+        ticket = app.state.store.create_ticket(
+            CreateTicketRequest(
+                summary="cluster mutation",
+                description="test",
+                custom_fields={
+                    "directives": {"harness": harness},
+                    "assigned_hardware_ips": {"controller": "controller.example"},
+                },
+            )
+        ).model_dump(mode="json")
+        ticket_id = ticket["id"]
+        monkeypatch.setattr(server, "_ticket", ticket)
+        monkeypatch.setenv("TICKET_ID", ticket_id)
+        monkeypatch.setattr(
+            utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+        )
+        ssh = MockSSHExecutor(
+            {
+                "kubectl get namespace": SSHResult("", "NotFound", 1),
+                "kubectl get nodes": SSHResult("node/worker", "", 0),
+            }
+        )
+        executor = SSHExecutor(
+            trace_context=new_trace_context(ticket_id=ticket_id), trace_recorder=Mock()
+        )
+        committed = []
+
+        async def wire(host, command, **kwargs):
+            if command.startswith("mktemp"):
+                return SSHResult("/remote/capture", "", 0)
+            if command.startswith("nohup") and mutation in command:
+                committed.append(command)
+                return SSHResult("__PID:97", "", 0)
+            assert committed and command == "test -f /remote/capture/rc"
+            return SSHResult("", "response lost", -1)
+
+        monkeypatch.setattr(executor, "run", wire)
+        monkeypatch.setattr(executor, "_MAX_SSH_POLL_FAILURES", 1)
+
+        async def progress(host, command, **kwargs):
+            assert not committed, "cleanup raced an unconfirmed mutation"
+            if mutation not in command:
+                return SSHResult("", "", 0)
+            assert kwargs["mutating"] is True
+            expected_timeout = (
+                300
+                if harness == "ioscale"
+                else 120
+                if "delete namespace" in mutation
+                else 60
+            )
+            assert kwargs["timeout"] == expected_timeout
+            assert kwargs["poll_interval"] == 1
+            return await executor.run_with_progress(
+                host, command, **{**kwargs, "poll_interval": 0}
+            )
+
+        monkeypatch.setattr(ssh, "run_with_progress", progress)
+        provider = MockSkillProvider()
+        provider.generic_execution_supported = True
+        handlers = make_benchmark_handlers(ssh=ssh, skill_provider=provider)
+        result = await handlers["execute_benchmark"](
+            controller="controller.example",
+            harness=harness,
+            run_file={"vm_config": {"storage_class": "storage"}},
+        )
+        assert len(committed) == 1, result
+        assert result["status"] == "indeterminate"
+        assert (
+            result["remote_pid"] == 97 and result["remote_run_dir"] == "/remote/capture"
+        )
+        assert (
+            result["launch_fence_id"]
+            == app.state.store.get_ticket(ticket_id).custom_fields[
+                "host_bindings_launch_fence"
+            ]["launch_id"]
+        )
+        if harness == "k8s-netperf":
+            assert not any(call["command"].startswith("rm -rf") for call in ssh.calls)
+            assert "namespace netperf" in result["cleanup_pending"]
+            assert "node/worker" in result["cleanup_pending"]
+        patch = api.patch(
+            f"/api/v1/tickets/{ticket_id}/fields",
+            headers=headers,
+            json={
+                "fields": {
+                    "directives": {
+                        "harness": harness,
+                        "ssh_key_management": "no_changes",
+                    }
+                }
+            },
+        )
+        assert patch.status_code == 409, patch.text
+        assert "cannot be narrowed" in patch.json()["detail"]

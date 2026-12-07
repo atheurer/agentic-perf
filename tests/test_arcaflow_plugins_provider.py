@@ -685,8 +685,6 @@ async def test_local_schema_deployment_policy(
         assert mutating
         assert "ticket" in InMemoryLaunchFenceClient.fences
         calls.append(argv)
-        if policy == "cancel":
-            raise asyncio.CancelledError
         proc = AsyncMock()
         proc.returncode = 0 if "-s" in argv else 1
         proc.communicate.return_value = (
@@ -696,12 +694,51 @@ async def test_local_schema_deployment_policy(
         )
         return proc
 
-    monkeypatch.setattr(plugins.AuditedSubprocessRunner, "start", start)
     if policy == "cancel":
-        with pytest.raises(asyncio.CancelledError):
-            await provider._refresh_catalog()
-        assert "ticket" in InMemoryLaunchFenceClient.fences
+        from unittest.mock import Mock
+
+        from providers.tracing import new_trace_context
+
+        communicating = asyncio.Event()
+        stopped = asyncio.Event()
+        process = Mock(pid=42, returncode=None)
+
+        async def communicate(_input):
+            communicating.set()
+            await stopped.wait()
+            process.returncode = -15
+            return b"", b""
+
+        process.communicate = communicate
+        process.terminate.side_effect = stopped.set
+        monkeypatch.setattr(
+            asyncio, "create_subprocess_exec", AsyncMock(return_value=process)
+        )
+        monkeypatch.setattr(
+            "providers.execution.subprocess.current_trace_context",
+            lambda: new_trace_context(ticket_id="ticket"),
+        )
+        emit = AsyncMock()
+        runner = plugins.AuditedSubprocessRunner(emit)
+        monkeypatch.setattr(plugins, "AuditedSubprocessRunner", lambda: runner)
+        task = asyncio.create_task(provider._refresh_catalog())
+        await asyncio.wait_for(communicating.wait(), timeout=5)
+        launch_id = InMemoryLaunchFenceClient.fences["ticket"]["launch_id"]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await task
+        events = [call.args[0] for call in emit.await_args_list]
+        assert [event.lifecycle.state.value for event in events] == [
+            "requested",
+            "started",
+            "cancelled",
+        ]
+        assert events[-1].attributes["pid"] == 42
+        assert InMemoryLaunchFenceClient.fences["ticket"]["launch_id"] == launch_id
+        assert any(launch_id in note for note in cancelled.value.__notes__)
+        assert provider._schema_cache.get("arcaflow-plugin-fio", "v1") is None
         return
+    monkeypatch.setattr(plugins.AuditedSubprocessRunner, "start", start)
     await provider._refresh_catalog()
     assert provider._catalog["arcaflow-fio"]["schemas"] == (
         {"io": {"title": "IO"}} if expected else {}

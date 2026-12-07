@@ -1737,7 +1737,7 @@ variable overrides, which take precedence over the file.
 |---|---|
 | `AGENTIC_PERF_HOME` | Base directory (default `~/.agentic-perf`) |
 | `AGENTIC_PERF_ARTIFACTS` | Benchmark artifact directory (default `$AGENTIC_PERF_HOME/artifacts`) |
-| `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` | State-store-only secret for operator fence release. Use a value distinct from the service API token. Unset disables reconciliation. See `deploy/state-store.env.example`. |
+| `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` | State-store-only secret for operator fence release. Use a value distinct from the service API token. State-store startup requires this setting. See `deploy/state-store.env.example`. |
 | `AGENTIC_PERF_ARCAFLOW_LOCAL_SCHEMA_DISCOVERY` | Set to `1` on agents to enable ticket-scoped local Podman schema queries. Defaults off. |
 | `LLM_PROVIDER` | `llm.provider` |
 | `LLM_MODEL` | `llm.model` |

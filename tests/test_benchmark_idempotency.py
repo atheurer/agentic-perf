@@ -3425,7 +3425,7 @@ async def test_unreconciled_start_blocks_another_intent(tmp_path, monkeypatch, f
     assert conflict.value.launch_id == launch_id
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 422, 408, 429, 503])
+@pytest.mark.parametrize("status", [302, 401, 403, 404, 422, 408, 429, 503])
 async def test_launch_claim_http_classification(monkeypatch, status):
     from tests.conftest import FenceTestResponse, InMemoryLaunchFenceClient
 
@@ -3434,7 +3434,7 @@ async def test_launch_claim_http_classification(monkeypatch, status):
     monkeypatch.setattr(
         "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
     )
-    retryable = status in (408, 429, 503)
+    retryable = status in (302, 408, 429, 503)
     with pytest.raises(
         server_utils.HostBindingsLaunchFenceClaimUncertain
         if retryable
@@ -3493,7 +3493,7 @@ async def test_stale_claim_revalidates_without_releasing_another_fence(
     post.assert_awaited_once()
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 408, 429, 503])
+@pytest.mark.parametrize("status", [302, 401, 403, 404, 409, 422, 408, 429, 503])
 async def test_launch_release_http_classification(monkeypatch, status):
     from tests.conftest import FenceTestResponse, InMemoryLaunchFenceClient
 
@@ -3502,7 +3502,7 @@ async def test_launch_release_http_classification(monkeypatch, status):
     monkeypatch.setattr(
         "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
     )
-    retryable = status in (408, 429, 503)
+    retryable = status in (302, 408, 429, 503)
     with pytest.raises(
         server_utils.HostBindingsLaunchFenceReleaseUncertain
         if retryable
@@ -3563,7 +3563,9 @@ async def test_rejected_release_keeps_monitoring_without_retry(tmp_path, monkeyp
 
 
 async def test_early_release_rejection_propagates_once():
-    rejected = server_utils.HostBindingsLaunchFenceReleaseRejected("launch", 403)
+    rejected = server_utils.HostBindingsLaunchFenceReleaseRejected(
+        "ticket", "launch", 403
+    )
     release = AsyncMock(side_effect=rejected)
     observed = []
     with pytest.raises(server_utils.HostBindingsLaunchFenceReleaseRejected):

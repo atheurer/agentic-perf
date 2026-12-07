@@ -8,6 +8,7 @@ import tempfile as _tempfile
 import warnings as _warnings
 
 _TEST_HOME = _tempfile.mkdtemp(prefix="agentic-perf-tests-")
+_os.environ["AGENTIC_PERF_FENCE_RECONCILER_TOKEN"] = "test-only-reconciler"
 _os.environ["AGENTIC_PERF_HOME"] = _TEST_HOME
 _os.environ["AGENTIC_PERF_SECRETS"] = _os.path.join(_TEST_HOME, "secrets")
 _os.environ["AGENTIC_PERF_SKILLS"] = _os.path.join(_TEST_HOME, "private-skills")

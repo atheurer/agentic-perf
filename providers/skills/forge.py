@@ -297,7 +297,7 @@ class ForgeSkillProvider(SkillProvider):
             },
             "execution": {
                 "controller_required": True,
-                "run_command": "cd /opt/forge && ./bin/run_cli",
+                "run_command": "/opt/forge/bin/run_cli",
                 "endpoint_type": "kube",
                 "endpoint_user": "root",
                 "run_file_format": "forge_project",

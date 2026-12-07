@@ -136,7 +136,7 @@ from providers.skills.crucible import (
     extract_crucible_endpoint_identities,
 )
 from providers.skills.multi import DEFAULT_HARNESS
-from providers.ssh import SSHRemoteOutcomeUncertain
+from providers.ssh import SSHRemoteOutcomeUncertain, SSHResult
 
 logger = logging.getLogger(__name__)
 
@@ -4036,7 +4036,9 @@ async def setup_passwordless_ssh(
             }
         )
     except HostBindingsLaunchFenceReleaseRejected as exc:
-        return json.dumps({"status": "indeterminate", **exc.details()})
+        return json.dumps(
+            {"status": "indeterminate", "results": results, **exc.details()}
+        )
     except HostBindingsLaunchFenceReleaseUncertain as exc:
         return json.dumps(
             {
@@ -5886,6 +5888,13 @@ async def execute_benchmark(
         if rejection_payload := await prelaunch_policy_rejection():
             return rejection_payload
 
+    async def kube_mutation(command: str, *, timeout: int = 60) -> SSHResult:
+        return await _ssh.run_with_progress(
+            controller, command, mutating=True, timeout=timeout, poll_interval=1
+        )
+
+    cleanup_pending: str | None = None
+
     # Every non-Crucible branch performs its side effects directly and is not
     # advertised as idempotent: it has no durable validation lifecycle or
     # controller-side reconciliation identity, and MCP middleware prevents
@@ -5897,6 +5906,7 @@ async def execute_benchmark(
     # release on every exit. The per-side-effect rechecks below are defense in
     # depth for a reader that bypasses the store or observes a stale snapshot.
     async def _run_non_crucible_branch() -> str:
+        nonlocal cleanup_pending
         if harness_name == "kube-burner":
             try:
                 import yaml
@@ -6410,10 +6420,18 @@ async def execute_benchmark(
             await _ssh.run(controller, vm_yaml_cmd)
 
             logger.info(f"[benchmark] Creating ioscale VM: {vm_name}")
-            await _ssh.run(
-                controller,
-                f"{kc} oc apply -f {template_dir}/vm.yaml -n {ns}",
+            applied = await kube_mutation(
+                f"{kc} oc apply -f {template_dir}/vm.yaml -n {ns}", timeout=300
             )
+            if applied.exit_code:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "harness": "ioscale",
+                        "exit_code": applied.exit_code,
+                        "message": applied.stderr or applied.stdout,
+                    }
+                )
 
             for i in range(60):
                 check = await _ssh.run(
@@ -6861,11 +6879,57 @@ async def execute_benchmark(
             added_worker_labels: list[str] = []
             cleanup_errors: list[dict[str, Any]] = []
             response: dict[str, Any] | None = None
-            try:
-                namespace_create = await _ssh.run(
+
+            cleanup_pending = (
+                f"Verify namespace netperf ownership and worker labels on {nodes_to_restore} "
+                f"before cleaning up cluster resources and {template_dir}."
+            )
+            defer_cleanup = False
+
+            async def cleanup_k8s_netperf() -> None:
+                for node in added_worker_labels:
+                    unlabel_cmd = shlex.join(
+                        ["kubectl", "label", node, "node-role.kubernetes.io/worker-"]
+                    )
+                    unlabel = await kube_mutation(unlabel_cmd)
+                    if unlabel.exit_code != 0:
+                        cleanup_errors.append(
+                            {
+                                "action": f"remove worker label from {node}",
+                                "exit_code": unlabel.exit_code,
+                                "error": (unlabel.stderr or "")[-500:],
+                            }
+                        )
+                if created_namespace:
+                    delete_namespace = await kube_mutation(
+                        "kubectl delete namespace netperf --wait=true --ignore-not-found",
+                        timeout=120,
+                    )
+                    if delete_namespace.exit_code != 0:
+                        cleanup_errors.append(
+                            {
+                                "action": "delete created namespace netperf",
+                                "exit_code": delete_namespace.exit_code,
+                                "error": (delete_namespace.stderr or "")[-500:],
+                            }
+                        )
+                remove_temp = await _ssh.run(
                     controller,
-                    "kubectl create namespace netperf",
-                    timeout=60,
+                    f"rm -rf {shlex.quote(template_dir)}",
+                    timeout=30,
+                )
+                if remove_temp.exit_code != 0:
+                    cleanup_errors.append(
+                        {
+                            "action": "remove temporary k8s-netperf directory",
+                            "exit_code": remove_temp.exit_code,
+                            "error": (remove_temp.stderr or "")[-500:],
+                        }
+                    )
+
+            try:
+                namespace_create = await kube_mutation(
+                    "kubectl create namespace netperf"
                 )
                 if namespace_create.exit_code != 0:
                     response = {
@@ -6879,10 +6943,8 @@ async def execute_benchmark(
                     created_namespace = True
 
                 if response is None:
-                    service_account = await _ssh.run(
-                        controller,
-                        "kubectl create serviceaccount netperf -n netperf",
-                        timeout=60,
+                    service_account = await kube_mutation(
+                        "kubectl create serviceaccount netperf -n netperf"
                     )
                     if service_account.exit_code != 0:
                         response = {
@@ -6904,11 +6966,7 @@ async def execute_benchmark(
                                 "--overwrite",
                             ]
                         )
-                        label_result = await _ssh.run(
-                            controller,
-                            label_cmd,
-                            timeout=60,
-                        )
+                        label_result = await kube_mutation(label_cmd)
                         if label_result.exit_code != 0:
                             response = {
                                 "status": "failed",
@@ -6964,7 +7022,10 @@ async def execute_benchmark(
                                 controller=controller,
                             )
                         )
-            except SSHRemoteOutcomeUncertain:
+            except (SSHRemoteOutcomeUncertain, asyncio.CancelledError) as exc:
+                if SSHRemoteOutcomeUncertain.requires_reconciliation(exc):
+                    defer_cleanup = True
+                    exc.add_note(cleanup_pending)
                 raise
             except Exception as exc:
                 logger.exception("[benchmark] k8s-netperf execution failed")
@@ -6976,46 +7037,8 @@ async def execute_benchmark(
                     "error": str(exc)[:1000],
                 }
             finally:
-                for node in added_worker_labels:
-                    unlabel_cmd = shlex.join(
-                        ["kubectl", "label", node, "node-role.kubernetes.io/worker-"]
-                    )
-                    unlabel = await _ssh.run(controller, unlabel_cmd, timeout=60)
-                    if unlabel.exit_code != 0:
-                        cleanup_errors.append(
-                            {
-                                "action": f"remove worker label from {node}",
-                                "exit_code": unlabel.exit_code,
-                                "error": (unlabel.stderr or "")[-500:],
-                            }
-                        )
-                if created_namespace:
-                    delete_namespace = await _ssh.run(
-                        controller,
-                        "kubectl delete namespace netperf --wait=true --ignore-not-found",
-                        timeout=120,
-                    )
-                    if delete_namespace.exit_code != 0:
-                        cleanup_errors.append(
-                            {
-                                "action": "delete created namespace netperf",
-                                "exit_code": delete_namespace.exit_code,
-                                "error": (delete_namespace.stderr or "")[-500:],
-                            }
-                        )
-                remove_temp = await _ssh.run(
-                    controller,
-                    f"rm -rf {shlex.quote(template_dir)}",
-                    timeout=30,
-                )
-                if remove_temp.exit_code != 0:
-                    cleanup_errors.append(
-                        {
-                            "action": "remove temporary k8s-netperf directory",
-                            "exit_code": remove_temp.exit_code,
-                            "error": (remove_temp.stderr or "")[-500:],
-                        }
-                    )
+                if not defer_cleanup:
+                    await cleanup_k8s_netperf()
 
             if response is None:
                 response = {
@@ -7110,6 +7133,7 @@ async def execute_benchmark(
                 {
                     "status": "indeterminate",
                     "remote_pid": exc.pid,
+                    **({"cleanup_pending": cleanup_pending} if cleanup_pending else {}),
                     "remote_run_dir": exc.run_dir,
                     "launch_fence_id": fence.launch_id,
                     "message": launch_fence_retained_note(

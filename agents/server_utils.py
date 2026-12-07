@@ -2995,10 +2995,12 @@ class HostBindingsLaunchFenceClaimUncertain(RuntimeError):
 class HostBindingsLaunchFenceReleaseRejected(RuntimeError):
     """The server definitively refused this owner's release request."""
 
-    def __init__(self, launch_id: str, status: int) -> None:
+    def __init__(self, ticket_id: str, launch_id: str, status: int) -> None:
         self.launch_id = launch_id
         super().__init__(
-            f"Release of launch fence {launch_id} rejected (HTTP {status})."
+            f"Release of launch fence {launch_id} rejected (HTTP {status}). Verify the outcome, then POST "
+            f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}/reconcile-release "
+            "with a resolution and resolution_reference."
         )
 
     def details(self) -> dict[str, str]:
@@ -3170,7 +3172,11 @@ async def claim_host_bindings_launch_fence(
                         None,
                         f"Launch fence claim rejected (HTTP {response.status_code}). No side effect was attempted.",
                     )
-                if response.status_code in (408, 429) or response.status_code >= 500:
+                if (
+                    300 <= response.status_code < 400
+                    or response.status_code in (408, 429)
+                    or response.status_code >= 500
+                ):
                     last_error = RuntimeError(f"HTTP {response.status_code}")
                     continue
                 response.raise_for_status()
@@ -3216,12 +3222,16 @@ async def release_host_bindings_launch_fence(
             except (httpx.RequestError, ConnectionError, TimeoutError) as exc:
                 last_error = exc
                 continue
-            if response.status_code in (408, 429) or response.status_code >= 500:
+            if (
+                300 <= response.status_code < 400
+                or response.status_code in (408, 429)
+                or response.status_code >= 500
+            ):
                 last_error = RuntimeError(f"HTTP {response.status_code}")
                 continue
             if 400 <= response.status_code < 500:
                 raise HostBindingsLaunchFenceReleaseRejected(
-                    launch_id, response.status_code
+                    ticket_id, launch_id, response.status_code
                 )
             response.raise_for_status()
             return

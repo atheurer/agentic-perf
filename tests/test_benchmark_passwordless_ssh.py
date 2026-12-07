@@ -886,3 +886,29 @@ async def test_uncertain_ssh_side_effect_keeps_fence(
         terminal.attributes["command_digest"]
         == hashlib.sha256(commands[0].encode()).hexdigest()
     )
+
+
+async def test_passwordless_release_rejected_preserves_results(monkeypatch):
+    from tests.conftest import FenceTestResponse
+
+    ticket = _passwordless_ticket("PERF-PW-403")
+    client = _patch_passwordless_fence(monkeypatch, ticket)
+    delete = AsyncMock(return_value=FenceTestResponse(403))
+    monkeypatch.setattr(client, "delete", delete)
+    ssh = SequenceSSH(
+        [SSHResult(exit_code=1), SSHResult(stdout="second"), SSHResult(stdout="first")],
+        _key_results("/root/.ssh/id_ed25519.pub", ED25519_KEY),
+    )
+    result = await _handlers(monkeypatch, ssh)["setup_passwordless_ssh"](
+        source="controller.example", targets=["first.example", "second.example"]
+    )
+    delete.assert_awaited_once()
+    assert result["status"] == "indeterminate"
+    fence_id = client.fences[ticket["id"]]["launch_id"]
+    assert result["launch_fence_id"] == fence_id
+    assert (
+        f"/tickets/{ticket['id']}/host-bindings/launch-fence/{fence_id}/reconcile-release"
+        in result["message"]
+    )
+    assert result["results"]["first.example"]["status"] == "configured"
+    assert result["results"]["second.example"]["status"] == "already_accessible"
