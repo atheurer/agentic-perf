@@ -550,8 +550,8 @@ class TestAuditEndpoint:
         assert store._tickets[ticket.id] == snapshot
         assert persisted.read_bytes() == before
 
-    @pytest.mark.parametrize("marker", ["cleared", "valid_pending"])
-    def test_schema_invalid_approval_fails_closed(
+    @pytest.mark.parametrize("marker", ["cleared", "valid_pending", "empty_pending"])
+    def test_invalid_approval_fails_closed(
         self, client: TestClient, marker: str
     ) -> None:
         ticket_id = _create_malformed_pending_ticket(client)
@@ -560,6 +560,13 @@ class TestAuditEndpoint:
         key, entry = next(iter(ticket.custom_fields["approval_requests"].items()))
         if marker == "cleared":
             del entry["audit_pending"]
+        elif marker == "empty_pending":
+            entry.update(
+                validation_id="val-1",
+                presented_run_file_digest="a" * 64,
+                execution_intent_digest="b" * 64,
+                audit_pending={},
+            )
         else:
             event = client.app.state.audit_log.prepare_event(
                 "approval_requested", ticket_id, {"approval_request_id": key}

@@ -118,7 +118,11 @@ def approval_audit_envelopes(
             raise MalformedApprovalIdentityError(ticket_id, approval_id, field)
         if value != expected:
             raise ApprovalEnvelopeBindingError(ticket_id, approval_id, "outer", field)
-    pending = approval.get("audit_pending", {})
+    if "audit_pending" not in approval:
+        return {}
+    pending = approval["audit_pending"]
+    if pending == {}:
+        raise MalformedApprovalEntryError(ticket_id, approval_id, "audit_pending")
     if not isinstance(pending, dict) or not all(
         kind in {"audit", "trace"} and isinstance(raw, dict)
         for kind, raw in pending.items()
@@ -310,7 +314,9 @@ def comparison_step_requested(
                 None,
             )
             if step is None and 0 <= current < len(steps):
-                step = steps[current]
+                candidate = steps[current]
+                if isinstance(candidate, dict):
+                    step = candidate
     if step is None and comparison_requested(ticket):
         return True
     step = step or {}

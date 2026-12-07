@@ -955,6 +955,16 @@ async def test_generic_comparison_rejected_before_adapter_support_check(monkeypa
     assert not benchmark_server.comparison_step_requested(ticket)
 
 
+def test_non_dict_indexed_comparison_step_fails_closed() -> None:
+    ticket = {
+        "custom_fields": {
+            "directives": {"kernel_comparison": {}},
+            "execution_plan": {"current_step": 0, "steps": ["broken"]},
+        },
+    }
+    assert benchmark_server.comparison_step_requested(ticket)
+
+
 @pytest.mark.parametrize("params", ["broken", ["broken"]])
 def test_malformed_comparison_params_fail_closed(params: str | list[str]) -> None:
     cf, _, _ = _example()
