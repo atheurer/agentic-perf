@@ -5,6 +5,21 @@ Secrets (API keys, SSH credentials, tokens) are resolved through a
 The first layer to contain a requested secret wins; later layers are
 skipped (with shadow-detection logging when a duplicate exists).
 
+## State-store and fence reconciler tokens
+
+Run the launcher as the owner of `AGENTIC_PERF_HOME`. Choose a parent
+directory controlled by that account or the system administrator. The launcher
+creates the instance home with mode 0700 and keeps umask 077 for its children.
+For an existing installation, verify the ownership and contents of the home
+and secrets directory before setting both to mode 0700. Rotate credentials
+that may have been exposed.
+
+File-based `api-token` and `fence-reconciler-token` credentials must be nonempty
+regular files owned by the launcher account with mode 0600. Symlinks are
+rejected. Missing tokens are generated on first start. Setting
+`AGENTIC_PERF_API_TOKEN` or `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` supplies the
+corresponding credential directly. The two values must differ.
+
 ## LLM API keys
 
 LLM credentials can be stored with the same provider and referenced from

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+umask 077
 # Start, stop, and inspect the agentic-perf background services.
 #
 # The state-store persistence lock and orchestrator lock are authoritative.
@@ -25,7 +26,8 @@ cd "$REPO_DIR"
 AP_HOME="${AGENTIC_PERF_HOME:-$HOME/.agentic-perf}"
 export AGENTIC_PERF_HOME="$AP_HOME"
 # Keep the operator credential out of orchestrator and agent environments.
-store_reconciler_token="${AGENTIC_PERF_FENCE_RECONCILER_TOKEN:-}"
+env_reconciler_token="${AGENTIC_PERF_FENCE_RECONCILER_TOKEN:-}"
+store_reconciler_token=""
 unset AGENTIC_PERF_FENCE_RECONCILER_TOKEN
 CONFIG="$AP_HOME/config.json"
 LOG_DIR="$AP_HOME/logs"
@@ -53,6 +55,26 @@ RESTART_BACKOFF_MAX="${START_BG_RESTART_BACKOFF_MAX:-60}"
 RESTART_STABLE_SECONDS="${START_BG_RESTART_STABLE_SECONDS:-60}"
 CRASH_LOOP_THRESHOLD="${START_BG_CRASH_LOOP_THRESHOLD:-3}"
 
+# Reopen and verify the instance home on every credential lookup.
+credential_file() {
+    python3 - "$AP_HOME" "$@" <<'PYTHON'
+import sys
+from pathlib import Path
+from providers.execution.filesystem import private_directory, system_token
+
+home = Path(sys.argv[1])
+try:
+    if sys.argv[2] == "home":
+        with private_directory(home, create=True):
+            pass
+    else:
+        sys.stdout.write(system_token(Path(sys.argv[3]), home, create=sys.argv[2] == "create"))
+except (OSError, ValueError) as exc:
+    sys.exit(f"ERROR: {exc}")
+PYTHON
+}
+
+credential_file home || exit 1
 mkdir -p "$LOG_DIR"
 
 validate_launch_settings() {
@@ -482,45 +504,36 @@ write_pid_file() {
 }
 
 read_api_token() {
-    local token="${AGENTIC_PERF_API_TOKEN:-}"
-    [ -z "$token" ] && [ -f "$AP_HOME/secrets/api-token" ] && token="$(tr -d '\n' < "$AP_HOME/secrets/api-token")"
-    printf '%s' "$token"
+    token="${AGENTIC_PERF_API_TOKEN:-}"
+    if [ -z "$token" ]; then
+        token="$(credential_file read "${AGENTIC_PERF_SECRETS:-$AP_HOME/secrets}/api-token")" || return 1
+    fi
 }
 
 prepare_reconciler_token() {
-    local secrets_dir="$AP_HOME/secrets"
-    local path="$secrets_dir/fence-reconciler-token"
+    local path="$AP_HOME/secrets/fence-reconciler-token" token
+    store_reconciler_token="$env_reconciler_token"
     if [ -z "$store_reconciler_token" ]; then
-        if ! mkdir -p -m 0700 -- "$secrets_dir" || [ -L "$secrets_dir" ] ||
-            [ "$(stat -c '%u:%a' -- "$secrets_dir")" != "$EUID:700" ]; then
-            error "$secrets_dir must be a non-symlink directory owned by the launcher user with mode 0700"
-            return 1
-        fi
-        if [ -e "$path" ] || [ -L "$path" ]; then
-            if [ ! -f "$path" ] || [ -L "$path" ] ||
-                [ "$(stat -c '%u:%a' -- "$path")" != "$EUID:600" ]; then
-                error "$path must be a regular non-symlink file owned by the launcher user with mode 0600"
-                return 1
-            fi
-        else
-            (umask 077 && openssl rand -hex 32 > "$path") || {
-                error "could not generate $path; configure AGENTIC_PERF_FENCE_RECONCILER_TOKEN"
-                return 1
-            }
-        fi
-        store_reconciler_token="$(tr -d '\n' < "$path")" || return 1
+        store_reconciler_token="$(credential_file create "$path")" || return 1
     fi
-    if [ -z "$store_reconciler_token" ] || [ "$store_reconciler_token" = "$(read_api_token)" ]; then
+    read_api_token || return 1
+    if [ -z "$store_reconciler_token" ] || [ "$store_reconciler_token" = "$token" ]; then
         error "set AGENTIC_PERF_FENCE_RECONCILER_TOKEN or $path to a nonempty secret distinct from the API token"
         return 1
     fi
 }
 
+store_get() {
+    local token
+    read_api_token || return 1
+    [[ "$token" != *$'\n'* && "$token" != *$'\r'* ]] || return 1
+    curl -fsS --max-time 1 -H @- "http://localhost:$STORE_PORT/api/v1/$1" \
+        <<< "Authorization: Bearer $token" 2>/dev/null
+}
+
 endpoint_identity() {
-    local response token local_id remote_id
-    token="$(read_api_token)"
-    response="$(curl -fsS --max-time 1 -H "Authorization: Bearer $token" \
-        "http://localhost:$STORE_PORT/api/v1/diagnostics" 2>/dev/null)" || return 1
+    local response local_id remote_id
+    response="$(store_get diagnostics)" || return 1
     local_id="$(tr -d '\n' < "$AP_HOME/state-store.id" 2>/dev/null || true)"
     remote_id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("store_id", ""))' "$response" 2>/dev/null || true)"
     if [ -n "$remote_id" ] && [ "$remote_id" = "$local_id" ]; then
@@ -644,14 +657,9 @@ orchestrator_process_start_id() {
 }
 
 orchestrator_lease_owner_valid() {
-    local pid="$1" token expected_start_id
+    local pid="$1" expected_start_id
     expected_start_id="$(orchestrator_process_start_id "$pid")" || return 1
-    token="$(read_api_token)"
-    [[ "$token" != *$'\n'* && "$token" != *$'\r'* ]] || return 1
-    token="$(printf '%s' "$token" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
-    printf 'header = "Authorization: Bearer %s"\n' "$token" \
-        | curl -fsS --max-time 1 --config - \
-            "http://localhost:$STORE_PORT/api/v1/control/orchestrator-lease" 2>/dev/null \
+    store_get control/orchestrator-lease \
         | python3 -c '
 import json
 import sys

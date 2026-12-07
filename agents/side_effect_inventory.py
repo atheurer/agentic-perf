@@ -526,8 +526,10 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/execution/filesystem.py", "mkdir", "filesystem"),
     ("providers/execution/filesystem.py", "open_file", "filesystem"),
     ("providers/execution/filesystem.py", "open_stream", "filesystem"),
+    ("providers/execution/filesystem.py", "private_directory", "filesystem"),
     ("providers/execution/filesystem.py", "rename", "filesystem"),
     ("providers/execution/filesystem.py", "set_descriptor_mode", "filesystem"),
+    ("providers/execution/filesystem.py", "system_token", "filesystem"),
     ("providers/execution/filesystem.py", "touch", "filesystem"),
     ("providers/execution/filesystem.py", "unlink", "filesystem"),
     ("providers/execution/filesystem.py", "write_data", "filesystem"),
@@ -1058,7 +1060,6 @@ INVENTORIED_SIDE_EFFECTS = (
     ("state_store/api/webhooks.py", "receive_webhook", "mutating_http_state"),
     ("state_store/audit.py", "_recover_seq", "filesystem"),
     ("state_store/audit.py", "read", "filesystem"),
-    ("state_store/auth.py", "load_or_generate_token", "filesystem"),
     ("state_store/auth.py", "load_or_generate_validator_token", "filesystem"),
     ("state_store/auth.py", "verify_token", "filesystem"),
     ("state_store/identity.py", "_acquire_file_lock", "filesystem"),
@@ -3518,6 +3519,12 @@ INVENTORY_DISPOSITIONS = {
         "providers/execution/filesystem.py:open_stream",
         "2027-12-31",
     ),
+    ("providers/execution/filesystem.py", "private_directory", "filesystem"): (
+        "system_only",
+        "state-store-maintainers",
+        "providers/execution/filesystem.py:private_directory",
+        "2027-12-31",
+    ),
     ("providers/execution/filesystem.py", "rename", "filesystem"): (
         "audited",
         "observability-maintainers",
@@ -3528,6 +3535,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/execution/filesystem.py:set_descriptor_mode",
+        "2027-12-31",
+    ),
+    ("providers/execution/filesystem.py", "system_token", "filesystem"): (
+        "system_only",
+        "state-store-maintainers",
+        "providers/execution/filesystem.py:system_token",
         "2027-12-31",
     ),
     ("providers/execution/filesystem.py", "touch", "filesystem"): (
@@ -5666,12 +5679,6 @@ INVENTORY_DISPOSITIONS = {
         "system_only",
         "state-store-maintainers",
         "state_store/audit.py:read",
-        "2027-12-31",
-    ),
-    ("state_store/auth.py", "load_or_generate_token", "filesystem"): (
-        "system_only",
-        "state-store-maintainers",
-        "state_store/auth.py:load_or_generate_token",
         "2027-12-31",
     ),
     ("state_store/auth.py", "load_or_generate_validator_token", "filesystem"): (

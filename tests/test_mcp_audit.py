@@ -45,6 +45,13 @@ from providers.tracing.client import TraceClient, TraceDeliveryError
 from state_store.trace_store import TraceStore
 
 
+@pytest.fixture(autouse=True)
+def _isolate_trace_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Transport tests configure their own instance credentials."""
+    monkeypatch.delenv("AGENTIC_PERF_API_TOKEN", raising=False)
+    monkeypatch.delenv("STATE_STORE_URL", raising=False)
+
+
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

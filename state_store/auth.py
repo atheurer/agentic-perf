@@ -21,7 +21,8 @@ from typing import TYPE_CHECKING, Literal
 
 from fastapi import HTTPException, Request
 
-from paths import SECRETS_DIR
+from paths import AGENTIC_PERF_HOME, SECRETS_DIR
+from providers.execution.filesystem import system_token
 
 if TYPE_CHECKING:
     from .identity import UserStore
@@ -58,19 +59,7 @@ def load_or_generate_token() -> str:
     if env_token:
         return env_token
 
-    if TOKEN_FILE.exists():
-        token = TOKEN_FILE.read_text().strip()
-        if token:
-            return token
-
-    token = secrets.token_hex(32)
-    from providers.execution import AuditedFilesystem
-
-    filesystem = AuditedFilesystem.system(SECRETS_DIR)
-    filesystem.mkdir(".", mode=0o777)
-    filesystem.write(TOKEN_FILE.name, token + "\n", mode=0o600)
-    logger.info("Generated new API token at %s", TOKEN_FILE)
-    return token
+    return system_token(TOKEN_FILE, AGENTIC_PERF_HOME, create=True)
 
 
 def load_or_generate_validator_token() -> str:
@@ -109,12 +98,7 @@ def read_token_from_file() -> str:
     if env_token:
         return env_token
 
-    if TOKEN_FILE.exists():
-        token = TOKEN_FILE.read_text().strip()
-        if token:
-            return token
-
-    return ""
+    return system_token(TOKEN_FILE, AGENTIC_PERF_HOME, create=False)
 
 
 def _get_client_ip(request: Request) -> str:
