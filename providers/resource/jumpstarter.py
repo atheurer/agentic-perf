@@ -233,6 +233,26 @@ def strip_board_selector_hosts(
             entry.pop("host_provenance", None)
 
 
+def lease_has_ended(lease: Any) -> bool:
+    """True when the controller reports the lease as ended.
+
+    ``ClientService.GetLease`` returns the gRPC ``Lease`` model, which has
+    no ``ended`` attribute. The server-side signals are ``effective_end_time``
+    (set once the lease ends) and the ``Ready`` condition flipping to
+    ``False/Released``.
+    """
+    if getattr(lease, "effective_end_time", None) is not None:
+        return True
+    for cond in getattr(lease, "conditions", None) or []:
+        if (
+            getattr(cond, "type", "") == "Ready"
+            and getattr(cond, "status", "") == "False"
+            and getattr(cond, "reason", "") == "Released"
+        ):
+            return True
+    return False
+
+
 def existing_lease_is_reusable(existing: Any, target_exporter: str) -> bool:
     """Whether a lease found on a name collision can be kept.
 
@@ -241,9 +261,15 @@ def existing_lease_is_reusable(existing: Any, target_exporter: str) -> bool:
     has not ended and is bound to the requested exporter (or not yet bound);
     an ended lease, or one bound to a different exporter, is stale.
     """
-    if existing is None or getattr(existing, "ended", False):
+    if existing is None or lease_has_ended(existing):
         return False
-    bound = getattr(existing, "exporter_name", "") or ""
+    # ``exporter`` is the assigned exporter; ``exporter_name`` is the
+    # requested one. Prefer the assignment when the controller has made one.
+    bound = (
+        getattr(existing, "exporter", None)
+        or getattr(existing, "exporter_name", "")
+        or ""
+    )
     if target_exporter and bound and bound != target_exporter:
         return False
     return True
@@ -824,27 +850,52 @@ class JumpstarterResourceProvider(ResourceProvider):
                         # Reuse the existing lease when it still satisfies the
                         # request; only a lease that has ended, or that is
                         # bound to a different exporter, is treated as stale.
+                        lookup_failed = False
                         try:
                             existing = await self._service.GetLease(name=lease_id)
                         except Exception:
+                            # A lookup failure is not evidence the lease is
+                            # stale. Deleting on uncertain evidence cancels
+                            # live allocations; fall through to a suffixed
+                            # lease name instead of replacing it.
+                            lookup_failed = True
+                            logger.warning(
+                                "[jumpstarter] Could not inspect existing "
+                                "lease %s; allocating under a different "
+                                "name instead of deleting it",
+                                lease_id,
+                                exc_info=True,
+                            )
                             existing = None
                         if existing_lease_is_reusable(existing, target_exporter):
                             logger.warning(
                                 "[jumpstarter] Reusing existing lease %s "
                                 "(exporter=%s) instead of deleting it",
                                 lease_id,
-                                getattr(existing, "exporter_name", "") or "pending",
+                                getattr(existing, "exporter", None)
+                                or getattr(existing, "exporter_name", "")
+                                or "pending",
                             )
                             lease = existing
                             break
+                        if lookup_failed:
+                            # Uncertain state: never delete. Retry the
+                            # creation under a fresh name so this attempt
+                            # can still proceed.
+                            lease_id = f"{base_id}-{suffix}"
+                            suffix += 1
+                            if suffix > 100:
+                                raise
+                            continue
                         if existing is not None:
                             logger.warning(
                                 "[jumpstarter] Existing lease %s is stale "
                                 "(ended=%s, exporter=%s, requested=%s); "
                                 "replacing it",
                                 lease_id,
-                                getattr(existing, "ended", False),
-                                getattr(existing, "exporter_name", ""),
+                                lease_has_ended(existing),
+                                getattr(existing, "exporter", None)
+                                or getattr(existing, "exporter_name", ""),
                                 target_exporter,
                             )
                         # Release the stale lease before
