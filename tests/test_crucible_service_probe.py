@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import shlex
+import subprocess
+import tempfile
+
 import httpx
 import pytest
 
@@ -73,6 +78,20 @@ def _patch_http(monkeypatch, *, status_code=200, exc=None, body=None):
         "AuditedAsyncHTTPClient",
         lambda **_kwargs: _FakeHTTP(**kwargs),
     )
+
+
+def _run_bounded_log_command(command: str) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        env = {**os.environ, "TMPDIR": temp_dir}
+        result = subprocess.run(
+            ["bash", "-c", service._bounded_log_command(command)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5,
+        )
+        assert os.listdir(temp_dir) == []
+        return result
 
 
 @pytest.mark.asyncio
@@ -193,6 +212,41 @@ async def test_logs_reports_privilege_unavailable() -> None:
         "audit_log",
         "crucible_log",
     }
+
+
+def test_bounded_log_command_success() -> None:
+    result = _run_bounded_log_command("printf sample-log")
+
+    assert result.returncode == 0
+    assert result.stdout == "sample-log"
+    assert result.stderr == ""
+
+
+def test_bounded_log_command_preserves_producer_failure() -> None:
+    command = "sh -c 'printf sample-stderr >&2; exit 7'"
+    result = _run_bounded_log_command(command)
+
+    assert result.returncode == 7
+    assert result.stdout == ""
+    assert result.stderr == "sample-stderr"
+
+
+def test_bounded_log_command_missing_source(tmp_path) -> None:
+    missing = tmp_path / "missing"
+    command = f"cat {shlex.quote(str(missing))}"
+    result = _run_bounded_log_command(command)
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "No such file or directory" in result.stderr
+
+
+def test_bounded_log_command_truncates_oversized_output_and_handles_sigpipe() -> None:
+    result = _run_bounded_log_command("yes")
+
+    assert result.returncode == 0
+    assert len(result.stdout.encode()) == service._MAX_LOG_BYTES
+    assert result.stdout.startswith("y\n")
 
 
 @pytest.mark.asyncio
