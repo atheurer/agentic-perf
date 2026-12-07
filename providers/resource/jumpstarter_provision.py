@@ -118,6 +118,11 @@ def is_infrastructure_error(exc: BaseException) -> bool:
     # ExceptionGroup / TaskGroup wrappers are always infrastructure.
     if isinstance(exc, (ExceptionGroup, BaseExceptionGroup)):
         return True
+    # A released lease is gone from the controller: no image variant can
+    # fix it. The SDK raises this as a plain LeaseError whose text is
+    # "lease <id> released", which the substring patterns below miss.
+    if is_lease_released(exc):
+        return True
 
     msg = repr(exc).lower()
     return any(p in msg for p in _INFRASTRUCTURE_ERROR_PATTERNS)
@@ -555,6 +560,34 @@ def _parse_exporter_address(addr: Any) -> str:
     return addr_str
 
 
+def _finish_lease_ended(
+    result: ProvisionResult,
+    diag: list[str],
+    *,
+    board_name: str,
+    ticket_id: str,
+    attempt: int,
+    attempts: int,
+    exc: BaseException,
+    artifact_dir: str,
+) -> ProvisionResult:
+    """Record a lease-ended failure and stop: no reconnect can succeed."""
+    logger.error(
+        "[platform] Lease ended during provisioning for %s (%s) on attempt %d/%d: %s",
+        board_name,
+        ticket_id,
+        attempt,
+        attempts,
+        exc,
+    )
+    diag.append(f"Lease ended during provisioning: {exc}")
+    result.infrastructure_error = True
+    diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+    _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+    result.diagnostics = diag
+    return result
+
+
 async def _provision_async(
     lease_name: str,
     flash_url: str | dict[str, str],
@@ -661,21 +694,16 @@ async def _provision_async(
                 # The lease ended during provisioning. Reconnecting cannot
                 # succeed because the lease object is gone from the
                 # controller, so record the cause and stop.
-                logger.error(
-                    "[platform] Lease ended during provisioning for %s (%s) "
-                    "on attempt %d/%d: %s",
-                    board_name,
-                    ticket_id,
-                    attempt,
-                    attempts,
-                    exc,
+                return _finish_lease_ended(
+                    result,
+                    diag,
+                    board_name=board_name,
+                    ticket_id=ticket_id,
+                    attempt=attempt,
+                    attempts=attempts,
+                    exc=exc,
+                    artifact_dir=artifact_dir,
                 )
-                diag.append(f"Lease ended during provisioning: {exc}")
-                result.infrastructure_error = True
-                diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
-                _write_flash_diagnostics(artifact_dir, ticket_id, diag)
-                result.diagnostics = diag
-                return result
             except (TunnelDeadError, BaseExceptionGroup) as caught:
                 # The SDK's DriverClient runs a task group internally; a
                 # TunnelDeadError raised inside it can arrive either directly
@@ -690,20 +718,16 @@ async def _provision_async(
                         if isinstance(e, LeaseReleasedError)
                     ]
                     if released:
-                        exc = released[0]
-                        logger.error(
-                            "[platform] Lease ended during provisioning for "
-                            "%s (%s): %s",
-                            board_name,
-                            ticket_id,
-                            exc,
+                        return _finish_lease_ended(
+                            result,
+                            diag,
+                            board_name=board_name,
+                            ticket_id=ticket_id,
+                            attempt=attempt,
+                            attempts=attempts,
+                            exc=released[0],
+                            artifact_dir=artifact_dir,
                         )
-                        diag.append(f"Lease ended during provisioning: {exc}")
-                        result.infrastructure_error = True
-                        diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
-                        _write_flash_diagnostics(artifact_dir, ticket_id, diag)
-                        result.diagnostics = diag
-                        return result
                     tunnel_deads = [
                         e for e in caught.exceptions if isinstance(e, TunnelDeadError)
                     ]
@@ -734,6 +758,25 @@ async def _provision_async(
                     f"Tunnel lost (attempt {attempt}); reconnecting with a "
                     "fresh channel"
                 )
+            except Exception as exc:
+                # A raw SDK LeaseError("lease X released") raised while
+                # entering lease_async() or serve_unix_async() is a plain
+                # exception: it reaches neither the LeaseReleasedError nor
+                # the tunnel/group handler. Normalize it here so the ticket
+                # gets the precise lease-ended diagnostic instead of a
+                # generic provisioning failure that looks image-related.
+                if is_lease_released(exc):
+                    return _finish_lease_ended(
+                        result,
+                        diag,
+                        board_name=board_name,
+                        ticket_id=ticket_id,
+                        attempt=attempt,
+                        attempts=attempts,
+                        exc=exc,
+                        artifact_dir=artifact_dir,
+                    )
+                raise
 
     # Unreachable: the loop either returns a result or raises.
     result.diagnostics = diag
@@ -830,6 +873,19 @@ async def _run_provision_steps(
                 retry_duration,
                 safe_exc2,
             )
+            if is_lease_released(exc2):
+                # The lease ended during the retry. No probe or further
+                # step can succeed against a vanished lease, and no image
+                # variant can fix it.
+                diag.append(
+                    "Flash retry aborted: the lease ended during "
+                    f"provisioning ({safe_exc2[:200]})"
+                )
+                result.infrastructure_error = True
+                diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+                _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+                result.diagnostics = diag
+                return result
             if is_infrastructure_error(exc) or is_infrastructure_error(exc2):
                 result.infrastructure_error = True
                 diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)

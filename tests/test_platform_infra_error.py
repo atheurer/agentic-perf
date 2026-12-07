@@ -1041,3 +1041,129 @@ class TestLeaseAuditInstrumentation:
 
         assert "lease-audit] acquire lease=perf-abc12345" in caplog.text
         assert "release_on_exit=False" in caplog.text
+
+
+class TestRawLeaseReleasedClassification:
+    """A raw SDK LeaseError must be classified as lease-ended, not image-related.
+
+    The SDK raises ``LeaseError("lease X released")`` as a plain exception
+    while entering ``lease_async()`` (the status monitor sees the Released
+    condition). Without normalization it escapes the reconnect loop
+    unclassified, ``infrastructure_error`` stays False, and the platform
+    agent may retry another image variant against a lease that no longer
+    exists.
+    """
+
+    def test_raw_lease_released_text_is_infrastructure(self) -> None:
+        from providers.resource.jumpstarter_provision import is_infrastructure_error
+
+        exc = RuntimeError("LeaseError: lease lease-123 released")
+        assert is_infrastructure_error(exc) is True
+
+    def test_raw_lease_already_released_is_infrastructure(self) -> None:
+        from providers.resource.jumpstarter_provision import is_infrastructure_error
+
+        exc = RuntimeError(
+            'lease "namespaces/jumpstarter-lab/leases/perf-1" has already been released'
+        )
+        assert is_infrastructure_error(exc) is True
+
+    @pytest.mark.asyncio
+    async def test_raw_lease_error_at_acquisition_stops_without_reconnect(
+        self,
+    ) -> None:
+        """lease_async() entry raising LeaseError('released') is terminal."""
+        import sys
+        from types import ModuleType
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import _provision_async
+
+        class RaisingContext:
+            async def __aenter__(self):
+                raise RuntimeError("LeaseError: lease lease-123 released")
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+        config = MagicMock()
+        config.lease_async.return_value = RaisingContext()
+
+        client_module = ModuleType("jumpstarter.client.client")
+        client_module.client_from_path = MagicMock()
+        config_module = ModuleType("jumpstarter.config.client")
+        config_module.ClientConfigV1Alpha1 = MagicMock()
+        config_module.ClientConfigV1Alpha1.from_file.return_value = config
+
+        with (
+            patch("anyio.from_thread.BlockingPortal", return_value=AsyncMock()),
+            patch.dict(
+                sys.modules,
+                {
+                    "jumpstarter": ModuleType("jumpstarter"),
+                    "jumpstarter.client": ModuleType("jumpstarter.client"),
+                    "jumpstarter.client.client": client_module,
+                    "jumpstarter.config": ModuleType("jumpstarter.config"),
+                    "jumpstarter.config.client": config_module,
+                },
+            ),
+            patch(
+                "providers.resource.jumpstarter_provision._write_flash_diagnostics"
+            ) as mock_write,
+        ):
+            result = await _provision_async(
+                lease_name="lease-123",
+                flash_url="https://example.test/image.simg.xz",
+                ssh_public_key="ssh-rsa AAAA",
+                board_name="board-1",
+                client_config_path="/tmp/client.yaml",
+            )
+
+        assert result.success is False
+        assert result.infrastructure_error is True
+        assert any("Lease ended" in d for d in result.diagnostics)
+        # A released lease cannot be reconnected: exactly one attempt.
+        assert config.lease_async.call_count == 1
+        mock_write.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_flash_retry_lease_released_sets_infra_and_skips_probe(
+        self,
+    ) -> None:
+        """exc2 in the in-place flash retry is classified, not just exc."""
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        # First flash fails non-fatally, retry fails because the lease ended.
+        client.storage.flash = MagicMock(
+            side_effect=[
+                RuntimeError("pexpect EOF on U-Boot prompt"),
+                RuntimeError("LeaseError: lease lease-123 released"),
+            ]
+        )
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        with patch(
+            "providers.resource.jumpstarter_provision._probe_board_after_flash_failure",
+            new_callable=AsyncMock,
+        ) as probe:
+            out = await _run_provision_steps(
+                client,
+                "https://example.test/image.simg.xz",
+                "ssh-rsa AAAA",
+                result,
+                diag,
+            )
+
+        assert client.storage.flash.call_count == 2
+        # No probe against a vanished lease.
+        probe.assert_not_awaited()
+        assert out.success is False
+        assert out.infrastructure_error is True
+        assert any("lease ended" in line.lower() for line in diag)
