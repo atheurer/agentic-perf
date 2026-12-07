@@ -409,6 +409,11 @@ The OpenAI provider uses `max_completion_tokens` for GPT-5 and o-series
 models, which reject the legacy `max_tokens` parameter. Older
 OpenAI-compatible endpoints continue to receive `max_tokens`.
 
+The audited GPT-6-and-newer model IDs, native context windows, and token rates
+are listed in the [OpenAI GPT-6+ model inventory](openai-model-inventory.md).
+Agentic-perf uses those native windows for context guardrails; do not rely on
+the 128K unknown-model fallback for a documented GPT-6 model.
+
 Install provider SDKs only when needed: `pip install -e ".[openai]"` for
 OpenAI-compatible providers, `pip install -e ".[gemini]"` for Gemini, and
 `pip install -e ".[vertex]"` for Vertex support. The base installation includes
