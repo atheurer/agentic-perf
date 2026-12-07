@@ -468,7 +468,12 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
         return result
     except TuningContractConflict as exc:
         raise HTTPException(
-            status_code=409, detail={"field": exc.key, "current": exc.current}
+            status_code=409,
+            detail={
+                "field": exc.key,
+                "current": exc.current,
+                "message": str(exc),
+            },
         ) from exc
     except ClaimFenceError as e:
         raise HTTPException(

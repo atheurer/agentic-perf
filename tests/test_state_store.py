@@ -55,6 +55,63 @@ def test_tuning_contract_conflict_reports_expected_and_stored_revisions():
     assert "stored 1" in message
 
 
+@pytest.mark.asyncio
+async def test_fields_api_reports_tuning_contract_conflict_revisions(tmp_path):
+    from uuid import UUID
+
+    import httpx
+    from fastapi import Depends, FastAPI
+
+    from agents.provisioning.host_state import contract_field
+    from state_store.api.router import api_router
+    from state_store.auth import make_auth_dependency
+    from tests.test_kernel_change_approval import _claimed_store
+
+    store, ticket, session, claim = _claimed_store(tmp_path)
+    host = "10.0.0.1"
+    key = contract_field(host)
+    contract = {
+        "version": 2,
+        "complete": True,
+        "host": host,
+        "interfaces": {"eno1": {"elements": {"qdisc": "fq"}}},
+    }
+    store.update_fields(
+        ticket.id,
+        {key: contract},
+        expected_contract_versions={key: 0},
+        session_id=UUID(session),
+        epoch=1,
+        claim_id=claim,
+    )
+    app = FastAPI()
+    app.state.store = store
+    app.state.multi_user = False
+    app.include_router(
+        api_router,
+        dependencies=[Depends(make_auth_dependency("token", multi_user=False))],
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.patch(
+            f"/api/v1/tickets/{ticket.id}/fields",
+            json={"fields": {key: contract}, "expected_contract_versions": {key: 0}},
+            headers={
+                "Authorization": "Bearer token",
+                "X-Agentic-Perf-Orchestrator-Session": session,
+                "X-Agentic-Perf-Orchestrator-Epoch": "1",
+                "X-Agentic-Perf-Claim-Id": claim,
+            },
+        )
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["field"] == key
+    assert detail["current"]["revision"] == 1
+    assert "expected 0" in detail["message"]
+    assert "stored 1" in detail["message"]
+
+
 class TestDoubleRequestClarification:
     def test_preparing_platform_can_return_to_resource_reconciliation(self, store):
         from state_store.models import CreateTicketRequest
