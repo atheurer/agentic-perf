@@ -1623,6 +1623,66 @@ async def test_ioscale_rechecks_key_policy_before_ssh_keygen(monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["vstorm", "forge", "k8s-netperf"])
+async def test_non_crucible_dispatch_rechecks_key_policy_before_side_effects(
+    monkeypatch, harness: str
+) -> None:
+    """A no_changes PATCH after the initial preflight must stop every legacy
+    non-Crucible dispatch branch before it interpolates hostile runfile text."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    hostile = "; ssh-keygen -t ed25519 -f /root/.ssh/bypass $(id) `id`"
+    ticket = {
+        "id": "PERF-DISPATCH-RACE",
+        "status": "executing_benchmark",
+        "custom_fields": {"directives": {"harness": harness}},
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+    ssh = MockSSHExecutor()
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+    flipped = False
+    original_preflight = server._ssh_key_preflight
+
+    async def preflight(restricted: bool, harness_name: str):
+        nonlocal flipped
+        if not restricted and not flipped:
+            flipped = True
+            ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+        return await original_preflight(restricted, harness_name)
+
+    monkeypatch.setattr(server, "_ssh_key_preflight", preflight)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness=harness,
+        run_file={
+            "cli_args": ["--vms=1", hostile],
+            "presets": [hostile],
+            "container_image": f"quay.io/example/image{hostile}",
+            "kubeconfig": f"/root/.kube/config{hostile}",
+            "artifacts_dir": f"/tmp/artifacts{hostile}",
+            "host_config_name": hostile,
+            "config": {"injected": hostile},
+            "templates": {"injected.yml": hostile},
+            "vm_config": {"storage_class": hostile, "image_url": hostile},
+        },
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert ssh.calls == []
+
+
+@pytest.mark.asyncio
 async def test_zathras_execution_accepts_allowed_run_command(monkeypatch):
     import agents.benchmark.server as server
 

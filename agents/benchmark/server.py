@@ -61,6 +61,7 @@ from agents.server_utils import (
     fetch_ticket,
     is_self_host,
     read_skill_documents,
+    ssh_key_policy_refresh_rejection,
     ticket_controller_host,
     tool_progress,
 )
@@ -3837,6 +3838,16 @@ async def setup_passwordless_ssh(
             }
         )
     await _ensure_init(prefetched_ticket=ticket)
+    key_restricted_behavior = (
+        "The ticket now prohibits copying or authorizing SSH keys; no target "
+        "authorized_keys file was changed."
+    )
+    if refusal := await ssh_key_policy_refresh_rejection(
+        harness,
+        fallback_ticket=ticket,
+        behavior=key_restricted_behavior,
+    ):
+        return json.dumps(refusal)
     user = ssh_user
     ssh_hosts = target_ssh_hosts or targets
     if len(ssh_hosts) != len(targets):
@@ -3904,8 +3915,24 @@ async def setup_passwordless_ssh(
             }
         )
 
+    if refusal := await ssh_key_policy_refresh_rejection(
+        harness,
+        fallback_ticket=ticket,
+        behavior=key_restricted_behavior,
+    ):
+        return json.dumps(refusal)
+
     inject_command = _authorized_keys_append_command(pubkey, user)
     for target, ssh_host in inaccessible:
+        if refusal := await ssh_key_policy_refresh_rejection(
+            harness,
+            fallback_ticket=ticket,
+            behavior=key_restricted_behavior,
+        ):
+            payload = dict(refusal)
+            if results:
+                payload["results"] = results
+            return json.dumps(payload)
         inject = await _ssh.run(ssh_host, inject_command)
         if inject.exit_code != 0:
             results[target] = {
@@ -5759,6 +5786,14 @@ async def execute_benchmark(
                 await operation_guard.close()
             return health_error
 
+    # Every non-Crucible branch below performs its side effects directly.
+    # The initial preflight ran before several awaits, so re-read the ticket
+    # once here: a no_changes PATCH that landed since must reject the launch
+    # before any branch can interpolate runfile text into a remote command.
+    if harness_name != _CRUCIBLE_TOOL_OWNER:
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
+
     # The validated Crucible path below is the only path with a durable
     # validation lifecycle and controller-side reconciliation identity.  The
     # legacy harness branches still perform side effects directly; they are
@@ -6176,12 +6211,6 @@ async def execute_benchmark(
         return json.dumps(response)
 
     if harness_name == "ioscale":
-        # This branch runs ssh-keygen and publishes an authorized VM key. The
-        # initial preflight may be stale by now, so re-read the ticket policy
-        # before any key side effect; a no_changes PATCH that landed after the
-        # first check must stop the launch with zero SSH calls.
-        if rejection_payload := await prelaunch_policy_rejection():
-            return rejection_payload
         try:
             import yaml
 

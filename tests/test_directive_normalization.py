@@ -14,6 +14,7 @@ from providers.directives import (
     normalize_directives,
     normalize_key,
     restricts_ssh_keys,
+    ticket_directives,
 )
 
 
@@ -367,6 +368,29 @@ def test_triage_gate_treats_explicit_null_directives_as_absent() -> None:
     # Malformed non-null containers still flow through normalization and fail
     # there instead of being mistaken for "no directives".
     assert not _explicit_null_directives({"directives": []})
+
+
+def test_ticket_directives_treats_legacy_null_as_empty() -> None:
+    assert ticket_directives(None) == {}
+    assert ticket_directives({}) == {}
+    assert ticket_directives({"directives": None}) == {}
+    assert ticket_directives({"directives": {"harness": "boot-time"}}) == {
+        "harness": "boot-time"
+    }
+    with pytest.raises(TypeError, match="JSON object or null"):
+        ticket_directives({"directives": ["invalid"]})
+
+
+def test_orchestrator_step_overrides_accept_legacy_null_directives() -> None:
+    from orchestrator.main import _prepare_step_overrides
+
+    step = {
+        "agent_type": "resource",
+        "params": {"directives": {"board_selector": "board-type=qc8775"}},
+    }
+    fields = _prepare_step_overrides(step, {"directives": None})
+
+    assert fields["directives"] == {"board_selector": "board-type=qc8775"}
 
 
 @pytest.mark.asyncio

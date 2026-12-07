@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from agents.benchmark.arcaflow_plugin_server import (
     _validate_plugin_host,
     _validate_plugin_image,
@@ -58,3 +62,54 @@ class TestPluginHostValidation:
         ok, msg = _validate_plugin_host("10.0.0.99")
         assert not ok
         assert "not assigned" in msg
+
+
+@pytest.mark.asyncio
+async def test_plugin_execute_rechecks_key_policy_before_podman(monkeypatch):
+    """A no_changes PATCH after the initial check must stop plugin execution."""
+    import agents.benchmark.arcaflow_plugin_server as plugin
+    import agents.server_utils as server_utils
+    from tests.conftest import MockSSHExecutor
+
+    allow = {
+        "custom_fields": {
+            "directives": {"harness": "arcaflow-plugins"},
+            "assigned_hardware_ips": {"controller": "10.0.0.10"},
+        }
+    }
+    restricted = {
+        "custom_fields": {
+            "directives": {
+                "harness": "arcaflow-plugins",
+                "ssh_key_management": "no_changes",
+            },
+            "assigned_hardware_ips": {"controller": "10.0.0.10"},
+        }
+    }
+    ssh = MockSSHExecutor()
+
+    async def initial_ticket(*_args, **_kwargs):
+        return allow
+
+    async def refreshed_ticket(_ticket_id: str | None = None):
+        return restricted
+
+    monkeypatch.setenv("TICKET_ID", "PERF-PLUGIN-RACE")
+    monkeypatch.setattr(plugin, "_initialized", True)
+    monkeypatch.setattr(plugin, "_ssh", ssh)
+    monkeypatch.setattr(plugin, "_ticket", allow)
+    monkeypatch.setattr(plugin, "fetch_ticket", initial_ticket)
+    monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+
+    result = json.loads(
+        await plugin.execute_arcaflow_plugin(
+            "quay.io/arcalot/arcaflow-plugin-fio:latest",
+            "run",
+            {},
+            host="10.0.0.10",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert ssh.calls == []

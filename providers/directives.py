@@ -212,6 +212,23 @@ def restricts_ssh_keys(fields: dict[str, Any]) -> bool:
     )
 
 
+def ticket_directives(fields: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a ticket's directives as a mapping.
+
+    Persisted tickets from before directive validation may carry ``null`` or
+    omit the key entirely; both mean "no directives". A non-null non-mapping
+    value is still corrupt and must not be silently ignored.
+    """
+    if not isinstance(fields, dict):
+        return {}
+    directives = fields.get("directives")
+    if directives is None:
+        return {}
+    if not isinstance(directives, dict):
+        raise TypeError("ticket directives must be a JSON object or null")
+    return directives
+
+
 def ssh_key_rejection(harness: str, behavior: str = "") -> dict[str, str]:
     behavior = (
         behavior or f"{harness} does not guarantee a launch without SSH key changes."

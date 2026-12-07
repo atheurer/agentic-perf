@@ -187,6 +187,81 @@ async def test_arcaflow_execution_passes_exported_input_to_engine():
     assert "Benchmark completed; run metadata only." not in review_content
 
 
+@pytest.mark.asyncio
+async def test_workflow_execute_rechecks_key_policy_after_load(monkeypatch):
+    """A no_changes PATCH during workflow_load must stop WORKFLOW_EXECUTE."""
+    import agents.server_utils as server_utils
+
+    mcp = _WorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = "PERF-ARCA-RACE"
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return {"custom_fields": {"directives": {"harness": "arcaflow-workflows"}}}
+
+    async def refreshed_ticket(_ticket_id: str | None = None) -> dict:
+        return {
+            "custom_fields": {
+                "directives": {
+                    "harness": "arcaflow-workflows",
+                    "ssh_key_management": "no_changes",
+                }
+            }
+        }
+
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+
+    result = json.loads(
+        await agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert (
+        "workflow_load",
+        {
+            "source": "https://example.test/workflow.yaml",
+            "name": "benchmark",
+        },
+    ) in mcp.calls
+    assert not any(name == "workflow_execute" for name, _ in mcp.calls)
+
+
+@pytest.mark.asyncio
+async def test_workflow_execute_fails_closed_when_policy_refresh_fails(monkeypatch):
+    import agents.server_utils as server_utils
+
+    mcp = _WorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = "PERF-ARCA-REFRESH"
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return {"custom_fields": {}}
+
+    async def failed_refresh(_ticket_id: str | None = None) -> dict:
+        raise RuntimeError("state store unavailable")
+
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", failed_refresh)
+
+    result = json.loads(
+        await agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ticket_context_unavailable"
+    assert not any(name == "workflow_execute" for name, _ in mcp.calls)
+
+
 def test_benchmark_notes_are_bounded_for_ticket_and_review_context():
     from agents.benchmark.agent import (
         _MAX_BENCHMARK_NOTES_CHARS,

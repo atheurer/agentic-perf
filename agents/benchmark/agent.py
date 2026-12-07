@@ -1009,6 +1009,7 @@ class BenchmarkAgent(AgentBase):
 
         run_uuid = uuid.uuid4().hex[:8]
         ticket_id = getattr(self, "_ticket_id", None)
+        ticket: dict[str, Any] | None = None
         if ticket_id:
             ticket = await self._get_ticket(ticket_id)
             if restricts_ssh_keys((ticket or {}).get("custom_fields", {})):
@@ -1157,6 +1158,18 @@ class BenchmarkAgent(AgentBase):
             )
 
         # 3. Execute the workflow
+        from agents.server_utils import ssh_key_policy_refresh_rejection
+
+        if refusal := await ssh_key_policy_refresh_rejection(
+            "arcaflow-workflows",
+            ticket_id=ticket_id,
+            fallback_ticket=ticket,
+            behavior=(
+                "The ticket now prohibits SSH key changes, so the workflow was "
+                "not executed; no Arcaflow workflow was started."
+            ),
+        ):
+            return json.dumps(refusal)
         launch_task = asyncio.create_task(
             mcp.call_internal_tool(
                 WORKFLOW_EXECUTE,

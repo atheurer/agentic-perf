@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from providers.directives import ticket_directives
 from providers.execution import AuditedAsyncHTTPClient
 from providers.tracing import bind_trace_context, new_trace_context, reset_trace_context
 
@@ -114,7 +115,7 @@ async def enrich_webhook_ticket(
 
     # Set board_selector from target if not already in directives
     if target:
-        existing_directives = cf.get("directives", {})
+        existing_directives = ticket_directives(cf)
         if not existing_directives.get("board_selector"):
             merged = dict(existing_directives)
             merged["board_selector"] = f"board-type={target}"

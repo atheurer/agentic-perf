@@ -25,6 +25,11 @@ from typing import Any
 
 import httpx  # noqa: F401 - retained as a stable test patch seam
 
+from providers.directives import (
+    restricts_ssh_keys,
+    ssh_key_rejection,
+    ticket_directives,
+)
 from providers.execution import AuditedAsyncHTTPClient
 
 logger = logging.getLogger(__name__)
@@ -2879,6 +2884,69 @@ async def fetch_ticket(
         return r.json()
 
 
+async def ssh_key_policy_refresh_rejection(
+    harness: str,
+    *,
+    ticket_id: str | None = None,
+    fallback_ticket: dict[str, Any] | None = None,
+    behavior: str = "",
+) -> dict[str, Any] | None:
+    """Re-read a ticket's SSH key policy immediately before a key side effect.
+
+    The initial preflight can race a ``ssh_key_management: no_changes`` PATCH.
+    Callers use this helper after any await that can outlast that snapshot. A
+    failed or malformed refresh fails closed: without a verified policy the
+    caller must not create, copy, or authorize a key.
+    """
+    ticket_id = ticket_id or os.environ.get("TICKET_ID", "")
+    if not ticket_id:
+        # No ticket context to re-read; unit callers fall back to the snapshot
+        # the caller already checked before doing any work.
+        ticket = fallback_ticket
+    else:
+        try:
+            ticket = await fetch_ticket(ticket_id)
+        except Exception:
+            logger.warning(
+                "Could not re-read SSH key policy for %s before its key side effect",
+                harness,
+                exc_info=True,
+            )
+            ticket = None
+        if not isinstance(ticket, dict) or not ticket:
+            ticket = None
+        if ticket is None:
+            return {
+                "status": "rejected",
+                "reason_code": "ticket_context_unavailable",
+                "harness": harness,
+                "message": (
+                    "Could not re-read the ticket's ssh_key_management policy "
+                    "immediately before an SSH key side effect; no key was "
+                    "created, copied, or authorized. Retry once the state store "
+                    "is reachable."
+                ),
+            }
+    if ticket is None:
+        return None
+    fields = ticket.get("custom_fields")
+    if not isinstance(fields, dict):
+        return {
+            "status": "rejected",
+            "reason_code": "ticket_context_unavailable",
+            "harness": harness,
+            "message": (
+                "The refreshed ticket has malformed custom_fields, so its "
+                "ssh_key_management policy cannot be verified; no key was "
+                "created, copied, or authorized. Ask the ticket owner to repair "
+                "the ticket before retrying."
+            ),
+        }
+    if restricts_ssh_keys(fields):
+        return ssh_key_rejection(harness, behavior)
+    return None
+
+
 async def build_ssh_from_ticket(
     ticket_id: str | None = None,
     state_store_url: str | None = None,
@@ -3191,7 +3259,7 @@ def get_board_selector(ticket: dict) -> str:
     behavior.
     """
     cf = ticket.get("custom_fields", {})
-    directives = cf.get("directives", {})
+    directives = ticket_directives(cf)
     return directives.get("board_selector", "") or cf.get("board_selector", "")
 
 

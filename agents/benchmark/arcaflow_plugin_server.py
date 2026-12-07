@@ -24,7 +24,7 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from agents.mcp_audit import create_ticket_mcp
-from agents.server_utils import fetch_ticket
+from agents.server_utils import fetch_ticket, ssh_key_policy_refresh_rejection
 from agents.tool_ownership import ownership_metadata, require_ticket_harness
 from providers.benchmark_identity import comparison_step_requested
 from providers.directives import restricts_ssh_keys, ssh_key_rejection
@@ -299,6 +299,20 @@ async def execute_arcaflow_plugin(
 
     # Container args: -s step, -f - for stdin
     container_args = ["-s", plugin_step, "-f", "-"]
+
+    # The initial check ran before host validation and input serialization.
+    # Re-read immediately before plugin execution so a no_changes PATCH that
+    # landed during those steps stops the run before podman starts.
+    if refusal := await ssh_key_policy_refresh_rejection(
+        _ARCAFLOW_PLUGIN_OWNER,
+        ticket_id=os.environ.get("TICKET_ID") or None,
+        fallback_ticket=_ticket,
+        behavior=(
+            "The ticket now prohibits SSH key changes, so the plugin was not "
+            "executed and no container was started."
+        ),
+    ):
+        return json.dumps(refusal)
 
     # Local execution path: run podman directly when the
     # target is localhost (dev/CI without SSH keys).

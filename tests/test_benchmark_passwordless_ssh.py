@@ -86,6 +86,24 @@ def _assert_no_destructive_key_commands(ssh: MockSSHExecutor) -> None:
     assert not any("sed -i" in command for command in commands)
 
 
+def _policy_snapshot(ssh_key_management: str | None) -> dict:
+    directives = {"harness": "zathras"}
+    if ssh_key_management is not None:
+        directives["ssh_key_management"] = ssh_key_management
+    return {"custom_fields": {"directives": directives}}
+
+
+def _scripted_fetch(snapshots: list[dict]):
+    calls = {"count": 0}
+
+    async def fetch(*_args, **_kwargs):
+        index = min(calls["count"], len(snapshots) - 1)
+        calls["count"] += 1
+        return snapshots[index]
+
+    return fetch, calls
+
+
 @pytest.mark.parametrize("harness", ["crucible", "Crucible", " crucible ", "CRUCIBLE"])
 @pytest.mark.parametrize(
     "hostname_result,key_result",
@@ -479,3 +497,97 @@ async def test_no_changes_blocks_non_crucible_key_copy_before_ssh(monkeypatch):
     )
     assert result["reason_code"] == "ssh_key_management_restricted"
     assert not ssh.calls
+
+
+@pytest.mark.asyncio
+async def test_no_changes_patch_during_init_blocks_before_ssh(monkeypatch):
+    """A policy PATCH that lands while _ensure_init awaits must win."""
+    import agents.benchmark.server as server
+    import agents.server_utils as server_utils
+
+    initial, after_init = _policy_snapshot(None), _policy_snapshot("no_changes")
+    fetch, fetches = _scripted_fetch([initial, after_init])
+    ssh = SequenceSSH(
+        [SSHResult(exit_code=1)], _key_results("/root/.ssh/id_ed25519.pub", OLD_KEY)
+    )
+    handlers = _handlers(monkeypatch, ssh)
+
+    async def slow_init(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setenv("TICKET_ID", "PERF-INIT-RACE")
+    monkeypatch.setattr(server, "fetch_ticket", fetch)
+    monkeypatch.setattr(server_utils, "fetch_ticket", fetch)
+    monkeypatch.setattr(server, "_ensure_init", slow_init)
+
+    result = await handlers["setup_passwordless_ssh"](
+        source="controller.example", targets=["endpoint.example"]
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert fetches["count"] >= 2
+    assert ssh.calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_changes_patch_before_append_loop_blocks_authorized_keys(monkeypatch):
+    """A PATCH after access checks but before injection must stop the copy."""
+    import agents.benchmark.server as server
+    import agents.server_utils as server_utils
+
+    snapshots = [
+        _policy_snapshot(None),
+        _policy_snapshot(None),
+        _policy_snapshot("no_changes"),
+    ]
+    fetch, _ = _scripted_fetch(snapshots)
+    ssh = SequenceSSH(
+        [SSHResult(exit_code=1)],
+        _key_results("/root/.ssh/id_ed25519.pub", OLD_KEY),
+    )
+    handlers = _handlers(monkeypatch, ssh)
+
+    monkeypatch.setenv("TICKET_ID", "PERF-APPEND-RACE")
+    monkeypatch.setattr(server, "fetch_ticket", fetch)
+    monkeypatch.setattr(server_utils, "fetch_ticket", fetch)
+
+    result = await handlers["setup_passwordless_ssh"](
+        source="controller.example", targets=["endpoint.example"]
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert not any("authorized_keys" in command for command in _commands(ssh))
+
+
+@pytest.mark.asyncio
+async def test_no_changes_patch_before_each_append_blocks_authorized_keys(monkeypatch):
+    """The per-target refresh protects multi-target appends."""
+    import agents.benchmark.server as server
+    import agents.server_utils as server_utils
+
+    snapshots = [
+        _policy_snapshot(None),
+        _policy_snapshot(None),
+        _policy_snapshot(None),
+        _policy_snapshot("no_changes"),
+    ]
+    fetch, _ = _scripted_fetch(snapshots)
+    ssh = SequenceSSH(
+        [SSHResult(exit_code=1)],
+        _key_results("/root/.ssh/id_ed25519.pub", OLD_KEY),
+    )
+    handlers = _handlers(monkeypatch, ssh)
+
+    monkeypatch.setenv("TICKET_ID", "PERF-TARGET-RACE")
+    monkeypatch.setattr(server, "fetch_ticket", fetch)
+    monkeypatch.setattr(server_utils, "fetch_ticket", fetch)
+
+    result = await handlers["setup_passwordless_ssh"](
+        source="controller.example", targets=["endpoint.example"]
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert not any("authorized_keys" in command for command in _commands(ssh))

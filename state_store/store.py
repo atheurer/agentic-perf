@@ -20,7 +20,11 @@ from providers.benchmark_identity import (
     approval_creation_time,
     needs_automatic_approval_upgrade,
 )
-from providers.directives import restricts_ssh_keys, ssh_key_policy_fingerprint
+from providers.directives import (
+    restricts_ssh_keys,
+    ssh_key_policy_fingerprint,
+    ticket_directives,
+)
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -73,6 +77,11 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _kernel_reboot_policy(ticket: Ticket) -> object:
+    """Read the persisted reboot policy, tolerating legacy null directives."""
+    return ticket_directives(ticket.custom_fields).get("kernel_reboot_policy", "always")
 
 
 class InvalidTransition(Exception):
@@ -614,9 +623,7 @@ class TicketStore:
                 "previous kernel operation requires reconciliation: "
                 f"{unresolved.get('kind')} is {unresolved.get('state')}"
             )
-        policy = ticket.custom_fields.get("directives", {}).get(
-            "kernel_reboot_policy", "always"
-        )
+        policy = _kernel_reboot_policy(ticket)
         if (
             policy not in ("always", "if_needed")
             or intent.get("reboot_policy") != policy
@@ -770,9 +777,7 @@ class TicketStore:
                 covered, _ = require_full_coverage(allowed, refused, view)
                 if not covered or candidate.get("addresses") != pins:
                     raise ValueError("kernel transition target binding mismatch")
-                policy = ticket.custom_fields.get("directives", {}).get(
-                    "kernel_reboot_policy", "always"
-                )
+                policy = _kernel_reboot_policy(ticket)
                 if candidate.get("reboot_policy") != policy or policy not in (
                     "always",
                     "if_needed",

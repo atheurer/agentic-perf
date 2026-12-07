@@ -408,3 +408,13 @@ def test_null_directives_cannot_drop_package_restriction(store: TicketStore) -> 
     with pytest.raises(ValueError, match="package_mutation"):
         store.update_fields(ticket.id, {"directives": None})
     assert store.get_ticket(ticket.id).custom_fields["directives"] == restricted
+
+
+def test_legacy_null_directives_do_not_break_kernel_policy_reads() -> None:
+    from state_store.models import Ticket
+    from state_store.store import _kernel_reboot_policy
+
+    legacy = Ticket(id="PERF-LEGACY", summary="legacy", description="test")
+    legacy.custom_fields["directives"] = None
+
+    assert _kernel_reboot_policy(legacy) == "always"

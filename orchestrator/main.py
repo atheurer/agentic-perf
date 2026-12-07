@@ -32,7 +32,7 @@ from providers.benchmark_identity import (
     comparison_step_requested,
     validation_approvals,
 )
-from providers.directives import restricts_ssh_keys
+from providers.directives import restricts_ssh_keys, ticket_directives
 from providers.events import EventBus
 from providers.execution import (
     AmbiguousHTTPReplayError,
@@ -986,7 +986,7 @@ def _prepare_step_overrides(next_step: dict, cf: dict) -> dict:
 
     if agent_type in ("resource", "provision"):
         if step_params.get("directives"):
-            existing = dict(cf.get("directives", {}))
+            existing = dict(ticket_directives(cf))
             overrides = dict(step_params["directives"])
             if "package_mutation" in overrides:
                 requested = overrides.pop("package_mutation")

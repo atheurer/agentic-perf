@@ -571,3 +571,45 @@ class TestMalformedWebhookDirectives:
         assert response.status_code == 422
         assert "directives" in response.json()["detail"]
         assert app.state.store.list_tickets() == []
+
+
+@pytest.mark.asyncio
+async def test_enrichment_accepts_legacy_null_directives(monkeypatch) -> None:
+    """A persisted directives=null row must not crash board_selector enrichment."""
+    from providers import webhook_enrichment
+
+    patched: list[dict] = []
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc) -> bool:
+            return False
+
+        async def patch(self, _url, *, json):
+            patched.append(json)
+
+    async def run_info(_run_id, _dataset_id):
+        return {"target": "qc8775", "os_id": "autosd"}
+
+    monkeypatch.setattr(webhook_enrichment, "_call_get_run_info", run_info)
+    monkeypatch.setattr(webhook_enrichment, "AuditedAsyncHTTPClient", FakeClient)
+
+    enriched = await webhook_enrichment.enrich_webhook_ticket(
+        "http://store",
+        "PERF-LEGACY",
+        {
+            "custom_fields": {
+                "trigger_source": "horreum",
+                "anomaly_context": {"run_id": 1},
+                "directives": None,
+            }
+        },
+    )
+
+    assert enriched is True
+    assert patched[0]["fields"]["directives"] == {"board_selector": "board-type=qc8775"}

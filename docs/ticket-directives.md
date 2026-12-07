@@ -302,7 +302,9 @@ To target a specific board instance:
 Triage extracts `ssh_key_management: no_changes` from prohibitions on generating,
 replacing, copying, or authorizing SSH keys. Unknown values enforce the restriction.
 Plan steps and ticket updates must retain this restriction. Relaxing it requires
-a new ticket with the intended policy.
+a new ticket with the intended policy. Launch and key-copy paths re-read the
+ticket immediately before their side effect, so a `no_changes` update that
+lands after an earlier preflight still stops execution.
 With this directive, execution requires the selected harness to prove it will
 not create, copy, or authorize keys. For Crucible, the live `crucible_info`
 response must advertise `"ssh_key_management_modes": ["no_changes"]`. This opts

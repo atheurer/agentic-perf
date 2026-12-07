@@ -16,6 +16,7 @@ from typing import Any
 import anyio
 import httpx
 
+from providers.directives import ticket_directives
 from providers.llm.base import ToolDefinition
 from providers.skills.base import HARNESS_ALIASES
 from providers.tracing import (
@@ -1060,7 +1061,7 @@ async def _get_ticket(
     comments = ticket.get("comments", [])
     last_comments = comments[-10:] if comments else []
 
-    directives = cf.get("directives", {})
+    directives = ticket_directives(cf)
     result = {
         "id": ticket["id"],
         "summary": ticket.get("summary", ""),
@@ -1576,7 +1577,7 @@ async def _list_field_options(
             values = set()
             for t in tickets:
                 cf = t.get("custom_fields", {})
-                v = cf.get(field) or cf.get("directives", {}).get(field)
+                v = cf.get(field) or ticket_directives(cf).get(field)
                 if v and isinstance(v, str):
                     values.add(v)
             options["values"] = sorted(values)
