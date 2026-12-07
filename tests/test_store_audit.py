@@ -25,6 +25,7 @@ from state_store.models import (
     AddCommentRequest,
     CreateTicketRequest,
     ResolveApprovalRequest,
+    Ticket,
     TicketStatus,
     TransitionRequest,
 )
@@ -657,7 +658,16 @@ class TestAuditEndpoint:
 
     @pytest.mark.parametrize(
         "fault",
-        ["container", "deferred-container", "ambiguous-container", "marker", None],
+        [
+            "container",
+            "deferred-container",
+            "ambiguous-container",
+            "marker",
+            "corrupt-closed",
+            "corrupt-ambiguous",
+            "divergent-ambiguous",
+            None,
+        ],
     )
     def test_lease_takeover_preflights_all_approvals(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch, fault: str | None
@@ -684,7 +694,7 @@ class TestAuditEndpoint:
             key: {
                 "approval_request_id": key,
                 "ticket_id": healthy.id,
-                "status": "pending",
+                # The schema defaults omitted status to pending.
                 "validation_id": "val-1",
                 "presented_run_file_digest": "a" * 64,
                 "execution_intent_digest": "b" * 64,
@@ -704,23 +714,62 @@ class TestAuditEndpoint:
                 store._persist_ticket(candidate)
                 damaged.custom_fields["approval_requests"] = {}
                 store._pending_iteration_writes[ticket_id] = candidate, None
-            if fault == "deferred-container":
+            if fault in {"corrupt-ambiguous", "divergent-ambiguous"}:
+                store._pending_iteration_writes[ticket_id] = (
+                    damaged.model_copy(deep=True),
+                    None,
+                )
+                if fault == "corrupt-ambiguous":
+                    (store._persist_dir / f"{ticket_id}.json").write_text("broken")
+                else:
+                    store._persist_ticket(
+                        damaged.model_copy(update={"summary": "different write"})
+                    )
+            if fault in {"deferred-container", "corrupt-closed"}:
                 damaged.status = TicketStatus.CLOSED
                 store._persist_ticket(damaged)
+                if fault == "corrupt-closed":
+                    closed_path = store._persist_dir / f"{ticket_id}.json"
+                    raw = json.loads(closed_path.read_bytes())
+                    raw["created_at"] = "not-a-timestamp"
+                    closed_path.write_text(json.dumps(raw))
+                archive = store.create_ticket(
+                    CreateTicketRequest(summary="archive", description="")
+                )
+                archive.status = TicketStatus.CLOSED
+                store._persist_ticket(archive)
                 store = TicketStore(
                     persist_dir=store._persist_dir, audit_log=client.app.state.audit_log
                 )
                 client.app.state.store = store
                 assert ticket_id in store._deferred_paths
+                assert archive.id in store._deferred_paths
+                read = Path.read_text
+
+                def read_candidate(path: Path, *args, **kwargs) -> str:
+                    assert path.stem != archive.id, (
+                        "lease maintenance opened an approval-free archive"
+                    )
+                    return read(path, *args, **kwargs)
+
+                monkeypatch.setattr(Path, "read_text", read_candidate)
         later = store._lease_now() + timedelta(minutes=2)
         monkeypatch.setattr(store, "_clock", lambda: later)
+        files_before = {p: p.read_bytes() for p in store._persist_dir.glob("*.json")}
         takeover = client.post(acquire, json={**lease, "session_id": str(uuid4())})
         mutations = [
             event["mutation"] for event in client.app.state.audit_log.read(limit=100)
         ]
-        if fault:
+        if fault and fault != "corrupt-closed":
+            assert {p: p.read_bytes() for p in files_before} == files_before
             assert takeover.status_code == 409
-            assert takeover.json() == {"detail": {"reason": "malformed_approval"}}
+            assert takeover.json() == {
+                "detail": {
+                    "reason": "unverified_iteration_write"
+                    if fault in {"corrupt-ambiguous", "divergent-ambiguous"}
+                    else "malformed_approval"
+                }
+            }
             assert path.read_bytes() == before
             assert store._tickets[healthy.id] == snapshot
             if fault == "deferred-container":
@@ -731,6 +780,9 @@ class TestAuditEndpoint:
             assert "orchestrator_lease_expire" not in mutations
         else:
             assert takeover.status_code == 200
+            assert takeover.json()["epoch"] == 2
+            if fault == "corrupt-closed":
+                assert ticket_id in store._unreadable_ticket_paths
             assert (
                 store._tickets[healthy.id].custom_fields["approval_requests"][key][
                     "status"
@@ -739,6 +791,84 @@ class TestAuditEndpoint:
             )
             assert mutations.count("approval_cancelled") == 1
             assert mutations.count("orchestrator_lease_expire") == 1
+
+    @pytest.mark.parametrize("fault", ["body", "naive-expiry", None])
+    def test_inspection_preflights_expiry(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch, fault: str | None
+    ) -> None:
+        store = client.app.state.store
+        url = "/api/v1/control/orchestrator-lease"
+        lease = {
+            "instance_name": "test",
+            "session_id": str(uuid4()),
+            "host": "localhost",
+            "pid": 1,
+            "process_start_id": "test",
+            "ttl_seconds": 60,
+        }
+        assert client.post(f"{url}/acquire", json=lease).status_code == 200
+        before = {store._lease_path: store._lease_path.read_bytes()}
+        for i in range(2):
+            ticket = store.create_ticket(
+                CreateTicketRequest(summary="inspection", description="")
+            )
+            ticket = store._tickets[ticket.id]
+            key = "apr-" + "a" * 32
+            ticket.custom_fields["approval_requests"] = {
+                key: {
+                    "approval_request_id": key,
+                    "ticket_id": ticket.id,
+                    # Legacy approvals can rely on the schema default pending status.
+                    "validation_id": "val",
+                    "presented_run_file_digest": "a" * 64,
+                    "execution_intent_digest": "b" * 64,
+                    "expires_at": store._lease_now().replace(tzinfo=None).isoformat()
+                    if i and fault == "naive-expiry"
+                    else store._lease_now().isoformat(),
+                    "record_version": "broken" if i and fault == "body" else 1,
+                }
+            }
+            store._persist_ticket(ticket)
+            path = store._persist_dir / f"{ticket.id}.json"
+            before[path] = path.read_bytes()
+        later = store._lease_now() + timedelta(minutes=2)
+        monkeypatch.setattr(store, "_clock", lambda: later)
+        expire = store._expire_pending_approvals_unlocked
+
+        def expire_after_unlink(ticket: Ticket) -> None:
+            assert not store._lease_path.exists()
+            expire(ticket)
+
+        monkeypatch.setattr(
+            store, "_expire_pending_approvals_unlocked", expire_after_unlink
+        )
+        response = client.get(url)
+        events = [
+            e["mutation"]
+            for e in client.app.state.audit_log.read()
+            if e["mutation"] in {"approval_expired", "orchestrator_lease_expire"}
+        ]
+        if fault:
+            assert response.status_code == 409
+            assert response.json() == {"detail": {"reason": "malformed_approval"}}
+            assert {path: path.read_bytes() for path in before} == before
+            assert not events
+        else:
+            assert response.status_code == 200
+            assert response.json() == {"lease": None}
+            assert not store._lease_path.exists()
+            assert events == [
+                "approval_expired",
+                "approval_expired",
+                "orchestrator_lease_expire",
+            ]
+            for path in before.keys() - {store._lease_path}:
+                assert (
+                    json.loads(path.read_bytes())["custom_fields"]["approval_requests"][
+                        key
+                    ]["status"]
+                    == "expired"
+                )
 
     def test_malformed_pending_marker_stays_listable(self, client):
         ticket_id = _create_malformed_pending_ticket(client)

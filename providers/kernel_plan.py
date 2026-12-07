@@ -297,7 +297,7 @@ def kernel_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
     """Return all provision steps that have a kernel param."""
     return [
         step
-        for step in normalize_comparison_steps(plan, lookup_id=True).steps
+        for step in normalize_comparison_steps(plan).steps
         if (step.get("params") or {}).get("kernel")
     ]
 
@@ -312,7 +312,7 @@ def preceding_kernel_step(
     benchmark may run (orchestrator/handoff.py::
     _check_executing_benchmark).
     """
-    view = normalize_comparison_steps(plan, lookup_id=True)
+    view = normalize_comparison_steps(plan)
     index = view.current_index
     if benchmark_step_id is not None:
         index = next(

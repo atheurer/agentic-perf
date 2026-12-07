@@ -337,7 +337,7 @@ def _check_executing_benchmark(ticket: dict[str, Any]) -> tuple[bool, str]:
     plan = cf.get("execution_plan")
     from providers.benchmark_identity import normalize_comparison_steps
 
-    view = normalize_comparison_steps(plan, lookup_id=True)
+    view = normalize_comparison_steps(plan)
     if view.error:
         return False, view.error
     if view.current_step is not None:

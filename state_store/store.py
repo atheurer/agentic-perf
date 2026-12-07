@@ -114,6 +114,10 @@ class ClaimFenceError(Exception):
         super().__init__(detail or reason)
 
 
+class UnverifiedIterationWrite(OSError):
+    """The durable outcome of an ambiguous ticket write cannot be verified."""
+
+
 class OrchestratorLeaseHeld(Exception):
     """Raised when a different live orchestrator owns the control lease."""
 
@@ -202,6 +206,7 @@ class TicketStore:
         # Deferred ticket paths: closed tickets not yet loaded
         # into memory.  Loaded on demand by get_ticket().
         self._deferred_paths: dict[str, Path] = {}
+        self._deferred_approval_ids: set[str] = set()
         self._deferred_transition_seqs: dict[str, int] = {}
         self._unreadable_ticket_paths: dict[str, Path] = {}
         self._ticket_ids: list[str] = []
@@ -333,8 +338,9 @@ class TicketStore:
         with self._lock:
             lease = self._read_orchestrator_lease()
             if lease is not None and lease.expires_at <= self._lease_now():
+                pending = self._preflight_lease_approvals()
                 self._write_orchestrator_lease(None)
-                self._expire_all_pending_approvals_unlocked()
+                self._expire_all_pending_approvals_unlocked(pending)
                 self._audit_log(
                     "orchestrator_lease_expire", "-", {"epoch": lease.epoch}
                 )
@@ -443,14 +449,18 @@ class TicketStore:
             ticket.updated_at = now
             self._persist_ticket(ticket)
 
-    def _expire_all_pending_approvals_unlocked(self) -> None:
-        for ticket_id in list(self._tickets):
+    def _expire_all_pending_approvals_unlocked(
+        self, pending: list[str] | None = None
+    ) -> None:
+        if pending is None:
+            pending = self._preflight_lease_approvals()
+        for ticket_id in pending:
             self._expire_pending_approvals_unlocked(self._resolve(ticket_id))
 
     def _cancel_pending_approvals_unlocked_all(
         self, *, reason: str, expired_epoch: int | None = None
     ) -> None:
-        pending = self._preflight_lease_takeover()
+        pending = self._preflight_lease_approvals()
         if expired_epoch is not None and self._audit is not None:
             self._audit.log_required(
                 "orchestrator_lease_expire", "-", {"epoch": expired_epoch}
@@ -460,28 +470,21 @@ class TicketStore:
                 self._resolve(ticket_id), reason=reason
             )
 
-    def _preflight_lease_takeover(self) -> list[str]:
+    def _preflight_lease_approvals(self) -> list[str]:
         """Inspect the entire batch under the lease lock before any side effects."""
         pending = []
-        for ticket_id in self._ticket_ids:
-            if ticket_id in self._deferred_paths:
-                ticket = Ticket.model_validate_json(
-                    self._deferred_paths[ticket_id].read_bytes()
-                )
-            elif ticket_id in self._pending_iteration_writes:
-                # _resolve will reconcile this ambiguous write against disk.
-                ticket = Ticket.model_validate_json(
-                    (self._persist_dir / f"{ticket_id}.json").read_text(
-                        encoding="utf-8"
-                    )
-                )
-            else:
-                ticket = self._tickets.get(ticket_id)
+        for ticket_id in sorted(self._tickets.keys() | self._deferred_approval_ids):
+            if ticket_id in self._pending_iteration_writes:
+                ticket = self._verified_iteration_write(ticket_id)
+            elif ticket_id in self._deferred_paths:
+                ticket = self._read_deferred(ticket_id, self._deferred_paths[ticket_id])
                 if ticket is None:
                     continue
+            else:
+                ticket = self._tickets[ticket_id]
             self._check_approval_envelopes(ticket, strict_pending=True)
             if any(
-                entry.get("status") == "pending"
+                entry.get("status", "pending") == "pending"
                 for entry in ticket.custom_fields.get("approval_requests", {}).values()
             ):
                 pending.append(ticket_id)
@@ -1510,9 +1513,9 @@ class TicketStore:
                     dispatch_blocked
                     or blocking(gate_for_ticket(ticket.custom_fields, step["id"]))
                 ):
-                    view = normalize_comparison_steps(plan, lookup_id=True)
+                    view = normalize_comparison_steps(plan)
                     view.steps[view.current_index]["status"] = "pending"
-                    plan["current_step"] = view.steps.index(step)
+                    plan["current_step"] = view.cursor_for_index(view.steps.index(step))
                     step["status"] = "in_progress"
                     ticket.custom_fields["provisioning_complete"] = False
 
@@ -1663,16 +1666,30 @@ class TicketStore:
                 )
         return fields, budget
 
+    def _verified_iteration_write(self, ticket_id: str) -> Ticket:
+        candidate, _ = self._pending_iteration_writes[ticket_id]
+        try:
+            persisted = Ticket.model_validate_json(
+                (self._persist_dir / f"{ticket_id}.json").read_text(encoding="utf-8")
+            )
+        except ValueError as exc:
+            raise UnverifiedIterationWrite(
+                f"invalid durable ticket {ticket_id}"
+            ) from exc
+        except OSError as exc:
+            raise UnverifiedIterationWrite(str(exc)) from exc
+        if persisted != candidate and persisted != self._tickets[ticket_id]:
+            raise UnverifiedIterationWrite(
+                "cannot verify an ambiguous iteration allowance write"
+            )
+        return persisted
+
     def _reconcile_iteration_write(self, ticket_id: str) -> None:
         """Resolve an ambiguous replacement before any later ticket mutation."""
         candidate, on_commit = self._pending_iteration_writes[ticket_id]
-        persisted = Ticket.model_validate_json(
-            (self._persist_dir / f"{ticket_id}.json").read_text(encoding="utf-8")
-        )
+        persisted = self._verified_iteration_write(ticket_id)
         if persisted == candidate:
             self._tickets[ticket_id] = candidate
-        elif persisted != self._tickets[ticket_id]:
-            raise OSError("cannot verify an ambiguous iteration allowance write")
         del self._pending_iteration_writes[ticket_id]
         if persisted == candidate and on_commit:
             on_commit()
@@ -3054,7 +3071,10 @@ class TicketStore:
             return
         now = datetime.now(timezone.utc)
         for approval_id, value in list(raw.items()):
-            if not isinstance(value, dict) or value.get("status") != "pending":
+            if (
+                not isinstance(value, dict)
+                or value.get("status", "pending") != "pending"
+            ):
                 continue
             current = ApprovalRequest.model_validate(value)
             if validation_id is not None and current.validation_id != validation_id:
@@ -3990,6 +4010,23 @@ class TicketStore:
             if require_durable:
                 raise
 
+    def _read_deferred(self, ticket_id: str, path: Path) -> Ticket | None:
+        try:
+            ticket = Ticket.model_validate_json(path.read_text(encoding="utf-8"))
+            if ticket.id != ticket_id:
+                raise ValueError(
+                    f"deferred ticket ID {ticket.id!r} does not match {ticket_id!r}"
+                )
+            return ticket
+        except (ValueError, OSError):
+            self._unreadable_ticket_paths[ticket_id] = path
+            self._deferred_paths.pop(ticket_id, None)
+            self._deferred_projections.pop(ticket_id, None)
+            self._deferred_transition_seqs.pop(ticket_id, None)
+            self._deferred_approval_ids.discard(ticket_id)
+            logger.exception("Failed to load deferred ticket from %s", path)
+            return None
+
     def _load_deferred(
         self, ticket_id: str, *, read_only: bool = False
     ) -> Ticket | None:
@@ -4004,14 +4041,12 @@ class TicketStore:
             return cached.model_copy(deep=True)
         path = self._deferred_paths.pop(ticket_id, None)
         self._deferred_transition_seqs.pop(ticket_id, None)
-        if path is None or not path.exists():
+        if path is None:
+            return None
+        ticket = self._read_deferred(ticket_id, path)
+        if ticket is None:
             return None
         try:
-            ticket = Ticket.model_validate_json(path.read_text(encoding="utf-8"))
-            if ticket.id != ticket_id:
-                raise ValueError(
-                    f"deferred ticket ID {ticket.id!r} does not match {ticket_id!r}"
-                )
             if (
                 read_only
                 and "benchmark_validations" not in ticket.custom_fields
@@ -4027,9 +4062,11 @@ class TicketStore:
                 return ticket
             self._migrate_legacy_validation(ticket)
             self._tickets[ticket.id] = ticket
+            self._deferred_approval_ids.discard(ticket_id)
             self._unreadable_ticket_paths.pop(ticket_id, None)
             return ticket
         except Exception:
+            self._deferred_approval_ids.discard(ticket_id)
             self._unreadable_ticket_paths[ticket_id] = path
             logger.exception(f"Failed to load deferred ticket from {path}")
             return None
@@ -4064,6 +4101,15 @@ class TicketStore:
                 # model_validate_json on startup.
                 status, seq = self._extract_ticket_metadata(raw)
                 if status in terminal_values:
+                    # Index approval-bearing files while the bytes are already in
+                    # hand. Unicode escapes can encode JSON property names.
+                    if '"approval_requests"' in raw or r"\u" in raw:
+                        fields = json.loads(raw).get("custom_fields")
+                        if (
+                            isinstance(fields, dict)
+                            and fields.get("approval_requests", {}) != {}
+                        ):
+                            self._deferred_approval_ids.add(ticket_id)
                     self._deferred_paths[ticket_id] = path
                     self._deferred_transition_seqs[ticket_id] = seq
                     self._register_ticket_id(ticket_id)

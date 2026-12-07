@@ -6,6 +6,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -399,7 +400,7 @@ class ApprovalRequest(BaseModel):
     # recognized as idempotent instead of surfacing a raw 409 (#1386).
     resolution_request_hash: str | None = None
     consumed_at: datetime | None = None
-    expires_at: datetime | None = None
+    expires_at: AwareDatetime | None = None
     ticket_attempt: str | None = None
     claim_id: str | None = None
     # Server-derived evidence (#1385): the multiplex role map of the
@@ -431,7 +432,7 @@ class CreateApprovalRequest(BaseModel):
     waiter_owner: str | None = None
     ticket_attempt: str | None = None
     claim_id: str | None = None
-    expires_at: datetime | None = None
+    expires_at: AwareDatetime | None = None
 
 
 class ResolveApprovalRequest(BaseModel):

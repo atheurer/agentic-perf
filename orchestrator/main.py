@@ -1064,7 +1064,7 @@ async def _confirm_benchmark_boots(
 
     cf = ticket.get("custom_fields") or {}
     plan = cf.get("execution_plan")
-    view = normalize_comparison_steps(plan, lookup_id=True)
+    view = normalize_comparison_steps(plan)
     if view.error:
         return False, view.error
     step = preceding_kernel_step(plan)
@@ -1170,7 +1170,7 @@ async def _advance_plan(
                 f"{store_url}/api/v1/tickets/{ticket_id}/transition",
                 json={
                     "status": "awaiting_customer_guidance",
-                    "comment": "Repair execution_plan.steps so it is an ordered list of step objects, then resume the ticket.",
+                    "comment": f"Repair the execution plan ({view.error}), then resume the ticket. The cursor selects a step ID first and otherwise uses its zero-based position.",
                 },
             )
             response.raise_for_status()
@@ -1525,10 +1525,14 @@ async def _advance_plan(
             and next_idx < len(steps)
             and steps[next_idx]["agent_type"] != "provision"
         ):
+            positional_ids = all(step["id"] == i for i, step in enumerate(steps))
+            provision_id = (
+                next_idx if positional_ids else view.cursor_for_index(len(steps))
+            )
             steps.insert(
                 next_idx,
                 {
-                    "id": next_idx,
+                    "id": provision_id,
                     "agent_type": "provision",
                     "status": "pending",
                     "params": {},
@@ -1536,8 +1540,9 @@ async def _advance_plan(
                 },
             )
             # Re-index subsequent steps
-            for i in range(next_idx + 1, len(steps)):
-                steps[i]["id"] = i
+            if positional_ids:
+                for i in range(next_idx + 1, len(steps)):
+                    steps[i]["id"] = i
 
         # Conclusive analysis: skip hardware/benchmark steps.
         # Triggers after analyze completes (skip to review) and
@@ -1563,7 +1568,7 @@ async def _advance_plan(
                     break
                 skip_step["status"] = "skipped"
 
-        plan["current_step"] = next_idx
+        plan["current_step"] = view.cursor_for_index(next_idx)
 
         if next_idx < len(steps):
             next_step = steps[next_idx]

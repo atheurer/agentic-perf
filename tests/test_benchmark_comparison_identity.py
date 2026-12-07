@@ -1203,7 +1203,7 @@ async def test_advance_pauses_for_malformed_steps(
     assert url.endswith("/transition")
     assert kwargs["json"]["status"] == "awaiting_customer_guidance"
     assert "repair" in kwargs["json"]["comment"].lower()
-    assert "steps" in kwargs["json"]["comment"]
+    assert "execution plan steps must be a list of objects" in kwargs["json"]["comment"]
 
 
 @pytest.mark.parametrize(
@@ -1318,6 +1318,10 @@ async def test_invalid_descriptor_pauses_and_rejects_before_execution(
         events = [e for e in audit.read() if e["mutation"] != "create_ticket"]
         assert [e["mutation"] for e in events] == ["transition_ticket"]
         assert events[0]["data"]["new_status"] == "awaiting_customer_guidance"
+        assert (
+            orchestrator.normalize_comparison_steps(plan).error
+            in events[0]["data"]["comment"]
+        )
         store.transition_ticket(
             ticket.id, TransitionRequest(status="awaiting_teardown")
         )
@@ -1404,6 +1408,59 @@ def test_valid_descriptors_select_position_and_preserve_ids(
     assert kernel_steps(plan) == [kernel]
     assert preceding_kernel_step(plan) == (kernel if int(cursor) else None)
     assert plan == before
+
+
+async def test_reordered_step_ids_advance_by_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cf, _, operation = _example()
+    plan = cf["execution_plan"]
+    plan["steps"].reverse()
+    plan["current_step"] = 0
+    current = plan["steps"][1]
+    assert (
+        benchmark_server._resolve_current_step_id({"custom_fields": cf})
+        == current["id"]
+    )
+    current["params"] = None
+    client = await _advance(monkeypatch, cf, operation)
+    assert client.patch_attempts
+    assert current["status"] == "completed"
+    assert plan["steps"][0].get("status") != "completed"
+
+
+async def test_reordered_plan_inserts_provision_without_reusing_an_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = {
+        "current_step": 1,
+        "steps": [
+            {"id": 1, "agent_type": "resource", "status": "in_progress"},
+            {"id": 0, "agent_type": "benchmark", "status": "pending"},
+        ],
+    }
+    client = _Client({"custom_fields": {"execution_plan": plan}})
+    monkeypatch.setattr(orchestrator, "AuditedAsyncHTTPClient", lambda **_: client)
+    await orchestrator._advance_plan("http://store", "PERF-TEST", "awaiting_hardware")
+    assert client.patch_attempts
+    assert [s["id"] for s in plan["steps"]] == [1, 2, 0]
+    assert (
+        orchestrator.normalize_comparison_steps(plan).current_step is plan["steps"][1]
+    )
+
+
+@pytest.mark.parametrize("ids", [[1, 0], ["1", "0"], [2, "measure"], [1, "measure"]])
+def test_plan_cursor_writes_select_the_intended_step(ids: list[int | str]) -> None:
+    plan = {
+        "current_step": 0,
+        "steps": [{"id": step_id, "agent_type": "review"} for step_id in ids],
+    }
+    view = orchestrator.normalize_comparison_steps(plan)
+    for index, step in enumerate(plan["steps"]):
+        plan["current_step"] = view.cursor_for_index(index)
+        assert orchestrator.normalize_comparison_steps(plan).current_step is step
+    plan["current_step"] = view.cursor_for_index(len(ids))
+    assert orchestrator.normalize_comparison_steps(plan).error
 
 
 async def test_digit_cursor_advances_with_nullable_step_params(

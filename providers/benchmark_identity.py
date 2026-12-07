@@ -288,6 +288,22 @@ class ComparisonSteps:
     def current_step(self) -> dict[str, Any] | None:
         return self.steps[self.current_index] if self.steps else None
 
+    def cursor_for_index(self, index: int) -> int | str:
+        """Keep positional cursors unless another step owns that numeric ID."""
+        ids = {str(step["id"]) for step in self.steps}
+        if index < len(self.steps):
+            if str(index) in ids:
+                step_id = self.steps[index]["id"]
+                return (
+                    str(step_id)
+                    if isinstance(step_id, int) and step_id < 0
+                    else step_id
+                )
+            return index
+        while str(index) in ids:
+            index += 1
+        return index
+
     def params_fingerprint(self) -> str:
         """Digest all current step parameters for the execution intent."""
         if self.error:
@@ -296,10 +312,12 @@ class ComparisonSteps:
         return _digest(params)
 
 
-def normalize_comparison_steps(
-    plan: object, *, lookup_id: bool = False
-) -> ComparisonSteps:
-    """Validate the full plan before exposing any of its mutable step objects."""
+def normalize_comparison_steps(plan: object) -> ComparisonSteps:
+    """Resolve current_step by step ID first, then by legacy zero-based position.
+
+    Integer and decimal-string cursors can address sparse numeric IDs.
+    String labels retain their identity in receipts and cursor writes.
+    """
     if plan is None:
         return ComparisonSteps([])
     steps = plan.get("steps") if isinstance(plan, dict) else None
@@ -308,23 +326,17 @@ def normalize_comparison_steps(
             [], error="execution plan steps must be a list of objects"
         )
     cursor = plan.get("current_step")
-    if isinstance(cursor, str) and cursor.isdecimal():
-        try:
-            cursor = int(cursor)
-        except ValueError:
-            cursor = None
-    if type(cursor) is not int or cursor < 0:
-        return ComparisonSteps(
-            [],
-            error=(
-                "the executing plan step could not be determined from the "
-                "ticket's execution_plan.current_step; refusing to run a "
-                "workload-group benchmark without a verified step identity"
-            ),
-        )
-    # Receipts and kernel transitions persist step IDs as strings.
-    ids: set[str] = set()
-    index = cursor
+    invalid_cursor = ComparisonSteps(
+        [],
+        error=(
+            "the executing plan step could not be determined from the "
+            "ticket's execution_plan.current_step; refusing to run a "
+            "workload-group benchmark without a verified step identity"
+        ),
+    )
+    if type(cursor) not in (int, str) or (isinstance(cursor, int) and cursor < 0):
+        return invalid_cursor
+    ids: dict[str, int] = {}
     for position, step in enumerate(steps):
         if not isinstance(step, dict):
             return ComparisonSteps(
@@ -339,7 +351,7 @@ def normalize_comparison_steps(
             return ComparisonSteps(
                 [], error="execution plan steps require unique non-empty IDs"
             )
-        ids.add(str(step_id))
+        ids[str(step_id)] = position
         if (
             not isinstance(step.get("agent_type"), str)
             or not step["agent_type"].strip()
@@ -351,9 +363,15 @@ def normalize_comparison_steps(
             return ComparisonSteps(
                 [], error=f"step {step_id} has malformed plan params"
             )
-        # Legacy comparison and kernel readers identify sparse steps by ID.
-        if lookup_id and step_id == cursor:
-            index = position
+    index = ids.get(str(cursor))
+    if index is None:
+        if not str(cursor).isdecimal():
+            return invalid_cursor
+        try:
+            ordinal = int(cursor)
+        except ValueError:
+            return invalid_cursor
+        index = ids.get(str(ordinal), ordinal)
     if index >= len(steps):
         return ComparisonSteps(
             [],
@@ -385,7 +403,7 @@ def comparison_requested(ticket: dict[str, Any]) -> bool:
     directives = fields.get("directives") or {}
     if isinstance(directives, dict) and "kernel_comparison" in directives:
         return True
-    view = normalize_comparison_steps(fields.get("execution_plan"), lookup_id=True)
+    view = normalize_comparison_steps(fields.get("execution_plan"))
     return bool(view.error) or any(
         (step.get("params") or {}).get("workload_group") for step in view.steps
     )
@@ -396,7 +414,7 @@ def comparison_step_requested(
 ) -> bool:
     """Identify a comparison benchmark without gating unrelated plan steps."""
     fields = ticket.get("custom_fields") or {}
-    view = normalize_comparison_steps(fields.get("execution_plan"), lookup_id=True)
+    view = normalize_comparison_steps(fields.get("execution_plan"))
     if view.error:
         return True
     if step is None:

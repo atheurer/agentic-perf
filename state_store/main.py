@@ -59,7 +59,7 @@ from .ratelimit import (
     RateLimiter,
     make_rate_limit_dependency,
 )
-from .store import TicketStore
+from .store import TicketStore, UnverifiedIterationWrite
 from .trace_store import TraceStore, TraceStoreWriteError
 
 __all__ = ["MAX_EXECUTOR_QUEUE_SIZE", "MAX_EXECUTOR_WORKERS"]
@@ -662,6 +662,16 @@ def create_app(*, initialize_immediately: bool = False) -> FastAPI:
         if request.url.path.startswith("/api/v1/traces/events"):
             app.state.trace_health["schema_rejections"] += 1
         return await request_validation_exception_handler(request, exc)
+
+    @app.exception_handler(UnverifiedIterationWrite)
+    async def unverified_iteration_write(
+        request: Request, exc: UnverifiedIterationWrite
+    ) -> JSONResponse:
+        logger.warning("Could not verify a pending iteration write: %s", exc)
+        return JSONResponse(
+            status_code=409,
+            content={"detail": {"reason": "unverified_iteration_write"}},
+        )
 
     @app.exception_handler(MalformedApprovalEntryError)
     async def malformed_approval_entry(

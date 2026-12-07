@@ -136,6 +136,14 @@ any approval replay or mutation.
 During lease takeover, a malformed open ticket that blocks approval cancellation
 also makes `POST /api/v1/control/orchestrator-lease/acquire` return HTTP 409
 with `detail.reason` set to `malformed_approval` until manual repair.
+Inspecting an expired lease preflights the same approval records before it
+unlinks the lease, expires due approvals, and audits the displaced epoch.
+Both paths exclude unreadable closed tickets. An unverifiable iteration
+write on an active ticket returns HTTP 409 with `unverified_iteration_write`.
+
+Execution-plan guidance records the precise validation error in the transition
+comment and audit event. The cursor selects a matching step ID first. Legacy
+numeric cursors without a matching ID select a zero-based list position.
 
 A ticket with a structurally malformed pending audit envelope (non-object
 `legacy_audit` or `data`, or a missing, mistyped, empty, or whitespace-only

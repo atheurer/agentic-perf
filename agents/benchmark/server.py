@@ -550,7 +550,7 @@ def _host_bindings_launch_fence_id(ticket_id: str, execution_id: str) -> str:
 
 
 def _comparison_plan_rejection(fields: dict[str, Any]) -> dict[str, str] | None:
-    if normalize_comparison_steps(fields.get("execution_plan"), lookup_id=True).error:
+    if normalize_comparison_steps(fields.get("execution_plan")).error:
         return {
             "status": "rejected",
             "reason_code": "workload_group_step_missing",
@@ -4231,9 +4231,7 @@ async def _autoconsume_runfile_approval(
 def plan_step_params(ticket: dict[str, Any]) -> dict[str, Any] | None:
     """Return the current plan step's params from the ticket's plan state."""
     cf = ticket.get("custom_fields") or {}
-    step = normalize_comparison_steps(
-        cf.get("execution_plan"), lookup_id=True
-    ).current_step
+    step = normalize_comparison_steps(cf.get("execution_plan")).current_step
     params = (step or {}).get("params")
     return params if isinstance(params, dict) and params else None
 
@@ -4454,9 +4452,7 @@ def _check_plan_mv_params(
 
 def _resolve_current_step_id(ticket: dict[str, Any]) -> str | int | None:
     cf = ticket.get("custom_fields") or {}
-    step = normalize_comparison_steps(
-        cf.get("execution_plan"), lookup_id=True
-    ).current_step
+    step = normalize_comparison_steps(cf.get("execution_plan")).current_step
     return step["id"] if step else None
 
 
@@ -4477,7 +4473,7 @@ def _check_workload_group_drift(
     is a rejection, not a bypass.
     """
     cf = ticket.get("custom_fields") or {}
-    view = normalize_comparison_steps(cf.get("execution_plan"), lookup_id=True)
+    view = normalize_comparison_steps(cf.get("execution_plan"))
     if view.error:
         return view.error
     current = view.current_step
