@@ -4012,7 +4012,7 @@ class TestGetNicState:
 
     @pytest.mark.asyncio
     async def test_sanitizes_coalesce_remote_text(self):
-        """Issue #1536: arbitrary coalesce values must be redacted and bounded."""
+        """Issue #1536: unknown coalesce text is collapsed, never echoed."""
         ssh = MockSSHExecutor(
             results={
                 "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
@@ -4028,17 +4028,18 @@ class TestGetNicState:
             }
         )
         result = await make_handlers(ssh)["get_nic_state"](host="sut", interface="eth0")
-        values = result["coalescing"]["values"]
-        assert values["rx_usecs"] == 8
-        assert values["adaptive_rx"] == "on"
-        assert "TOP_SECRET_TOKEN_1234567890" not in values["vendor_field"]
-        assert "[REDACTED:" in values["vendor_field"]
-        assert len(values["junk_field"]) <= 500
-        assert "[truncated" in values["junk_field"]
+        coalescing = result["coalescing"]
+        assert coalescing["values"] == {
+            "rx_usecs": 8,
+            "adaptive_rx": "on",
+            "[unexpected-field]": 2,
+        }
+        assert "TOP_SECRET_TOKEN_1234567890" not in json.dumps(coalescing)
+        assert "2 unexpected fields collapsed" in coalescing["truncated"]
 
     @pytest.mark.asyncio
     async def test_sanitizes_coalesce_keys_and_not_applicable(self, monkeypatch):
-        """Issue #1536: field names and n/a entries are remote-controlled too."""
+        """Issue #1536: a 600-char secret field name is never re-emitted."""
         from agents.provisioning import server as provisioning_server
         from providers.redaction import Redactor
 
@@ -4057,26 +4058,101 @@ class TestGetNicState:
         )
         result = await make_handlers(ssh)["get_nic_state"](host="sut", interface="eth0")
         coalescing = result["coalescing"]
-        key = next(iter(coalescing["values"]))
         assert secret not in json.dumps(coalescing)
-        assert key == "[REDACTED:key]"
-        assert len(key) <= 120
-        assert coalescing["not_applicable"] == [key]
+        assert coalescing["values"] == {"[unexpected-field]": 1}
+        assert coalescing["not_applicable"] == []
+        assert "1 unexpected fields collapsed" in coalescing["truncated"]
 
     @pytest.mark.asyncio
-    async def test_coalesce_payload_cardinality_is_bounded(self):
-        """Issue #1536: 256 long fields must render a bounded payload."""
-        lines = ["Coalesce parameters for eth0:", "field-000: 8"]
-        lines.extend(f"field-{index:03d}: {'x' * 500}" for index in range(1, 256))
-        ssh = MockSSHExecutor(
-            results={"ethtool -c": SSHResult(stdout="\n".join(lines) + "\n")}
+    async def test_mixed_case_coalesce_secrets_never_leak(self, monkeypatch):
+        """Issue #1536 review: parser lowercasing must not defeat redaction."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/coalesce-mixed-case", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
         )
-        result = await make_handlers(ssh)["get_nic_state"](host="sut", interface="eth0")
-        coalescing = result["coalescing"]
-        assert len(coalescing["values"]) == 64
-        assert coalescing["values"]["field_000"] == 8
-        assert coalescing["truncated"] == "...[256 fields total, 64 shown]"
-        assert len(json.dumps(coalescing)) < 40_000
+        stdout = (
+            "Coalesce parameters for eth0:\n"
+            f"rx-usecs_{secret}: 8\n"
+            f"Adaptive RX: {secret}\n"
+            f"CQE mode RX: {secret}\n"
+            "rx-usecs: 8\n"
+            "rx-frames: 128\n"
+        )
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=stdout),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        handlers = make_handlers(ssh)
+        state = await handlers["get_nic_state"](host="sut", interface="eth0")
+        tuned = await handlers["tune_nic"](
+            host="sut", interface="eth0", coalesce={"rx_usecs": 8}
+        )
+        for coalescing in (
+            state["coalescing"],
+            tuned["coalesce_before"],
+            tuned["coalesce_after"],
+        ):
+            rendered = json.dumps(coalescing)
+            assert secret not in rendered
+            assert secret.lower() not in rendered
+            assert coalescing["values"]["rx_usecs"] == 8
+            assert coalescing["values"]["rx_frames"] == 128
+            assert coalescing["values"]["adaptive_rx"] == "[unexpected-value]"
+            assert coalescing["values"]["cqe_mode_rx"] == "[unexpected-value]"
+            assert coalescing["values"]["[unexpected-field]"] == 1
+
+    @pytest.mark.asyncio
+    async def test_coalesce_hostile_payload_is_bounded(self, monkeypatch):
+        """Issue #1536: huge numeric fields cannot inflate either path."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "ZzYyXxWwVvUuTtSs"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/coalesce-hostile", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        digits = "9" * 3999
+        lines = [
+            "Coalesce parameters for eth0:",
+            f"rx-usecs: {digits}",
+            f"field-{secret}: 8",
+        ]
+        lines.extend(f"field-{index:03d}: {digits}" for index in range(255))
+        stdout = "\n".join(lines) + "\n"
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+                "ethtool -c": SSHResult(stdout=stdout),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        handlers = make_handlers(ssh)
+        state = await handlers["get_nic_state"](host="sut", interface="eth0")
+        tuned = await handlers["tune_nic"](
+            host="sut", interface="eth0", coalesce={"rx_usecs": 8}
+        )
+        for coalescing in (
+            state["coalescing"],
+            tuned["coalesce_before"],
+            tuned["coalesce_after"],
+        ):
+            rendered = json.dumps(coalescing)
+            assert secret not in rendered
+            assert digits not in rendered
+            assert len(rendered) < 8192
+            assert coalescing["values"]["rx_usecs"] == "[unexpected-value]"
+            assert coalescing["values"]["[unexpected-field]"] == 256
+            assert "256 unexpected fields collapsed" in coalescing["truncated"]
 
     @pytest.mark.asyncio
     async def test_sanitizes_driver_and_pci_strings(self):
@@ -4454,6 +4530,119 @@ class TestVerifyExtended:
         assert "[REDACTED:" in rendered
         assert "[truncated" in actual["stdout"]
         assert len(actual["stdout"]) <= 240
+
+    @pytest.mark.asyncio
+    async def test_sysctl_verdict_uses_raw_readback(self, monkeypatch):
+        """Issue #1536 M3: redaction must not change the pass/fail comparison."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "1073741824"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/sysctl-readback", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        ssh = self._base({"sysctl -n net.core.rmem_max": SSHResult(stdout=secret)})
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="10.0.0.1", interface="eno16695np0", expected={"rmem_max": int(secret)}
+        )
+        check = result["checks"]["rmem_max"]
+        assert check["actual"] != secret
+        assert "[REDACTED:" in check["actual"]
+        assert check["ok"] is True
+        assert result["all_ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_flow_steering_verdict_uses_raw_readback(self, monkeypatch):
+        """Issue #1536 M3: sanitized evidence must not drive rule matching."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+        from tests.test_ethtool_flow_rules import _tcp4_table
+
+        secret = "12345678"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/flow-rule-readback", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        table = _tcp4_table(action=f"Action: Direct to queue {secret}")
+        ssh = self._base({"ethtool -u": SSHResult(stdout=table)})
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={
+                "flow_steering_rules": [
+                    {"flow_type": "tcp4", "queue": int(secret), "dst_port": 443}
+                ]
+            },
+        )
+        check = result["checks"]["flow_steering_rules"]
+        assert "[REDACTED:" in json.dumps(check["actual"])
+        assert check["ok"] is True
+        assert result["all_ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_huge_flow_rule_id_is_bounded(self):
+        """Issue #1536 B2: a 3,999-digit rule ID must render as a marker."""
+        from tests.test_ethtool_flow_rules import _tcp4_table
+
+        digits = "9" * 3999
+        table = _tcp4_table().replace("Filter: 5", f"Filter: {digits}")
+        ssh = self._base({"ethtool -u": SSHResult(stdout=table)})
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={
+                "flow_steering_rules": [
+                    {"flow_type": "tcp4", "queue": 3, "dst_port": 443}
+                ]
+            },
+        )
+        actual = result["checks"]["flow_steering_rules"]["actual"]
+        rendered = json.dumps(actual)
+        assert actual["rules"][0]["id"] == "[unexpected-value]"
+        assert digits not in rendered
+        assert len(rendered) < 8192
+
+    def test_verification_diagnostic_lists_every_failing_check(self):
+        """Issue #1536 I1: all failing names survive the verbose cap."""
+        checks: dict[str, dict] = {}
+        for index in range(12):
+            checks[f"fail_{index:02d}"] = {"ok": False, "error": "boom"}
+        for index in range(12):
+            checks[f"pass_{index:02d}"] = {"ok": True}
+        rendered = _verification_diagnostic(checks)
+        assert rendered.startswith("failed: [")
+        for index in range(12):
+            name = f"fail_{index:02d}"
+            assert f'"{name}"' in rendered
+            assert f'"{name}": "boom"' in rendered
+
+    def test_verification_diagnostic_keeps_late_failure_with_large_evidence(self):
+        """Issue #1536 I1: verbose truncation cannot hide a later failure."""
+        checks: dict[str, dict] = {}
+        for index in range(8):
+            checks[f"noise_{index}"] = {
+                "ok": True,
+                "evidence": ["x" * 240 for _ in range(8)],
+            }
+        checks["xps"] = {
+            "ok": False,
+            "error": "queue 3 missing from xps readback",
+            "evidence": ["y" * 240 for _ in range(8)],
+        }
+        checks["address"] = {
+            "ok": False,
+            "error": "no live address",
+            "evidence": ["z" * 240 for _ in range(8)],
+        }
+        rendered = _verification_diagnostic(checks)
+        assert len(rendered) > 2000
+        assert '"xps"' in rendered
+        assert '"address"' in rendered
+        assert '"queue 3 missing from xps readback"' in rendered
+        assert '"no live address"' in rendered
 
     def test_verification_render_keeps_late_failing_check(self):
         """Issue #1536: a failing check must survive the render cap."""

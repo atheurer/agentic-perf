@@ -2750,7 +2750,10 @@ async def _tune_nic_one(
         "interface": interface,
         "status": "error" if errors else "ok",
         "applied": applied,
-        "errors": errors,
+        # Validation messages can quote caller-supplied (and therefore
+        # ticket-derived) text; redact and bound every one before it leaves
+        # the server, not only the ones assembled from command output.
+        "errors": [_diagnostic_text(error) for error in errors],
     }
     if coalesce_before is not None:
         result["coalesce_before"] = coalesce_before
@@ -2779,9 +2782,15 @@ async def tune_nic(
     `coalesce` is passed to `ethtool -C` using snake_case keys: adaptive_rx,
     adaptive_tx, rx_usecs, rx_frames, tx_usecs, tx_frames, rx_usecs_irq,
     rx_frames_irq, tx_usecs_irq, tx_frames_irq, cqe_mode_rx, cqe_mode_tx, etc.
-    Only supplied keys are touched. Driver rejections are redacted and bounded in
-    `errors`; fields the driver reports as `n/a` are listed under
-    `coalesce_after.not_applicable` rather than treated as failures."""
+    Only supplied keys are touched. `errors` entries are redacted and bounded.
+
+    The returned `coalesce_before`/`coalesce_after` state is a finite-domain
+    readback, not raw driver text: only recognized coalesce fields are named,
+    all unknown fields collapse into a counted `[unexpected-field]` entry, and
+    values outside ints/toggles become `[unexpected-value]`. Fields the driver
+    reports as `n/a` are listed under `not_applicable` rather than treated as
+    failures. A `truncated` marker reports any field-count or ~8 KB serialized
+    size cap."""
     await _ensure_init()
     return json.dumps(
         await _tune_nic_one(
@@ -3790,10 +3799,17 @@ def _free_mq_handle(handles: list[str]) -> str:
 _DIAGNOSTIC_LIMIT = 500
 _DIAGNOSTIC_KEY_LIMIT = 120
 _DIAGNOSTIC_NODE_LIMIT = 256
-_COALESCE_PASSTHROUGH = frozenset({"on", "off", "n/a"})
-_COALESCE_FIELD_LIMIT = 64
+_DIAGNOSTIC_INT_LIMIT = 10**12
+_COALESCE_TOKENS = frozenset({"on", "off", "n/a", "aggressive", "normal"})
+_COALESCE_INT_LIMIT = 10**12
+_COALESCE_FIELD_LIMIT = 32
+_COALESCE_BYTES_LIMIT = 8000
+_UNEXPECTED_COALESCE_FIELD = "[unexpected-field]"
+_UNEXPECTED_COALESCE_VALUE = "[unexpected-value]"
 _VERIFICATION_RENDER_LIMIT = 8
 _VERIFICATION_STRING_LIMIT = 240
+_VERIFICATION_NAME_LIMIT = 80
+_VERIFICATION_ERROR_LIMIT = 160
 _VERIFICATION_AGGREGATE_LIMIT = 2000
 _VERIFICATION_DEPTH_LIMIT = 5
 # Keep the pass/fail verdict and its reason visible when a detail dict is too
@@ -3802,13 +3818,16 @@ _VERIFICATION_PRIORITY_KEYS = ("ok", "error", "all_ok")
 
 
 def _diagnostic_text(value: Any, limit: int = _DIAGNOSTIC_LIMIT) -> str:
-    """Redact and bound one remote-derived diagnostic string.
+    """Redact and bound one remote-derived diagnostic message.
 
-    Every tune/verify message is passed through the ticket-scoped shared
-    redactor before leaving the server, then truncated to ``limit`` characters
-    so a hostile or noisy command cannot flood the ticket. When truncation
-    happens the marker reports the sanitized length, so operators know the
-    evidence was redacted/bounded rather than absent (#1536).
+    ``value`` is rendered to text, passed through the ticket-scoped shared
+    redactor, then truncated to ``limit`` characters. When truncation happens
+    the marker reports the sanitized length, so operators know the evidence
+    was redacted/bounded rather than absent (#1536).
+
+    This is the fallback for messages that embed remote output. It does not
+    make arbitrary remote text safe to echo; callers should prefer a
+    finite-domain renderer such as ``_sanitize_coalesce`` where one exists.
     """
     text = "" if value is None else (value if isinstance(value, str) else str(value))
     ticket = _ticket.get("id") or os.environ.get("TICKET_ID") or "unscoped"
@@ -3836,7 +3855,12 @@ def _sanitize_diagnostic_key(value: Any) -> str:
 def _sanitize_diagnostic_value(
     value: Any, *, depth: int = 0, budget: list[int] | None = None
 ) -> Any:
-    """Recursively redact and bound a remote-derived evidence structure."""
+    """Recursively redact and bound one remote-derived evidence structure.
+
+    Strings are redacted and truncated. Integers wider than 12 digits (for
+    example a hostile flow-rule ID) are replaced with a fixed marker so a
+    numeric scalar cannot bypass the size bound. Sane integers stay typed.
+    """
     if depth > _VERIFICATION_DEPTH_LIMIT:
         return "[depth-limit]"
     if budget is None:
@@ -3847,16 +3871,20 @@ def _sanitize_diagnostic_value(
     if isinstance(value, dict):
         items = list(value.items())
         rendered: dict[str, Any] = {}
+        collapsed = 0
         for key, item in items[:_VERIFICATION_RENDER_LIMIT]:
             safe_key = _sanitize_diagnostic_key(key)
             if safe_key in rendered:
+                collapsed += 1
                 continue
             rendered[safe_key] = _sanitize_diagnostic_value(
                 item, depth=depth + 1, budget=budget
             )
-        if len(items) > _VERIFICATION_RENDER_LIMIT:
-            shown = min(len(items), _VERIFICATION_RENDER_LIMIT)
-            rendered[f"...[{len(items)} entries total, {shown} shown]"] = None
+        if len(items) > _VERIFICATION_RENDER_LIMIT or collapsed:
+            marker = f"...[{len(items)} entries total, {len(rendered)} shown"
+            if collapsed:
+                marker += f", {collapsed} duplicate keys collapsed"
+            rendered[marker + "]"] = None
         return rendered
     if isinstance(value, list):
         rendered = [
@@ -3870,42 +3898,83 @@ def _sanitize_diagnostic_value(
         return rendered
     if isinstance(value, str):
         return _diagnostic_text(value, limit=_VERIFICATION_STRING_LIMIT)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return (
+            value if abs(value) < _DIAGNOSTIC_INT_LIMIT else _UNEXPECTED_COALESCE_VALUE
+        )
     return value
 
 
-def _sanitize_coalesce(parsed: dict) -> dict:
-    """Sanitize remote strings in ``parse_ethtool_coalesce`` output.
+def _bounded_coalesce_value(value: Any) -> Any:
+    """Map one parsed coalesce value into the closed driver-output domain."""
+    if isinstance(value, bool):
+        return _UNEXPECTED_COALESCE_VALUE
+    if isinstance(value, int):
+        if 0 <= value < _COALESCE_INT_LIMIT:
+            return value
+        return _UNEXPECTED_COALESCE_VALUE
+    if isinstance(value, str) and value in _COALESCE_TOKENS:
+        return value
+    return _UNEXPECTED_COALESCE_VALUE
 
-    The parser stays pure so it remains unit-testable; ethtool can echo
-    arbitrary driver text into field names as well as values, so the emit path
-    redacts and bounds keys, values, and ``not_applicable`` entries while
-    leaving ints and on/off/n-a tokens unchanged. Field count is capped with a
-    deterministic marker (#1536).
+
+def _sanitize_coalesce(parsed: dict) -> dict:
+    """Render a finite, bounded view of ``parse_ethtool_coalesce`` output.
+
+    The parser stays pure, but it lowercases remote field names and Adaptive/
+    CQE values before redaction can see them. Rather than trying to redact
+    arbitrary driver text, emit only the canonical coalesce field names in
+    ``_COALESCE_ARGS`` and a closed value domain: ints of at most 12 decimal
+    digits plus on/off/n/a/aggressive/normal. Unrecognized fields collapse into
+    one counted ``[unexpected-field]`` entry and every other value becomes
+    ``[unexpected-value]``, so raw remote text is never emitted. The field
+    count and serialized size are capped with explicit ``truncated`` markers
+    (#1536).
     """
-    values: dict[str, Any] = {}
+    recognized: dict[str, Any] = {}
+    unexpected_fields = 0
     for raw_key, raw_value in sorted(
         parsed.get("values", {}).items(), key=lambda item: str(item[0])
     ):
-        key = _sanitize_diagnostic_key(raw_key)
-        if key in values:
-            continue
-        values[key] = (
-            raw_value
-            if not isinstance(raw_value, str) or raw_value in _COALESCE_PASSTHROUGH
-            else _diagnostic_text(raw_value)
-        )
-    shown_keys = sorted(values)[:_COALESCE_FIELD_LIMIT]
-    capped = {key: values[key] for key in shown_keys}
-    result = {
-        **parsed,
-        "values": capped,
-        "not_applicable": sorted(
-            key for key, value in capped.items() if value == "n/a"
-        ),
-    }
-    if len(values) > _COALESCE_FIELD_LIMIT:
-        result["truncated"] = (
-            f"...[{len(values)} fields total, {_COALESCE_FIELD_LIMIT} shown]"
+        if isinstance(raw_key, str) and raw_key in _COALESCE_ARGS:
+            recognized[raw_key] = _bounded_coalesce_value(raw_value)
+        else:
+            unexpected_fields += 1
+
+    limit = _COALESCE_FIELD_LIMIT - 1 if unexpected_fields else _COALESCE_FIELD_LIMIT
+    selected = sorted(recognized.items())[:limit]
+    omitted = len(recognized) - len(selected)
+    values: dict[str, Any] = dict(selected)
+    if unexpected_fields:
+        values[_UNEXPECTED_COALESCE_FIELD] = unexpected_fields
+
+    def render(extra: str | None = None) -> dict:
+        result = {
+            **parsed,
+            "values": dict(values),
+            "not_applicable": sorted(
+                key for key, value in values.items() if value == "n/a"
+            ),
+        }
+        markers = []
+        if omitted:
+            markers.append(f"{omitted} fields omitted after {_COALESCE_FIELD_LIMIT}")
+        if unexpected_fields:
+            markers.append(f"{unexpected_fields} unexpected fields collapsed")
+        if extra:
+            markers.append(extra)
+        if markers:
+            result["truncated"] = "...[" + ", ".join(markers) + "]"
+        return result
+
+    result = render()
+    dropped = 0
+    while len(json.dumps(result)) > _COALESCE_BYTES_LIMIT and selected:
+        key, _ = selected.pop()
+        values.pop(key, None)
+        dropped += 1
+        result = render(
+            f"{dropped} fields omitted to fit {_COALESCE_BYTES_LIMIT} bytes"
         )
     return result
 
@@ -3913,11 +3982,14 @@ def _sanitize_coalesce(parsed: dict) -> dict:
 def _verification_diagnostic(checks: dict) -> str:
     """Render verification checks into a redacted, size-bounded string.
 
-    Qdisc verification caps leaves at 64, but embedding the whole checks tree
-    in one error line still produced tens of kilobytes (#1536). Cap the number
-    of rendered entries and per-string length at every level, always retaining
-    failing checks ahead of passing ones, then bound the aggregate. Recursion
-    is capped and truncation is recorded so omitted evidence is visible.
+    Failing check names are listed in a compact header (bounded per name) and
+    each failing check with an ``error`` also gets one escaped ``name: error``
+    line, both before the verbose evidence. That keeps a late failure visible
+    even when its evidence is elided. The verbose evidence is capped at
+    ``_VERIFICATION_RENDER_LIMIT`` entries per level, bounded per string, and
+    truncated to ``_VERIFICATION_AGGREGATE_LIMIT`` characters; recursion is
+    capped. The header is emitted after those caps, so truncation can never
+    hide a failing check name (#1536).
     """
 
     def is_failed_check(value: Any) -> bool:
@@ -3954,8 +4026,26 @@ def _verification_diagnostic(checks: dict) -> str:
             return _diagnostic_text(value, limit=_VERIFICATION_STRING_LIMIT)
         return value
 
+    failed_names: list[str] = []
+    failed_lines: list[str] = []
+    for name, check in checks.items():
+        if not is_failed_check(check):
+            continue
+        safe_name = _diagnostic_text(str(name), limit=_VERIFICATION_NAME_LIMIT)
+        failed_names.append(json.dumps(safe_name))
+        error = check.get("error") if isinstance(check, dict) else None
+        if error is not None:
+            safe_error = _diagnostic_text(str(error), limit=_VERIFICATION_ERROR_LIMIT)
+            failed_lines.append(f"{json.dumps(safe_name)}: {json.dumps(safe_error)}")
+
     rendered = json.dumps(bounded(checks), default=str)
-    return _diagnostic_text(rendered, limit=_VERIFICATION_AGGREGATE_LIMIT)
+    verbose = _diagnostic_text(rendered, limit=_VERIFICATION_AGGREGATE_LIMIT)
+    if not failed_names:
+        return verbose
+    header = "failed: [" + ", ".join(failed_names) + "]"
+    if failed_lines:
+        header += "\n" + "\n".join(failed_lines)
+    return header + "\n" + verbose
 
 
 def _qdisc_command_error(result: SSHResult) -> str:
