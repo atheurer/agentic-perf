@@ -183,7 +183,7 @@ def _write_fake_orchestrator_python(
 def test_start_repairs_metadata_and_stop_uses_lock_owner(tmp_path: Path) -> None:
     home = tmp_path / "home"
     (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -1569,7 +1569,7 @@ def test_fresh_start_waits_for_lock_creation(tmp_path: Path) -> None:
     """A new process may exist briefly before it creates its persistence lock."""
     home = tmp_path / "home"
     (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -1699,7 +1699,7 @@ def test_stop_terminates_replacement_orchestrator(tmp_path: Path) -> None:
     """stop keeps going when a replacement orchestrator takes the lock mid-stop."""
     home = tmp_path / "home"
     (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -2131,7 +2131,7 @@ time.sleep(5)
 def test_start_waits_for_unverifiable_lock_owner_to_release(tmp_path: Path) -> None:
     home = tmp_path / "home"
     (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -2182,7 +2182,7 @@ def test_start_store_surfaces_crash_diagnostics_promptly(tmp_path: Path) -> None
     """If state store crashes immediately, launcher fails promptly and prints stderr diagnostics."""
     home = tmp_path / "home"
     (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -2241,7 +2241,7 @@ def test_start_store_watchdog_resets_on_heartbeat(tmp_path: Path) -> None:
     """State store startup watchdog resets inactivity timer when status updates arrive."""
     home = tmp_path / "home"
     (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -2369,7 +2369,7 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
     user believes was stopped."""
     home = tmp_path / "home"
     (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))

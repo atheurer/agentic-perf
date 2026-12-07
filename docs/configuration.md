@@ -1737,7 +1737,7 @@ variable overrides, which take precedence over the file.
 |---|---|
 | `AGENTIC_PERF_HOME` | Base directory (default `~/.agentic-perf`) |
 | `AGENTIC_PERF_ARTIFACTS` | Benchmark artifact directory (default `$AGENTIC_PERF_HOME/artifacts`) |
-| `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` | State-store-only secret for operator fence release. Use a value distinct from the service API token. The background launcher uses the environment value first, otherwise reads `$AGENTIC_PERF_HOME/secrets/fence-reconciler-token`, generating a private 32-byte random secret on first start. Direct uvicorn deployments must supply the setting. See `deploy/state-store.env.example`. |
+| `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` | State-store-only secret for operator fence release. Use a value distinct from the service API token. The background launcher uses the environment value first, otherwise reads `$AGENTIC_PERF_HOME/secrets/fence-reconciler-token`, generating a private 32-byte random secret on first start. For file-based configuration, the launcher creates the secrets directory with mode `0700`. Startup fails unless the directory has mode `0700` and any existing token is a regular file with mode `0600`. Both paths must be owned by the launcher user and neither may be a symlink. Direct uvicorn deployments must supply the setting. See `deploy/state-store.env.example`. |
 | `AGENTIC_PERF_ARCAFLOW_LOCAL_SCHEMA_DISCOVERY` | Set to `1` on agents to enable ticket-scoped local Podman schema queries. Defaults off. |
 | `LLM_PROVIDER` | `llm.provider` |
 | `LLM_MODEL` | `llm.model` |

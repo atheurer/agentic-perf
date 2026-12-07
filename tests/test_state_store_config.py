@@ -407,9 +407,11 @@ def test_launcher_reconciler_token_initializes_store(
     tmp_path: Path, source: str
 ) -> None:
     secret_file = tmp_path / "secrets" / "fence-reconciler-token"
-    secret_file.parent.mkdir()
+    if source != "generated":
+        secret_file.parent.mkdir(mode=0o700)
     if source in {"file", "env"}:
         secret_file.write_text("configured-file-secret")
+        secret_file.chmod(0o600 if source == "file" else 0o644)
     env = dict(
         os.environ,
         AGENTIC_PERF_HOME=str(tmp_path),
@@ -458,6 +460,62 @@ prepare_start && start_store
         assert result.returncode == 0, result.stderr
         if source == "generated":
             assert len(bytes.fromhex(secret_file.read_text().strip())) == 32
-            assert secret_file.stat().st_mode & 0o777 == 0o600
+            assert secret_file.stat().st_mode & 0o7777 == 0o600
+            assert secret_file.parent.stat().st_mode & 0o7777 == 0o700
         else:
             assert secret_file.read_text() == "configured-file-secret"
+
+
+@pytest.mark.parametrize(
+    "invalid", ["mode", "symlink", "dangling", "directory", "parent-mode"]
+)
+def test_launcher_rejects_unsafe_reconciler_token(tmp_path: Path, invalid: str) -> None:
+    path = tmp_path / "secrets" / "fence-reconciler-token"
+    path.parent.mkdir(mode=0o700)
+    secret = "preconfigured-private-value"
+    target = tmp_path / "target"
+    if invalid in {"symlink", "dangling"}:
+        if invalid == "symlink":
+            target.write_text(secret)
+            target.chmod(0o600)
+        path.symlink_to(target)
+    elif invalid == "directory":
+        path.mkdir(mode=0o600)
+    else:
+        path.write_text(secret)
+        path.chmod(0o644 if invalid == "mode" else 0o600)
+        if invalid == "parent-mode":
+            path.parent.chmod(0o755)
+    (tmp_path / "config.json").write_text("{}")
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+source scripts/start-bg.sh status >/dev/null
+cmd_start_locked() { touch "$AP_HOME/services-started"; }
+cmd_start
+""",
+        ],
+        env=dict(
+            os.environ,
+            AGENTIC_PERF_HOME=str(tmp_path),
+            AGENTIC_PERF_FENCE_RECONCILER_TOKEN="",
+            AGENTIC_PERF_API_TOKEN="service-test-secret",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "services-started").exists()
+    assert secret not in result.stderr + result.stdout
+    assert "service-test-secret" not in result.stderr + result.stdout
+    if invalid == "parent-mode":
+        assert str(path.parent) in result.stderr
+        assert "0700" in result.stderr
+    else:
+        assert str(path) in result.stderr
+        assert "0600" in result.stderr
+    if invalid == "dangling":
+        assert not target.exists()

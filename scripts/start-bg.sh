@@ -488,10 +488,22 @@ read_api_token() {
 }
 
 prepare_reconciler_token() {
-    local path="$AP_HOME/secrets/fence-reconciler-token"
+    local secrets_dir="$AP_HOME/secrets"
+    local path="$secrets_dir/fence-reconciler-token"
     if [ -z "$store_reconciler_token" ]; then
-        if [ ! -e "$path" ]; then
-            (umask 077 && mkdir -p "$AP_HOME/secrets" && openssl rand -hex 32 > "$path") || {
+        if ! mkdir -p -m 0700 -- "$secrets_dir" || [ -L "$secrets_dir" ] ||
+            [ "$(stat -c '%u:%a' -- "$secrets_dir")" != "$EUID:700" ]; then
+            error "$secrets_dir must be a non-symlink directory owned by the launcher user with mode 0700"
+            return 1
+        fi
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            if [ ! -f "$path" ] || [ -L "$path" ] ||
+                [ "$(stat -c '%u:%a' -- "$path")" != "$EUID:600" ]; then
+                error "$path must be a regular non-symlink file owned by the launcher user with mode 0600"
+                return 1
+            fi
+        else
+            (umask 077 && openssl rand -hex 32 > "$path") || {
                 error "could not generate $path; configure AGENTIC_PERF_FENCE_RECONCILER_TOKEN"
                 return 1
             }
