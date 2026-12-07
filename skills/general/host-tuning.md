@@ -353,7 +353,11 @@ with the service-authenticated provisioning claim. Each SSH write changes
 the lease from `idle` to `writing` before dispatch and back after the command
 returns. A declaration revokes an idle lease in the same commit as the
 contract, so the old tool fails before its next write. If a write is in
-progress, retry the declaration after it finishes.
+progress, retry the declaration after it finishes. Verification reads keep the
+lease idle. Cancellation before the SSH dispatch gate releases the lease after
+the local child stops. When a direct tool reports `mutation_state: unknown`
+and still owns the writing lease, its error includes the collected readback,
+`lease_id` and recovery instructions.
 
 SSH captures up to 1 MiB each of stdout and stderr. On overflow it marks
 the truncated stream and stops the local SSH client. A dispatched write

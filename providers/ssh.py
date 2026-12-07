@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import subprocess
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -60,10 +61,61 @@ class SSHResult:
 
 
 _CAPTURE_LIMIT = 1024 * 1024
+_DRAIN_TIMEOUT = 0.5
+
+
+class _GuardedProcess:
+    """Own the local child before the first cancellable pipe setup step."""
+
+    def __init__(self, args: list[str]) -> None:
+        self.stdin: asyncio.StreamWriter | None = None
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.transports: list[asyncio.BaseTransport] = []
+        self.child = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self.pid = self.child.pid
+
+    async def connect_pipes(self) -> None:
+        loop = asyncio.get_running_loop()
+        for reader, pipe in (
+            (self.stdout, self.child.stdout),
+            (self.stderr, self.child.stderr),
+        ):
+            protocol = asyncio.StreamReaderProtocol(reader)
+            transport, _ = await loop.connect_read_pipe(lambda: protocol, pipe)
+            self.transports.append(transport)
+        flow = asyncio.streams.FlowControlMixin(loop=loop)
+        writer, _ = await loop.connect_write_pipe(lambda: flow, self.child.stdin)
+        self.transports.append(writer)
+        self.stdin = asyncio.StreamWriter(writer, flow, None, loop)
+
+    def kill(self) -> None:
+        self.child.kill()
+
+    @property
+    def returncode(self) -> int | None:
+        return self.child.returncode
+
+    async def wait(self) -> int:
+        return await asyncio.to_thread(self.child.wait)
+
+    def close(self) -> None:
+        for transport in self.transports:
+            transport.close()
+        # Setup may have stopped before a pipe acquired a transport.
+        for pipe in (self.child.stdin, self.child.stdout, self.child.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 async def _capture_command(
-    proc: asyncio.subprocess.Process, data: bytes | None
+    proc: asyncio.subprocess.Process | _GuardedProcess, data: bytes | None
 ) -> tuple[bytes, bytes, bool]:
     """Drain both pipes concurrently, retaining at most one prefix per stream."""
     truncated = False
@@ -106,7 +158,17 @@ async def _capture_command(
         with suppress(ProcessLookupError):
             proc.kill()
         # Keep draining after kill so a paused pipe cannot deadlock wait().
-        await asyncio.gather(pending, *tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(pending, *tasks, return_exceptions=True), _DRAIN_TIMEOUT
+            )
+        except TimeoutError:
+            # A descendant may still own the write end after ssh dies.
+            if isinstance(proc, _GuardedProcess):
+                proc.close()
+            else:
+                proc._transport.close()
+
         await proc.wait()
         raise
     return stdout, stderr, truncated
@@ -308,6 +370,7 @@ class SSHExecutor:
         mutating: bool | None = None,
         *,
         guard_dispatch: bool = False,
+        dispatch_cancelled: Callable[[], bool] | None = None,
     ) -> SSHResult:
         proc = None
         try:
@@ -331,46 +394,57 @@ class SSHExecutor:
                 resolved_mutating=resolved_mutating,
             )
             logger.info("[ssh] command_digest=%s", self._digest(command))
-            # asyncio can start ssh and still fail while connecting its pipes.
-            # A leased command must wait for the stdin gate byte.
+            # A leased command waits for local pipe setup and its launch receipt.
             if guard_dispatch:
                 command = "IFS= read -r _agentic_start || exit 1\n" + command
-                stdin_data = b"\n" + (stdin_data or b"")
+
             args.append(command)
 
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *args,
-                    # SSH is an automation child, never an interactive terminal.
-                    # Do not let a long-lived child inherit the service's stdin;
-                    # explicit payloads still use a pipe below.
-                    stdin=(
-                        asyncio.subprocess.PIPE
-                        if stdin_data is not None
-                        else asyncio.subprocess.DEVNULL
-                    ),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
+                if guard_dispatch:
+                    proc = _GuardedProcess(args)
+                    await proc.connect_pipes()
+                else:
+                    proc = await asyncio.create_subprocess_exec(
+                        *args,
+                        # SSH is an automation child, never an interactive terminal.
+                        # Do not let a long-lived child inherit the service's stdin;
+                        # explicit payloads still use a pipe below.
+                        stdin=(
+                            asyncio.subprocess.PIPE
+                            if stdin_data is not None
+                            else asyncio.subprocess.DEVNULL
+                        ),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
             except BaseException as exc:
                 trace.terminal(
-                    LifecycleState.FAILED,
+                    LifecycleState.CANCELLED
+                    if isinstance(exc, asyncio.CancelledError)
+                    else LifecycleState.FAILED,
                     launch_failed=True,
                     error_type=type(exc).__name__,
                 )
                 raise
             trace.record(LifecycleState.LAUNCHED, local_pid=proc.pid)
-        except Exception as exc:
+            if dispatch_cancelled and dispatch_cancelled():
+                trace.terminal(LifecycleState.CANCELLED, local_pid=proc.pid)
+                raise asyncio.CancelledError
+        except BaseException as exc:
             if guard_dispatch:
                 if proc is not None:
-                    # No gate byte was sent. Close the waiting SSH child and pipes.
                     with suppress(ProcessLookupError):
                         proc.kill()
-                    await _capture_command(proc, None)
+                    proc.close()
+                    await proc.wait()
                 raise SSHNotDispatched(str(exc)) from exc
             raise
 
         try:
+            if guard_dispatch:
+                assert proc.stdin is not None
+                proc.stdin.write(b"\n")
             async with asyncio.timeout(timeout if timeout > 0 else None):
                 stdout_bytes, stderr_bytes, truncated = await _capture_command(
                     proc, stdin_data
@@ -399,6 +473,13 @@ class SSHExecutor:
         except Exception as exc:
             trace.terminal(LifecycleState.FAILED, error_type=type(exc).__name__)
             raise
+
+        finally:
+            if isinstance(proc, _GuardedProcess):
+                proc.close()
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
 
         result = SSHResult(
             stdout=stdout_bytes.decode("utf-8", errors="replace"),

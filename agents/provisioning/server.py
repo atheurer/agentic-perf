@@ -472,6 +472,21 @@ async def _transition_direct_lease(lease: tuple[str, str], action: str) -> None:
         ) from exc
 
 
+async def _finish_before_cancelling(operation: Any) -> Any:
+    """Join lease work even if its caller receives repeated cancellation."""
+    pending = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        joined = asyncio.gather(pending, return_exceptions=True)
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError:
+                continue
+        raise
+
+
 class _ProvisioningSSH:
     """Fence command dispatch for the direct tool executing in this task."""
 
@@ -488,15 +503,32 @@ class _ProvisioningSSH:
         if lease is None or kwargs.get("mutating") is False:
             return await self.executor.run(host, command, *args, **kwargs)
 
-        await _transition_direct_lease(lease, "begin")
+        owner = asyncio.current_task()
+        assert owner is not None
 
         async def dispatch() -> SSHResult:
             try:
+                try:
+                    await _transition_direct_lease(lease, "begin")
+                except asyncio.CancelledError as exc:
+                    # The store may already have committed begin.
+                    raise SSHNotDispatched("lease begin cancelled") from exc
+                if owner.cancelling():
+                    raise SSHNotDispatched("caller cancelled before SSH dispatch")
                 result = await self.executor.run(
-                    host, command, *args, guard_dispatch=True, **kwargs
+                    host,
+                    command,
+                    *args,
+                    guard_dispatch=True,
+                    dispatch_cancelled=lambda: bool(owner.cancelling()),
+                    **kwargs,
                 )
             except SSHNotDispatched as exc:
-                await _transition_direct_lease(lease, "end")
+                try:
+                    await _transition_direct_lease(lease, "end")
+                finally:
+                    if isinstance(exc.__cause__, asyncio.CancelledError):
+                        raise exc.__cause__
                 raise _DirectTuningConflict(
                     "SSH command could not be dispatched: " + _diagnostic_text(str(exc))
                 ) from exc
@@ -514,12 +546,48 @@ class _ProvisioningSSH:
             return result
 
         # A cancelled caller still owns its fence until the SSH command stops.
-        pending = asyncio.create_task(dispatch())
-        try:
-            return await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            await asyncio.gather(pending, return_exceptions=True)
-            raise
+        return await _finish_before_cancelling(dispatch())
+
+
+async def _direct_tuning_read(host: str, command: str) -> SSHResult:
+    result = await _ssh.run(host, command, mutating=False)
+    # A lost prerequisite read must not turn an empty reply into a setting
+    # (for example, the default IRQ mask or NetworkManager connection name).
+    if _direct_lease.get() and (result.exit_code < 0 or result.exit_code == 255):
+        raise _DirectTuningConflict(
+            f"Direct tuning SSH read failed (exit {result.exit_code})."
+        )
+    return result
+
+
+async def _direct_recovery_result(
+    result: str | ToolResult, lease: tuple[str, str], conflict: _DirectTuningConflict
+) -> str:
+    from state_store.models import TUNING_LEASE
+
+    if not isinstance(result, str):
+        raise conflict
+    try:
+        detail = json.loads(result)
+    except ValueError:
+        raise conflict from None
+    if not isinstance(detail, dict) or detail.get("mutation_state") != "unknown":
+        raise conflict
+    ticket_id, lease_id = lease
+    try:
+        ticket = await fetch_ticket(ticket_id)
+        record = ticket["custom_fields"].get(TUNING_LEASE)
+    except Exception as exc:
+        raise conflict from exc
+    if record != {"id": lease_id, "state": "writing"}:
+        raise conflict
+    return json.dumps(
+        {
+            **detail,
+            "lease_id": lease_id,
+            "recovery": "Confirm the writer stopped before recovering direct_tuning_lease with this ID and a reason.",
+        }
+    )
 
 
 def _resolve_host_references(tool: Any) -> Any:
@@ -561,21 +629,32 @@ def _resolve_host_references(tool: Any) -> Any:
         lease_token = _direct_lease.set(lease)
         token = _call_ticket.set(snapshot if snapshot else None)
         try:
-            if lease:
-                await _transition_direct_lease(lease, "acquire")
             try:
+                if lease:
+                    await _finish_before_cancelling(
+                        _transition_direct_lease(lease, "acquire")
+                    )
                 result = await tool(*resolved_args, **resolved_kwargs)
             except BaseException:
                 if lease:
                     try:
-                        await _transition_direct_lease(lease, "release")
+                        await _finish_before_cancelling(
+                            _transition_direct_lease(lease, "release")
+                        )
                     except _DirectTuningConflict:
                         logger.warning(
                             "Could not release direct tuning lease for %s", ticket_id
                         )
                 raise
+            recovery = False
             if lease:
-                await _transition_direct_lease(lease, "release")
+                try:
+                    await _finish_before_cancelling(
+                        _transition_direct_lease(lease, "release")
+                    )
+                except _DirectTuningConflict as conflict:
+                    result = await _direct_recovery_result(result, lease, conflict)
+                    recovery = True
         except _DirectTuningConflict as exc:
             return ToolResult(content=str(exc), is_error=True)
         finally:
@@ -592,6 +671,8 @@ def _resolve_host_references(tool: Any) -> Any:
         if direct:
             payload = _sanitize_host_result(payload)
         content = json.dumps(payload) if direct or resolved_to_ref else result
+        if recovery:
+            return ToolResult(content=content, is_error=True)
         if isinstance(payload, dict) and (
             payload.get("status") == "guidance_required"
             or payload.get("reason_code") == "package_mutation_restricted"
@@ -4303,6 +4384,9 @@ _HOST_RESULT_BYTES_LIMIT = 64 * 1024
 # large to render whole; noise like qdisc leaf lists can be elided instead.
 _VERIFICATION_PRIORITY_KEYS = ("ok", "error", "all_ok")
 _BOUNDARY_PRIORITY_KEYS = (
+    "mutation_state",
+    "lease_id",
+    "recovery",
     "status",
     "ok",
     "error",
@@ -4532,7 +4616,7 @@ def _compact_step_result(step: Any) -> Any:
     if not isinstance(payload, dict):
         return {name: "...[step payload compacted to fit host result budget]"}
     compact: dict[str, Any] = {}
-    for key in (*_BOUNDARY_PRIORITY_KEYS, "errors", "mutation_state"):
+    for key in (*_BOUNDARY_PRIORITY_KEYS, "errors"):
         if key in payload:
             compact[key] = payload[key]
     compact["..."] = "[step payload compacted to fit host result budget]"
@@ -4599,6 +4683,9 @@ def _enforce_host_result_budget(result: Any, checks: dict | None) -> Any:
         for key in (
             "host",
             "interface",
+            "mutation_state",
+            "lease_id",
+            "recovery",
             "status",
             "ok",
             "all_ok",
@@ -6444,7 +6531,7 @@ async def _pin_irq_one(
         # Verify the write actually landed. Read both masks in one call so the
         # result records what the kernel reports for smp and effective affinity
         # (managed IRQs on some drivers silently ignore or redirect the write).
-        rv = await _ssh.run(
+        rv = await _direct_tuning_read(
             host,
             f'printf \'{{"smp":"%s","effective":"%s"}}\' '
             f'"$(cat /proc/irq/{int(irq)}/smp_affinity_list 2>/dev/null)" '
@@ -6823,7 +6910,7 @@ async def _reset_irq_pinning_one(
             except (TypeError, ValueError) as exc:
                 errors.append(f"invalid irqbalance reset response: {exc}")
 
-    rd = await _ssh.run(host, "cat /proc/irq/default_smp_affinity 2>&1")
+    rd = await _direct_tuning_read(host, "cat /proc/irq/default_smp_affinity 2>&1")
     default_mask = rd.stdout.strip() or "ffffffff"
     for irq in irq_numbers if not errors else []:
         r2 = await _ssh.run(
@@ -6832,7 +6919,7 @@ async def _reset_irq_pinning_one(
         )
         if r2.exit_code == 0:
             applied.append(f"IRQ {irq} affinity restored to default ({default_mask})")
-            rv = await _ssh.run(
+            rv = await _direct_tuning_read(
                 host,
                 f'printf \'{{"smp_affinity":"%s","effective_affinity_list":"%s"}}\' '
                 f'"$(cat /proc/irq/{int(irq)}/smp_affinity 2>/dev/null)" '
@@ -8793,7 +8880,7 @@ async def tune_hosts(
 
 async def _nm_find_connection(host: str, interface: str) -> str:
     """Return the NM connection name that owns the interface, or the interface name."""
-    r = await _ssh.run(
+    r = await _direct_tuning_read(
         host,
         f"nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null"
         f" | grep -E {shlex.quote(':' + re.escape(interface) + '$')} | cut -d: -f1",
@@ -8804,7 +8891,7 @@ async def _nm_find_connection(host: str, interface: str) -> str:
 
 async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
     conn = await _nm_find_connection(host, interface)
-    r_before = await _ssh.run(
+    r_before = await _direct_tuning_read(
         host,
         f"ip link show dev {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
     )
@@ -8823,7 +8910,7 @@ async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
             "error": r.stdout.strip(),
         }
 
-    r_after = await _ssh.run(
+    r_after = await _direct_tuning_read(
         host,
         f"ip link show dev {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
     )
@@ -8882,8 +8969,9 @@ async def nm_set_ip(
         if r.exit_code != 0:
             errors.append(r.stdout.strip())
 
-    r_verify = await _ssh.run(
-        host, f"ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '"
+    r_verify = await _direct_tuning_read(
+        host,
+        f"ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
     )
     return json.dumps(
         {

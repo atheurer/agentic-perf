@@ -629,7 +629,12 @@ async def test_guarded_ssh_waits_for_dispatch_before_running_command(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    spawn = asyncio.create_subprocess_exec
+    import subprocess
+
+    from providers.ssh import _GuardedProcess
+
+    spawn = subprocess.Popen
+    children = []
     fail_setup = True
 
     class Recorder:
@@ -641,22 +646,27 @@ async def test_guarded_ssh_waits_for_dispatch_before_running_command(
             ):
                 raise RuntimeError("launch receipt failed")
 
-    async def local_shell(*args: str, **pipes: object) -> asyncio.subprocess.Process:
-        child = await spawn("sh", "-c", args[-1], **pipes)
-        if fail_setup and failure == "pipe setup":
-            # A child exists, but the executor never received the pipe handles.
-            stdout, _ = await child.communicate(b"")
-            assert child.returncode == 1 and stdout == b""
-            raise OSError("pipe setup failed")
+    def local_shell(args, **pipes):
+        child = spawn(["sh", "-c", args[-1]], **pipes)
+        children.append(child)
         return child
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", local_shell)
+    connect = _GuardedProcess.connect_pipes
+
+    async def setup(proc):
+        if fail_setup and failure == "pipe setup":
+            raise OSError("pipe setup failed")
+        await connect(proc)
+
+    monkeypatch.setattr(subprocess, "Popen", local_shell)
+    monkeypatch.setattr(_GuardedProcess, "connect_pipes", setup)
     executor = SSHExecutor(
         trace_context=new_trace_context(ticket_id="PERF-SSH"), trace_recorder=Recorder()
     )
     args = {"guard_dispatch": True, "stdin_data": b"payload"}
     with pytest.raises(SSHNotDispatched, match=f"{failure} failed"):
         await executor.run("host", "echo dispatched && cat", **args)
+    assert children[0].returncode is not None and children[0].returncode != 0
     fail_setup = False
     result = await executor.run("host", "echo dispatched && cat", **args)
     assert result.exit_code == 0 and result.stdout == "dispatched\npayload"
@@ -959,3 +969,39 @@ async def test_provider_logs_exclude_registered_secret(
         assert secret not in caplog.text
     finally:
         redactor.deregister_ticket(ticket)
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+async def test_timeout_bounds_drain_with_inherited_pipe(
+    monkeypatch, guarded: bool
+) -> None:
+    import os
+    import subprocess
+
+    from providers import ssh
+
+    spawn = subprocess.Popen
+    held = []
+    children = []
+
+    def hold_pipe(args, **kwargs):
+        child = spawn(["sleep", "60"], **kwargs)
+        children.append(child)
+        # Keep the same write end that a descendant inheriting stdout would own.
+        held.append(os.open(f"/proc/{child.pid}/fd/1", os.O_WRONLY))
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", hold_pipe)
+    monkeypatch.setattr(ssh, "_DRAIN_TIMEOUT", 0.03)
+    task = asyncio.create_task(
+        SSHExecutor().run("host", "ignored", guard_dispatch=guarded, timeout=0.05)
+    )
+    try:
+        done, _ = await asyncio.wait([task], timeout=2)
+        assert task in done
+        assert task.result().exit_code == -1
+        assert children[0].poll() is not None
+    finally:
+        for fd in held:
+            os.close(fd)
+        await task

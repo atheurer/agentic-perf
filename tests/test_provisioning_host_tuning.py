@@ -9714,9 +9714,9 @@ async def test_replacement_retains_failed_pending_interface(qdisc_ticket) -> Non
         ("reset_irq_pinning", {"irqs": [42]}, 0),
         ("configure_flow_steering", {"rules": [{"flow_type": "tcp4", "queue": 0}]}, 1),
         ("reset_flow_steering", {}, 0),
-        ("nm_set_mtu", {"mtu": 1500}, 2),
-        ("nm_set_ip", {"ip_cidr": "192.0.2.1/24"}, 2),
-        ("nm_set_dhcp", {}, 1),
+        ("nm_set_mtu", {"mtu": 1500}, 0),
+        ("nm_set_ip", {"ip_cidr": "192.0.2.1/24"}, 1),
+        ("nm_set_dhcp", {}, 0),
     ],
 )
 async def test_contract_revokes_direct_writer_between_commands(
@@ -9805,13 +9805,14 @@ async def test_direct_lease_releases_before_spawn(
         trace_context=new_trace_context(ticket_id="PERF-TEST"),
         trace_recorder=None if failure == "readiness" else recorder,
     )
-    spawn = AsyncMock(side_effect=FileNotFoundError("ssh unavailable"))
-    monkeypatch.setattr("providers.ssh.asyncio.create_subprocess_exec", spawn)
+    spawn = Mock(side_effect=FileNotFoundError("ssh unavailable"))
+    monkeypatch.setattr("providers.ssh.subprocess.Popen", spawn)
+    monkeypatch.setattr(server, "_nm_find_connection", AsyncMock(return_value="eno1"))
     with monkeypatch.context() as patch:
         patch.setattr(server, "_ssh", server._ProvisioningSSH(executor))
         rejected = await handlers["nm_set_dhcp"](**pair)
     assert rejected.is_error and "could not be dispatched" in rejected.content[0].text
-    assert spawn.await_count == int(failure == "spawn")
+    assert spawn.call_count == int(failure == "spawn")
     assert fields[TUNING_LEASE] is None
     assert (await handlers["nm_set_dhcp"](**pair))["status"] == "ok"
 
@@ -9951,9 +9952,8 @@ async def test_direct_lease_rejects_unconfirmed_receipt(
 async def test_direct_lease_on_ssh_capture_overflow(
     qdisc_ticket, monkeypatch, fd: int
 ) -> None:
-    import asyncio
     import sys
-    from unittest.mock import Mock
+    from unittest.mock import AsyncMock, Mock
 
     from agents.provisioning import server
     from providers.ssh import SSHExecutor
@@ -9964,20 +9964,25 @@ async def test_direct_lease_on_ssh_capture_overflow(
     executor = SSHExecutor(
         trace_context=new_trace_context(ticket_id="PERF-TEST"), trace_recorder=Mock()
     )
-    spawn = asyncio.create_subprocess_exec
+    import subprocess
+
+    spawn = subprocess.Popen
     children = []
 
-    async def local_writer(*args: str, **pipes: object) -> asyncio.subprocess.Process:
-        child = await spawn(
-            sys.executable,
-            "-c",
-            f"import os; os.read(0, 1)\nfor _ in range(4096): os.write({fd}, b'x' * 4096)",
+    def local_writer(args, **pipes):
+        child = spawn(
+            [
+                sys.executable,
+                "-c",
+                f"import os; os.read(0, 1)\nfor _ in range(4096): os.write({fd}, b'x' * 4096)",
+            ],
             **pipes,
         )
         children.append(child)
         return child
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", local_writer)
+    monkeypatch.setattr(subprocess, "Popen", local_writer)
+    monkeypatch.setattr(server, "_nm_find_connection", AsyncMock(return_value="eno1"))
     run = executor.run
     results = []
 
@@ -9996,3 +10001,192 @@ async def test_direct_lease_on_ssh_capture_overflow(
     assert children[0].returncode < 0 and result.exit_code < 0
     assert rejected.is_error and "truncated" in rejected.content[0].text
     assert fields[TUNING_LEASE]["state"] == "writing"
+
+
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "begin",
+        "cancelled_begin",
+        "setup",
+        "cancelled_setup",
+        "after_gate",
+        "end",
+        "release",
+    ],
+)
+async def test_cancelled_direct_dispatch(qdisc_ticket, monkeypatch, phase: str) -> None:
+    import subprocess
+    from unittest.mock import AsyncMock, Mock
+
+    from agents.provisioning import server
+    from providers import ssh
+    from providers.tracing import new_trace_context
+    from state_store.models import TUNING_LEASE
+
+    handlers, _, pair, fields = qdisc_ticket
+    reached, resume = asyncio.Event(), asyncio.Event()
+    children = []
+    spawn = subprocess.Popen
+    transition = server._transition_direct_lease
+    connect = ssh._GuardedProcess.connect_pipes
+
+    def local_child(args, **pipes):
+        rc = 0 if phase in {"end", "release"} else 255
+        child = spawn(["sh", "-c", f"read gate || exit 1; exit {rc}"], **pipes)
+        children.append(child)
+        return child
+
+    async def pause_transition(lease, action):
+        if action == phase and phase in {"end", "release"}:
+            reached.set()
+            await resume.wait()
+        await transition(lease, action)
+        if phase == "cancelled_begin" and action == "begin":
+            raise asyncio.CancelledError
+        if phase == "begin" and action == "begin":
+            reached.set()
+            await resume.wait()
+
+    async def setup(proc):
+        await connect(proc)
+        if phase == "cancelled_setup":
+            raise asyncio.CancelledError
+        if phase == "setup":
+            reached.set()
+            await resume.wait()
+
+    capture = ssh._capture_command
+
+    async def capture_after_gate(proc, data):
+        if phase == "after_gate":
+            reached.set()
+            await resume.wait()
+        return await capture(proc, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "_nm_find_connection", AsyncMock(return_value="eno1"))
+        patch.setattr(subprocess, "Popen", local_child)
+        patch.setattr(server, "_transition_direct_lease", pause_transition)
+        patch.setattr(ssh._GuardedProcess, "connect_pipes", setup)
+        patch.setattr(ssh, "_capture_command", capture_after_gate)
+        patch.setattr(
+            server,
+            "_ssh",
+            server._ProvisioningSSH(
+                ssh.SSHExecutor(
+                    trace_context=new_trace_context(ticket_id="PERF-TEST"),
+                    trace_recorder=Mock(),
+                )
+            ),
+        )
+        task = asyncio.create_task(handlers["nm_set_dhcp"](**pair))
+        if phase not in {"cancelled_setup", "cancelled_begin"}:
+            await asyncio.wait_for(reached.wait(), 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    if phase in {"begin", "cancelled_begin"}:
+        assert not children
+    else:
+        assert len(children) == 1 and children[0].returncode is not None
+    if phase in {"setup", "cancelled_setup"}:
+        assert children[0].returncode == -9
+    if phase == "after_gate":
+        assert (
+            children[0].returncode == 255 and fields[TUNING_LEASE]["state"] == "writing"
+        )
+    else:
+        assert fields[TUNING_LEASE] is None
+        assert (await handlers["nm_set_dhcp"](**pair))["status"] == "ok"
+
+
+@pytest.mark.parametrize("tool", ["tune_nic", "tune_tcp"])
+async def test_direct_ambiguous_result_keeps_evidence(qdisc_ticket, tool: str) -> None:
+    from state_store.models import TUNING_LEASE
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    ssh._results.update(
+        {
+            "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
+            "ethtool -L": SSHResult(exit_code=255),
+            "tc qdisc replace": SSHResult(exit_code=255),
+        }
+    )
+    options = {"channels": 4} if tool == "tune_nic" else {"qdisc": "fq_codel"}
+    result = await handlers[tool](**pair, **options)
+    assert result.is_error
+    detail = json.loads(result.content[0].text)
+    assert detail["mutation_state"] == "unknown"
+    assert detail["lease_id"] == fields[TUNING_LEASE]["id"]
+    assert fields[TUNING_LEASE]["state"] == "writing"
+    assert "Confirm the writer stopped" in detail["recovery"]
+    assert detail["channels_after_failure" if tool == "tune_nic" else "tc_qdisc"]
+
+
+async def test_ambiguous_result_requires_same_writing_lease(
+    qdisc_ticket, monkeypatch
+) -> None:
+    from agents.provisioning import server
+    from state_store.models import TUNING_LEASE
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    ssh._results["tc qdisc replace"] = SSHResult(exit_code=255)
+    transition = server._transition_direct_lease
+
+    async def replace_owner(lease, action):
+        if action == "release":
+            fields[TUNING_LEASE] = {"id": "another-writer", "state": "writing"}
+        await transition(lease, action)
+
+    monkeypatch.setattr(server, "_transition_direct_lease", replace_owner)
+    result = await handlers["tune_tcp"](**pair, qdisc="fq_codel")
+    assert result.is_error and result.content[0].text.startswith(
+        "Direct tuning lease unavailable"
+    )
+    assert fields[TUNING_LEASE]["id"] == "another-writer"
+
+
+@pytest.mark.parametrize(
+    "tool,options,read",
+    [
+        ("nm_set_ip", {"ip_cidr": "192.0.2.1/24"}, "ip addr show"),
+        ("nm_set_mtu", {"mtu": 9000}, "nmcli -t"),
+        ("nm_set_mtu", {"mtu": 9000}, "ip link show"),
+        ("nm_set_mtu", {"mtu": 9000}, "second ip link show"),
+        (
+            "pin_irq",
+            {"irqs": [42], "cpus": [1], "irqbalance_mode": "disable"},
+            JSON_IRQ_AFFINITY_READBACK,
+        ),
+        ("reset_irq_pinning", {"irqs": [42]}, "cat /proc/irq/default_smp_affinity"),
+        ("reset_irq_pinning", {"irqs": [42]}, JSON_RESET_AFFINITY_READBACK),
+    ],
+)
+async def test_read_failure_releases_direct_lease(
+    qdisc_ticket, tool, options, read
+) -> None:
+    from state_store.models import TUNING_LEASE
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    ssh._results["ip link show"] = SSHResult(stdout="mtu 9000")
+    run = ssh.run
+    calls = 0
+
+    async def failed_read(host: str, command: str, **kwargs) -> SSHResult:
+        nonlocal calls
+        reply = await run(host, command, **kwargs)
+        if read.removeprefix("second ") in command:
+            calls += 1
+            if calls == (2 if read.startswith("second ") else 1):
+                return SSHResult(exit_code=255)
+        return reply
+
+    ssh.run = failed_read
+    result = await handlers[tool](**pair, **options)
+    assert result.is_error and "SSH read failed" in result.content[0].text
+    assert read.removeprefix("second ") in ssh.calls[-1]["command"]
+    assert fields[TUNING_LEASE] is None
