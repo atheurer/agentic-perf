@@ -9945,3 +9945,54 @@ async def test_direct_lease_rejects_unconfirmed_receipt(
     monkeypatch.setattr(server, "_patch_tuning_fields", unconfirmed)
     with pytest.raises(server._DirectTuningConflict):
         await server._transition_direct_lease(("ticket", "owner"), action)
+
+
+@pytest.mark.parametrize("fd", [1, 2])
+async def test_direct_lease_on_ssh_capture_overflow(
+    qdisc_ticket, monkeypatch, fd: int
+) -> None:
+    import asyncio
+    import sys
+    from unittest.mock import Mock
+
+    from agents.provisioning import server
+    from providers.ssh import SSHExecutor
+    from providers.tracing import new_trace_context
+    from state_store.models import TUNING_LEASE
+
+    handlers, _, pair, fields = qdisc_ticket
+    executor = SSHExecutor(
+        trace_context=new_trace_context(ticket_id="PERF-TEST"), trace_recorder=Mock()
+    )
+    spawn = asyncio.create_subprocess_exec
+    children = []
+
+    async def local_writer(*args: str, **pipes: object) -> asyncio.subprocess.Process:
+        child = await spawn(
+            sys.executable,
+            "-c",
+            f"import os; os.read(0, 1)\nfor _ in range(4096): os.write({fd}, b'x' * 4096)",
+            **pipes,
+        )
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", local_writer)
+    run = executor.run
+    results = []
+
+    async def observed(*args, **kwargs):
+        result = await run(*args, **kwargs)
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(executor, "run", observed)
+    monkeypatch.setattr(server, "_ssh", server._ProvisioningSSH(executor))
+    rejected = await handlers["nm_set_dhcp"](**pair)
+    result = results[0]
+    stream = result.stdout if fd == 1 else result.stderr
+    assert stream.startswith("x" * (1024 * 1024))
+    assert len(stream) <= 1024 * 1024 + 100 and "truncated" in stream
+    assert children[0].returncode < 0 and result.exit_code < 0
+    assert rejected.is_error and "truncated" in rejected.content[0].text
+    assert fields[TUNING_LEASE]["state"] == "writing"

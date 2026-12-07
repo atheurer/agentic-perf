@@ -1532,12 +1532,12 @@ async def test_benchmark_boot_probe_uses_ticket_executor(
     boot = {"changed": "33333333-3333-3333-3333-333333333333", "malformed": "bad"}.get(
         outcome, "22222222-2222-2222-2222-222222222222"
     )
-    proc.communicate = AsyncMock(return_value=(boot.encode(), b""))
+    capture = AsyncMock(return_value=(boot.encode(), b"", False))
     if outcome == "transient":
-        proc.communicate.side_effect = [
-            (b"", b""),
-            (boot.encode(), b""),
-            (boot.encode(), b""),
+        capture.side_effect = [
+            (b"", b"", False),
+            (boot.encode(), b"", False),
+            (boot.encode(), b"", False),
         ]
     if outcome == "unreachable":
         proc.returncode = 255
@@ -1564,6 +1564,7 @@ async def test_benchmark_boot_probe_uses_ticket_executor(
             new_callable=AsyncMock,
             return_value=(ssh, ticket),
         ) as build,
+        patch("providers.ssh._capture_command", capture),
         patch(
             "asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=proc
         ) as launch,

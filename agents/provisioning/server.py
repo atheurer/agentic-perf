@@ -501,8 +501,14 @@ class _ProvisioningSSH:
                     "SSH command could not be dispatched: " + _diagnostic_text(str(exc))
                 ) from exc
             if result.exit_code < 0 or result.exit_code == 255:
+                detail = (
+                    "SSH output truncated; "
+                    if getattr(result, "capture_truncated", False)
+                    else ""
+                )
                 raise _DirectTuningConflict(
-                    "SSH outcome unknown; confirm the writer stopped before recovering its lease."
+                    detail
+                    + "SSH outcome unknown; confirm the writer stopped before recovering its lease."
                 )
             await _transition_direct_lease(lease, "end")
             return result

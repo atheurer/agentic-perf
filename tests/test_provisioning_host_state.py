@@ -1136,3 +1136,50 @@ def test_active_apply_transitions_require_matching_owner_and_evidence() -> None:
             {key: recovered["revision"]},
             {evidence: verification()},
         )
+
+
+@pytest.mark.parametrize("key", ["qdisc", "congestion_control"])
+def test_recover_legacy_apply(key: str) -> None:
+    from state_store.models import apply_tuning_updates
+
+    field = hs.contract_field(HOST)
+    active = {
+        "elements": {key: "vendor_mode"},
+        "apply_id": "owner",
+        "apply_state": "applying",
+        "pending_verification": True,
+    }
+    contract = {
+        "host": HOST,
+        "revision": 1,
+        "version": 2,
+        "complete": True,
+        "interfaces": {"eno1": active},
+    }
+
+    def recover(owner: str | None, token: str) -> dict:
+        item = {**active, "recover_apply_id": owner, "elements": {key: token}}
+        payload = {
+            **contract,
+            "interfaces": {"eno1": item},
+            "replace": False,
+            "reason": "operator confirmed the writer stopped",
+        }
+        return apply_tuning_updates(
+            {field: contract}, {field: payload}, {field: 1}, {}
+        )[field]
+
+    assert recover("owner", "vendor_mode")["interfaces"]["eno1"] == {
+        **active,
+        "apply_state": "awaiting_proof",
+    }
+    with pytest.raises(ValueError, match=f"invalid {key}"):
+        recover("owner", "different_vendor_mode")
+    with pytest.raises(ValueError, match="active apply ID changed"):
+        recover("other", "vendor_mode")
+
+    with pytest.raises(ValueError, match=f"invalid {key}"):
+        recover(None, "vendor_mode")
+    active["apply_state"] = "awaiting_proof"
+    with pytest.raises(ValueError, match=f"invalid {key}"):
+        recover("owner", "vendor_mode")

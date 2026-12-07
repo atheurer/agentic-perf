@@ -244,8 +244,16 @@ def apply_tuning_updates(
         retained = retained_interfaces(
             old, interfaces, replace=not merge, remove=remove, evidence=evidence
         )
+        recovering = {
+            nic
+            for nic, item in interfaces.items()
+            if old.get(nic, {}).get("apply_state") == "applying"
+            and isinstance(item, dict)
+            and item.get("recover_apply_id") is not None
+            and item.get("elements") == old[nic]["elements"]
+        }
         entry["interfaces"] = validate_contract_interfaces(
-            {**retained, **interfaces}, retained=retained.keys()
+            {**retained, **interfaces}, retained=retained.keys() | recovering
         )
         pending = {nic for nic in omitted if old[nic].get("pending_verification")}
         for nic in omitted.intersection(remove):

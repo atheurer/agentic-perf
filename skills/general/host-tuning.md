@@ -355,6 +355,11 @@ returns. A declaration revokes an idle lease in the same commit as the
 contract, so the old tool fails before its next write. If a write is in
 progress, retry the declaration after it finishes.
 
+SSH captures up to 1 MiB each of stdout and stderr. On overflow it marks
+the truncated stream and stops the local SSH client. A dispatched write
+keeps its `writing` lease because the remote process may still be running.
+SSH service logs use digests for commands, paths and stderr.
+
 An idle lease is released on return, error or cancellation and expires after
 five minutes without a write. Cancellation during SSH waits for the command
 to finish. A lost SSH reply, worker crash during a write, or lost completion
