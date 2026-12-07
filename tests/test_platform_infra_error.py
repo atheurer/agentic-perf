@@ -7,6 +7,7 @@ not speculatively retry with a different image variant.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
@@ -1167,3 +1168,363 @@ class TestRawLeaseReleasedClassification:
         assert out.success is False
         assert out.infrastructure_error is True
         assert any("lease ended" in line.lower() for line in diag)
+
+
+class TestCancellationPropagation:
+    """A cancellation bundled into a group must propagate, never be retried."""
+
+    @pytest.mark.asyncio
+    async def test_group_with_cancellation_propagates(self) -> None:
+        import sys
+        from types import ModuleType
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            TunnelDeadError,
+            _provision_async,
+        )
+
+        # The SDK's task group can bundle the cancellation that tore it down
+        # with the tunnel error that triggered the teardown.
+        # CancelledError is a BaseException, so the group is a
+        # BaseExceptionGroup — exactly what the SDK's task group produces.
+        dying_group = BaseExceptionGroup(
+            "task group",
+            [asyncio.CancelledError(), TunnelDeadError("SETTINGS frame timeout")],
+        )
+
+        class AsyncContext:
+            def __init__(self, value):
+                self.value = value
+
+            async def __aenter__(self):
+                return self.value
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+        lease = MagicMock(name="lease-123", exporter_name="board-1")
+        lease.serve_unix_async.return_value = AsyncContext("/tmp/sock")
+        config = MagicMock()
+        config.lease_async.return_value = AsyncContext(lease)
+
+        client_module = ModuleType("jumpstarter.client.client")
+        client_module.client_from_path = MagicMock()
+        config_module = ModuleType("jumpstarter.config.client")
+        config_module.ClientConfigV1Alpha1 = MagicMock()
+        config_module.ClientConfigV1Alpha1.from_file.return_value = config
+
+        with (
+            patch("anyio.from_thread.BlockingPortal", return_value=AsyncMock()),
+            patch.dict(
+                sys.modules,
+                {
+                    "jumpstarter": ModuleType("jumpstarter"),
+                    "jumpstarter.client": ModuleType("jumpstarter.client"),
+                    "jumpstarter.client.client": client_module,
+                    "jumpstarter.config": ModuleType("jumpstarter.config"),
+                    "jumpstarter.config.client": config_module,
+                },
+            ),
+            patch(
+                "providers.resource.jumpstarter_provision._run_provision_steps",
+                side_effect=dying_group,
+            ),
+        ):
+            with pytest.raises(BaseException):
+                await _provision_async(
+                    lease_name="lease-123",
+                    flash_url="https://example.test/i.simg.xz",
+                    ssh_public_key="ssh-rsa AAAA",
+                    board_name="board-1",
+                    client_config_path="/tmp/client.yaml",
+                )
+
+        # The cancellation was not retried on a second attempt.
+        assert config.lease_async.call_count == 1
+
+
+class TestNestedGroupClassification:
+    """Deeply nested task groups must still classify their leaves."""
+
+    @pytest.mark.asyncio
+    async def test_two_level_group_with_raw_tunnel_text_reconnects(self) -> None:
+        """A raw (non-marker) tunnel error nested two levels deep is caught."""
+        import sys
+        from types import ModuleType
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            _provision_async,
+        )
+
+        succeed = ProvisionResult(success=True, board_name="board-1")
+        calls = {"n": 0}
+
+        def steps_side_effect(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                # Raw AioRpcError-style text, nested two levels deep, and
+                # NOT a TunnelDeadError instance.
+                inner = ExceptionGroup(
+                    "inner",
+                    [
+                        RuntimeError(
+                            "gRPC UNAVAILABLE: connection attempt timed out "
+                            "before receiving SETTINGS frame"
+                        )
+                    ],
+                )
+                raise ExceptionGroup("outer", [inner])
+            return succeed
+
+        class AsyncContext:
+            def __init__(self, value):
+                self.value = value
+
+            async def __aenter__(self):
+                return self.value
+
+            async def __aexit__(self, exc_type, exc, traceback):
+                return False
+
+        lease = MagicMock(name="lease-123", exporter_name="board-1")
+        lease.serve_unix_async.return_value = AsyncContext("/tmp/sock")
+        config = MagicMock()
+        config.lease_async.return_value = AsyncContext(lease)
+
+        client_module = ModuleType("jumpstarter.client.client")
+        client_module.client_from_path = MagicMock(return_value=AsyncContext(object()))
+        config_module = ModuleType("jumpstarter.config.client")
+        config_module.ClientConfigV1Alpha1 = MagicMock()
+        config_module.ClientConfigV1Alpha1.from_file.return_value = config
+
+        with (
+            patch("anyio.from_thread.BlockingPortal", return_value=AsyncMock()),
+            patch.dict(
+                sys.modules,
+                {
+                    "jumpstarter": ModuleType("jumpstarter"),
+                    "jumpstarter.client": ModuleType("jumpstarter.client"),
+                    "jumpstarter.client.client": client_module,
+                    "jumpstarter.config": ModuleType("jumpstarter.config"),
+                    "jumpstarter.config.client": config_module,
+                },
+            ),
+            patch(
+                "providers.resource.jumpstarter_provision._run_provision_steps",
+                side_effect=steps_side_effect,
+            ),
+        ):
+            result = await _provision_async(
+                lease_name="lease-123",
+                flash_url="https://example.test/i.simg.xz",
+                ssh_public_key="ssh-rsa AAAA",
+                board_name="board-1",
+                client_config_path="/tmp/client.yaml",
+            )
+
+        assert result is succeed
+        assert config.lease_async.call_count == 2
+
+
+class TestStageTunnelCoverage:
+    """Tunnel death at any stage unwinds instead of retrying a dead client."""
+
+    @pytest.mark.asyncio
+    async def test_power_on_tunnel_death_unwinds(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            TunnelDeadError,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        client.storage.flash = MagicMock(return_value=None)
+        client.power.on = MagicMock(
+            side_effect=RuntimeError(
+                "gRPC UNAVAILABLE: unix:/tmp/jumpstarter-x/socket: "
+                "connection attempt timed out before receiving SETTINGS frame"
+            )
+        )
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        with (
+            patch("providers.resource.jumpstarter_provision._BOOT_WAIT", 0),
+            patch("asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            with pytest.raises(TunnelDeadError):
+                await _run_provision_steps(
+                    client,
+                    "https://example.test/i.simg.xz",
+                    "ssh-rsa AAAA",
+                    result,
+                    diag,
+                )
+
+        # No boot wait or address retries ran against the dead client.
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_ip_discovery_tunnel_death_fails_fast(self) -> None:
+        """No 30/45/60s recovery sleeps when the tunnel is dead."""
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            TunnelDeadError,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        client.storage.flash = MagicMock(return_value=None)
+        client.power.on = MagicMock(return_value=None)
+        client.tcp.address = MagicMock(
+            side_effect=RuntimeError(
+                "failed to connect to all addresses; connection attempt "
+                "timed out before receiving SETTINGS frame"
+            )
+        )
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        with (
+            patch("providers.resource.jumpstarter_provision._BOOT_WAIT", 0),
+            patch("asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            with pytest.raises(TunnelDeadError):
+                await _run_provision_steps(
+                    client,
+                    "https://example.test/i.simg.xz",
+                    "ssh-rsa AAAA",
+                    result,
+                    diag,
+                )
+
+        # Only the boot wait (patched to 0s) ran; the 30/45/60s recovery
+        # backoff never started.
+        assert sleep.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_ip_retry_tunnel_death_stops_backoff(self) -> None:
+        """A tunnel death during the retry loop stops further backoff."""
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            TunnelDeadError,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        client.storage.flash = MagicMock(return_value=None)
+        client.power.on = MagicMock(return_value=None)
+        # First address call fails non-fatally; the recovery power cycle
+        # then shows the tunnel is dead.
+        client.tcp.address = MagicMock(
+            side_effect=RuntimeError("board rebooting, address not ready")
+        )
+        client.power.cycle = MagicMock(
+            side_effect=RuntimeError(
+                "UNAVAILABLE: transport is closing; failed to connect to all addresses"
+            )
+        )
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        with (
+            patch("providers.resource.jumpstarter_provision._BOOT_WAIT", 0),
+            patch("asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            with pytest.raises(TunnelDeadError):
+                await _run_provision_steps(
+                    client,
+                    "https://example.test/i.simg.xz",
+                    "ssh-rsa AAAA",
+                    result,
+                    diag,
+                )
+
+        # The power cycle's tunnel death stopped the loop before any
+        # recovery sleep: only the boot wait (patched to 0s) ran.
+        assert sleep.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_ssh_injection_tunnel_death_unwinds(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            TunnelDeadError,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        client.storage.flash = MagicMock(return_value=None)
+        client.power.on = MagicMock(return_value=None)
+        client.tcp.address = MagicMock(return_value="10.0.0.42:12345")
+
+        def _ssh_run(options, cmd):
+            raise RuntimeError(
+                "gRPC UNAVAILABLE: connection attempt timed out before "
+                "receiving SETTINGS frame"
+            )
+
+        client.ssh.run = MagicMock(side_effect=_ssh_run)
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        reachable = MagicMock()
+        with (
+            patch("providers.resource.jumpstarter_provision._BOOT_WAIT", 0),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+            patch("socket.create_connection", return_value=reachable),
+        ):
+            with pytest.raises(TunnelDeadError):
+                await _run_provision_steps(
+                    client,
+                    "https://example.test/i.simg.xz",
+                    "ssh-rsa AAAA",
+                    result,
+                    diag,
+                )
+
+    @pytest.mark.asyncio
+    async def test_flash_retry_tunnel_death_raises_for_reconnect(self) -> None:
+        """A tunnel death on the flash retry unwinds instead of returning."""
+        from unittest.mock import MagicMock
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            TunnelDeadError,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        client.storage.flash = MagicMock(
+            side_effect=[
+                RuntimeError("pexpect EOF on U-Boot prompt"),
+                RuntimeError(
+                    "UNAVAILABLE: connection attempt timed out before "
+                    "receiving SETTINGS frame"
+                ),
+            ]
+        )
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        with pytest.raises(TunnelDeadError):
+            await _run_provision_steps(
+                client,
+                "https://example.test/i.simg.xz",
+                "ssh-rsa AAAA",
+                result,
+                diag,
+            )
+
+        assert client.storage.flash.call_count == 2
+        assert any("tunnel lost" in line.lower() for line in diag)

@@ -77,10 +77,42 @@ class LeaseReleasedError(Exception):
     """
 
 
+def _iter_exception_leaves(exc: BaseException):
+    """Yield every leaf exception, flattening nested exception groups."""
+    if isinstance(exc, BaseExceptionGroup):
+        for sub in exc.exceptions:
+            yield from _iter_exception_leaves(sub)
+    else:
+        yield exc
+
+
+def _contains_cancellation(exc: BaseException) -> bool:
+    """True when any leaf of *exc* is a CancelledError.
+
+    A task group can bundle a cancellation with the very tunnel error that
+    triggered the teardown. Retrying such a group would delay the
+    cancellation by up to a full flash, so it must propagate instead.
+    """
+    return any(
+        isinstance(leaf, asyncio.CancelledError) for leaf in _iter_exception_leaves(exc)
+    )
+
+
+def _exception_texts(exc: BaseException) -> list[str]:
+    """Repr of *exc* and of every leaf below it, flattened."""
+    texts = [repr(exc)]
+    if isinstance(exc, BaseExceptionGroup):
+        for sub in exc.exceptions:
+            texts.extend(_exception_texts(sub))
+    return texts
+
+
 def is_tunnel_dead(exc: BaseException) -> bool:
     """Return True when *exc* means the tunnel needs reconnecting."""
-    message = repr(exc).lower()
-    return any(pattern in message for pattern in _TUNNEL_DEAD_PATTERNS)
+    messages = (text.lower() for text in _exception_texts(exc))
+    return any(
+        pattern in message for message in messages for pattern in _TUNNEL_DEAD_PATTERNS
+    )
 
 
 # The lease name usually sits between "lease" and the verb, e.g.
@@ -96,8 +128,12 @@ _LEASE_RELEASED_PATTERNS = (
 
 def is_lease_released(exc: BaseException) -> bool:
     """Return True when *exc* means the lease itself no longer exists."""
-    message = repr(exc).lower()
-    return any(pattern.search(message) for pattern in _LEASE_RELEASED_PATTERNS)
+    messages = (text.lower() for text in _exception_texts(exc))
+    return any(
+        pattern.search(message)
+        for message in messages
+        for pattern in _LEASE_RELEASED_PATTERNS
+    )
 
 
 _INFRASTRUCTURE_ERROR_DIAGNOSTIC = (
@@ -705,37 +741,47 @@ async def _provision_async(
                     artifact_dir=artifact_dir,
                 )
             except (TunnelDeadError, BaseExceptionGroup) as caught:
-                # The SDK's DriverClient runs a task group internally; a
-                # TunnelDeadError raised inside it can arrive either directly
-                # or wrapped in an ExceptionGroup. Normalize to the direct
-                # exception either way.
-                if isinstance(caught, BaseExceptionGroup) and not isinstance(
-                    caught, TunnelDeadError
-                ):
-                    released = [
-                        e
-                        for e in caught.exceptions
-                        if isinstance(e, LeaseReleasedError)
-                    ]
-                    if released:
-                        return _finish_lease_ended(
-                            result,
-                            diag,
-                            board_name=board_name,
-                            ticket_id=ticket_id,
-                            attempt=attempt,
-                            attempts=attempts,
-                            exc=released[0],
-                            artifact_dir=artifact_dir,
-                        )
-                    tunnel_deads = [
-                        e for e in caught.exceptions if isinstance(e, TunnelDeadError)
-                    ]
-                    if not tunnel_deads:
-                        raise
-                    exc = tunnel_deads[0]
-                else:
-                    exc = caught
+                # Cancellation bundled into a group must propagate, not be
+                # retried: retrying would delay teardown by up to a full
+                # flash.
+                if _contains_cancellation(caught):
+                    raise
+                # The SDK's DriverClient runs nested task groups
+                # internally; a terminal error can arrive directly, wrapped
+                # one level deep, or nested several levels deep. Classify
+                # from the leaves so depth does not matter.
+                leaves = list(_iter_exception_leaves(caught))
+                released = next(
+                    (
+                        leaf
+                        for leaf in leaves
+                        if isinstance(leaf, LeaseReleasedError)
+                        or is_lease_released(leaf)
+                    ),
+                    None,
+                )
+                if released is not None:
+                    return _finish_lease_ended(
+                        result,
+                        diag,
+                        board_name=board_name,
+                        ticket_id=ticket_id,
+                        attempt=attempt,
+                        attempts=attempts,
+                        exc=released,
+                        artifact_dir=artifact_dir,
+                    )
+                tunnel_dead = next(
+                    (
+                        leaf
+                        for leaf in leaves
+                        if isinstance(leaf, TunnelDeadError) or is_tunnel_dead(leaf)
+                    ),
+                    None,
+                )
+                if tunnel_dead is None:
+                    raise
+                exc = tunnel_dead
                 logger.warning(
                     "[platform] Jumpstarter tunnel lost for %s (%s) on "
                     "attempt %d/%d: %s",
@@ -781,6 +827,34 @@ async def _provision_async(
     # Unreachable: the loop either returns a result or raises.
     result.diagnostics = diag
     return result
+
+
+async def _run_driver_call(fn: Any, *args: Any) -> Any:
+    """Run one driver call, converting terminal failures to markers.
+
+    Every provisioning stage (flash, power, IP discovery, SSH) funnels
+    through this so classification is uniform: a dead tunnel unwinds to the
+    reconnect loop instead of being retried against the client that holds
+    the dead channel, and an ended lease is reported rather than retried.
+    """
+    from anyio import to_thread
+
+    try:
+        return await to_thread.run_sync(lambda: fn(*args))
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        if isinstance(exc, (TunnelDeadError, LeaseReleasedError)):
+            raise
+        # A cancellation bundled with a tunnel error must not be converted
+        # into a retryable marker.
+        if _contains_cancellation(exc):
+            raise
+        if is_lease_released(exc):
+            raise LeaseReleasedError(str(exc)) from exc
+        if is_tunnel_dead(exc):
+            raise TunnelDeadError(str(exc)) from exc
+        raise
 
 
 async def _run_provision_steps(
@@ -886,6 +960,16 @@ async def _run_provision_steps(
                 _write_flash_diagnostics(artifact_dir, ticket_id, diag)
                 result.diagnostics = diag
                 return result
+            if is_tunnel_dead(exc2):
+                # The tunnel died on the retry. The client holds the dead
+                # channel, so unwinding to the reconnect loop (a fresh
+                # tunnel and a full re-flash) is the only recovery.
+                diag.append(
+                    "Flash retry aborted: Jumpstarter tunnel lost; "
+                    "reconnecting with a fresh channel"
+                )
+                result.diagnostics = diag
+                raise TunnelDeadError(str(exc2)) from exc2
             if is_infrastructure_error(exc) or is_infrastructure_error(exc2):
                 result.infrastructure_error = True
                 diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
@@ -901,8 +985,13 @@ async def _run_provision_steps(
 
     # ── Step 2: Power on ─────────────────────────────
     try:
-        await to_thread.run_sync(client.power.on)
+        await _run_driver_call(client.power.on)
         diag.append("Power on OK")
+    except (TunnelDeadError, LeaseReleasedError):
+        # A dead tunnel or ended lease is terminal for this attempt:
+        # unwind to the reconnect loop instead of continuing on a client
+        # that can no longer reach the board.
+        raise
     except Exception as exc:
         diag.append(f"Power on failed: {exc}")
         # Not fatal — flash may include power cycle
@@ -918,9 +1007,14 @@ async def _run_provision_steps(
     ip = ""
     address_errors: list[BaseException] = []
     try:
-        addr = await to_thread.run_sync(client.tcp.address)
+        addr = await _run_driver_call(client.tcp.address)
         ip = _parse_exporter_address(addr)
         diag.append(f"IP discovered: {ip}")
+    except (TunnelDeadError, LeaseReleasedError):
+        # The tunnel died or the lease ended: retrying against this client
+        # cannot work, and the 30/45/60s recovery sleeps below would only
+        # delay the reconnect. Unwind immediately.
+        raise
     except Exception as exc:
         address_errors.append(exc)
         diag.append(f"TCP address failed: {exc}")
@@ -936,15 +1030,21 @@ async def _run_provision_steps(
                 f"waiting {wait}s for exporter recovery..."
             )
             try:
-                await to_thread.run_sync(lambda: client.power.cycle())
+                await _run_driver_call(lambda: client.power.cycle())
+            except (TunnelDeadError, LeaseReleasedError):
+                # The power cycle already shows the tunnel is dead: stop
+                # before sleeping another 30-60s against a dead client.
+                raise
             except Exception:
                 pass
             await asyncio.sleep(wait)
             try:
-                addr = await to_thread.run_sync(client.tcp.address)
+                addr = await _run_driver_call(client.tcp.address)
                 ip = _parse_exporter_address(addr)
                 diag.append(f"IP discovered on retry {attempt + 1}: {ip}")
                 break
+            except (TunnelDeadError, LeaseReleasedError):
+                raise
             except Exception as exc2:
                 address_errors.append(exc2)
                 diag.append(f"Retry {attempt + 1} failed: {exc2}")
@@ -1013,7 +1113,7 @@ async def _run_provision_steps(
                 " >> /root/.ssh/authorized_keys"
                 " && chmod 600 /root/.ssh/authorized_keys"
             )
-            ssh_result = await to_thread.run_sync(
+            ssh_result = await _run_driver_call(
                 lambda: client.ssh.run(
                     SSHCommandRunOptions(capture_output=True),
                     [inject_cmd],
@@ -1031,7 +1131,7 @@ async def _run_provision_steps(
             diag.append("SSH key injected")
 
             # Verify SSH works
-            verify = await to_thread.run_sync(
+            verify = await _run_driver_call(
                 lambda: client.ssh.run(
                     SSHCommandRunOptions(capture_output=True),
                     ["echo", "SSH_OK"],
@@ -1044,6 +1144,10 @@ async def _run_provision_steps(
                 result.diagnostics = diag
                 return result
             diag.append("SSH verified")
+        except (TunnelDeadError, LeaseReleasedError):
+            # A dead tunnel or ended lease during key injection is terminal
+            # for this attempt: unwind to the reconnect loop.
+            raise
         except Exception as exc:
             diag.append(f"SSH key injection error: {exc}")
             result.diagnostics = diag
