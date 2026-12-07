@@ -828,6 +828,7 @@ class JumpstarterResourceProvider(ResourceProvider):
         if lease_id:
             base_id = lease_id
             suffix = 2
+            deleted_names: set[str] = set()
             while True:
                 try:
                     lease = await self._service.CreateLease(
@@ -878,7 +879,7 @@ class JumpstarterResourceProvider(ResourceProvider):
                             )
                             lease = existing
                             break
-                        if lookup_failed:
+                        if lookup_failed or existing is None:
                             # Uncertain state: never delete. Retry the
                             # creation under a fresh name so this attempt
                             # can still proceed.
@@ -903,12 +904,26 @@ class JumpstarterResourceProvider(ResourceProvider):
                         # natural cleanup point — we have
                         # a live gRPC connection and know
                         # exactly which lease to release.
+                        if lease_id in deleted_names:
+                            # Already deleted once on this pass but the
+                            # controller still reports the name as taken
+                            # (finalization lag): retrying the delete is
+                            # not provably terminating, so move to a new
+                            # name instead of looping.
+                            lease_id = f"{base_id}-{suffix}"
+                            suffix += 1
+                            if suffix > 100:
+                                raise
+                            continue
                         try:
                             await self._service.DeleteLease(
                                 name=lease_id,
                             )
-                            logger.info(
-                                f"[jumpstarter] Released stale lease {lease_id}"
+                            deleted_names.add(lease_id)
+                            logger.warning(
+                                "[lease-audit] released stale lease=%s caller=%s",
+                                lease_id,
+                                _call_site(),
                             )
                             # Retry with the same name
                             continue
@@ -943,7 +958,12 @@ class JumpstarterResourceProvider(ResourceProvider):
 
         # Extract device info from lease
         exporter_name = ""
-        if hasattr(lease, "exporter_name"):
+        # ``exporter`` is the assigned exporter; ``exporter_name`` is only
+        # the requested one and is empty for selector-created leases.
+        # Prefer the assignment so a reused lease reports the real board.
+        if getattr(lease, "exporter", None):
+            exporter_name = lease.exporter
+        elif hasattr(lease, "exporter_name"):
             exporter_name = lease.exporter_name
         elif hasattr(lease, "status") and hasattr(lease.status, "exporter_name"):
             exporter_name = lease.status.exporter_name

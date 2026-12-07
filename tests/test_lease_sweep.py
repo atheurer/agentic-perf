@@ -163,7 +163,7 @@ class TestSweepIntegration:
         assert len(delete_cmds) == 0
 
     @pytest.mark.asyncio
-    async def test_sweep_releases_404_lease(self):
+    async def test_sweep_skips_404_lease(self):
         """Sweep skips lease when ticket doesn't exist (other deployment)."""
         from providers.resource.jumpstarter_lifecycle import (
             sweep_orphaned_leases as _sweep_orphaned_leases,
@@ -260,3 +260,63 @@ class TestSweepIntegration:
 
         delete_cmds = [c for c in sub_calls if "delete" in c]
         assert len(delete_cmds) == 0
+
+
+class TestSweepSkipObservability:
+    """The 404 skip must be visible exactly once per lease."""
+
+    @pytest.mark.asyncio
+    async def test_unknown_ticket_skip_is_logged_once_per_lease(self, caplog):
+        import logging
+
+        from providers.resource import jumpstarter_lifecycle
+        from providers.resource.jumpstarter_lifecycle import (
+            sweep_orphaned_leases as _sweep_orphaned_leases,
+        )
+
+        # Isolate the module-level skip-report set for this test.
+        saved = set(jumpstarter_lifecycle._reported_unknown_skips)
+        jumpstarter_lifecycle._reported_unknown_skips.clear()
+        try:
+            leases_json = _jmp_leases_json([{"name": "perf-deadbeef"}])
+
+            def _mock_run(cmd, **kwargs):
+                result = MagicMock()
+                if "get" in cmd:
+                    result.returncode = 0
+                    result.stdout = leases_json.encode()
+                else:
+                    result.returncode = 0
+                return result
+
+            mock_resp = MagicMock()
+            mock_resp.status_code = 404
+            mock_client = AsyncMock()
+            mock_client.get.return_value = mock_resp
+            runner = MagicMock()
+            runner.run = AsyncMock(side_effect=_mock_run)
+
+            with (
+                patch(
+                    "providers.resource.jumpstarter_lifecycle.AuditedSubprocessRunner",
+                    return_value=runner,
+                ),
+                patch("httpx.AsyncClient") as MockClient,
+            ):
+                MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+                MockClient.return_value.__aexit__ = AsyncMock()
+                with caplog.at_level(logging.WARNING):
+                    # Two sweep cycles over the same foreign lease.
+                    await _sweep_orphaned_leases("http://localhost:8090")
+                    await _sweep_orphaned_leases("http://localhost:8090")
+
+            skip_logs = [
+                r.message
+                for r in caplog.records
+                if "Skipping perf-deadbeef" in r.message
+            ]
+            assert len(skip_logs) == 1
+            assert "PERF-DEADBEEF" in skip_logs[0]
+        finally:
+            jumpstarter_lifecycle._reported_unknown_skips.clear()
+            jumpstarter_lifecycle._reported_unknown_skips.update(saved)

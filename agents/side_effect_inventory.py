@@ -1110,6 +1110,11 @@ INVENTORIED_SIDE_EFFECTS = (
         "_run_driver_call",
         "cloud_resource",
     ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "_record_tunnel_lost",
+        "cloud_resource",
+    ),
 )
 
 # Exact review disposition for every checked-in boundary.
@@ -5844,6 +5849,16 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/resource/jumpstarter_provision.py:_run_driver_call",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "_record_tunnel_lost",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/jumpstarter_provision.py:_record_tunnel_lost",
         "2027-12-31",
     ),
 }

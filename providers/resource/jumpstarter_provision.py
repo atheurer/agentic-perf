@@ -159,6 +159,11 @@ def is_infrastructure_error(exc: BaseException) -> bool:
     # "lease <id> released", which the substring patterns below miss.
     if is_lease_released(exc):
         return True
+    # A dead tunnel is recoverable by reconnecting, but never by a
+    # different image variant; the tunnel patterns (exporter unreachable,
+    # transport closing) are absent from the substring list below.
+    if is_tunnel_dead(exc):
+        return True
 
     msg = repr(exc).lower()
     return any(p in msg for p in _INFRASTRUCTURE_ERROR_PATTERNS)
@@ -596,6 +601,43 @@ def _parse_exporter_address(addr: Any) -> str:
     return addr_str
 
 
+def _record_tunnel_lost(
+    result: ProvisionResult,
+    diag: list[str],
+    *,
+    board_name: str,
+    ticket_id: str,
+    attempt: int,
+    attempts: int,
+    exc: BaseException,
+    artifact_dir: str,
+) -> ProvisionResult | None:
+    """Record a tunnel loss.
+
+    Returns a terminal result when no attempts remain, or None when the
+    caller should reconnect with a fresh tunnel on its next attempt.
+    """
+    logger.warning(
+        "[platform] Jumpstarter tunnel lost for %s (%s) on attempt %d/%d: %s",
+        board_name,
+        ticket_id,
+        attempt,
+        attempts,
+        exc,
+    )
+    if attempt == attempts:
+        diag.append(f"Tunnel lost on both attempts: {exc}")
+        # A dead tunnel is infrastructure by definition: the
+        # test environment's gRPC channel failed, not the image.
+        result.infrastructure_error = True
+        diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+        _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+        result.diagnostics = diag
+        return result
+    diag.append(f"Tunnel lost (attempt {attempt}); reconnecting with a fresh channel")
+    return None
+
+
 def _finish_lease_ended(
     result: ProvisionResult,
     diag: list[str],
@@ -781,36 +823,26 @@ async def _provision_async(
                 )
                 if tunnel_dead is None:
                     raise
-                exc = tunnel_dead
-                logger.warning(
-                    "[platform] Jumpstarter tunnel lost for %s (%s) on "
-                    "attempt %d/%d: %s",
-                    board_name,
-                    ticket_id,
-                    attempt,
-                    attempts,
-                    exc,
+                outcome = _record_tunnel_lost(
+                    result,
+                    diag,
+                    board_name=board_name,
+                    ticket_id=ticket_id,
+                    attempt=attempt,
+                    attempts=attempts,
+                    exc=tunnel_dead,
+                    artifact_dir=artifact_dir,
                 )
-                if attempt == attempts:
-                    diag.append(f"Tunnel lost on both attempts: {exc}")
-                    # A dead tunnel is infrastructure by definition: the
-                    # test environment's gRPC channel failed, not the image.
-                    result.infrastructure_error = True
-                    diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
-                    _write_flash_diagnostics(artifact_dir, ticket_id, diag)
-                    result.diagnostics = diag
-                    return result
-                diag.append(
-                    f"Tunnel lost (attempt {attempt}); reconnecting with a "
-                    "fresh channel"
-                )
+                if outcome is not None:
+                    return outcome
             except Exception as exc:
-                # A raw SDK LeaseError("lease X released") raised while
-                # entering lease_async() or serve_unix_async() is a plain
-                # exception: it reaches neither the LeaseReleasedError nor
-                # the tunnel/group handler. Normalize it here so the ticket
-                # gets the precise lease-ended diagnostic instead of a
-                # generic provisioning failure that looks image-related.
+                # A raw SDK LeaseError("lease X released") or an unwrapped
+                # tunnel-death error raised while entering lease_async() or
+                # serve_unix_async() is a plain exception: it reaches
+                # neither the marker handlers nor the group handler.
+                # Normalize both here so the ticket gets the precise
+                # outcome — lease-ended or reconnect — instead of a generic
+                # failure that looks image-related.
                 if is_lease_released(exc):
                     return _finish_lease_ended(
                         result,
@@ -822,6 +854,22 @@ async def _provision_async(
                         exc=exc,
                         artifact_dir=artifact_dir,
                     )
+                if is_tunnel_dead(exc):
+                    outcome = _record_tunnel_lost(
+                        result,
+                        diag,
+                        board_name=board_name,
+                        ticket_id=ticket_id,
+                        attempt=attempt,
+                        attempts=attempts,
+                        exc=exc,
+                        artifact_dir=artifact_dir,
+                    )
+                    if outcome is not None:
+                        return outcome
+                    # Fall through: the for-loop reconnects with a fresh
+                    # tunnel on the next attempt.
+                    continue
                 raise
 
     # Unreachable: the loop either returns a result or raises.
@@ -832,10 +880,12 @@ async def _provision_async(
 async def _run_driver_call(fn: Any, *args: Any) -> Any:
     """Run one driver call, converting terminal failures to markers.
 
-    Every provisioning stage (flash, power, IP discovery, SSH) funnels
-    through this so classification is uniform: a dead tunnel unwinds to the
-    reconnect loop instead of being retried against the client that holds
-    the dead channel, and an ended lease is reported rather than retried.
+    The post-flash stages (power, IP discovery, SSH) funnel through this
+    so classification is uniform: a dead tunnel unwinds to the reconnect
+    loop instead of being retried against the client that holds the dead
+    channel, and an ended lease is reported rather than retried. The flash
+    step keeps its own inline classification because it has stage-specific
+    retry and diagnostics around it.
     """
     from anyio import to_thread
 

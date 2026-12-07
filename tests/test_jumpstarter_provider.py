@@ -470,6 +470,8 @@ class TestReserve:
 
         mock_lease = MagicMock()
         mock_lease.name = "lease-abc123"
+        # SDK shape: exporter is the assignment, exporter_name the request.
+        mock_lease.exporter = "device-01"
         mock_lease.exporter_name = "device-01"
 
         mock_exporter = MagicMock()

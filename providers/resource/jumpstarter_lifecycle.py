@@ -141,6 +141,11 @@ async def sweep_orphaned_leases(
         if not to_release:
             return
 
+        # Foreign leases come and go; prune the skip-report set so it
+        # tracks only names still present (bounded memory, and a recycled
+        # name gets reported again rather than being silenced forever).
+        _reported_unknown_skips.intersection_update({name for name, _ in to_release})
+
         failures: list[str] = []
         # Check ticket statuses in batch.
         async with AuditedAsyncHTTPClient(

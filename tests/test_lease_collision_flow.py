@@ -173,3 +173,146 @@ async def test_live_lease_bound_elsewhere_is_replaced() -> None:
 
     assert service.deleted == ["perf-collide1"]
     assert result.get("lease_id") == "perf-collide1"
+
+
+class TestCollisionLoopBound:
+    """The stale-lease replacement must be provably terminating."""
+
+    @pytest.mark.asyncio
+    async def test_finalize_lag_moves_to_suffix_instead_of_redeleting(
+        self,
+    ) -> None:
+        """A name that survives its own delete is abandoned, not redeleted."""
+        from providers.resource.jumpstarter import JumpstarterResourceProvider
+
+        class _LingeringService:
+            """Controller whose lease CR outlives DeleteLease.
+
+            CreateLease always reports the ticket-named lease as existing,
+            and GetLease keeps returning it as ended — even after a
+            successful DeleteLease. Without a deleted-names guard the
+            reserve loop would delete the same name forever.
+            """
+
+            def __init__(self) -> None:
+                self.created: list[str] = []
+                self.deleted: list[str] = []
+
+            async def CreateLease(self, *, lease_id: str, **_: object):
+                if lease_id == "perf-collide1":
+                    raise RuntimeError(
+                        f'leases.jumpstarter.dev "{lease_id}" already exists'
+                    )
+                self.created.append(lease_id)
+                return _FakeLease(lease_id)
+
+            async def GetLease(self, *, name: str):
+                # Always reports the lease as ended (finalizing).
+                return _sdk_lease(exporter="nxp-s32g-vnp-rdb3-10", released=True)
+
+            async def DeleteLease(self, *, name: str) -> None:
+                self.deleted.append(name)
+
+            async def ListExporters(self) -> SimpleNamespace:
+                exporter = SimpleNamespace(
+                    name="nxp-s32g-vnp-rdb3-10",
+                    labels={
+                        "board-type": "nxp-s32g-vnp-rdb3",
+                        "target": "s32g_vnp_rdb3",
+                    },
+                )
+                return SimpleNamespace(exporters=[exporter])
+
+        service = _LingeringService()
+        provider = JumpstarterResourceProvider(client_name="perf-ci")
+        provider._service = service  # noqa: SLF001 - test double injection
+        provider._channel = object()
+
+        result = await _reserve(provider)
+
+        # The lingering name was deleted at most once, then abandoned.
+        assert service.deleted.count("perf-collide1") == 1
+        # Allocation succeeded under a suffixed name.
+        assert result.get("lease_id") == "perf-collide1-2"
+
+
+class TestTerminateAuditOutcomes:
+    """terminate() must log the outcome, not only the attempt, at WARNING."""
+
+    @pytest.mark.asyncio
+    async def test_deleted_outcome_logged_at_warning(self, caplog) -> None:
+        import logging
+        from unittest.mock import AsyncMock
+
+        from providers.resource.jumpstarter import JumpstarterResourceProvider
+
+        provider = JumpstarterResourceProvider(client_name="perf-ci")
+        provider._service = AsyncMock()
+        provider._channel = object()
+
+        with caplog.at_level(logging.WARNING):
+            result = await provider.terminate("perf-aabbccdd")
+
+        assert result["status"] == "terminated"
+        assert any(
+            "[lease-audit] deleted lease=perf-aabbccdd" in r.message
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_already_released_outcome_logged_at_warning(self, caplog) -> None:
+        import logging
+        from unittest.mock import AsyncMock
+
+        from providers.resource.jumpstarter import JumpstarterResourceProvider
+
+        # _lease_already_released only trusts a structured gRPC status,
+        # never error text — model the controller's AioRpcError shape.
+        class _Status:
+            name = "FAILED_PRECONDITION"
+
+        class _RpcError(RuntimeError):
+            def code(self):  # noqa: ANN201 - gRPC status duck type
+                return _Status()
+
+        provider = JumpstarterResourceProvider(client_name="perf-ci")
+        provider._service = AsyncMock()
+        provider._service.DeleteLease = AsyncMock(
+            side_effect=_RpcError(
+                'lease "namespaces/jumpstarter-lab/leases/perf-aabbccdd" '
+                "has already been released"
+            )
+        )
+        provider._channel = object()
+
+        with caplog.at_level(logging.WARNING):
+            result = await provider.terminate("perf-aabbccdd")
+
+        assert result["already_released"] is True
+        assert any(
+            "[lease-audit] already released lease=perf-aabbccdd" in r.message
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_delete_failed_outcome_logged_at_warning(self, caplog) -> None:
+        import logging
+        from unittest.mock import AsyncMock
+
+        from providers.resource.jumpstarter import JumpstarterResourceProvider
+
+        provider = JumpstarterResourceProvider(client_name="perf-ci")
+        provider._service = AsyncMock()
+        provider._service.DeleteLease = AsyncMock(
+            side_effect=RuntimeError("grpc: connection refused")
+        )
+        provider._channel = object()
+
+        with caplog.at_level(logging.WARNING):
+            result = await provider.terminate("perf-aabbccdd")
+
+        assert result["status"] == "error"
+        assert any(
+            "[lease-audit] delete failed lease=perf-aabbccdd" in r.message
+            for r in caplog.records
+        )
