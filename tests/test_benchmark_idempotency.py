@@ -2007,6 +2007,19 @@ async def test_active_scoped_attempt_blocks_legacy_replay_and_retry(
     assert len(case.calls) == 2
 
 
+def _use_persisted_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ticket_id: str
+) -> dict:
+    """Exercise the consumer guard even when a fresh store lookup rejects the ticket."""
+    snapshot = json.loads((tmp_path / "tickets" / f"{ticket_id}.json").read_text())
+
+    async def active_snapshot(**kwargs: object) -> dict:
+        return snapshot
+
+    monkeypatch.setattr(server_utils, "assert_ticket_active", active_snapshot)
+    return snapshot
+
+
 async def test_alias_without_approval_id_rejects_reconnect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2016,6 +2029,7 @@ async def test_alias_without_approval_id_rejects_reconnect(
     ticket = case.store.get_ticket(case.ticket.id)
     del ticket.custom_fields["approval_requests"][second_id]["approval_request_id"]
     case.store._persist_ticket(ticket)
+    _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)
     result = await case.execute()
     assert result == {"status": "rejected", "reason_code": "malformed_approval"}
     assert len(case.calls) == 1
@@ -2291,9 +2305,8 @@ async def test_malformed_persisted_approval_rejected_before_lookup(
         else:
             approval[field] = value
     case.store._persist_ticket(ticket)
-    stored = case.store.get_ticket(ticket.id).custom_fields["approval_requests"][
-        approval_id
-    ]
+    snapshot = _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)
+    stored = snapshot["custom_fields"]["approval_requests"][approval_id]
     assert stored == approval
     _, operation, rejection = await benchmark_server._lookup_attempt_operation(
         case.record, stored, "controller", "crucible", replay=True
@@ -2336,12 +2349,7 @@ async def test_retry_rejects_malformed_predecessor_before_lookup(
         benchmark_server, "_lookup_attempt_operation", unexpected_lookup
     )
 
-    # Exercise the consumer with the already-read ticket snapshot. A fresh
-    # store read would reject a mismatched map key before returning a ticket.
-    async def active_snapshot(**kwargs: object) -> dict:
-        return ticket.model_dump(mode="json")
-
-    monkeypatch.setattr(server_utils, "assert_ticket_active", active_snapshot)
+    _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)
     assert await case.execute(retry_after_approval_id=first_id) == {
         "status": "rejected",
         "reason_code": "malformed_approval"
@@ -2477,6 +2485,8 @@ async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
     ticket.custom_fields["approval_requests"] = {approval_id: entry}
     case.store._persist_ticket(ticket)
 
+    _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)
+
     def unexpected_operation(*args, **kwargs) -> None:
         pytest.fail("corrupt approval reached the operation registry")
 
@@ -2485,7 +2495,8 @@ async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
         "status": "rejected",
         "reason_code": "malformed_approval",
     }
-    stored = case.store.get_ticket(ticket.id).custom_fields["approval_requests"]
+    persisted = json.loads((tmp_path / "tickets" / f"{ticket.id}.json").read_text())
+    stored = persisted["custom_fields"]["approval_requests"]
     assert stored == {approval_id: entry}
     if entry is not None:  # None is also the direct lookup's legacy replay sentinel.
         _, operation, rejection = await benchmark_server._lookup_attempt_operation(

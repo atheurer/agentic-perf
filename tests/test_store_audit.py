@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from unittest.mock import Mock
 
 import httpx
@@ -489,19 +490,35 @@ class TestAuditEndpoint:
         assert marker["audit_pending"] == {"audit": {"attributes": "broken"}}
         assert client.get("/api/v1/tickets/since/0").status_code == 200
 
-    def test_stop_all_skips_misbound_ticket(self, client, caplog) -> None:
+    @pytest.mark.parametrize("paused_conflict", [False, True])
+    def test_stop_all_skips_misbound_ticket(
+        self, client, caplog, paused_conflict: bool
+    ) -> None:
         poisoned_id = _create_misbound_ticket(client)
         healthy_id = client.post(
             "/api/v1/tickets", json={"summary": "healthy", "description": "desc"}
         ).json()["id"]
 
+        store = client.app.state.store
+        paused = store.create_ticket(
+            CreateTicketRequest(summary="paused", description="")
+        )
+        store._tickets[paused.id].status = TicketStatus.AWAITING_CUSTOMER_GUIDANCE
+        if paused_conflict:
+            store._tickets[poisoned_id].status = TicketStatus.AWAITING_CUSTOMER_GUIDANCE
         response = client.post("/api/v1/stop-all", json={"mode": "hard"})
 
         assert response.status_code == 200
         assert [ticket["id"] for ticket in response.json()["affected"]] == [healthy_id]
         assert response.json()["skipped"] == [
-            {"id": poisoned_id, "reason": "approval_envelope_binding_mismatch"}
+            {
+                "id": poisoned_id,
+                "reason": "approval_envelope_binding_mismatch",
+                "approval_request_id": "apr-" + "a" * 32,
+            },
+            {"id": paused.id, "reason": "non_dispatchable_status"},
         ]
+        assert "stop_requested" not in store._tickets[paused.id].custom_fields
         assert response.json()["count"] == 1
         healthy = client.get(f"/api/v1/tickets/{healthy_id}").json()
         assert healthy["custom_fields"]["stop_requested"]["mode"] == "hard"
@@ -552,6 +569,79 @@ class TestAuditEndpoint:
             )
             == 1
         )
+
+    def test_sse_warns_for_each_observed_binding_conflict(self, client, caplog) -> None:
+        from state_store.api.stream import _active_ticket_ids
+
+        ticket_id = _create_misbound_ticket(client)
+        store = client.app.state.store
+        ticket = store._tickets[ticket_id]
+        approvals = ticket.custom_fields["approval_requests"]
+        first = next(iter(approvals))
+        second = "apr-" + "b" * 32
+        audit = client.app.state.audit_log.prepare_event(
+            "approval_requested", "wrong-ticket", {"approval_request_id": second}
+        )
+        approvals[second] = {
+            "approval_request_id": second,
+            "ticket_id": ticket_id,
+            "audit_pending": {"audit": audit.model_dump(mode="json")},
+        }
+
+        def poll(expected_warning: str) -> None:
+            caplog.clear()
+            for _ in range(2):
+                assert ticket_id not in _active_ticket_ids(store)
+            messages = [
+                r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+            ]
+            assert len(messages) == 1
+            assert expected_warning in messages[0]
+
+        poll(first)
+        approvals[first]["audit_pending"]["audit"]["ticket_id"] = ticket_id
+        poll(second)
+        del approvals[second]["audit_pending"]
+        approvals[second]["ticket_id"] = "wrong-ticket"
+        poll("ticket_id binding mismatch")
+        approvals[second].update(ticket_id=ticket_id, approval_request_id="wrong")
+        poll("approval_request_id binding mismatch")
+        approvals[second]["approval_request_id"] = " "
+        poll("malformed (approval_request_id)")
+        approvals[second]["approval_request_id"] = second
+        assert ticket_id in _active_ticket_ids(store)
+        assert ticket_id not in store._warned_misbound
+        approvals[second]["ticket_id"] = "wrong"
+        poll(second)
+        ticket.status = TicketStatus.CLOSED
+        store.archive_ticket(ticket_id)
+        assert ticket_id not in store._warned_misbound
+
+    @pytest.mark.parametrize("non_object", [False, True])
+    def test_malformed_cleared_identity_conflicts_and_is_skipped(
+        self, client, non_object: bool
+    ) -> None:
+        ticket_id = _create_misbound_ticket(client)
+        entries = client.app.state.store._tickets[ticket_id].custom_fields[
+            "approval_requests"
+        ]
+        key, entry = next(iter(entries.items()))
+        del entry["audit_pending"]
+        entry["ticket_id"] = "   "
+        if non_object:
+            entries[key] = None
+        response = client.get(f"/api/v1/tickets/{ticket_id}")
+        assert response.status_code == 409
+        assert response.json()["detail"]["reason"] == "malformed_approval"
+        assert client.post("/api/v1/stop-all", json={"mode": "hard"}).json()[
+            "skipped"
+        ] == [
+            {
+                "id": ticket_id,
+                "reason": "malformed_approval",
+                "approval_request_id": key,
+            }
+        ]
 
     def test_ticket_collection_and_usage_summary_without_misbound_marker(self, client):
         from state_store.api import events as events_mod
@@ -607,7 +697,9 @@ class TestAuditEndpoint:
         list_tickets.assert_called_once()
         _assert_skip_warning(caplog, poisoned_id)
 
-    def test_closed_usage_snapshot_preserves_pending_approval(self, client) -> None:
+    def test_closed_usage_snapshot_preserves_pending_approval(
+        self, client, monkeypatch
+    ) -> None:
         from state_store.api import events as events_mod
 
         events_mod.invalidate_summary_cache()
@@ -639,8 +731,21 @@ class TestAuditEndpoint:
             audit.read(),
             audit._trace_store.list_events(ticket.id),
         )
-        response = client.get("/api/v1/usage/summary")
-        assert response.status_code == 200
+        reads = 0
+        original = Path.read_text
+
+        def counted_read(candidate: Path, *args, **kwargs) -> str:
+            nonlocal reads
+            if candidate == path:
+                reads += 1
+            return original(candidate, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", counted_read)
+        monkeypatch.setattr(events_mod, "_SUMMARY_TTL", 0)
+        for _ in range(3):
+            response = client.get("/api/v1/usage/summary")
+            assert response.status_code == 200
+        assert reads == 1
         assert (
             path.read_bytes(),
             audit.read(),

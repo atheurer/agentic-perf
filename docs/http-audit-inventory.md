@@ -111,16 +111,22 @@ full dashboard list until its marker is repaired.
 
 Status filters apply before validation and deferred loading. Dispatch uses
 `GET /tickets/active`, which skips misbound non-closed tickets. SSE follow-all
-uses the same selection. Stop-all lists skipped dispatchable IDs and reasons
-alongside its affected count, and the dashboard displays them. Usage summary
-excludes misbound tickets and reads closed usage snapshots from the listing.
-These reads never replay pending approvals. Skip warnings identify each ticket
-once per observed conflict. Webhook deduplication checks source and key on
-every open ticket, including misbound owners, so redelivery stays a duplicate.
+uses the same selection. Stop-all reports every skipped nonterminal ticket
+alongside its affected count.
+Paused tickets carry `non_dispatchable_status`. An invalid approval takes
+precedence and includes the affected `approval_request_id` in the skip record.
+Usage summary excludes misbound tickets and reads closed usage snapshots from the listing.
+A bounded in-memory cache holds read-only legacy ticket projections between
+summary refreshes. These reads never replay pending approvals. Skip warnings
+identify the ticket, approval, envelope and field once per observed conflict.
+Webhook deduplication checks source and key on every open ticket, including
+misbound owners, so redelivery stays a duplicate.
 
 The outer approval must carry a nonblank string `ticket_id` matching the
 containing ticket. Both that binding and the approval's map key are checked
-even after the pending audit marker clears.
+even after the pending audit marker clears. A cleared entry with a missing
+or blank outer ID fails ticket resolution with `malformed_approval` before
+any approval replay or mutation.
 
 A ticket with a structurally malformed pending audit envelope (non-object
 `legacy_audit` or `data`, or a missing, mistyped, empty, or whitespace-only

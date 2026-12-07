@@ -523,3 +523,41 @@ def test_claim_reconciliation_does_not_iterate_all_tickets(tmp_path: Path) -> No
     assert page == []
     assert next_cursor == store._ticket_ids[0]
     assert read_errors is False
+
+
+def test_deferred_legacy_projections_are_isolated_and_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = TicketStore(persist_dir=tmp_path)
+    ids = []
+    for name in ("first", "second", "third"):
+        ticket = store.create_ticket(CreateTicketRequest(summary=name, description=""))
+        closed = store.force_close(ticket.id)
+        closed.custom_fields["benchmark_validation"] = {"validation_id": name}
+        store._persist_ticket(closed)
+        ids.append(ticket.id)
+    restarted = TicketStore(persist_dir=tmp_path)
+    monkeypatch.setattr(restarted, "MAX_DEFERRED_PROJECTIONS", 2)
+    first, second, third = ids
+    with restarted._lock:
+        for key in (first, second, first, third):
+            projected = restarted._load_deferred(key, read_only=True)
+            assert (
+                projected.custom_fields.pop("benchmark_validations")[
+                    "active_validation_id"
+                ]
+                == projected.summary
+            )
+    assert list(restarted._deferred_projections) == [first, third]
+    assert set(restarted._deferred_paths) == set(ids)
+    assert (
+        restarted.get_ticket(first).custom_fields["benchmark_validations"][
+            "active_validation_id"
+        ]
+        == "first"
+    )
+    assert first not in restarted._deferred_projections
+    assert (
+        "benchmark_validations"
+        in json.loads((tmp_path / f"{first}.json").read_text())["custom_fields"]
+    )

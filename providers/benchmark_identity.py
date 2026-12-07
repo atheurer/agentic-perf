@@ -69,8 +69,20 @@ class MalformedApprovalEnvelopeError(ValueError):
 
     reason_code = "malformed_approval"
 
-    def __init__(self) -> None:
-        super().__init__(self.reason_code)
+    def __init__(self, detail: str | None = None) -> None:
+        super().__init__(detail or self.reason_code)
+
+
+class MalformedApprovalIdentityError(MalformedApprovalEnvelopeError):
+    """A persisted approval lacks a usable outer identity."""
+
+    def __init__(self, ticket_id: str, approval_id: str, field: str) -> None:
+        self.approval_id = approval_id
+        self.kind = "outer"
+        self.field = field
+        super().__init__(
+            f"Cannot use approval {approval_id} on {ticket_id}: approval request state is malformed ({field})"
+        )
 
 
 class ApprovalEnvelopeBindingError(RuntimeError):
@@ -78,22 +90,31 @@ class ApprovalEnvelopeBindingError(RuntimeError):
 
     reason_code = "approval_envelope_binding_mismatch"
 
+    def __init__(self, ticket_id: str, approval_id: str, kind: str, field: str) -> None:
+        self.approval_id = approval_id
+        self.kind = kind
+        self.field = field
+        detail = (
+            f"{field} binding mismatch"
+            if kind == "outer"
+            else f"pending {kind} envelope identity mismatch ({field})"
+        )
+        super().__init__(f"Cannot use approval {approval_id} on {ticket_id}: {detail}")
+
 
 def approval_audit_envelopes(
     approval: dict, approval_id: str, ticket_id: str
 ) -> dict[str, TraceEventV1]:
-    malformed_identity = False
+    malformed_field = None
     for field, expected in (
         ("ticket_id", ticket_id),
         ("approval_request_id", approval_id),
     ):
         value = approval.get(field)
         if not isinstance(value, str) or not value.strip():
-            malformed_identity = True
+            malformed_field = field
         elif value != expected:
-            raise ApprovalEnvelopeBindingError(
-                f"Cannot use approval {approval_id} on {ticket_id}: {field} binding mismatch"
-            )
+            raise ApprovalEnvelopeBindingError(ticket_id, approval_id, "outer", field)
     pending = approval.get("audit_pending", {})
     if not isinstance(pending, dict) or not all(
         kind in {"audit", "trace"} and isinstance(raw, dict)
@@ -118,12 +139,15 @@ def approval_audit_envelopes(
         bound_approval_id = attributes.get("approval_request_id")
         if not isinstance(bound_approval_id, str) or not bound_approval_id.strip():
             raise MalformedApprovalEnvelopeError()
-        if event.ticket_id != ticket_id or bound_approval_id != approval_id:
-            raise ApprovalEnvelopeBindingError(
-                f"Cannot use approval {approval_id} on {ticket_id}: pending {kind} envelope identity mismatch"
-            )
-    if malformed_identity:
-        raise MalformedApprovalEnvelopeError()
+        for field, value, expected in (
+            ("ticket_id", event.ticket_id, ticket_id),
+            ("approval_request_id", bound_approval_id, approval_id),
+        ):
+            if value == expected:
+                continue
+            raise ApprovalEnvelopeBindingError(ticket_id, approval_id, kind, field)
+    if malformed_field is not None:
+        raise MalformedApprovalIdentityError(ticket_id, approval_id, malformed_field)
     return events
 
 

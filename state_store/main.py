@@ -26,7 +26,10 @@ from paths import (
     get_instance_name,
     persistence_root_fingerprint,
 )
-from providers.benchmark_identity import ApprovalEnvelopeBindingError
+from providers.benchmark_identity import (
+    ApprovalEnvelopeBindingError,
+    MalformedApprovalIdentityError,
+)
 from providers.events import EventBus
 from providers.tracing import TraceContext, bind_trace_context, reset_trace_context
 
@@ -659,6 +662,15 @@ def create_app(*, initialize_immediately: bool = False) -> FastAPI:
         if request.url.path.startswith("/api/v1/traces/events"):
             app.state.trace_health["schema_rejections"] += 1
         return await request_validation_exception_handler(request, exc)
+
+    @app.exception_handler(MalformedApprovalIdentityError)
+    async def malformed_approval_identity(
+        request: Request, exc: MalformedApprovalIdentityError
+    ) -> JSONResponse:
+        logger.warning("Malformed approval identity: %s", exc)
+        return JSONResponse(
+            status_code=409, content={"detail": {"reason": exc.reason_code}}
+        )
 
     @app.exception_handler(ApprovalEnvelopeBindingError)
     async def approval_envelope_binding_conflict(

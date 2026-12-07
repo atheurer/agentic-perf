@@ -12,6 +12,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     StrictStr,
+    field_validator,
     model_validator,
 )
 
@@ -407,6 +408,13 @@ class ApprovalRequest(BaseModel):
     # summary. Clients never supply it.
     mv_params_roles: dict[str, list[str]] | None = None
     record_version: int = 1
+
+    @field_validator("ticket_id")
+    @classmethod
+    def require_ticket_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("ticket_id must be nonblank")
+        return value
 
 
 class CreateApprovalRequest(BaseModel):

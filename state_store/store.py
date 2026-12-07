@@ -7,6 +7,7 @@ import os
 import threading
 import uuid
 from bisect import bisect_left, bisect_right, insort
+from collections import OrderedDict
 from collections.abc import Collection
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,7 @@ from providers import package_policy
 from providers.benchmark_identity import (
     ApprovalEnvelopeBindingError,
     MalformedApprovalEnvelopeError,
+    MalformedApprovalIdentityError,
     approval_audit_envelopes,
     approval_creation_time,
     needs_automatic_approval_upgrade,
@@ -162,6 +164,7 @@ def _derive_mv_params_roles(run_file: object) -> dict[str, list[str]]:
 
 
 class TicketStore:
+    MAX_DEFERRED_PROJECTIONS = 128
     MAX_CLAIM_RECONCILIATION_RECORD_BYTES = 8 * 1024 * 1024
     MAX_CLAIM_RECONCILIATION_SCAN_BYTES = 16 * 1024 * 1024
     MAX_CLAIM_RECONCILIATION_FIELD_CHARS = 4096
@@ -179,7 +182,8 @@ class TicketStore:
         self._pending_iteration_writes: dict[
             str, tuple[Ticket, Callable[[], None] | None]
         ] = {}
-        self._warned_misbound: set[str] = set()
+        self._warned_misbound: dict[str, tuple[str, str, str, str]] = {}
+        self._deferred_projections: OrderedDict[str, Ticket] = OrderedDict()
         # Deferred ticket paths: closed tickets not yet loaded
         # into memory.  Loaded on demand by get_ticket().
         self._deferred_paths: dict[str, Path] = {}
@@ -1050,16 +1054,25 @@ class TicketStore:
                     continue
                 try:
                     self._validate_pending_approval_envelopes(ticket)
-                except ApprovalEnvelopeBindingError as exc:
+                except (
+                    ApprovalEnvelopeBindingError,
+                    MalformedApprovalIdentityError,
+                ) as exc:
                     if not skip_misbound:
                         raise
                     if skipped is not None:
-                        skipped.append({"id": ticket.id, "reason": exc.reason_code})
-                    if ticket.id not in self._warned_misbound:
+                        skipped.append(
+                            {
+                                "id": ticket.id,
+                                "approval_request_id": exc.approval_id,
+                                "reason": exc.reason_code,
+                            }
+                        )
+                    signature = (exc.approval_id, exc.kind, exc.field, exc.reason_code)
+                    if self._warned_misbound.get(ticket.id) != signature:
                         logger.warning("Excluding %s from listing: %s", ticket.id, exc)
-                        self._warned_misbound.add(ticket.id)
+                        self._warned_misbound[ticket.id] = signature
                     continue
-                self._warned_misbound.discard(ticket.id)
                 readable.append(ticket)
             return [t.model_copy() for t in readable]
 
@@ -2952,17 +2965,20 @@ class TicketStore:
         consumers), matching ``_resolve``.  A misbound marker raises
         ApprovalEnvelopeBindingError and is never repaired or cleared.
         """
-        raw = ticket.custom_fields.get("approval_requests")
-        if not isinstance(raw, dict):
-            return
-        for key, entry in raw.items():
-            if not isinstance(entry, dict):
-                continue
-            try:
-                self._approval_envelope_events(ticket, key)
-            except MalformedApprovalEnvelopeError:
-                # Keep the marker readable for inspection and rejection by consumers.
-                continue
+        raw = ticket.custom_fields.get("approval_requests", {})
+        if isinstance(raw, dict):
+            for key, entry in raw.items():
+                if not isinstance(entry, dict):
+                    raise MalformedApprovalIdentityError(
+                        ticket.id, key, "approval entry"
+                    )
+                try:
+                    self._approval_envelope_events(ticket, key)
+                except MalformedApprovalEnvelopeError:
+                    # Only pending markers have a read-only inspection exception.
+                    if "audit_pending" not in entry:
+                        raise
+        self._warned_misbound.pop(ticket.id, None)
 
     def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
         # Resubmit the exact committed envelopes. Either insert and the final
@@ -3908,6 +3924,7 @@ class TicketStore:
         with self._lock:
             self._tickets.pop(ticket_id, None)
             self._unregister_ticket_id(ticket_id)
+            self._warned_misbound.pop(ticket_id, None)
 
         logger.info(f"Archived ticket {ticket_id}: {archived}")
         return {"ticket_id": ticket_id, "archived_files": archived}
@@ -3931,6 +3948,10 @@ class TicketStore:
         Called under self._lock when get_ticket finds a ticket_id
         in _deferred_paths but not in _tickets.
         """
+        cached = self._deferred_projections.pop(ticket_id, None)
+        if read_only and cached is not None:
+            self._deferred_projections[ticket_id] = cached
+            return cached.model_copy(deep=True)
         path = self._deferred_paths.pop(ticket_id, None)
         self._deferred_transition_seqs.pop(ticket_id, None)
         if path is None or not path.exists():
@@ -3948,6 +3969,9 @@ class TicketStore:
             ):
                 # Project the legacy manifest without committing a migration on GET.
                 self._validation_manifest(ticket)
+                self._deferred_projections[ticket_id] = ticket.model_copy(deep=True)
+                if len(self._deferred_projections) > self.MAX_DEFERRED_PROJECTIONS:
+                    self._deferred_projections.popitem(last=False)
                 self._deferred_paths[ticket_id] = path
                 self._deferred_transition_seqs[ticket_id] = ticket.transition_seq
                 return ticket

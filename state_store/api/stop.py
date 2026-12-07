@@ -110,10 +110,13 @@ def stop_all(body: StopRequest, request: Request):
     store = request.app.state.store
     skipped: list[dict[str, str]] = []
     tickets = store.list_tickets(
-        exclude_status=NON_DISPATCHABLE_STATUSES, skip_misbound=True, skipped=skipped
+        exclude_status=TERMINAL_STATUSES, skip_misbound=True, skipped=skipped
     )
     affected = []
     for ticket in tickets:
+        if ticket.status in NON_DISPATCHABLE_STATUSES:
+            skipped.append({"id": ticket.id, "reason": "non_dispatchable_status"})
+            continue
         updated = store.update_fields(
             ticket.id,
             {
