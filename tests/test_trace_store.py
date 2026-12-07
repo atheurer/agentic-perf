@@ -45,7 +45,10 @@ def event(**updates: object) -> TraceEventV1:
 
 def _process_insert(path: str) -> tuple[int, int]:
     """Spawn-safe worker used to prove SQLite sequencing across processes."""
-    with TraceStore(Path(path)) as store:
+    # Spawned workers do not inherit the monkeypatched paths of the parent.
+    with TraceStore(
+        Path(path), history_db_path=Path(path).with_name("trace-history.db")
+    ) as store:
         stored = store.insert_event(event())
     return stored.global_seq, stored.ticket_seq
 

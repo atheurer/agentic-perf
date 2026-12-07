@@ -1264,6 +1264,9 @@ class TestHostBindingsRegistry:
             ]["launch_id"]
             == "launch-after-final-check"
         )
+        from paths import TRACE_HISTORY_DB_PATH
+
+        assert app.state.store._trace_store.history_db_path == TRACE_HISTORY_DB_PATH
         closed = app.state.store.force_close(ticket_id)
         assert (
             closed.custom_fields["host_bindings_launch_fence"]["launch_id"]

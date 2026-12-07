@@ -93,6 +93,9 @@ def isolate_trace_store(
     history_path = trace_dir / "trace-history.db"
     monkeypatch.setattr(paths, "TRACE_DB_PATH", trace_path)
     monkeypatch.setattr(paths, "TRACE_HISTORY_DB_PATH", history_path)
+    # TraceStore imports this path at module load. Force-close migrates events
+    # there and subsequent stores seed their sequence from that history.
+    monkeypatch.setattr("state_store.trace_store.TRACE_HISTORY_DB_PATH", history_path)
 
 
 class MockSecretsProvider(SecretsProvider):
