@@ -1683,14 +1683,20 @@ async def test_non_crucible_dispatch_rechecks_key_policy_before_side_effects(
 
 
 @pytest.mark.asyncio
-async def test_zathras_execution_accepts_allowed_run_command(monkeypatch):
+@pytest.mark.parametrize("scoped", [True, False])
+async def test_zathras_execution_accepts_allowed_run_command(monkeypatch, scoped):
     import agents.benchmark.server as server
+    import agents.server_utils as server_utils
 
+    ticket = _non_crucible_ticket("PERF-ZATHRAS", "zathras")
+    monkeypatch.setenv("TICKET_ID", ticket["id"] if scoped else "")
+    if not scoped:
+        ticket.pop("id")
+    monkeypatch.setattr(server, "_ticket", ticket)
     monkeypatch.setattr(
-        server,
-        "_ticket",
-        {"custom_fields": {"directives": {"harness": "zathras"}}},
+        server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
     )
+    _pin_non_crucible_fence(monkeypatch, server)
     skill_provider = MockSkillProvider(
         private_config={
             "zathras": {
@@ -1719,6 +1725,11 @@ async def test_zathras_execution_accepts_allowed_run_command(monkeypatch):
         },
     )
 
+    if not scoped:
+        assert result["message"] == "Benchmark launch requires a ticket."
+        assert result["reason_code"] == "ticket_context_unavailable"
+        assert not ssh.calls
+        return
     assert result["status"] == "completed"
     assert ssh.calls
     assert any("burden" in call["command"] for call in ssh.calls)
@@ -2320,6 +2331,8 @@ class TestValidateRunCommand:
         [
             ("crucible run", "crucible"),
             ("crucible", "crucible"),
+            ("/usr/bin/crucible", "crucible"),
+            ("/opt/crucible/bin/crucible", "crucible"),
             ("/usr/local/bin/crucible", "crucible"),
             ("burden", "zathras"),
             ("/opt/zathras/bin/burden", "zathras"),
@@ -2329,7 +2342,9 @@ class TestValidateRunCommand:
             ("run_cli", "forge"),
             ("/opt/forge/bin/run_cli", "forge"),
             ("clusterbuster", "clusterbuster"),
+            ("/opt/clusterbuster/clusterbuster", "clusterbuster"),
             ("k8s-netperf", "k8s-netperf"),
+            ("/usr/local/bin/k8s-netperf", "k8s-netperf"),
         ],
     )
     def test_allowed_harness_binaries(self, run_command, harness):
@@ -2339,6 +2354,8 @@ class TestValidateRunCommand:
     @pytest.mark.parametrize(
         "run_command,harness",
         [
+            ("PATH=/somewhere /opt/crucible/bin/crucible", "crucible"),
+            ("/untrusted/crucible", "crucible"),
             ("bash -c 'rm -rf /'", "crucible"),
             ("ssh root@host 'ip addr'", "crucible"),
             ("rm -rf /tmp", "zathras"),
@@ -2772,3 +2789,33 @@ def test_run_command_requires_exact_harness_executable(command):
     from agents.benchmark.server import _validate_run_command
 
     assert not _validate_run_command(command, "crucible")[0]
+
+
+async def test_ioscale_key_setup_failure_stops_before_vm_creation(monkeypatch) -> None:
+    import agents.benchmark.server as server
+    import agents.server_utils
+    from tests.conftest import SSHResult
+
+    ticket = _non_crucible_ticket("PERF-KEY-FAIL", "ioscale")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    claim, release = _pin_non_crucible_fence(monkeypatch, server)
+    ssh = MockSSHExecutor(
+        {"ssh-keygen": SSHResult(exit_code=1, stdout="key setup failed")}
+    )
+    provider = MockSkillProvider()
+    provider.generic_execution_supported = True
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=provider)
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="ioscale",
+        run_file={"vm_config": {"storage_class": "storage"}},
+    )
+    assert result["status"] == "failed"
+    assert result["message"] == "key setup failed"
+    assert "ssh-keygen" in ssh.calls[-1]["command"]
+    claim.assert_awaited_once()
+    release.assert_awaited_once()

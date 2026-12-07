@@ -668,17 +668,12 @@ class _BlockingInjectSSH(SequenceSSH):
         self.release = asyncio.Event()
         self.injects = 0
 
-    async def run(
-        self, host, command, timeout=300, mutating=None, **kwargs
-    ) -> SSHResult:
-        if "authorized_keys" in command and ">>" in command:
-            self.injects += 1
-            self.inject_started.set()
-            await self.release.wait()
-            return SSHResult(exit_code=0)
-        return await super().run(
-            host, command, timeout=timeout, mutating=mutating, **kwargs
-        )
+    async def run_with_progress(self, host, command, **kwargs) -> SSHResult:
+        assert "authorized_keys" in command
+        self.injects += 1
+        self.inject_started.set()
+        await self.release.wait()
+        return SSHResult(exit_code=0)
 
 
 def _passwordless_ticket(ticket_id: str) -> dict:
@@ -782,3 +777,112 @@ async def test_passwordless_fence_identity_binds_the_source_key(monkeypatch):
     launch_ids = [post["launch_id"] for post in client.claim_posts]
     assert len(launch_ids) == 2
     assert launch_ids[0] != launch_ids[1]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cancel"])
+@pytest.mark.parametrize(
+    "operation,marker",
+    [
+        ("schema", "--schema"),
+        ("passwordless", "authorized_keys"),
+        ("ioscale", "ssh-keygen"),
+    ],
+)
+async def test_uncertain_ssh_side_effect_keeps_fence(
+    monkeypatch, operation, marker, failure
+):
+    import hashlib
+    import json
+    from unittest.mock import Mock
+
+    import agents.benchmark.arcaflow_plugin_server as plugin
+    import agents.benchmark.server as server
+    import agents.server_utils as utils
+    from providers.ssh import SSHExecutor
+    from providers.ssh import SSHResult as RemoteResult
+    from providers.tracing import new_trace_context
+    from tests.conftest import MockSkillProvider
+
+    harness = {
+        "schema": "arcaflow-plugins",
+        "passwordless": "zathras",
+        "ioscale": "ioscale",
+    }[operation]
+    ticket = {
+        "id": "PERF-FENCED",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {"harness": harness},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+        },
+    }
+    client = _patch_passwordless_fence(monkeypatch, ticket)
+    monkeypatch.setattr(utils, "assert_ticket_active", AsyncMock(return_value=ticket))
+    ssh = SequenceSSH(
+        [SSHResult(exit_code=1)], _key_results("/root/.ssh/id_ed25519.pub", OLD_KEY)
+    )
+    recorder = Mock()
+    executor = SSHExecutor(
+        trace_context=new_trace_context(ticket_id=ticket["id"]), trace_recorder=recorder
+    )
+
+    async def wire(_host, command, **kwargs):
+        if command.startswith("mktemp"):
+            return RemoteResult("/remote/capture", "", 0)
+        assert command.startswith("nohup") and marker in command
+        assert ticket["id"] in client.fences
+        if failure == "cancel":
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+        return RemoteResult("__PID:97", "", 0)
+
+    executor.run = wire
+    commands = []
+
+    async def progress(host, command, *, timeout, **kwargs):
+        assert timeout == (120 if operation == "schema" else 300)
+        commands.append(command)
+        return await executor.run_with_progress(host, command, timeout=0.05, **kwargs)
+
+    monkeypatch.setattr(ssh, "run_with_progress", progress)
+    if operation == "schema":
+        monkeypatch.setattr(plugin, "_initialized", True)
+        monkeypatch.setattr(plugin, "_ssh", ssh)
+        monkeypatch.setattr(plugin, "_ticket", ticket)
+        monkeypatch.setattr(plugin, "fetch_ticket", AsyncMock(return_value=ticket))
+        call = plugin.get_plugin_schema(
+            "quay.io/arcalot/arcaflow-plugin-fio:latest", host="controller.example"
+        )
+    else:
+        monkeypatch.setattr(server, "_ticket", ticket)
+        provider = MockSkillProvider()
+        provider.generic_execution_supported = True
+        handlers = make_benchmark_handlers(ssh=ssh, skill_provider=provider)
+        if operation == "passwordless":
+            call = handlers["setup_passwordless_ssh"](
+                source="controller.example", targets=["endpoint.example"]
+            )
+        else:
+            call = handlers["execute_benchmark"](
+                controller="controller.example",
+                harness=harness,
+                run_file={"vm_config": {"storage_class": "storage"}},
+            )
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    else:
+        response = await call
+        result = json.loads(response) if isinstance(response, str) else response
+        assert result["status"] == "indeterminate"
+        assert result["launch_fence_id"] == client.fences[ticket["id"]]["launch_id"]
+    assert ticket["id"] in client.fences
+    terminal = recorder.record_critical.call_args.args[0]
+    assert terminal.lifecycle.state.value == (
+        "cancelled" if failure == "cancel" else "timed_out"
+    )
+    assert terminal.attributes["remote_pid"] == 97
+    assert terminal.attributes["remote_run_dir"] == "/remote/capture"
+    assert (
+        terminal.attributes["command_digest"]
+        == hashlib.sha256(commands[0].encode()).hexdigest()
+    )

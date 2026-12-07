@@ -1167,6 +1167,7 @@ class BenchmarkAgent(AgentBase):
         from agents.server_utils import (
             HostBindingsLaunchFenceClaimRejected,
             HostBindingsLaunchFenceClaimUncertain,
+            HostBindingsLaunchFenceReleaseRejected,
             HostBindingsLaunchFenceReleaseUncertain,
             launch_fence_claim_uncertain_message,
             launch_fence_retained_note,
@@ -1339,6 +1340,14 @@ class BenchmarkAgent(AgentBase):
                     "message": launch_fence_claim_uncertain_message(
                         ticket_id or "", exc.launch_id
                     ),
+                }
+            )
+        except HostBindingsLaunchFenceReleaseRejected as exc:
+            return json.dumps(
+                {
+                    "status": "indeterminate",
+                    **exc.details(),
+                    "execution_id": execution_id,
                 }
             )
         except HostBindingsLaunchFenceReleaseUncertain as exc:

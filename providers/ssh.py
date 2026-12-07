@@ -119,6 +119,7 @@ class _SSHTraceAction:
         self.host = host
         self.context = child_context(parent) if parent is not None else None
         self.closed = False
+        self.terminal_attributes: dict[str, Any] = {}
 
     def record(self, state: LifecycleState, **attributes: Any) -> None:
         if self.context is None or self.executor.trace_recorder is None:
@@ -164,7 +165,7 @@ class _SSHTraceAction:
     def terminal(self, state: LifecycleState, **attributes: Any) -> None:
         if not self.closed:
             self.closed = True
-            self.record(state, **attributes)
+            self.record(state, **self.terminal_attributes, **attributes)
 
 
 class SSHExecutor:
@@ -386,6 +387,8 @@ class SSHExecutor:
         poll_interval: int = 30,
         key_path: str | None = None,
         mutating: bool | None = None,
+        *,
+        timeout: float | None = None,
     ) -> SSHResult:
         """Run progress workflow while closing its audit lifecycle on every exit."""
         token = _PROGRESS_STATE.set(None)
@@ -393,42 +396,50 @@ class SSHExecutor:
         result: SSHResult | None = None
         primary_error: BaseException | None = None
         try:
-            result = await self._run_with_progress_impl(
-                host, command, progress_callback, poll_interval, key_path, mutating
-            )
-            return result
-        except asyncio.CancelledError as exc:
-            state = _PROGRESS_STATE.get()
-            if state is not None:
-                state.action.terminal(
-                    LifecycleState.CANCELLED,
-                    remote_pid=state.remote_pid,
-                    capture_status="captured",
-                    cancelled=True,
+            async with asyncio.timeout(timeout):
+                result = await self._run_with_progress_impl(
+                    host, command, progress_callback, poll_interval, key_path, mutating
                 )
-                if state.awaiting_exit and state.run_dir:
-                    raise exc from SSHRemoteOutcomeUncertain(
-                        state.remote_pid, state.run_dir
-                    )
-            raise
+            return result
         except BaseException as exc:
             primary_error = exc
             state = _PROGRESS_STATE.get()
-            if state is not None:
+            if state is None:
+                raise
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            lifecycle = (
+                LifecycleState.CANCELLED
+                if cancelled
+                else LifecycleState.TIMED_OUT
+                if isinstance(exc, TimeoutError)
+                else LifecycleState.FAILED
+            )
+            try:
                 state.action.terminal(
-                    LifecycleState.FAILED,
+                    lifecycle,
                     remote_pid=state.remote_pid,
-                    capture_status="captured",
+                    capture_status="captured"
+                    if state.remote_pid is not None
+                    else "missing",
+                    cancelled=cancelled,
                     error_type=type(exc).__name__,
                 )
-                if (
-                    state.awaiting_exit
-                    and state.run_dir
-                    and not isinstance(exc, SSHRemoteOutcomeUncertain)
-                ):
-                    raise SSHRemoteOutcomeUncertain(
-                        state.remote_pid, state.run_dir
-                    ) from exc
+            except Exception as audit_error:
+                # A failed terminal write must not turn an unconfirmed launch
+                # into a releasable fence or replace task cancellation.
+                logger.exception("Could not record SSH progress terminal event")
+                exc.add_note(
+                    f"Terminal trace write failed: {type(audit_error).__name__}"
+                )
+            if (
+                state.awaiting_exit
+                and state.run_dir
+                and not isinstance(exc, SSHRemoteOutcomeUncertain)
+            ):
+                uncertain = SSHRemoteOutcomeUncertain(state.remote_pid, state.run_dir)
+                if cancelled:
+                    raise exc from uncertain
+                raise uncertain from exc
             raise
         finally:
             state = state or _PROGRESS_STATE.get()
@@ -527,6 +538,7 @@ class SSHExecutor:
                 trace_recorder=self.trace_recorder,
             )
 
+        progress.terminal_attributes["command_digest"] = self._digest(command)
         progress.record(
             LifecycleState.REQUESTED,
             command_digest=self._digest(command),
@@ -553,6 +565,7 @@ class SSHExecutor:
                 exit_code=mkd.exit_code or 1,
             )
         run_dir = mkd.stdout.strip()
+        progress.terminal_attributes["remote_run_dir"] = run_dir
         out_file = f"{run_dir}/out"
         rc_file = f"{run_dir}/rc"
         state = _PROGRESS_STATE.get()
@@ -562,7 +575,7 @@ class SSHExecutor:
 
         escaped = command.replace("'", "'\\''")
         bg_cmd = (
-            f"nohup sh -c '{escaped}; echo $? > {rc_file}'"
+            f"nohup sh -c '(\n{escaped}\n); echo $? > {rc_file}'"
             f" > {out_file} 2>&1 & echo {_PID_SENTINEL}$!"
         )
         launch = await child().run(
@@ -595,16 +608,7 @@ class SSHExecutor:
         consecutive_ssh_failures = 0
 
         while True:
-            try:
-                await asyncio.sleep(poll_interval)
-            except asyncio.CancelledError:
-                progress.terminal(
-                    LifecycleState.CANCELLED,
-                    remote_pid=pid,
-                    capture_status="captured",
-                    cancelled=True,
-                )
-                raise
+            await asyncio.sleep(poll_interval)
             elapsed += poll_interval
 
             done_check = await child().run(

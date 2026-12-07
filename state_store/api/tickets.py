@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import hashlib
 import logging
-import os
 import secrets
 from datetime import datetime, timezone
 
@@ -657,6 +657,10 @@ def release_host_bindings_launch_fence(
         ).model_dump(mode="json")
     except TicketNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TraceStoreWriteError as exc:
+        raise HTTPException(
+            status_code=503, detail="release audit could not be persisted"
+        ) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except LaunchFenceConflict as exc:
@@ -683,7 +687,7 @@ def reconcile_release_host_bindings_launch_fence(
     principal = _get_principal(request)
     if principal.kind != "service":
         raise HTTPException(status_code=403, detail="service authentication required")
-    secret = os.environ.get("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "")
+    secret = request.app.state.fence_reconciler_token
     presented = request.headers.get("X-Fence-Reconciler-Token", "")
     if not secret or not secrets.compare_digest(secret.encode(), presented.encode()):
         raise HTTPException(status_code=403, detail="reconciler capability required")
@@ -692,6 +696,7 @@ def reconcile_release_host_bindings_launch_fence(
         return store.release_host_bindings_launch_fence(
             ticket_id,
             launch_id=launch_id,
+            reconciler_id=hashlib.sha256(secret.encode()).hexdigest()[:16],
             resolution=body.resolution,
             resolution_reference=body.resolution_reference,
             session_id=session_id,

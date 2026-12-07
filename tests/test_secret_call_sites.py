@@ -84,7 +84,7 @@ class TestSSHStdinData:
 class TestV2EnvFile:
     """benchmark-runner env vars go through env-file, not -e flags."""
 
-    async def test_password_not_in_ssh_command(self) -> None:
+    async def test_password_not_in_ssh_command(self, monkeypatch) -> None:
         """KUBEADMIN_PASSWORD must not appear in any SSH command string."""
         import agents.benchmark.server as server
 
@@ -142,14 +142,23 @@ class TestV2EnvFile:
             == "benchmark-runner",
             validate_runfile=AsyncMock(return_value={"valid": True}),
         )
+        monkeypatch.setenv("TICKET_ID", "PERF-ENV-FILE")
+        monkeypatch.setattr(
+            server, "_claim_host_bindings_launch_fence", AsyncMock(return_value=None)
+        )
+        monkeypatch.setattr(
+            server, "_release_host_bindings_launch_fence", AsyncMock(return_value=None)
+        )
         server._ticket = {
-            "custom_fields": {"directives": {"harness": "benchmark-runner"}}
+            "id": "PERF-ENV-FILE",
+            "status": "executing_benchmark",
+            "custom_fields": {"directives": {"harness": "benchmark-runner"}},
         }
 
         with patch(
             "agents.server_utils.assert_ticket_active",
             new_callable=AsyncMock,
-            return_value={"status": "ok"},
+            return_value=server._ticket,
         ):
             try:
                 await server.execute_benchmark(

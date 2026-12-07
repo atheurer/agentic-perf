@@ -13,7 +13,11 @@ from state_store.store import TicketStore
 
 @pytest.fixture
 def store(tmp_path):
-    return TicketStore(persist_dir=tmp_path)
+    from state_store.audit import AuditLog
+
+    return TicketStore(
+        persist_dir=tmp_path, audit_log=AuditLog(tmp_path / "audit.jsonl")
+    )
 
 
 @pytest.fixture
@@ -597,3 +601,33 @@ def test_active_fence_rejects_concurrent_claims_and_allows_attempt_retry(
     claim("attempt-c")
     with pytest.raises(HostBindingsChangedError):
         claim("attempt-d")
+
+
+def test_owner_release_requires_audit(store, monkeypatch):
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+    from state_store.trace_store import TraceStoreWriteError
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(summary="owner release", description="audit unavailable")
+    )
+    store.claim_host_bindings_launch_fence(
+        ticket.id,
+        launch_id="launch",
+        validation_id="val",
+        claim_token="owner",
+        expected_fingerprint=host_bindings_fingerprint({}),
+        expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
+    )
+    monkeypatch.setattr(store, "_audit", None)
+    with pytest.raises(TraceStoreWriteError):
+        store.release_host_bindings_launch_fence(
+            ticket.id, launch_id="launch", claim_token="owner"
+        )
+    assert (
+        store.get_ticket(ticket.id).custom_fields["host_bindings_launch_fence"][
+            "launch_id"
+        ]
+        == "launch"
+    )

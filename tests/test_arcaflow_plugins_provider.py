@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import patch
 
@@ -627,3 +628,95 @@ async def test_legacy_no_changes_ticket_catalog_does_not_start_podman(
     )
     assert model == EXECUTION_MODEL_DIRECT
     start.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "opt_in,policy,expected",
+    [
+        (True, "allow", True),
+        (False, "allow", False),
+        (True, "no_changes", False),
+        (True, "ticketless", False),
+        (True, "malformed", False),
+        (True, "cancel", True),
+    ],
+)
+async def test_local_schema_deployment_policy(
+    monkeypatch, tmp_path, opt_in, policy, expected
+):
+    from unittest.mock import AsyncMock
+
+    import agents.server_utils as utils
+    from providers.skills import arcaflow_plugins as plugins
+    from tests.conftest import InMemoryLaunchFenceClient
+
+    monkeypatch.setenv("AGENTIC_PERF_ARCAFLOW_LOCAL_SCHEMA_DISCOVERY", str(int(opt_in)))
+    ticket = {
+        "id": "ticket",
+        "custom_fields": {
+            "directives": {
+                "ssh_key_management": "no_changes"
+                if policy == "no_changes"
+                else "allow"
+            }
+        },
+    }
+    if policy == "malformed":
+        ticket["custom_fields"] = None
+    monkeypatch.delenv("TICKET_ID", raising=False)
+    monkeypatch.setattr(utils, "fetch_ticket", AsyncMock(return_value=ticket))
+    InMemoryLaunchFenceClient.reset()
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+    provider = utils.build_skill_provider(
+        ticket_id=None if policy == "ticketless" else "ticket"
+    ).get_provider("arcaflow-plugins")
+    provider._schema_cache = plugins.PluginSchemaCache(tmp_path)
+    monkeypatch.setattr(
+        provider,
+        "_discover_from_quay",
+        AsyncMock(return_value={"arcaflow-plugin-fio": "v1"}),
+    )
+    monkeypatch.setattr(plugins.shutil, "which", lambda _: "podman")
+    calls = []
+
+    async def start(self, argv, *, mutating=False):
+        assert mutating
+        assert "ticket" in InMemoryLaunchFenceClient.fences
+        calls.append(argv)
+        if policy == "cancel":
+            raise asyncio.CancelledError
+        proc = AsyncMock()
+        proc.returncode = 0 if "-s" in argv else 1
+        proc.communicate.return_value = (
+            (b'{"title":"IO"}', b"")
+            if proc.returncode == 0
+            else (b"", b"Steps: ['io']")
+        )
+        return proc
+
+    monkeypatch.setattr(plugins.AuditedSubprocessRunner, "start", start)
+    if policy == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await provider._refresh_catalog()
+        assert "ticket" in InMemoryLaunchFenceClient.fences
+        return
+    await provider._refresh_catalog()
+    assert provider._catalog["arcaflow-fio"]["schemas"] == (
+        {"io": {"title": "IO"}} if expected else {}
+    )
+    assert len(calls) == (2 if expected else 0)
+    assert not InMemoryLaunchFenceClient.fences
+
+
+async def test_local_schema_requires_trace(monkeypatch):
+    from providers.execution.subprocess import TraceDeliveryError
+    from providers.skills import arcaflow_plugins as plugins
+
+    monkeypatch.setattr(plugins.shutil, "which", lambda _: "podman")
+    monkeypatch.setattr(
+        "providers.execution.subprocess.current_trace_context", lambda: None
+    )
+    with pytest.raises(TraceDeliveryError, match="trace context"):
+        await plugins.discover_plugin_schema("image")

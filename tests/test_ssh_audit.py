@@ -79,6 +79,8 @@ async def test_progress_missing_pid_records_closed_failure(tmp_path: Path) -> No
     progress = [event for event in events if event.action.phase == "ssh_progress"]
     assert progress[-1].lifecycle.state == LifecycleState.FAILED
     assert progress[-1].attributes["capture_status"] == "missing"
+    assert progress[-1].attributes["remote_run_dir"] == "/tmp/run"
+    assert progress[-1].attributes["command_digest"] == executor._digest("command")
 
 
 async def test_progress_poll_loss_closes_parent_failure() -> None:
@@ -783,14 +785,25 @@ async def test_progress_collection_failures_still_attempt_cleanup(failure: str) 
     assert "rm -rf /tmp/run" in commands
 
 
-async def test_progress_post_launch_cancellation_preserves_capture() -> None:
+@pytest.mark.parametrize("terminal_write_fails", [False, True])
+async def test_progress_post_launch_cancellation_preserves_capture(
+    terminal_write_fails: bool,
+) -> None:
     """Cancellation preserves the capture directory for remote reconciliation."""
     events: list[object] = []
+
+    class Recorder:
+        def record_critical(self, event):
+            events.append(event)
+            if (
+                terminal_write_fails
+                and event.lifecycle.state == LifecycleState.CANCELLED
+            ):
+                raise OSError("trace unavailable")
+
     executor = SSHExecutor(
         trace_context=new_trace_context(ticket_id="PERF-SSH"),
-        trace_recorder=type(
-            "Recorder", (), {"record_critical": lambda _, event: events.append(event)}
-        )(),
+        trace_recorder=Recorder(),
     )
     replies = iter([SSHResult("/tmp/run\n", "", 0), SSHResult("__PID:9\n", "", 0)])
     commands: list[str] = []

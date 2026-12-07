@@ -27,6 +27,7 @@ from agents.mcp_audit import create_ticket_mcp
 from agents.server_utils import (
     HostBindingsLaunchFenceClaimRejected,
     HostBindingsLaunchFenceClaimUncertain,
+    HostBindingsLaunchFenceReleaseRejected,
     HostBindingsLaunchFenceReleaseUncertain,
     fetch_ticket,
     launch_fence_claim_uncertain_message,
@@ -223,8 +224,25 @@ async def get_plugin_schema(
             harness=_ARCAFLOW_PLUGIN_OWNER,
             ticket_id=fence_ticket_id or None,
             validation_id=fence_operation_id,
-        ):
-            result = await _ssh.run(target, cmd, timeout=120)
+            retain_on_error=SSHRemoteOutcomeUncertain.requires_reconciliation,
+        ) as fence:
+            result = await _ssh.run_with_progress(
+                target, cmd, poll_interval=1, timeout=120, mutating=True
+            )
+    except SSHRemoteOutcomeUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "remote_pid": exc.pid,
+                "remote_run_dir": exc.run_dir,
+                "launch_fence_id": fence.launch_id,
+                "message": launch_fence_retained_note(
+                    fence.ticket_id, fence.launch_id, "SSH"
+                )
+                if fence.launch_id
+                else str(exc),
+            }
+        )
     except HostBindingsLaunchFenceClaimRejected as exc:
         payload: dict[str, Any] = {
             "status": "rejected",
@@ -245,6 +263,8 @@ async def get_plugin_schema(
                 ),
             }
         )
+    except HostBindingsLaunchFenceReleaseRejected as exc:
+        return json.dumps({"status": "indeterminate", **exc.details()})
     except HostBindingsLaunchFenceReleaseUncertain as exc:
         return json.dumps(
             {
@@ -267,7 +287,7 @@ async def get_plugin_schema(
         return json.dumps(
             {
                 "error": (f"Failed to query plugin schema (exit {result.exit_code})"),
-                "stderr": result.stderr[:500] if result.stderr else "",
+                "stderr": (result.stderr or result.stdout or "")[:500],
                 "hint": (
                     "The plugin image may not exist or may not "
                     "support --schema. Check the image ref."
@@ -578,6 +598,8 @@ async def execute_arcaflow_plugin(
                 ),
             }
         )
+    except HostBindingsLaunchFenceReleaseRejected as exc:
+        return json.dumps({"status": "indeterminate", **exc.details()})
     except HostBindingsLaunchFenceReleaseUncertain as exc:
         return json.dumps(
             {

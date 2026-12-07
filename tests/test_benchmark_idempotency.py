@@ -165,7 +165,9 @@ def _crucible_fixture(
                         raise asyncio.CancelledError()
                     if claim_lost[0]:
                         claim_lost[0] -= 1
-                        raise ConnectionError("claim committed, response lost")
+                        from providers.execution.http import AmbiguousHTTPReplayError
+
+                        raise AmbiguousHTTPReplayError("claim committed, response lost")
             if "/transition" in str(url):
                 calls.append(("pause", payload))
             return self
@@ -1445,7 +1447,11 @@ async def _setup_retry_ticket(
             for number, state in enumerate(("failed", "completed"), 1)
         ],
     )
-    store = TicketStore(persist_dir=tmp_path / "tickets")
+    from state_store.audit import AuditLog
+
+    store = TicketStore(
+        persist_dir=tmp_path / "tickets", audit_log=AuditLog(tmp_path / "audit.jsonl")
+    )
     ticket = store.create_ticket(CreateTicketRequest(summary="Retry", description=""))
     fields = ticket.custom_fields
     fields.update(benchmark_server._ticket["custom_fields"])
@@ -3485,3 +3491,93 @@ async def test_stale_claim_revalidates_without_releasing_another_fence(
     assert rejected.value.launch_id is None
     assert "reconcile-release" not in str(rejected.value)
     post.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 409, 422, 408, 429, 503])
+async def test_launch_release_http_classification(monkeypatch, status):
+    from tests.conftest import FenceTestResponse, InMemoryLaunchFenceClient
+
+    delete = AsyncMock(return_value=FenceTestResponse(status))
+    monkeypatch.setattr(InMemoryLaunchFenceClient, "delete", delete)
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+    retryable = status in (408, 429, 503)
+    with pytest.raises(
+        server_utils.HostBindingsLaunchFenceReleaseUncertain
+        if retryable
+        else server_utils.HostBindingsLaunchFenceReleaseRejected
+    ):
+        await server_utils.release_host_bindings_launch_fence(
+            "ticket", "launch", claim_token="owner"
+        )
+    assert delete.await_count == (2 if retryable else 1)
+
+
+async def test_committed_claim_replayed_through_audited_transport(monkeypatch):
+    import httpx
+
+    from providers.execution import AuditedAsyncHTTPClient
+    from providers.tracing import new_trace_context
+
+    posts = []
+
+    def transport(request):
+        posts.append(json.loads(request.content))
+        if len(posts) == 1:
+            raise httpx.ReadTimeout("response lost after commit", request=request)
+        assert posts[1] == posts[0]
+        return httpx.Response(200)
+
+    monkeypatch.setattr(
+        "providers.execution.http.current_trace_context",
+        lambda: new_trace_context(ticket_id="ticket"),
+    )
+    client = AuditedAsyncHTTPClient(
+        transport=httpx.MockTransport(transport), emit=AsyncMock()
+    )
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", lambda **kwargs: client
+    )
+    assert (
+        await server_utils.claim_host_bindings_launch_fence(
+            "ticket", "val", {"custom_fields": {}}, "launch"
+        )
+        is None
+    )
+    assert len(posts) == 2
+
+
+async def test_rejected_release_keeps_monitoring_without_retry(tmp_path, monkeypatch):
+    from providers import execution
+    from tests.conftest import FenceTestResponse
+
+    _crucible_fixture(tmp_path, monkeypatch)
+    delete = AsyncMock(return_value=FenceTestResponse(403))
+    monkeypatch.setattr(execution.AuditedAsyncHTTPClient, "delete", delete)
+    result = await _execute()
+    assert result["status"] == "completed"
+    assert result["crucible_mcp_job_id"] == "mcp-job-1"
+    assert result["launch_fence_cleanup"] == "rejected"
+    delete.assert_awaited_once()
+
+
+async def test_early_release_rejection_propagates_once():
+    rejected = server_utils.HostBindingsLaunchFenceReleaseRejected("launch", 403)
+    release = AsyncMock(side_effect=rejected)
+    observed = []
+    with pytest.raises(server_utils.HostBindingsLaunchFenceReleaseRejected):
+        async with server_utils.ticket_launch_fence(
+            {"id": "ticket", "custom_fields": {}},
+            operation_id="op",
+            harness="demo",
+            claim=AsyncMock(return_value=None),
+            release=release,
+        ) as handle:
+            try:
+                await handle.release()
+            except server_utils.HostBindingsLaunchFenceReleaseRejected as exc:
+                observed.append(exc)
+                raise
+    assert observed == [rejected]
+    release.assert_awaited_once()

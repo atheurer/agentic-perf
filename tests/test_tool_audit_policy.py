@@ -184,7 +184,13 @@ def _side_effect_category(path: str, call: str) -> str | None:
         token in lowered for token in ("call_tool", "call_internal_tool", "fastmcp")
     ):
         return "mcp"
-    if "ssh" in lowered and leaf in {"run", "copy_to", "copy_from", "connect"}:
+    if "ssh" in lowered and leaf in {
+        "run",
+        "run_with_progress",
+        "copy_to",
+        "copy_from",
+        "connect",
+    }:
         return "ssh"
     # Resource discovery is generally a cloud-resource boundary, but this
     # exact helper performs a state-store POST when a named device is

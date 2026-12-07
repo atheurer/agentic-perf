@@ -6,6 +6,7 @@ import re
 import shutil
 import time
 from ast import literal_eval
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +109,7 @@ async def discover_plugin_schema(
             "--json-schema",
             "input",
         ],
+        mutating=True,
     )
     stdout, stderr = await proc.communicate()
     combined = stdout.decode(errors="replace") + stderr.decode(errors="replace")
@@ -155,6 +157,7 @@ async def discover_plugin_schema(
                 "--json-schema",
                 "input",
             ],
+            mutating=True,
         )
         stdout, _ = await proc.communicate()
         if proc.returncode == 0 and stdout.strip():
@@ -555,6 +558,9 @@ class ArcaflowPluginSkillProvider(SkillProvider):
         schema_cache_dir: Path | None = None,
         discover_schemas: bool = False,
         mcp_client: Any | None = None,
+        schema_discovery: Callable[
+            [str], Awaitable[dict[str, Any]]
+        ] = discover_plugin_schema,
     ) -> None:
         self._cache_ttl = cache_ttl
         self._catalog: dict[str, dict[str, Any]] = {}
@@ -564,6 +570,7 @@ class ArcaflowPluginSkillProvider(SkillProvider):
             schema_cache_dir or _DEFAULT_SCHEMA_CACHE_DIR
         )
         self._discover_schemas = discover_schemas
+        self._schema_discovery = schema_discovery
         self._repo_orgs: dict[str, str] = {}
         self._mcp_client = mcp_client
 
@@ -610,7 +617,7 @@ class ArcaflowPluginSkillProvider(SkillProvider):
             # Check schema cache, discover if needed
             discovered = self._schema_cache.get(repo_name, version)
             if discovered is None and self._discover_schemas:
-                discovered = await discover_plugin_schema(image_ref)
+                discovered = await self._schema_discovery(image_ref)
                 if discovered.get("steps"):
                     self._schema_cache.put(repo_name, version, discovered)
 

@@ -2222,6 +2222,7 @@ class TicketStore:
         claim_token: str | None = None,
         resolution: str = "owner_released",
         resolution_reference: str | None = None,
+        reconciler_id: str | None = None,
         session_id: uuid.UUID | None = None,
         epoch: int | None = None,
         claim_id: str | None = None,
@@ -2254,16 +2255,19 @@ class TicketStore:
                     hashlib.sha256(claim_token.encode()).hexdigest(),
                 ):
                     raise PermissionError("launch fence claim token mismatch")
-            else:
-                # Record the authorization before changing the ticket. A failed
-                # ticket write can leave an authorized release pending retry.
-                if self._audit is None:
-                    raise RuntimeError("reconciliation requires a durable audit log")
-                self._audit.log_required(
-                    "host_bindings_launch_fence_reconcile_authorized",
-                    ticket_id,
-                    details,
-                )
+            if reconciler_id:
+                details["reconciler_id"] = reconciler_id
+            if self._audit is None:
+                from .trace_store import TraceStoreWriteError
+
+                raise TraceStoreWriteError("fence release requires a durable audit log")
+            self._audit.log_required(
+                "host_bindings_launch_fence_reconcile_authorized"
+                if resolution_reference is not None
+                else "host_bindings_launch_fence_owner_release_authorized",
+                ticket_id,
+                details,
+            )
             working = ticket.model_copy(deep=True)
             working.custom_fields.pop("host_bindings_launch_fence", None)
             working.updated_at = datetime.now(timezone.utc)
@@ -3911,51 +3915,52 @@ class TicketStore:
             if ticket_id not in self._tickets:
                 raise TicketNotFound(f"Ticket {ticket_id} not found")
             ticket = self._tickets[ticket_id]
+            if "host_bindings_launch_fence" in ticket.custom_fields:
+                raise ValueError("Ticket holds an active launch fence")
             if ticket.status != TicketStatus.CLOSED:
                 raise ValueError(
                     f"Ticket {ticket_id} is {ticket.status.value}, not closed. "
                     "Only closed tickets can be archived."
                 )
-        filesystem = self._filesystem(ticket_id)
-        filesystem.mkdir("archive/tickets")
-        archived = []
+            filesystem = self._filesystem(ticket_id)
+            filesystem.mkdir("archive/tickets")
+            archived = []
 
-        from paths import LOG_DIR
+            from paths import LOG_DIR
 
-        log_path = LOG_DIR / f"{ticket_id}.jsonl"
-        if log_path.exists():
-            filesystem.mkdir("archive/logs")
-            # Logs are outside the ticket persistence root.  Their move remains
-            # explicitly scoped and emits only ticket-owned logical references.
-            log_filesystem = AuditedFilesystem(
-                RootedPath(LOG_DIR.parent, "ticket"),
-                ticket_id=ticket_id,
-                emit=(
-                    self._trace_store.insert_event_result
-                    if self._trace_store
-                    else durable_filesystem_emitter()
-                ),
-                critical=True,
-            )
-            log_filesystem.rename(
-                f"logs/{ticket_id}.jsonl", f"archive/logs/{ticket_id}.jsonl"
-            )
-            archived.append(f"ticket://archive/logs/{ticket_id}.jsonl")
+            log_path = LOG_DIR / f"{ticket_id}.jsonl"
+            if log_path.exists():
+                filesystem.mkdir("archive/logs")
+                # Logs are outside the ticket persistence root.  Their move remains
+                # explicitly scoped and emits only ticket-owned logical references.
+                log_filesystem = AuditedFilesystem(
+                    RootedPath(LOG_DIR.parent, "ticket"),
+                    ticket_id=ticket_id,
+                    emit=(
+                        self._trace_store.insert_event_result
+                        if self._trace_store
+                        else durable_filesystem_emitter()
+                    ),
+                    critical=True,
+                )
+                log_filesystem.rename(
+                    f"logs/{ticket_id}.jsonl", f"archive/logs/{ticket_id}.jsonl"
+                )
+                archived.append(f"ticket://archive/logs/{ticket_id}.jsonl")
 
-        # Move the durable ticket record last.  If an earlier companion move
-        # fails, restart still loads the ticket and can safely retry archive.
-        ticket_path = self._persist_dir / f"{ticket_id}.json"
-        if ticket_path.exists():
-            filesystem.rename(
-                f"{self._persist_dir.name}/{ticket_id}.json",
-                f"archive/tickets/{ticket_id}.json",
-            )
-            archived.insert(0, f"ticket://archive/tickets/{ticket_id}.json")
+            # Move the durable ticket record last.  If an earlier companion move
+            # fails, restart still loads the ticket and can safely retry archive.
+            ticket_path = self._persist_dir / f"{ticket_id}.json"
+            if ticket_path.exists():
+                filesystem.rename(
+                    f"{self._persist_dir.name}/{ticket_id}.json",
+                    f"archive/tickets/{ticket_id}.json",
+                )
+                archived.insert(0, f"ticket://archive/tickets/{ticket_id}.json")
 
-        # Keep the closed ticket reachable if any durable move fails.  This is
-        # intentionally after both moves, so a primary archive failure is not
-        # hidden by an in-memory deletion.
-        with self._lock:
+            # Keep the closed ticket reachable if any durable move fails.  This is
+            # intentionally after both moves, so a primary archive failure is not
+            # hidden by an in-memory deletion.
             self._tickets.pop(ticket_id, None)
             self._unregister_ticket_id(ticket_id)
 

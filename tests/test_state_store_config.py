@@ -385,3 +385,16 @@ def test_strict_loader_does_not_change_tolerant_callers(
     assert _load_config_file() == {}
     with pytest.raises(ConfigFileError):
         _load_config_file(strict=True)
+
+
+def test_reconciler_token_configuration(monkeypatch, caplog):
+    import state_store.main as main
+
+    monkeypatch.setenv("AGENTIC_PERF_API_TOKEN", "shared")
+    monkeypatch.setenv("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "shared")
+    with pytest.raises(ValueError, match="must differ"):
+        main.create_app(initialize_immediately=True)
+    monkeypatch.delenv("AGENTIC_PERF_FENCE_RECONCILER_TOKEN")
+    app = main.create_app(initialize_immediately=True)
+    assert not app.state.fence_reconciler_token
+    assert "reconciliation is disabled" in caplog.text

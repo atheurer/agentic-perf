@@ -143,7 +143,9 @@ Use the service API for this procedure. There is no CLI release command.
    conflict also returns that ID in `detail.active_launch_id`.
 2. Check the controller or workflow engine using the idempotency key, job ID,
    workflow ID, or remote PID and run directory in the operation evidence.
-   Record the verified outcome. Keep the fence held while the outcome is unknown.
+   For SSH, match the PID start time and capture directory contents (including
+   the exit-status file) to the launch time and command digest in the trace.
+   A live PID alone can belong to a different process. Record the verified outcome. Keep the fence held while the outcome is unknown.
 3. POST to the reconcile-release URL above with the service bearer token and
    the separate `X-Fence-Reconciler-Token` capability. Configure its value
    through `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` on the state-store process

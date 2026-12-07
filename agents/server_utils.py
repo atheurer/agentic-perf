@@ -251,6 +251,31 @@ def build_skill_provider(
     if source_url is None:
         source_url = _configured_crucible_source_repo_url()
 
+    trusted_ticket_id = ticket_id or os.environ.get("TICKET_ID", "")
+
+    async def local_schema_discovery(image_ref: str) -> dict[str, Any]:
+        from providers.skills.arcaflow_plugins import discover_plugin_schema
+
+        ticket = await fetch_ticket(trusted_ticket_id)
+        fields = (ticket or {}).get("custom_fields")
+        if not isinstance(fields, dict) or restricts_ssh_keys(fields):
+            return {}
+        operation = launch_operation_identity(
+            ticket_id=trusted_ticket_id,
+            harness="arcaflow-plugins",
+            operation_type="arcaflow-schema",
+            controller="localhost",
+            extra={"local_schema_image": image_ref},
+        )
+        async with ticket_launch_fence(
+            ticket,
+            ticket_id=trusted_ticket_id,
+            operation_id=operation,
+            harness="arcaflow-plugins",
+            retain_on_error=lambda exc: isinstance(exc, asyncio.CancelledError),
+        ):
+            return await discover_plugin_schema(image_ref)
+
     harnesses: dict[str, Any] = {
         "kube-burner": KubeBurnerSkillProvider(),
         "k8s-netperf": K8sNetperfSkillProvider(),
@@ -261,6 +286,9 @@ def build_skill_provider(
         "forge": ForgeSkillProvider(),
         "arcaflow-plugins": ArcaflowPluginSkillProvider(
             mcp_client=arcaflow_mcp_client,
+            discover_schemas=bool(trusted_ticket_id)
+            and os.environ.get("AGENTIC_PERF_ARCAFLOW_LOCAL_SCHEMA_DISCOVERY") == "1",
+            schema_discovery=local_schema_discovery,
         ),
     }
     # arcaflow-workflows uses the same catalog/discovery as
@@ -268,7 +296,6 @@ def build_skill_provider(
     # workflow engine instead of direct podman execution.
     harnesses["arcaflow-workflows"] = harnesses["arcaflow-plugins"]
 
-    trusted_ticket_id = ticket_id or os.environ.get("TICKET_ID", "")
     source_epoch = None
     if trusted_ticket_id:
         from paths import SKILL_SOURCE_EPOCH_DIR
@@ -2965,6 +2992,24 @@ class HostBindingsLaunchFenceClaimUncertain(RuntimeError):
         self.launch_id = launch_id
 
 
+class HostBindingsLaunchFenceReleaseRejected(RuntimeError):
+    """The server definitively refused this owner's release request."""
+
+    def __init__(self, launch_id: str, status: int) -> None:
+        self.launch_id = launch_id
+        super().__init__(
+            f"Release of launch fence {launch_id} rejected (HTTP {status})."
+        )
+
+    def details(self) -> dict[str, str]:
+        return {
+            "reason_code": "host_bindings_launch_fence_release_rejected",
+            "launch_fence_id": self.launch_id,
+            "launch_fence_cleanup": "rejected",
+            "message": str(self),
+        }
+
+
 class HostBindingsLaunchFenceReleaseUncertain(RuntimeError):
     """The fence release may have committed, but its response is unconfirmed."""
 
@@ -3097,7 +3142,7 @@ async def claim_host_bindings_launch_fence(
             for _attempt in range(2):
                 try:
                     response = await client.post(url, json=payload)
-                except (httpx.TransportError, ConnectionError, TimeoutError) as exc:
+                except (httpx.RequestError, ConnectionError, TimeoutError) as exc:
                     last_error = exc
                     continue
                 if response.status_code == 409:
@@ -3168,10 +3213,18 @@ async def release_host_bindings_launch_fence(
                 response = await client.delete(
                     url, headers={"X-Launch-Claim-Token": claim_token}
                 )
-                response.raise_for_status()
-                return
-            except Exception as exc:
+            except (httpx.RequestError, ConnectionError, TimeoutError) as exc:
                 last_error = exc
+                continue
+            if response.status_code in (408, 429) or response.status_code >= 500:
+                last_error = RuntimeError(f"HTTP {response.status_code}")
+                continue
+            if 400 <= response.status_code < 500:
+                raise HostBindingsLaunchFenceReleaseRejected(
+                    launch_id, response.status_code
+                )
+            response.raise_for_status()
+            return
     raise HostBindingsLaunchFenceReleaseUncertain(
         launch_id,
         f"Could not confirm release of launch fence {launch_id} "
@@ -3272,6 +3325,7 @@ async def ticket_launch_fence(
         operation_id=operation_id,
         held=False,
         release_unconfirmed=False,
+        release_rejection=None,
         retained=False,
     )
     if not effective_ticket_id:
@@ -3297,6 +3351,8 @@ async def ticket_launch_fence(
         """Release once, shielded from cancellation; True when confirmed."""
         if not handle.held:
             return True
+        if handle.release_rejection is not None:
+            raise handle.release_rejection
         release_task = asyncio.ensure_future(
             release_fn(effective_ticket_id, launch_id, claim_token=claim_token)
         )
@@ -3321,7 +3377,9 @@ async def ticket_launch_fence(
             else:
                 failure = release_task.exception()
         if failure is not None:
-            handle.release_unconfirmed = True
+            if isinstance(failure, HostBindingsLaunchFenceReleaseRejected):
+                handle.release_rejection = failure
+            handle.release_unconfirmed = handle.release_rejection is None
             logger.error(
                 "Could not release %s launch fence %s",
                 harness,
@@ -3335,6 +3393,8 @@ async def ticket_launch_fence(
                     f"({type(failure).__name__}); reconcile it before retrying.",
                 )
                 raise cancellation
+            if isinstance(failure, HostBindingsLaunchFenceReleaseRejected):
+                raise failure
             return False
         handle.held = False
         handle.release_unconfirmed = False

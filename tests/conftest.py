@@ -252,7 +252,7 @@ class MockSSHExecutor:
         return self._default
 
     async def run_with_progress(
-        self, host: str, command: str, progress_callback=None
+        self, host: str, command: str, progress_callback=None, **kwargs
     ) -> SSHResult:
         self.calls.append(
             {"method": "run_with_progress", "host": host, "command": command}
@@ -520,7 +520,9 @@ class InMemoryLaunchFenceClient:
             type(self).fences[ticket_id] = payload
             if type(self).drop_next_claim_response:
                 type(self).drop_next_claim_response = False
-                raise ConnectionError("claim committed, response lost")
+                from providers.execution.http import AmbiguousHTTPReplayError
+
+                raise AmbiguousHTTPReplayError("claim committed, response lost")
         return FenceTestResponse(200)
 
     async def delete(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:

@@ -51,6 +51,7 @@ from agents.server_utils import (
     FORBIDDEN_REBOOT_HOSTS,
     HostBindingsLaunchFenceClaimRejected,
     HostBindingsLaunchFenceClaimUncertain,
+    HostBindingsLaunchFenceReleaseRejected,
     HostBindingsLaunchFenceReleaseUncertain,
     _emit_context_audit_event,
     _public_context_result,
@@ -1009,13 +1010,20 @@ async def _persist_validated_runfile(
 
 
 _HARNESS_ALLOWED_BINARIES: dict[str, frozenset[str]] = {
-    "crucible": frozenset({"crucible", "/usr/local/bin/crucible"}),
+    "crucible": frozenset(
+        {
+            "crucible",
+            "/usr/local/bin/crucible",
+            "/usr/bin/crucible",
+            "/opt/crucible/bin/crucible",
+        }
+    ),
     "zathras": frozenset({"burden", "/opt/zathras/bin/burden"}),
     "kube-burner": frozenset({"kube-burner"}),
     "vstorm": frozenset({"vstorm", "/opt/vstorm/vstorm"}),
     "forge": frozenset({"run_cli", "/opt/forge/bin/run_cli"}),
-    "clusterbuster": frozenset({"clusterbuster"}),
-    "k8s-netperf": frozenset({"k8s-netperf"}),
+    "clusterbuster": frozenset({"clusterbuster", "/opt/clusterbuster/clusterbuster"}),
+    "k8s-netperf": frozenset({"k8s-netperf", "/usr/local/bin/k8s-netperf"}),
 }
 
 # Reject every shell control/grouping/redirection metacharacter, including a
@@ -3946,7 +3954,8 @@ async def setup_passwordless_ssh(
             validation_id=fence_operation_id,
             claim=_claim_host_bindings_launch_fence,
             release=_release_host_bindings_launch_fence,
-        ):
+            retain_on_error=SSHRemoteOutcomeUncertain.requires_reconciliation,
+        ) as fence:
             for target, ssh_host in inaccessible:
                 if refusal := await ssh_key_policy_refresh_rejection(
                     harness,
@@ -3957,12 +3966,18 @@ async def setup_passwordless_ssh(
                     if results:
                         payload["results"] = results
                     return json.dumps(payload)
-                inject = await _ssh.run(ssh_host, inject_command)
+                inject = await _ssh.run_with_progress(
+                    ssh_host,
+                    inject_command,
+                    poll_interval=1,
+                    timeout=300,
+                    mutating=True,
+                )
                 if inject.exit_code != 0:
                     results[target] = {
                         "status": "failed",
                         "reason_code": "authorization_append_failed",
-                        "message": inject.stderr,
+                        "message": inject.stderr or inject.stdout,
                     }
                     continue
 
@@ -3986,6 +4001,20 @@ async def setup_passwordless_ssh(
                     "message": _setup_status_message(status),
                 }
             )
+    except SSHRemoteOutcomeUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "remote_pid": exc.pid,
+                "remote_run_dir": exc.run_dir,
+                "launch_fence_id": fence.launch_id,
+                "message": launch_fence_retained_note(
+                    fence.ticket_id, fence.launch_id, "SSH"
+                )
+                if fence.launch_id
+                else str(exc),
+            }
+        )
     except HostBindingsLaunchFenceClaimRejected as exc:
         payload: dict[str, Any] = {
             "status": "rejected",
@@ -4006,6 +4035,8 @@ async def setup_passwordless_ssh(
                 ),
             }
         )
+    except HostBindingsLaunchFenceReleaseRejected as exc:
+        return json.dumps({"status": "indeterminate", **exc.details()})
     except HostBindingsLaunchFenceReleaseUncertain as exc:
         return json.dumps(
             {
@@ -6338,13 +6369,24 @@ async def execute_benchmark(
 
             if refusal := await prelaunch_policy_rejection():
                 return refusal
-            await _ssh.run(
+            key_setup = await _ssh.run_with_progress(
                 controller,
-                f"{kc} ssh-keygen -t rsa -f {template_dir}/vm-key -N '' -q 2>/dev/null;"
+                f"{kc} ssh-keygen -t rsa -f {template_dir}/vm-key -N '' -q 2>/dev/null &&"
                 f" {kc} oc create secret generic vmkeyroot"
                 f" --from-file=key={template_dir}/vm-key.pub"
                 f" -n {ns} --dry-run=client -o yaml | {kc} oc apply -f -",
+                poll_interval=1,
+                timeout=300,
+                mutating=True,
             )
+            if key_setup.exit_code:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "harness": "ioscale",
+                        "message": key_setup.stderr or key_setup.stdout,
+                    }
+                )
 
             tpl_file = "geniotest.yml" if test_type == "fio" else "vmdbtest.yml"
             data_dv = f"data-{run_uuid}"
@@ -7017,34 +7059,39 @@ async def execute_benchmark(
             run_command=run_command or "",
             run_file=run_file,
         )
-        if fence_ticket_id:
-            try:
-                fence_rejection, fence_ticket = await refresh_launch_policy()
-            except Exception:
-                logger.exception(
-                    "Could not refresh the ticket before non-Crucible launch"
-                )
-                fence_ticket = None
-                fence_rejection = {
+        if not fence_ticket_id:
+            return json.dumps(
+                {
                     "status": "rejected",
                     "reason_code": "ticket_context_unavailable",
+                    "message": "Benchmark launch requires a ticket.",
                 }
-            if fence_rejection is not None:
-                return json.dumps(fence_rejection)
-            if not isinstance(fence_ticket, dict) or not isinstance(
-                fence_ticket.get("custom_fields"), dict
-            ):
-                return json.dumps(
-                    {
-                        "status": "rejected",
-                        "reason_code": "ticket_context_unavailable",
-                        "message": (
-                            "Could not verify the ticket's host bindings and "
-                            "ssh_key_management policy before launch; no side "
-                            "effect was attempted."
-                        ),
-                    }
-                )
+            )
+        try:
+            fence_rejection, fence_ticket = await refresh_launch_policy()
+        except Exception:
+            logger.exception("Could not refresh the ticket before non-Crucible launch")
+            fence_ticket = None
+            fence_rejection = {
+                "status": "rejected",
+                "reason_code": "ticket_context_unavailable",
+            }
+        if fence_rejection is not None:
+            return json.dumps(fence_rejection)
+        if not isinstance(fence_ticket, dict) or not isinstance(
+            fence_ticket.get("custom_fields"), dict
+        ):
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "ticket_context_unavailable",
+                    "message": (
+                        "Could not verify the ticket's host bindings and "
+                        "ssh_key_management policy before launch; no side "
+                        "effect was attempted."
+                    ),
+                }
+            )
         outcome: str | None = None
         try:
             async with ticket_launch_fence(
@@ -7093,6 +7140,10 @@ async def execute_benchmark(
                     ),
                 }
             )
+        except HostBindingsLaunchFenceReleaseRejected as exc:
+            payload = json.loads(outcome) if outcome else {"status": "indeterminate"}
+            payload.update(exc.details())
+            return json.dumps(payload)
         except HostBindingsLaunchFenceReleaseUncertain as exc:
             if outcome is None:
                 cause = exc.__cause__
@@ -7361,7 +7412,10 @@ async def execute_benchmark(
                     launch_fence_ticket_id, launch_fence_id, "Crucible"
                 )
             ).strip()
-        if fence_release_unconfirmed and launch_fence_id:
+        if fence_handle and fence_handle.release_rejection:
+            response.update(fence_handle.release_rejection.details())
+            reconcile = True
+        elif fence_release_unconfirmed and launch_fence_id:
             response.setdefault("launch_fence_id", launch_fence_id)
             response["launch_fence_cleanup"] = "unconfirmed"
             response["message"] = (
@@ -7832,6 +7886,14 @@ async def execute_benchmark(
                         },
                         "indeterminate",
                     )
+                except HostBindingsLaunchFenceReleaseRejected as exc:
+                    if not boundary_completed:
+                        return await finish_execution(
+                            {"status": "indeterminate", **exc.details()},
+                            "indeterminate",
+                            reconcile=True,
+                        )
+                    # Keep monitoring the job whose ID is already durable.
                 except HostBindingsLaunchFenceReleaseUncertain as exc:
                     fence_release_unconfirmed = True
                     launch_fence_id = exc.launch_id
@@ -8013,7 +8075,10 @@ async def execute_benchmark(
 
         while True:
             if launch_fence_id and fence_release_unconfirmed:
-                await release_launch_fence()
+                try:
+                    await release_launch_fence()
+                except HostBindingsLaunchFenceReleaseRejected:
+                    fence_release_unconfirmed = False
             raw_status = await _crucible_mcp.call_tool(
                 "get_run_status", {"mcp_job_id": mcp_job_id}
             )

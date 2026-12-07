@@ -45,7 +45,8 @@ def _make_multi_user_app(tmp_path):
 
 
 @pytest.fixture()
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "trusted")
     app, user_store, deploy_token = _make_multi_user_app(tmp_path)
     return app, user_store, deploy_token
 
@@ -1235,7 +1236,6 @@ class TestHostBindingsRegistry:
             "resolution": "launch_not_started",
             "resolution_reference": "operator verification",
         }
-        monkeypatch.setenv("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "trusted")
         assert (
             admin_client.post(url + "/reconcile-release", json=reconcile).status_code
             == 403
@@ -1248,6 +1248,10 @@ class TestHostBindingsRegistry:
                 raise TraceStoreWriteError("unavailable")
 
             broken.setattr(app.state.store._audit._trace_store, "insert_event", fail)
+            owner_release = admin_client.delete(
+                url, headers={"X-Launch-Claim-Token": "attempt-final-check"}
+            )
+            assert owner_release.status_code == 503
             unavailable = admin_client.post(
                 url + "/reconcile-release",
                 json=reconcile,
@@ -1260,6 +1264,13 @@ class TestHostBindingsRegistry:
             ]["launch_id"]
             == "launch-after-final-check"
         )
+        closed = app.state.store.force_close(ticket_id)
+        assert (
+            closed.custom_fields["host_bindings_launch_fence"]["launch_id"]
+            == "launch-after-final-check"
+        )
+        archive = admin_client.delete(f"/api/v1/tickets/{ticket_id}")
+        assert archive.status_code == 409
         released = admin_client.post(
             f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/launch-after-final-check/reconcile-release",
             headers={"X-Fence-Reconciler-Token": "trusted"},
@@ -1269,6 +1280,18 @@ class TestHostBindingsRegistry:
             },
         )
         assert released.status_code == 200
+        import hashlib
+
+        audit = app.state.store._audit.read(ticket_id)
+        (authorization,) = [
+            event
+            for event in audit
+            if event["mutation"] == "host_bindings_launch_fence_reconcile_authorized"
+        ]
+        assert (
+            authorization["data"]["reconciler_id"]
+            == hashlib.sha256(b"trusted").hexdigest()[:16]
+        )
         duplicate_release = admin_client.delete(
             f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/launch-after-final-check"
         )
