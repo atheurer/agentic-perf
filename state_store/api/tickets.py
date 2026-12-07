@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from orchestrator.config import OrchestratorConfig
+from providers.benchmark_identity import ApprovalEnvelopeBindingError
 from providers.iteration_budget import DEFAULT_AGENT_ITERATIONS, STATUS_AGENT_MAP
 
 from ..auth import Principal, require_write_access
@@ -301,7 +302,19 @@ def get_ticket(ticket_id: str, request: Request):
     try:
         return store.get_ticket(ticket_id)
     except TicketNotFound as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except ApprovalEnvelopeBindingError as e:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "reason": "approval_envelope_binding_mismatch",
+                "message": (
+                    "persisted approval audit envelope is bound to a different "
+                    "ticket; the approval marker was preserved — "
+                    "investigate/recreate the approval request"
+                ),
+            },
+        ) from e
 
 
 def _iteration_limits() -> tuple[dict[str, int], int]:

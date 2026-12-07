@@ -312,6 +312,35 @@ class TestAuditEndpoint:
         assert len(data["entries"]) >= 1
         assert data["latest_seq"] >= 1
 
+    def test_misbound_approval_marker_returns_structured_conflict(self, client):
+        response = client.post(
+            "/api/v1/tickets",
+            json={"summary": "misbound approval", "description": "desc"},
+        )
+        ticket_id = response.json()["id"]
+        approval_id = "apr-" + "a" * 32
+        audit = client.app.state.audit_log
+        event = audit.prepare_event(
+            "approval_requested",
+            "other-ticket",
+            {"approval_request_id": approval_id},
+        )
+        store = client.app.state.store
+        ticket = store._tickets[ticket_id]
+        ticket.custom_fields["approval_requests"] = {
+            approval_id: {"audit_pending": {"audit": event.model_dump(mode="json")}}
+        }
+        store._persist_ticket(ticket)
+
+        response = client.get(f"/api/v1/tickets/{ticket_id}")
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert detail["reason"] == "approval_envelope_binding_mismatch"
+        assert "different ticket" in detail["message"]
+        assert "preserved" in detail["message"]
+        assert "investigate/recreate" in detail["message"]
+
     def test_audit_filter_by_ticket(self, client):
         r1 = client.post(
             "/api/v1/tickets",

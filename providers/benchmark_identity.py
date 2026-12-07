@@ -71,6 +71,10 @@ class MalformedApprovalEnvelopeError(ValueError):
         super().__init__("malformed_approval")
 
 
+class ApprovalEnvelopeBindingError(RuntimeError):
+    """A persisted approval audit envelope is bound to another identity."""
+
+
 def approval_audit_envelopes(approval: dict) -> dict[str, TraceEventV1]:
     pending = approval.get("audit_pending", {})
     if not isinstance(pending, dict) or not all(

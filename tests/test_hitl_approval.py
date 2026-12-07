@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from providers.benchmark_identity import (
+    ApprovalEnvelopeBindingError,
     MalformedApprovalEnvelopeError,
     validation_approvals,
 )
@@ -350,6 +351,30 @@ def test_approval_repair_rejects_misbound_envelopes(
                 and e.action.phase != "approval_requested"
                 for e in traces.list_events(candidate)
             )
+
+
+def test_get_ticket_preserves_marker_bound_to_another_ticket(
+    pending_approval: tuple[TicketStore, AuditLog, ApprovalRequest, dict],
+    tmp_path: Path,
+) -> None:
+    store, audit, approval, marker = pending_approval
+    ticket_id, approval_id = approval.ticket_id, approval.approval_request_id
+    misbound = {**marker, "audit": {**marker["audit"], "ticket_id": "other-ticket"}}
+    ticket = store._tickets[ticket_id]
+    ticket.custom_fields["approval_requests"][approval_id]["audit_pending"] = misbound
+    store._persist_ticket(ticket)
+
+    with pytest.raises(
+        ApprovalEnvelopeBindingError, match="pending audit envelope identity mismatch"
+    ):
+        store.get_ticket(ticket_id)
+
+    persisted = json.loads((tmp_path / f"{ticket_id}.json").read_text())
+    assert (
+        persisted["custom_fields"]["approval_requests"][approval_id]["audit_pending"]
+        == misbound
+    )
+    assert not any(e["mutation"] == "approval_requested" for e in audit.read(ticket_id))
 
 
 @pytest.mark.parametrize(

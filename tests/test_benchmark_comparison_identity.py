@@ -1111,3 +1111,18 @@ async def test_corrupt_approval_pauses_before_legacy_receipt_lookup(
     pause = client.posts[0][1]["json"]
     assert pause["status"] == "awaiting_customer_guidance"
     assert "malformed_approval" in pause["comment"]
+
+
+@pytest.mark.asyncio
+async def test_comparison_internal_error_is_not_mislabeled_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cf, _, operation = _example()
+
+    def fail_fingerprint(_record):
+        raise ValueError("arbitrary comparison fingerprint failure")
+
+    monkeypatch.setattr(orchestrator, "comparison_fingerprint", fail_fingerprint)
+
+    with pytest.raises(ValueError, match="arbitrary comparison fingerprint failure"):
+        await _advance(monkeypatch, cf, operation)

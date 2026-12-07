@@ -15,6 +15,7 @@ from typing import Callable
 from paths import TICKET_DIR as DEFAULT_PERSIST_DIR
 from providers import package_policy
 from providers.benchmark_identity import (
+    ApprovalEnvelopeBindingError,
     MalformedApprovalEnvelopeError,
     approval_audit_envelopes,
     approval_creation_time,
@@ -992,6 +993,14 @@ class TicketStore:
                     except MalformedApprovalEnvelopeError:
                         # Keep the marker readable for inspection and rejection by consumers.
                         continue
+                    except ApprovalEnvelopeBindingError:
+                        # The marker is bound to another ticket: never repair or clear it.
+                        logger.error(
+                            "Preserving misbound approval audit marker for %s on %s",
+                            key,
+                            ticket_id,
+                        )
+                        raise
                     ticket = self._tickets[ticket_id]
             return self._upgrade_legacy_automatic_approvals(ticket)
         return ticket
@@ -2901,7 +2910,7 @@ class TicketStore:
                 or not isinstance(attributes, dict)
                 or attributes.get("approval_request_id") != approval_id
             ):
-                raise RuntimeError(
+                raise ApprovalEnvelopeBindingError(
                     f"Cannot repair approval {approval_id} on {ticket.id}: pending {kind} envelope identity mismatch"
                 )
         if "audit" in events:
