@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import time
 from typing import Any
 
@@ -36,13 +37,17 @@ _CONTAINER_STATE_FIELDS = (
 
 
 def _bounded_log_command(command: str) -> str:
-    err = "/tmp/crucible-log-$$.err"
-    return (
-        'bash -c "set +e; '
-        f"{command} 2>{err} | head -c {_MAX_LOG_BYTES}; "
-        f"rc=${{PIPESTATUS[0]}}; cat {err} >&2; rm -f {err}; "
-        '[ $rc -eq 141 ] && exit 0; exit $rc"'
+    script = (
+        'err="${TMPDIR:-/tmp}/crucible-log-$$.err"; '
+        "trap 'rm -f \"$err\"' EXIT; "
+        "set +e; "
+        f'{command} 2>"$err" | head -c {_MAX_LOG_BYTES}; '
+        "rc=${PIPESTATUS[0]}; "
+        'cat "$err" >&2; '
+        '[ "$rc" -eq 141 ] && exit 0; '
+        'exit "$rc"'
     )
+    return f"bash -c {shlex.quote(script)}"
 
 
 class CrucibleServiceProbe:
