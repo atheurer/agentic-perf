@@ -11,6 +11,7 @@ _TEST_HOME = _tempfile.mkdtemp(prefix="agentic-perf-tests-")
 _os.environ["AGENTIC_PERF_FENCE_RECONCILER_TOKEN"] = "test-only-reconciler"
 _os.environ["AGENTIC_PERF_HOME"] = _TEST_HOME
 _os.environ["AGENTIC_PERF_SECRETS"] = _os.path.join(_TEST_HOME, "secrets")
+_os.mkdir(_os.environ["AGENTIC_PERF_SECRETS"], mode=0o700)
 _os.environ["AGENTIC_PERF_SKILLS"] = _os.path.join(_TEST_HOME, "private-skills")
 _os.environ["AGENTIC_PERF_ARTIFACTS"] = _os.path.join(_TEST_HOME, "artifacts")
 
