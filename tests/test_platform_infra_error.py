@@ -1455,6 +1455,8 @@ class TestStageTunnelCoverage:
 
     @pytest.mark.asyncio
     async def test_ssh_injection_tunnel_death_unwinds(self) -> None:
+        import sys
+        from types import ModuleType
         from unittest.mock import MagicMock, patch
 
         from providers.resource.jumpstarter_provision import (
@@ -1478,11 +1480,21 @@ class TestStageTunnelCoverage:
         result = ProvisionResult(board_name="board")
         diag: list[str] = []
 
+        # The ssh driver package is an optional extra and is absent in CI:
+        # inject a fake module the way test_platform_agent.py does, so the
+        # import inside _run_provision_steps succeeds and the test reaches
+        # the ssh.run call whose tunnel death must unwind.
+        ssh_client_module = ModuleType("jumpstarter_driver_ssh.client")
+        ssh_client_module.SSHCommandRunOptions = MagicMock()  # type: ignore[attr-defined]
         reachable = MagicMock()
         with (
             patch("providers.resource.jumpstarter_provision._BOOT_WAIT", 0),
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("socket.create_connection", return_value=reachable),
+            patch.dict(
+                sys.modules,
+                {"jumpstarter_driver_ssh.client": ssh_client_module},
+            ),
         ):
             with pytest.raises(TunnelDeadError):
                 await _run_provision_steps(
