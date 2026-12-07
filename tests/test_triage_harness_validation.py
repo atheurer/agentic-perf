@@ -864,8 +864,25 @@ class TestSuiteAutoCorrection:
 
 
 @pytest.mark.asyncio
+async def test_triage_tolerates_explicit_null_directives():
+    _agent, ticket, updated_fields = await _complete_triage_result(
+        {
+            "benchmark_suite": "uperf",
+            "required_hosts": [{"roles": ["client"]}],
+            "directives": {"harness": "crucible"},
+        },
+        _make_provider(),
+        custom_fields={"directives": None},
+    )
+
+    assert ticket["status"] == "awaiting_hardware"
+    assert updated_fields["directives"]["harness"] == "crucible"
+
+
+@pytest.mark.asyncio
 async def test_no_key_changes_extracted_and_preserved():
     from agents.triage.agent import _LOCAL_TOOLS
+    from agents.triage.prompts import TRIAGE_SYSTEM_PROMPT
 
     submit = next(t for t in _LOCAL_TOOLS if t.name == "submit_triage_result")
     schema = submit.input_schema["properties"]["directives"]["properties"][
@@ -873,6 +890,9 @@ async def test_no_key_changes_extracted_and_preserved():
     ]
     assert schema["enum"] == ["no_changes"]
     assert "copying" in schema["description"]
+    assert "do not generate/replace/copy SSH keys on the controller" in (
+        TRIAGE_SYSTEM_PROMPT
+    )
     _, _, fields = await _complete_triage_result(
         {
             "benchmark_suite": "uperf",

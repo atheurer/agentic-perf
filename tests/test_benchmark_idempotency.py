@@ -43,6 +43,7 @@ def _crucible_fixture(
     fence_claim_cancel_after_commit: bool = False,
     fence_release_lost: str | None = None,
     statuses=None,
+    on_fence_claim=None,
 ):
     """Wire the real execute handler to a deterministic contract-v3 controller."""
     import paths
@@ -157,6 +158,8 @@ def _crucible_fixture(
                         return self
                     self.fences[launch_id] = payload
                     self.status_code = 200
+                    if on_fence_claim is not None:
+                        on_fence_claim()
                     if claim_cancel[0]:
                         claim_cancel[0] = False
                         raise asyncio.CancelledError()
@@ -2681,21 +2684,14 @@ async def test_step_override_preserves_key_restriction_at_execution(
     assert benchmark_server._crucible_mcp.calls == []
 
 
-@pytest.mark.parametrize("after", ["identity", "acquire", "consume"])
+@pytest.mark.parametrize("after", ["identity", "acquire", "consume", "fence"])
 async def test_launch_rechecks_new_restriction_before_each_side_effect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: str
 ) -> None:
     import providers.execution
 
-    _crucible_fixture(tmp_path, monkeypatch)
-    approval_client = providers.execution.AuditedAsyncHTTPClient
-    persisted_ticket = deepcopy(benchmark_server._ticket)
-    monkeypatch.setattr(
-        server_utils,
-        "assert_ticket_active",
-        AsyncMock(side_effect=lambda **kwargs: deepcopy(persisted_ticket)),
-    )
     observed = []
+    persisted_ticket = None
 
     def reached(stage: str) -> None:
         observed.append(stage)
@@ -2703,6 +2699,19 @@ async def test_launch_rechecks_new_restriction_before_each_side_effect(
             persisted_ticket["custom_fields"]["directives"] = {
                 "ssh_key_management": "no_changes"
             }
+
+    _crucible_fixture(
+        tmp_path,
+        monkeypatch,
+        on_fence_claim=lambda: reached("fence"),
+    )
+    approval_client = providers.execution.AuditedAsyncHTTPClient
+    persisted_ticket = deepcopy(benchmark_server._ticket)
+    monkeypatch.setattr(
+        server_utils,
+        "assert_ticket_active",
+        AsyncMock(side_effect=lambda **kwargs: deepcopy(persisted_ticket)),
+    )
 
     async def identity(controller: str) -> None:
         reached("identity")
@@ -2728,7 +2737,16 @@ async def test_launch_rechecks_new_restriction_before_each_side_effect(
     service = AsyncMock(return_value=None)
     monkeypatch.setattr(benchmark_server, "_ensure_crucible_mcp_available", service)
     assert (await _execute())["reason_code"] == "ssh_key_management_restricted"
-    stages = ["identity", "acquire", "consume"]
+    stages = ["identity", "acquire", "consume", "fence"]
     assert observed == stages[: stages.index(after) + 1]
-    service.assert_not_awaited()
-    assert benchmark_server._crucible_mcp.calls == []
+    if after == "fence":
+        # The restriction landed after the service availability check, so the
+        # post-fence policy refresh is the guard that must stop start_run.
+        service.assert_awaited_once_with(allow_start=True)
+    else:
+        service.assert_not_awaited()
+    assert [
+        name
+        for name, _arguments in benchmark_server._crucible_mcp.calls
+        if name == "start_run"
+    ] == []

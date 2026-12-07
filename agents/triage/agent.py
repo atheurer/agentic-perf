@@ -1868,7 +1868,7 @@ class TriageAgent(AgentBase):
             _known_harness_names(self._skill_provider),
         )
         requested_harnesses = set(harness_intent.required)
-        if user_directives.get("harness"):
+        if (user_directives or {}).get("harness"):
             requested_harnesses.add(
                 self._effective_harness(
                     {"harness": user_directives["harness"]},

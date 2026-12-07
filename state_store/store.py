@@ -20,7 +20,7 @@ from providers.benchmark_identity import (
     approval_creation_time,
     needs_automatic_approval_upgrade,
 )
-from providers.directives import restricts_ssh_keys
+from providers.directives import restricts_ssh_keys, ssh_key_policy_fingerprint
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -1762,6 +1762,16 @@ class TicketStore:
             if "directives" in fields:
                 if not isinstance(fields["directives"], dict):
                     raise ValueError("directives must be an object")
+                if (
+                    ticket.custom_fields.get("host_bindings_launch_fence")
+                    and not restricts_ssh_keys(ticket.custom_fields)
+                    and restricts_ssh_keys(fields)
+                ):
+                    raise ValueError(
+                        "ssh_key_management cannot be narrowed while a benchmark "
+                        "launch owns the host-bindings fence; retry after the "
+                        "launch completes or reconcile the launch."
+                    )
                 if restricts_ssh_keys(ticket.custom_fields) and not restricts_ssh_keys(
                     fields
                 ):
@@ -2044,6 +2054,7 @@ class TicketStore:
         validation_id: str,
         expected_fingerprint: str,
         expected_controller_assignment_fingerprint: str | None = None,
+        expected_directives_fingerprint: str | None = None,
         session_id: uuid.UUID | None = None,
         epoch: int | None = None,
         claim_id: str | None = None,
@@ -2073,12 +2084,23 @@ class TicketStore:
                 raise HostBindingsChangedError(
                     "ticket controller assignment changed after benchmark validation"
                 )
+            current_directives_fingerprint = ssh_key_policy_fingerprint(
+                ticket.custom_fields
+            )
+            if (
+                expected_directives_fingerprint is not None
+                and current_directives_fingerprint != expected_directives_fingerprint
+            ):
+                raise HostBindingsChangedError(
+                    "ticket SSH key policy changed after benchmark validation"
+                )
             current = ticket.custom_fields.get("host_bindings_launch_fence")
             fence = {
                 "launch_id": launch_id,
                 "validation_id": validation_id,
                 "host_bindings_fingerprint": expected_fingerprint,
                 "controller_assignment_fingerprint": current_assignment_fingerprint,
+                "directives_fingerprint": current_directives_fingerprint,
                 "claimed_at": datetime.now(timezone.utc).isoformat(),
             }
             if current:
@@ -2089,6 +2111,8 @@ class TicketStore:
                     and current.get("host_bindings_fingerprint") == expected_fingerprint
                     and current.get("controller_assignment_fingerprint")
                     == current_assignment_fingerprint
+                    and current.get("directives_fingerprint")
+                    == current_directives_fingerprint
                 ):
                     return ticket.model_copy(deep=True)
                 raise HostBindingsChangedError(
@@ -2109,6 +2133,7 @@ class TicketStore:
                     "controller_assignment_fingerprint": (
                         current_assignment_fingerprint
                     ),
+                    "directives_fingerprint": current_directives_fingerprint,
                 },
             )
             self._trace_mutation(
@@ -2121,6 +2146,7 @@ class TicketStore:
                     "controller_assignment_fingerprint": (
                         current_assignment_fingerprint
                     ),
+                    "directives_fingerprint": current_directives_fingerprint,
                 },
             )
             return working.model_copy(deep=True)

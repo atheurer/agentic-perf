@@ -20,6 +20,7 @@ in code.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 from difflib import get_close_matches
@@ -211,6 +212,36 @@ def ssh_key_rejection(harness: str, behavior: str = "") -> dict[str, str]:
         "harness": harness,
         "message": f"{behavior} Ask the ticket owner to select or upgrade to a harness with an enforced no-key mode, or create a new ticket with ssh_key_management set to allow.",
     }
+
+
+def ssh_key_capability_unverified(harness: str) -> dict[str, str]:
+    """Reject when the controller capability probe itself failed.
+
+    A transient controller/MCP outage is not evidence that the ticket policy is
+    wrong, so this guidance must not suggest relaxing ssh_key_management.
+    """
+    return {
+        "status": "rejected",
+        "reason_code": "ssh_key_capability_unverified",
+        "harness": harness,
+        "message": (
+            "Could not verify the controller's no-key launch capability before "
+            "starting; no run was started. Retry once the controller service is "
+            "reachable and healthy, or check the controller/MCP service status. "
+            "Do not relax ssh_key_management to work around a controller outage."
+        ),
+    }
+
+
+def ssh_key_policy_fingerprint(fields: dict[str, Any]) -> str:
+    """Digest the ticket's key-management policy for launch fencing.
+
+    Only the restrict/allow state is bound: unrelated directive updates during
+    the short launch fence must not invalidate an idempotent fence retry, while
+    narrowing the policy must.
+    """
+    policy = b"restricted" if restricts_ssh_keys(fields) else b"allow"
+    return hashlib.sha256(policy).hexdigest()
 
 
 def reserve_without_os_requested(directives: Any) -> bool:

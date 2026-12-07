@@ -91,6 +91,16 @@ def _directive_mappings_equal(left: dict[str, Any], right: dict[str, Any]) -> bo
     )
 
 
+def _explicit_null_directives(cf: dict[str, Any]) -> bool:
+    """Treat a persisted ``directives: null`` as "no directives".
+
+    The webhook create path can persist an explicit JSON null without running
+    API normalization. Passing that through ``normalize_directives`` raises,
+    and the poll loop would otherwise retry triage forever.
+    """
+    return "directives" in cf and cf["directives"] is None
+
+
 def _directives_for_triage(
     directives: dict[str, Any], unrecognized: list[str]
 ) -> dict[str, Any]:
@@ -4694,7 +4704,9 @@ async def _poll_loop_after_lease(
                     if status == "triage_pending":
                         cf = ticket.get("custom_fields", {})
                         raw_directives = cf.get("directives", {})
-                        if "directives" in cf or tid in normalization_delivery_states:
+                        if _explicit_null_directives(cf):
+                            normalization_delivery_states.pop(tid, None)
+                        elif "directives" in cf or tid in normalization_delivery_states:
                             try:
                                 (
                                     triage_directives,

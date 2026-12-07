@@ -55,7 +55,9 @@ def _make_mock_process(
     return proc
 
 
-async def _run_mock_benchmark(tmp_path: Path, process: MagicMock) -> dict:
+async def _run_mock_benchmark(
+    tmp_path: Path, process: MagicMock, custom_fields: dict | None = None
+) -> dict:
     from agents.benchmark import server
 
     (tmp_path / "boot-timings-test.sh").write_text("#!/bin/bash\n")
@@ -66,7 +68,7 @@ async def _run_mock_benchmark(tmp_path: Path, process: MagicMock) -> dict:
     with (
         patch.object(server, "_initialized", True),
         patch.object(server, "_repo_cache", cache),
-        patch.object(server, "_ticket", _boot_time_ticket()),
+        patch.object(server, "_ticket", _boot_time_ticket(custom_fields)),
         patch.object(harness, "_BOOT_TIME_DRAIN_TIMEOUT", 0.05),
         patch("paths.create_artifact_dir", return_value=tmp_path),
         patch("socket.create_connection", return_value=MagicMock()),
@@ -91,6 +93,19 @@ def _boot_time_ticket(
         "status": "executing_benchmark",
         "custom_fields": fields,
     }
+
+
+class TestBootTimeKeyPolicy:
+    async def test_no_changes_permits_key_free_boot_time_harness(self, tmp_path):
+        from agents.benchmark import server
+
+        assert await server._ssh_key_preflight(True, "boot-time") is None
+        result = await _run_mock_benchmark(
+            tmp_path,
+            _make_mock_process(),
+            custom_fields={"directives": {"ssh_key_management": "no_changes"}},
+        )
+        assert result["status"] == "completed"
 
 
 class TestBootTimeOutputDrain:

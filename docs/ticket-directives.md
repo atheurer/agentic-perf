@@ -7,8 +7,10 @@ use, what image to flash, and how to execute the benchmark.
 
 Directives you provide are stored under `custom_fields.directives` and take
 precedence over triage's inferred values. Omitted directives use defaults or
-are inferred from the description. The CLI has no `--directive` option; use
-the API example below (or describe the requirement in the ticket text).
+are inferred from the description. An explicit JSON `null` is treated as "no
+directives"; malformed non-null containers are rejected by the API. The CLI
+has no `--directive` option; use the API example below (or describe the
+requirement in the ticket text).
 
 ### Field placement and precedence
 
@@ -298,13 +300,23 @@ Triage extracts `ssh_key_management: no_changes` from prohibitions on generating
 replacing, copying, or authorizing SSH keys. Unknown values enforce the restriction.
 Plan steps and ticket updates must retain this restriction. Relaxing it requires
 a new ticket with the intended policy.
-With this directive, execution requires the connected harness to enforce a
-key-free launch. For Crucible, the live `crucible_info` response must advertise
-`"ssh_key_management_modes": ["no_changes"]`. This opts the controller into a
-contract to enforce `ssh_key_management: "no_changes"` on `start_run` before
-making any key changes, including on failure. Stock controllers that generate
-run keys cannot pass this check. An endpoint SSH profile does not establish
-this capability. Other benchmark adapters currently lack this contract.
+With this directive, execution requires the selected harness to prove it will
+not create, copy, or authorize keys. For Crucible, the live `crucible_info`
+response must advertise `"ssh_key_management_modes": ["no_changes"]`. This opts
+the controller into a contract to enforce `ssh_key_management: "no_changes"` on
+`start_run` before making any key changes, including on failure. Stock
+controllers that generate run keys cannot pass this check. An endpoint SSH
+profile does not establish this capability.
+
+Harnesses whose execution path only runs an already-installed benchmark binary
+over the existing controller SSH session are permitted, because they do not
+manage keys: `benchmark-runner`, `boot-time`, `clusterbuster`, `forge`,
+`k8s-netperf`, `kube-burner`, `vstorm`, and `zathras`. Harnesses that create or
+authorize keys remain rejected under `no_changes`: `ioscale` generates a VM
+key, Arcaflow owns its key handling, and `setup_passwordless_ssh` copies
+authorizations. If the controller's capability probe cannot be reached, the
+launch fails closed with `ssh_key_capability_unverified`; retry after the
+controller service recovers rather than relaxing the directive.
 
 For a Crucible launch the ticket comment and execution result report observed
 run key files and the run-specific controller authorization entry. Cleanup is

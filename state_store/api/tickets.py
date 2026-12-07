@@ -589,6 +589,7 @@ def claim_host_bindings_launch_fence(
             expected_controller_assignment_fingerprint=(
                 body.controller_assignment_fingerprint
             ),
+            expected_directives_fingerprint=body.directives_fingerprint,
             session_id=session_id,
             epoch=epoch,
             claim_id=claim_id,

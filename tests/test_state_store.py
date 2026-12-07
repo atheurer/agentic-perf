@@ -260,6 +260,57 @@ def test_harness_installs_api_service_only_and_records(tmp_path):
     )
 
 
+def test_launch_fence_binds_and_protects_key_policy(store: TicketStore) -> None:
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+    from state_store.store import HostBindingsChangedError
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="key fence",
+            description="test",
+            custom_fields={"directives": {"ssh_key_management": "allow"}},
+        )
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id,
+        bindings,
+        {},
+        source="ticket_allocation",
+        actor="service",
+    )
+    with pytest.raises(HostBindingsChangedError, match="SSH key policy"):
+        store.claim_host_bindings_launch_fence(
+            ticket.id,
+            launch_id="launch-key",
+            validation_id="val-key",
+            expected_fingerprint=host_bindings_fingerprint(bindings),
+            expected_directives_fingerprint=ssh_key_policy_fingerprint(
+                {"directives": {"ssh_key_management": "no_changes"}}
+            ),
+        )
+
+    current = store.get_ticket(ticket.id)
+    store.claim_host_bindings_launch_fence(
+        ticket.id,
+        launch_id="launch-key",
+        validation_id="val-key",
+        expected_fingerprint=host_bindings_fingerprint(bindings),
+        expected_directives_fingerprint=ssh_key_policy_fingerprint(
+            current.custom_fields
+        ),
+    )
+    with pytest.raises(ValueError, match="cannot be narrowed"):
+        store.update_fields(
+            ticket.id, {"directives": {"ssh_key_management": "no_changes"}}
+        )
+    assert store.get_ticket(ticket.id).custom_fields["directives"] == {
+        "ssh_key_management": "allow"
+    }
+
+
 def test_generic_directive_replacement_cannot_relax_key_policy(
     store: TicketStore,
 ) -> None:

@@ -23,7 +23,6 @@ from typing import Any, Awaitable, Callable
 
 from agents.server_utils import is_self_host
 from providers.benchmark_identity import comparison_step_requested
-from providers.directives import restricts_ssh_keys, ssh_key_rejection
 from providers.execution import (
     AuditedFilesystem,
     AuditedSubprocessRunner,
@@ -195,8 +194,9 @@ async def run_boot_time_test(
     ticket state so the harness does not depend on module globals.
     """
     await ctx.require_tool_owner()
-    if restricts_ssh_keys((ctx.ticket or {}).get("custom_fields", {})):
-        return json.dumps(ssh_key_rejection("boot-time"))
+    # Boot-time only reboots the SUT and reads journal/boot timings over the
+    # existing SSH session; it never creates, copies, or authorizes keys, so
+    # ssh_key_management=no_changes does not restrict this harness.
     if comparison_step_requested(ctx.ticket or {}):
         return json.dumps(
             {

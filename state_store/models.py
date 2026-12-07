@@ -586,6 +586,9 @@ class HostBindingsLaunchFenceRequest(BaseModel):
     controller_assignment_fingerprint: StrictStr | None = Field(
         default=None, pattern=r"^[a-f0-9]{64}$"
     )
+    directives_fingerprint: StrictStr | None = Field(
+        default=None, pattern=r"^[a-f0-9]{64}$"
+    )
 
 
 class HostBindingsLaunchFenceReconciliationRequest(BaseModel):

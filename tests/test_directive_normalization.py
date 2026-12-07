@@ -348,3 +348,14 @@ def test_malformed_directives_container_fails_closed(directives: object) -> None
     assert restricts_ssh_keys({"directives": directives})
     with pytest.raises(ValueError, match="directives must be an object"):
         normalize_directives(directives)
+
+
+def test_triage_gate_treats_explicit_null_directives_as_absent() -> None:
+    from orchestrator.main import _explicit_null_directives
+
+    assert _explicit_null_directives({"directives": None})
+    assert not _explicit_null_directives({"directives": {}})
+    assert not _explicit_null_directives({})
+    # Malformed non-null containers still flow through normalization and fail
+    # there instead of being mistaken for "no directives".
+    assert not _explicit_null_directives({"directives": []})

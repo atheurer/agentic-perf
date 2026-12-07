@@ -98,7 +98,12 @@ from providers.crucible_runs import (
     validate_crucible_run_path,
 )
 from providers.crucible_service import CrucibleServiceProbe
-from providers.directives import restricts_ssh_keys, ssh_key_rejection
+from providers.directives import (
+    restricts_ssh_keys,
+    ssh_key_capability_unverified,
+    ssh_key_policy_fingerprint,
+    ssh_key_rejection,
+)
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -695,6 +700,9 @@ async def _claim_host_bindings_launch_fence(
         "validation_id": validation_id,
         "host_bindings_fingerprint": fingerprint,
         "controller_assignment_fingerprint": assignment_fingerprint,
+        "directives_fingerprint": ssh_key_policy_fingerprint(
+            ticket.get("custom_fields", {})
+        ),
     }
     last_error: Exception | None = None
     try:
@@ -705,7 +713,7 @@ async def _claim_host_bindings_launch_fence(
                 try:
                     response = await client.post(url, json=payload)
                     if response.status_code == 409:
-                        return "Ticket host bindings or controller assignment changed, or another launch owns the fence; revalidate or reconcile before execution."
+                        return "Ticket host bindings, controller assignment, or SSH key policy changed, or another launch owns the fence; revalidate or reconcile before execution."
                     response.raise_for_status()
                     return None
                 except Exception as exc:
@@ -1080,22 +1088,50 @@ def _validate_run_command(
     return True, "OK"
 
 
+# Harnesses whose execution branches in this module only invoke an
+# already-installed benchmark binary/container over the existing controller SSH
+# session. None of those branches call ssh-keygen, write authorized_keys, or
+# copy an identity: see the kube-burner/zathras/vstorm/forge/clusterbuster/
+# k8s-netperf/benchmark-runner branches below and boot_time in
+# agents/benchmark/harnesses/boot_time.py. isoscale is deliberately excluded:
+# it runs ``ssh-keygen`` and creates a VM key secret. Arcaflow and
+# setup_passwordless_ssh keep their own key-managing guards.
+_KEY_FREE_HARNESSES: frozenset[str] = frozenset(
+    {
+        "benchmark-runner",
+        "boot-time",
+        "clusterbuster",
+        "forge",
+        "k8s-netperf",
+        "kube-burner",
+        "vstorm",
+        "zathras",
+    }
+)
+
+
 async def _ssh_key_preflight(restricted: bool, harness: str) -> dict[str, str] | None:
     if not restricted:
         return None
-    if harness != "crucible":
-        return ssh_key_rejection(harness)
-    if _crucible_mcp is not None:
-        try:
-            await _crucible_mcp.health_check()
+    if harness == "crucible":
+        if _crucible_mcp is not None:
+            try:
+                await _crucible_mcp.health_check()
+            except Exception:
+                logger.warning(
+                    "Could not verify Crucible SSH key management capability",
+                    exc_info=True,
+                )
+                return ssh_key_capability_unverified(harness)
             if supports_no_key_launch(_crucible_mcp.contract_info):
                 return None
-        except Exception:
-            logger.warning("Could not verify Crucible SSH key management capability")
-    return ssh_key_rejection(
-        harness,
-        "The controller has no verified no-key launch mode. Legacy Crucible generates a run key pair and temporarily appends the public key to controller authorized_keys.",
-    )
+        return ssh_key_rejection(
+            harness,
+            "The controller has no verified no-key launch mode. Legacy Crucible generates a run key pair and temporarily appends the public key to controller authorized_keys.",
+        )
+    if harness in _KEY_FREE_HARNESSES:
+        return None
+    return ssh_key_rejection(harness)
 
 
 async def _crucible_identity_preflight(controller: str) -> dict | None:
@@ -7279,6 +7315,40 @@ async def execute_benchmark(
                     },
                     "fail",
                 )
+
+        # The fence claim is only as fresh as the snapshot that preceded it.
+        # Re-read the ticket after the claim so a restriction that landed in
+        # the fence window is observed before the one external launch call.
+        if launch_fence_id:
+            try:
+                rejection, current_ticket = await refresh_launch_policy()
+            except BaseException:
+                await asyncio.shield(release_launch_fence())
+                raise
+            if rejection is not None:
+                if not await release_launch_fence():
+                    return await finish_execution(
+                        {
+                            "status": "indeterminate",
+                            "validation_id": validation_id,
+                            "launch_fence_id": launch_fence_id,
+                            "reason_code": "host_bindings_launch_fence_release_uncertain",
+                            "message": (
+                                "A newly observed launch restriction stopped the "
+                                "start, but the launch fence could not be confirmed "
+                                "released. Verify no run was started, then POST "
+                                f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                "host-bindings/launch-fence/"
+                                f"{launch_fence_id}/reconcile-release with "
+                                "resolution=launch_not_started and a "
+                                "resolution_reference."
+                            ),
+                        },
+                        "indeterminate",
+                    )
+                return await finish_execution(rejection, "fail")
+            if current_ticket is not None:
+                _ticket = current_ticket
 
         try:
             raw_start = await start_crucible_run(plan_handle)

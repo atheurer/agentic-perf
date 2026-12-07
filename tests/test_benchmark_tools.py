@@ -349,6 +349,9 @@ class BenchmarkMCP:
         self.start_count = 0
         self.jobs_by_key: dict[str, dict] = {}
 
+    async def health_check(self) -> None:
+        """Healthy legacy controller: reachable, but no no-key contract."""
+
     async def call_tool(self, name: str, arguments: dict) -> str:
         self.calls.append((name, arguments))
         if name == "validate_run":
@@ -2301,6 +2304,37 @@ def test_every_requirement_class_has_a_capability():
         if entry["verifies"] in REQUIREMENT_CLASSES
     )
     assert REQUIREMENT_CLASSES <= covered
+
+
+@pytest.mark.asyncio
+async def test_validate_reports_capability_probe_failure_distinctly(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible", "ssh_key_management": "no_changes"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(
+        benchmark_mcp,
+        "health_check",
+        AsyncMock(side_effect=TimeoutError("controller service unavailable")),
+        raising=False,
+    )
+    handlers = _benchmark_handlers_with_mcp()
+    result = await handlers["validate_benchmark"](
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        controller="controller.example",
+    )
+    assert result["reason_code"] == "ssh_key_capability_unverified"
+    assert "retry" in result["message"].lower()
+    assert "controller" in result["message"].lower()
+    assert "new ticket" not in result["message"].lower()
+    assert not result["valid"] and not benchmark_mcp.calls
 
 
 @pytest.mark.asyncio
