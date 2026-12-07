@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
 
-from agents.ethtool import canonical_flow_rules
+from agents.ethtool import canonical_flow_rules, normalize_coalesce_key
 
 INTENT_VERSION = 1
 VERIFICATION_VERSION = 2
@@ -413,10 +413,6 @@ def _failed_summary(verify: Mapping[str, Any]) -> str:
     return "see verify_host_tuning output"
 
 
-def normalize_coalesce_key(key: str) -> str:
-    return re.sub("-", "_", key.strip().casefold())
-
-
 COALESCE_ARGS = {
     "adaptive_rx": "adaptive-rx",
     "adaptive_tx": "adaptive-tx",
@@ -434,14 +430,17 @@ COALESCE_ARGS = {
     "sample_interval": "sample-interval",
     "pkt_rate_low": "pkt-rate-low",
     "pkt_rate_high": "pkt-rate-high",
+    "tx_aggr_max_bytes": "tx-aggr-max-bytes",
+    "tx_aggr_max_frames": "tx-aggr-max-frames",
+    "tx_aggr_time_usecs": "tx-aggr-time-usecs",
     "rx_usecs_low": "rx-usecs-low",
-    "rx_frame_low": "rx-frame-low",
+    "rx_frames_low": "rx-frames-low",
     "tx_usecs_low": "tx-usecs-low",
-    "tx_frame_low": "tx-frame-low",
+    "tx_frames_low": "tx-frames-low",
     "rx_usecs_high": "rx-usecs-high",
-    "rx_frame_high": "rx-frame-high",
+    "rx_frames_high": "rx-frames-high",
     "tx_usecs_high": "tx-usecs-high",
-    "tx_frame_high": "tx-frame-high",
+    "tx_frames_high": "tx-frames-high",
 }
 
 
@@ -511,7 +510,9 @@ def _integer(value: Any) -> int:
     raise ValueError("expected an integer")
 
 
-def canonical_value(key: str, value: Any, *, diagnostic: bool = False) -> Any:
+def canonical_value(
+    key: str, value: Any, *, diagnostic: bool = False, stored: bool = False
+) -> Any:
     if key == "hooks":
         if (
             not isinstance(value, list)
@@ -605,20 +606,23 @@ def canonical_value(key: str, value: Any, *, diagnostic: bool = False) -> Any:
         fields = {}
         for name, setting in value.items():
             field = normalize_coalesce_key(name) if isinstance(name, str) else ""
-            if field not in COALESCE_ARGS or field in fields:
+            if field not in COALESCE_ARGS:
                 raise ValueError(
                     "invalid coalesce field; use a supported snake_case name"
                 )
             if diagnostic and setting == "n/a":
-                fields[field] = setting
-                continue
-            token = coalesce_argument(field, setting)
-            fields[field] = token if field in COALESCE_TOGGLE_KEYS else int(token)
+                normalized = setting
+            else:
+                token = coalesce_argument(field, setting)
+                normalized = token if field in COALESCE_TOGGLE_KEYS else int(token)
+            if fields.setdefault(field, normalized) != normalized:
+                raise ValueError("conflicting values for one coalesce field")
         return fields
     if key in ("qdisc", "congestion_control") and isinstance(value, str):
         token = value.strip().casefold()
         allowed = KNOWN_QDISCS if key == "qdisc" else KNOWN_CONGESTION_CONTROLS
-        if token in allowed:
+        # Stored tickets predate the input allowlist for driver-specific tokens.
+        if token in allowed or (stored and re.fullmatch(r"[\w-]+", token)):
             return token
     if key == "irq_name_pattern" and isinstance(value, str) and value.strip():
         try:
@@ -629,10 +633,13 @@ def canonical_value(key: str, value: Any, *, diagnostic: bool = False) -> Any:
     raise ValueError(f"invalid {key} setting")
 
 
-def validated_elements(elements: Any) -> dict[str, Any]:
+def validated_elements(elements: Any, *, stored: bool = False) -> dict[str, Any]:
     if not isinstance(elements, dict) or not elements:
         raise ValueError("interface needs verifiable tuning settings")
-    normalized = {key: canonical_value(key, value) for key, value in elements.items()}
+    normalized = {
+        key: canonical_value(key, value, stored=stored)
+        for key, value in elements.items()
+    }
     if normalized.get("require_address") is False:
         del normalized["require_address"]
     if not normalized:
@@ -652,25 +659,29 @@ def validated_elements(elements: Any) -> dict[str, Any]:
     return normalized
 
 
-def _canonical_equal(key: str, left: Any, right: Any) -> bool:
+def _canonical_equal(key: str, left: Any, right: Any, *, stored: bool = False) -> bool:
     try:
-        a = canonical_value(key, left)
-        b = canonical_value(key, right)
+        a = canonical_value(key, left, stored=stored)
+        b = canonical_value(key, right, stored=stored)
         return type(a) is type(b) and a == b
     except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
         return False
 
 
-def validate_host_global_settings(interfaces: Mapping[str, dict]) -> None:
+def validate_host_global_settings(
+    interfaces: Mapping[str, dict], *, stored: bool = False
+) -> None:
     """Check even partial target specifications before SSH-based CPU discovery."""
     seen: dict[str, tuple[str, Any]] = {}
     for nic, elements in interfaces.items():
         for key in HOST_GLOBAL_KEYS:
             if key not in elements:
                 continue
-            value = canonical_value(key, elements[key])
+            value = canonical_value(key, elements[key], stored=stored)
             first, other = seen.setdefault(key, (nic, value))
-            if not _canonical_equal(key, other, value):
+            if other != value:
+                if stored:
+                    raise ValueError(f"conflicting stored host-global {key} settings")
                 raise ValueError(
                     f"{key}: {first}={other!r} conflicts with {nic}={value!r}. "
                     "Declare one host-global value, the same on every interface "
@@ -678,13 +689,15 @@ def validate_host_global_settings(interfaces: Mapping[str, dict]) -> None:
                 )
 
 
-def validate_contract_interfaces(interfaces: Mapping[str, dict]) -> dict[str, dict]:
+def validate_contract_interfaces(
+    interfaces: Mapping[str, dict], *, stored: bool = False
+) -> dict[str, dict]:
     normalized = {}
     for nic, entry in interfaces.items():
         if not isinstance(nic, str) or not nic.strip() or not isinstance(entry, dict):
             raise ValueError("invalid interface declaration")
         try:
-            elements = validated_elements(entry.get("elements"))
+            elements = validated_elements(entry.get("elements"), stored=stored)
         except (ValueError, TypeError) as exc:
             raise ValueError(f"{nic}: invalid declared elements: {exc}") from exc
         mode = elements.get("irqbalance_mode")
@@ -702,7 +715,7 @@ def validate_contract_interfaces(interfaces: Mapping[str, dict]) -> dict[str, di
             )
         normalized[nic] = {**entry, "elements": elements}
     validate_host_global_settings(
-        {nic: entry["elements"] for nic, entry in normalized.items()}
+        {nic: entry["elements"] for nic, entry in normalized.items()}, stored=stored
     )
     return normalized
 
@@ -750,7 +763,7 @@ def _covers(values: dict, key: str, wanted: Any) -> bool:
         except ValueError:
             return False
         return all(actual.get(k) == v for k, v in required.items())
-    return key in values and _canonical_equal(key, values[key], wanted)
+    return key in values and _canonical_equal(key, values[key], wanted, stored=True)
 
 
 def _verification_failure(verify: dict, target: str, required: dict) -> str:
@@ -853,7 +866,7 @@ def tuning_gate(
             failures.append("cannot prove target boot identity")
         else:
             try:
-                interfaces = validate_contract_interfaces(interfaces)
+                interfaces = validate_contract_interfaces(interfaces, stored=True)
             except ValueError as exc:
                 failures.append(str(exc))
                 interfaces = {}

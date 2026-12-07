@@ -713,6 +713,14 @@ def parse_ethtool_channels(
     return result
 
 
+def normalize_coalesce_key(key: str) -> str:
+    name = re.sub("-", "_", key.strip().casefold())
+    # Some ethtool readbacks and older declarations use singular frame.
+    if name in {"rx_frame_low", "tx_frame_low", "rx_frame_high", "tx_frame_high"}:
+        return re.sub("_frame_", "_frames_", name)
+    return name
+
+
 def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
     """Parse ``ethtool -c`` text into normalized key/value pairs.
 
@@ -742,7 +750,7 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
         if ":" not in line:
             continue
         key, val = line.split(":", 1)
-        key = re.sub(r"-", "_", key.strip().lower())
+        key = normalize_coalesce_key(key)
         text = val.strip()
         if text.lower() == "n/a":
             values[key] = "n/a"

@@ -3332,7 +3332,7 @@ async def get_nic_state(
     and PCI address. Use it to record state before/after tuning without asking
     the operator, and after a benchmark or reboot to detect drift."""
     await _ensure_init()
-    return json.dumps(await _get_nic_state_one(host, interface))
+    return json.dumps(_sanitize_host_result(await _get_nic_state_one(host, interface)))
 
 
 async def _get_nic_state_one(host: str, interface: str) -> dict:
@@ -3360,7 +3360,7 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     else:
         errors.append(_diagnostic_text(f"ethtool -c failed: {r.stdout.strip()}"))
 
-    r = await _ssh.run(host, f"tc qdisc show dev {quoted} 2>&1", mutating=False)
+    r = await _ssh.run(host, f"tc qdisc show dev {quoted}", mutating=False)
     qdisc = parse_tc_qdisc("", strict=True)
     live = None
     try:
@@ -3972,7 +3972,7 @@ def _parse_preserve_multiqueue(value: object) -> bool:
             return False
         if value.lower() in {"true", "1", "yes", "on"}:
             return True
-    raise ValueError(f"invalid preserve_multiqueue value {value!r}")
+    raise ValueError("invalid preserve_multiqueue value")
 
 
 _SUPPORTED_TCP_QDISCS = {"fq", "fq_codel", "pfifo", "pfifo_fast", "sfq", "cake"}
@@ -4399,7 +4399,7 @@ def _sanitize_boundary(value: Any) -> Any:
 
 
 def _serialized_size(value: Any) -> int:
-    return len(json.dumps(value, default=str))
+    return len(json.dumps(value, default=str).encode())
 
 
 def _compact_step_result(step: Any) -> Any:
@@ -4417,7 +4417,7 @@ def _compact_step_result(step: Any) -> Any:
     return {name: compact}
 
 
-def _enforce_host_result_budget(result: Any) -> Any:
+def _enforce_host_result_budget(result: Any, checks: dict | None) -> Any:
     """Keep one sanitized host result under the per-host serialized budget.
 
     Compaction never drops the top-level ``status``/``ok``/``error`` verdict,
@@ -4490,6 +4490,19 @@ def _enforce_host_result_budget(result: Any) -> Any:
     for key, value in skeleton.items():
         if _serialized_size(value) > 4096:
             skeleton[key] = "[field omitted to fit host result budget]"
+    if isinstance(checks, dict):
+        # The shared node budget may already have elided a late failing check.
+        # Render verdicts from the original checks, without their bulky evidence.
+        verdicts = {
+            _sanitize_diagnostic_key(name): {
+                key: _sanitize_diagnostic_value(check[key])
+                for key in ("ok", "error")
+                if key in check
+            }
+            for name, check in checks.items()
+            if isinstance(check, dict)
+        }
+        skeleton["checks"] = _verification_diagnostic(verdicts)
     skeleton["truncated"] = (
         f"...[host result truncated to hard {_HOST_RESULT_BYTES_LIMIT} byte limit]"
     )
@@ -4502,7 +4515,8 @@ def _sanitize_host_result(result: Any) -> Any:
         # Render verdicts before verbose evidence can exhaust the shared node budget.
         priority = (*_BOUNDARY_PRIORITY_KEYS, "interfaces", "errors")
         result = {**{k: result[k] for k in priority if k in result}, **result}
-    return _enforce_host_result_budget(_sanitize_boundary(result))
+    checks = result.get("checks") if isinstance(result, dict) else None
+    return _enforce_host_result_budget(_sanitize_boundary(result), checks)
 
 
 def _bounded_coalesce_value(value: Any) -> Any:
@@ -5032,7 +5046,7 @@ async def _inspect_qdisc_targets(
     require_mq: bool = False,
 ) -> tuple[dict, list[str], int | None]:
     attempts = 3
-    command = f"tc qdisc show dev {shlex.quote(interface)} 2>&1"
+    command = f"tc qdisc show dev {shlex.quote(interface)}"
     while True:
         inspection = await _ssh.run(host, command, mutating=False)
         if inspection.exit_code:
@@ -5065,7 +5079,7 @@ async def _inspect_qdisc_targets(
                 if unknown:
                     classes = await _ssh.run(
                         host,
-                        f"tc class show dev {shlex.quote(interface)} 2>&1",
+                        f"tc class show dev {shlex.quote(interface)}",
                         mutating=False,
                     )
                     if classes.exit_code:
@@ -5090,7 +5104,7 @@ async def _apply_interface_qdisc(
     require_mq: bool = False,
 ) -> dict:
     iface = shlex.quote(interface)
-    show = f"tc qdisc show dev {iface} 2>&1"
+    show = f"tc qdisc show dev {iface}"
     result = _initial_tc_qdisc_result(interface, qdisc)
     operation = f"tc qdisc inspection {interface}"
     try:
@@ -5441,8 +5455,8 @@ def _validate_name_pattern(pattern: str) -> str | None:
         return None
     try:
         re.compile(pattern)
-    except re.error as exc:
-        return f"Invalid name_pattern {pattern!r}: {exc}"
+    except (re.error, OverflowError, RecursionError):
+        return "Invalid name_pattern"
     return None
 
 
@@ -6799,6 +6813,18 @@ def _validate_irq_expectations(exp: dict) -> None:
             )
 
 
+async def read_boot_id(host: str, warnings: list[str]) -> str | None:
+    try:
+        result = await _ssh.run(
+            host, "cat /proc/sys/kernel/random/boot_id 2>&1", mutating=False
+        )
+    except Exception as exc:
+        warnings.append(_diagnostic_text(f"boot id read failed: {exc}"))
+        return None
+    value = result.stdout.strip().lower()
+    return value if result.exit_code == 0 and valid_boot_id(value) else None
+
+
 async def _verify_host_tuning_one(
     host: str,
     interface: str,
@@ -6867,18 +6893,7 @@ async def _verify_host_tuning_one(
     all_ok = not checks
 
     # Bind every check below to one boot (issue #1447 review).
-    async def read_boot_id() -> str | None:
-        try:
-            result = await _ssh.run(
-                host, "cat /proc/sys/kernel/random/boot_id 2>&1", mutating=False
-            )
-        except Exception as exc:
-            warnings.append(_diagnostic_text(f"boot id read failed: {exc}"))
-            return None
-        value = result.stdout.strip().lower()
-        return value if result.exit_code == 0 and valid_boot_id(value) else None
-
-    boot_before_id = await read_boot_id()
+    boot_before_id = await read_boot_id(host, warnings)
     if not await _interface_exists(host, interface):
         checks["interface"] = {
             "ok": False,
@@ -6942,13 +6957,18 @@ async def _verify_host_tuning_one(
     error = None
     try:
         r_tc = await _ssh.run(
-            host, f"tc qdisc show dev {shlex.quote(interface)} 2>&1", mutating=False
+            host, f"tc qdisc show dev {shlex.quote(interface)}", mutating=False
         )
         tc_output = r_tc.stdout.strip()
         if r_tc.exit_code:
             raise ValueError(f"tc qdisc show failed: {_qdisc_command_error(r_tc)}")
         qdisc_parsed = parse_tc_qdisc(tc_output, strict=True)
-        if not qdisc_parsed["root"]:
+        if not qdisc_parsed["root"] and exp.keys() & {
+            "qdisc",
+            "hooks",
+            "hook_records",
+            "mq_root",
+        }:
             raise ValueError("missing root qdisc")
         if "hook_records" in exp:
             _verify_hook_records(exp["hook_records"], qdisc_parsed["hook_records"])
@@ -7594,7 +7614,7 @@ async def _verify_host_tuning_one(
     elif ib_check.get("ok") and expected_ib_mode in ("enable", "disable"):
         element_values["irqbalance_enabled_state"] = ib_check["enabled_state"]
 
-    boot_id = await read_boot_id()
+    boot_id = await read_boot_id(host, warnings)
     if not boot_id or not boot_before_id or boot_id != boot_before_id:
         checks["boot_id"] = {
             "before": boot_before_id,
@@ -7842,7 +7862,7 @@ async def _record_tuning_verification(
     )
 
     ticket_id = os.environ.get("TICKET_ID", "").strip()
-    if not ticket_id or not expected:
+    if not ticket_id:
         return True
     host, interface = result["host"], result["interface"]
     try:
@@ -7989,7 +8009,8 @@ async def verify_host_tuning(
                 "error": _sanitize_diagnostic_value(str(exc)),
             }
         )
-    await _record_tuning_verification(result, expected)
+    if expected:
+        await _record_tuning_verification(result, expected)
     return json.dumps(_sanitize_host_result(result))
 
 
@@ -8479,6 +8500,29 @@ async def tune_hosts(
             except Exception as exc:
                 errors.append(_diagnostic_text(str(exc) or type(exc).__name__))
                 result = {"status": "error", "steps": steps, "errors": errors}
+            if ticket_id and any(
+                payload.get("mutation_state") == "unknown"
+                for step in steps
+                for payload in step.values()
+            ):
+                target = targets[index]
+                host, iface = target["host"], target["interface"]
+                warnings = result.setdefault("warnings", [])
+                failed = {
+                    "host": host,
+                    "interface": iface,
+                    "all_ok": False,
+                    "checks": {"mutation_state:unknown": {"ok": False}},
+                    "verified_elements": [],
+                    "element_values": {},
+                    "boot_id": await read_boot_id(host, warnings),
+                    "warnings": [],
+                }
+                await _record_tuning_verification(failed, declarations[host][iface])
+                steps.append({"verify": failed})
+                warnings.extend(failed["warnings"])
+                if failed.get("error"):
+                    errors.append(failed["error"])
             completed.append((index, result))
         return completed
 

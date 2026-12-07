@@ -967,3 +967,24 @@ def test_canonical_value_uses_finite_qdisc_and_cc_domains() -> None:
     for key in ("qdisc", "congestion_control"):
         with pytest.raises(ValueError):
             hs.canonical_value(key, "ZzTopSecret")
+
+
+@pytest.mark.parametrize("key", ["qdisc", "congestion_control"])
+def test_gate_accepts_matching_legacy_driver_token(key: str) -> None:
+    recorded = dict(
+        verification(), verified_elements=[key], element_values={key: "vendor_mode"}
+    )
+    assert gate([recorded], {"eno1": {key: "Vendor_Mode"}})["action"] == hs.OK
+    assert gate([recorded], {"eno1": {key: "different_mode"}})["action"] == hs.HOLD
+    recorded["element_values"][key] = "bad token"
+    assert gate([recorded], {"eno1": {key: "bad token"}})["action"] == hs.HOLD
+    with pytest.raises(ValueError):
+        hs.validated_elements({key: "vendor_mode"})
+
+
+def test_coalesce_aliases_compare_canonical_values() -> None:
+    assert hs.canonical_value(
+        "coalesce", {"rx_frame_low": "1", "rx_frames_low": 1}
+    ) == {"rx_frames_low": 1}
+    with pytest.raises(ValueError, match="conflicting"):
+        hs.canonical_value("coalesce", {"rx_frame_low": 2, "rx_frames_low": 1})

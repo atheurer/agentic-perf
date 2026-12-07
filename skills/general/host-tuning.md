@@ -177,7 +177,8 @@ Do not ask the operator for state a getter can read:
 
 - `get_nic_state(host, interface)` — channels (current vs max), coalescing,
   qdisc **including per-queue leaf kinds**, decoded XPS masks, MTU, driver,
-  PCI address, and live addresses. On a multiqueue device the `mq` root hides
+  PCI address, and live addresses. The redacted baseline fits within 64 KiB.
+  XPS lists show up to 64 entries and mark omitted queues. On a multiqueue device the `mq` root hides
   the leaves; a channel change can leave new queues on `pfifo_fast` while old
   ones stay on `fq_codel`, and a flow only ever hits one leaf.
 - `get_irq_affinity(host, interface | pci, name_pattern)` — the bounded
