@@ -146,6 +146,8 @@ def approval_audit_envelopes(
         bound_approval_id = attributes.get("approval_request_id")
         if not isinstance(bound_approval_id, str) or not bound_approval_id.strip():
             raise MalformedApprovalEnvelopeError()
+        if not isinstance(event.ticket_id, str) or not event.ticket_id.strip():
+            raise MalformedApprovalEnvelopeError()
         for field, value, expected in (
             ("ticket_id", event.ticket_id, ticket_id),
             ("approval_request_id", bound_approval_id, approval_id),
@@ -275,6 +277,31 @@ def comparison_fingerprint(record: dict[str, Any]) -> str:
     )
 
 
+def normalize_comparison_steps(plan: object) -> list[dict[str, Any]] | None:
+    """Return the original ordered steps, or None if their shape is malformed."""
+    if not isinstance(plan, dict):
+        return None
+    steps = plan.get("steps", [])
+    if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
+        return None
+    return steps
+
+
+def plan_mv_params_fingerprint(fields: dict[str, Any]) -> str:
+    """Fingerprint the current step's mv_params for validation and agent prompts."""
+    plan = fields.get("execution_plan") or {}
+    steps = normalize_comparison_steps(plan)
+    if steps is None:
+        return "malformed-plan"
+    index = plan.get("current_step", 0)
+    if index >= len(steps):
+        return "no-plan"
+    mv_params = steps[index].get("params", {}).get("mv_params")
+    if not mv_params:
+        return "no-mv-params"
+    return hashlib.sha256(json.dumps(mv_params, sort_keys=True).encode()).hexdigest()
+
+
 def comparison_requested(ticket: dict[str, Any]) -> bool:
     """Recognize comparison tickets even when the current step is malformed."""
     fields = ticket.get("custom_fields") or {}
@@ -282,10 +309,10 @@ def comparison_requested(ticket: dict[str, Any]) -> bool:
     if isinstance(directives, dict) and "kernel_comparison" in directives:
         return True
     plan = fields.get("execution_plan") or {}
-    steps = plan.get("steps") if isinstance(plan, dict) else []
-    for step in steps or []:
-        if not isinstance(step, dict):
-            continue
+    steps = normalize_comparison_steps(plan)
+    if steps is None:
+        return True
+    for step in steps:
         params = step.get("params", {})
         if isinstance(params, dict):
             if params.get("workload_group"):
@@ -301,22 +328,18 @@ def comparison_step_requested(
     """Identify a comparison benchmark without gating unrelated plan steps."""
     fields = ticket.get("custom_fields") or {}
     plan = fields.get("execution_plan") or {}
-    if step is None and isinstance(plan, dict):
-        steps = plan.get("steps") or []
+    steps = normalize_comparison_steps(plan)
+    if steps is None:
+        return True
+    if step is None:
         current = plan.get("current_step")
         if isinstance(current, int) and not isinstance(current, bool):
             step = next(
-                (
-                    candidate
-                    for candidate in steps
-                    if isinstance(candidate, dict) and candidate.get("id") == current
-                ),
+                (candidate for candidate in steps if candidate.get("id") == current),
                 None,
             )
             if step is None and 0 <= current < len(steps):
-                candidate = steps[current]
-                if isinstance(candidate, dict):
-                    step = candidate
+                step = steps[current]
     if step is None and comparison_requested(ticket):
         return True
     step = step or {}
@@ -332,13 +355,11 @@ def comparison_step_requested(
     directives = fields.get("directives") or {}
     if not isinstance(directives, dict) or "kernel_comparison" not in directives:
         return False
-    steps = plan.get("steps") if isinstance(plan, dict) else []
     marked = any(
-        isinstance(candidate, dict)
-        and candidate.get("agent_type") == "benchmark"
+        candidate.get("agent_type") == "benchmark"
         and isinstance(params := candidate.get("params"), dict)
         and (params.get("workload_group") or params.get("kernel_role"))
-        for candidate in (steps or [])
+        for candidate in steps
     )
     # If a directive is present but the plan lost every comparison marker,
     # keep failing closed instead of treating the malformed plan as ordinary.

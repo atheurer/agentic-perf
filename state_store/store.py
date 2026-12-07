@@ -26,6 +26,7 @@ from providers.benchmark_identity import (
     approval_audit_envelopes,
     approval_creation_time,
     needs_automatic_approval_upgrade,
+    normalize_comparison_steps,
 )
 from providers.execution import (
     AuditedFilesystem,
@@ -1005,7 +1006,7 @@ class TicketStore:
             ticket = self._load_deferred(ticket_id)
         if ticket is None:
             raise TicketNotFound(f"Ticket {ticket_id} not found")
-        if isinstance(ticket.custom_fields.get("approval_requests"), dict):
+        if "approval_requests" in ticket.custom_fields:
             self._validate_pending_approval_envelopes(ticket)
             for key, entry in ticket.custom_fields["approval_requests"].items():
                 if isinstance(entry, dict) and "audit_pending" in entry:
@@ -2303,6 +2304,11 @@ class TicketStore:
             ticket.custom_fields.get("benchmark_validation"), dict
         ):
             return
+        try:
+            self._validate_pending_approval_envelopes(ticket)
+        except (MalformedApprovalEntryError, ApprovalEnvelopeBindingError):
+            # Keep the original bytes available for diagnosis and manual repair.
+            return
         self._validation_manifest(ticket)
         self._persist_ticket(ticket)
         self._audit_log("migrate_benchmark_validation", ticket.id, {"version": 0})
@@ -2431,8 +2437,10 @@ class TicketStore:
             ).hexdigest()
             if record.get("runfile_fingerprint") != runfile_digest:
                 raise ValueError("runfile fingerprint does not match")
-            plan = ticket.custom_fields.get("execution_plan", {})
-            steps = plan.get("steps", []) if isinstance(plan, dict) else []
+            plan = ticket.custom_fields.get("execution_plan") or {}
+            steps = normalize_comparison_steps(plan)
+            if steps is None:
+                raise ValueError("execution plan steps must be a list of objects")
             index = plan.get("current_step", 0) if isinstance(plan, dict) else 0
             params = (
                 steps[index].get("params", {})
@@ -2761,10 +2769,6 @@ class TicketStore:
                 # claim role semantics the JSON does not encode.
                 derived_roles = _derive_mv_params_roles(validation.get("run_file"))
             raw = ticket.custom_fields.setdefault("approval_requests", {})
-            if not isinstance(raw, dict) or any(
-                not isinstance(item, dict) for item in raw.values()
-            ):
-                raise ValueError("approval request state is malformed")
             self._expire_pending_approvals_unlocked(ticket)
             request_hash = hashlib.sha256(
                 json.dumps(
@@ -2773,8 +2777,8 @@ class TicketStore:
                     separators=(",", ":"),
                 ).encode()
             ).hexdigest()
-            for value in raw.values():
-                existing = ApprovalRequest.model_validate(value)
+            for approval_id, value in raw.items():
+                existing = _parse_approval_entry(ticket_id, approval_id, value)
                 if (
                     existing.creation_request_hash
                     and request.invocation_id
@@ -2985,22 +2989,21 @@ class TicketStore:
         tickets. Misbound markers always raise ApprovalEnvelopeBindingError.
         """
         raw = ticket.custom_fields.get("approval_requests", {})
-        if isinstance(raw, dict):
-            for key, entry in raw.items():
-                if not isinstance(entry, dict):
-                    raise MalformedApprovalIdentityError(
-                        ticket.id, key, "approval entry"
-                    )
-                try:
-                    self._approval_envelope_events(ticket, key)
-                except MalformedApprovalEntryError:
-                    raise
-                except MalformedApprovalEnvelopeError as exc:
-                    # Only pending markers have a read-only inspection exception.
-                    if strict_pending or "audit_pending" not in entry:
-                        raise MalformedApprovalEntryError(
-                            ticket.id, key, "audit_pending"
-                        ) from exc
+        if not isinstance(raw, dict):
+            raise MalformedApprovalEntryError(ticket.id, "-", "approval_requests")
+        for key, entry in raw.items():
+            if not isinstance(entry, dict):
+                raise MalformedApprovalIdentityError(ticket.id, key, "approval entry")
+            try:
+                self._approval_envelope_events(ticket, key)
+            except MalformedApprovalEntryError:
+                raise
+            except MalformedApprovalEnvelopeError as exc:
+                # Only pending markers have a read-only inspection exception.
+                if strict_pending or "audit_pending" not in entry:
+                    raise MalformedApprovalEntryError(
+                        ticket.id, key, "audit_pending"
+                    ) from exc
         self._warned_misbound.pop(ticket.id, None)
 
     def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
@@ -3081,11 +3084,11 @@ class TicketStore:
             value = raw.get(approval_request_id) if isinstance(raw, dict) else None
             if not isinstance(value, dict):
                 raise TicketNotFound("approval request not found")
-            current = ApprovalRequest.model_validate(value)
+            current = _parse_approval_entry(ticket_id, approval_request_id, value)
             self._expire_pending_approvals_unlocked(ticket)
             value = raw.get(approval_request_id) if isinstance(raw, dict) else None
             if isinstance(value, dict):
-                current = ApprovalRequest.model_validate(value)
+                current = _parse_approval_entry(ticket_id, approval_request_id, value)
             if current.status != "approved":
                 raise ValueError("approval request is not approved")
             kernel_action = request.kernel_action

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from providers.benchmark_identity import MalformedApprovalEntryError
 from state_store.models import (
     AcquireOrchestratorLeaseRequest,
     CreateTicketRequest,
@@ -561,3 +562,24 @@ def test_deferred_legacy_projections_are_isolated_and_bounded(
         "benchmark_validations"
         in json.loads((tmp_path / f"{first}.json").read_text())["custom_fields"]
     )
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_malformed_approval_container_prevents_legacy_migration(
+    tmp_path: Path, closed: bool
+) -> None:
+    store = TicketStore(persist_dir=tmp_path)
+    ticket = store.create_ticket(CreateTicketRequest(summary="legacy", description=""))
+    if closed:
+        store.force_close(ticket.id)
+    path = tmp_path / f"{ticket.id}.json"
+    raw = json.loads(path.read_bytes())
+    raw["custom_fields"].update(
+        approval_requests=None, benchmark_validation={"validation_id": "legacy"}
+    )
+    path.write_text(json.dumps(raw))
+    before = path.read_bytes()
+    restarted = TicketStore(persist_dir=tmp_path)
+    with pytest.raises(MalformedApprovalEntryError):
+        restarted.get_ticket(ticket.id)
+    assert path.read_bytes() == before

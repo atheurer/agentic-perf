@@ -133,6 +133,9 @@ containing ticket. Both that binding and the approval's map key are checked
 even after the pending audit marker clears. A cleared entry with a missing
 or blank outer ID fails ticket resolution with `malformed_approval` before
 any approval replay or mutation.
+During lease takeover, a malformed open ticket that blocks approval cancellation
+also makes `POST /api/v1/control/orchestrator-lease/acquire` return HTTP 409
+with `detail.reason` set to `malformed_approval` until manual repair.
 
 A ticket with a structurally malformed pending audit envelope (non-object
 `legacy_audit` or `data`, or a missing, mistyped, empty, or whitespace-only

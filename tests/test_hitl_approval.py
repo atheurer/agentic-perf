@@ -429,6 +429,12 @@ def test_approval_repair_rejects_misbound_envelopes(
 @pytest.mark.parametrize(
     ("kind", "fault"),
     [
+        ("audit", "missing_ticket_id"),
+        ("trace", "missing_ticket_id"),
+        ("audit", "null_ticket_id"),
+        ("trace", "null_ticket_id"),
+        ("audit", "blank_ticket_id"),
+        ("trace", "blank_ticket_id"),
         ("audit", "legacy_audit"),
         ("audit", "data"),
         ("audit", "missing_approval_request_id"),
@@ -470,7 +476,13 @@ def test_approval_repair_classifies_structural_defects_as_malformed(
             ).model_dump(mode="json"),
         }
         envelope = pending[kind]
-        if fault == "legacy_audit":
+        if fault == "missing_ticket_id":
+            del envelope["ticket_id"]
+        elif fault == "null_ticket_id":
+            envelope["ticket_id"] = None
+        elif fault == "blank_ticket_id":
+            envelope["ticket_id"] = "   "
+        elif fault == "legacy_audit":
             envelope["attributes"]["legacy_audit"] = "broken"
         elif fault == "data":
             envelope["attributes"]["legacy_audit"]["data"] = "broken"
@@ -1176,3 +1188,40 @@ def test_mint_rejects_malformed_approval_entry(tmp_path) -> None:
     store._persist_ticket(ticket)
     with pytest.raises(ValueError, match="approval request state is malformed"):
         store.create_approval_request(ticket.id, body, created_by="benchmark")
+
+
+@pytest.mark.parametrize("action", ["create", "consume"])
+def test_malformed_stored_approval_body_is_redacted(
+    tmp_path: Path, action: str
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from state_store.main import create_app
+
+    store, ticket, approval = _store_with_approval(tmp_path)
+    key = approval.approval_request_id
+    entry = store._tickets[ticket.id].custom_fields["approval_requests"][key]
+    entry.update(audit_pending={"trace": {}}, status="SECRETJUNK")
+    store._persist_ticket(store._tickets[ticket.id])
+    request = _approval_request(
+        session_id=approval.session_id, claim_id=approval.claim_id
+    )
+    app = create_app(initialize_immediately=True)
+    app.state.store = store
+    path = f"/api/v1/tickets/{ticket.id}/approvals"
+    headers = {
+        "Authorization": f"Bearer {app.state.api_token}",
+        "X-Agentic-Perf-Orchestrator-Session": request.session_id,
+        "X-Agentic-Perf-Orchestrator-Epoch": request.session_epoch,
+        "X-Agentic-Perf-Claim-Id": request.claim_id,
+        "X-Agentic-Perf-Invocation-Id": request.invocation_id,
+        "X-Agentic-Perf-Tool-Call-Id": request.tool_call_id,
+    }
+    with TestClient(app) as client:
+        response = client.post(
+            path if action == "create" else f"{path}/{key}/consume",
+            headers=headers,
+            json=request.model_dump(mode="json"),
+        )
+    assert response.status_code == 409
+    assert response.json() == {"detail": {"reason": "malformed_approval"}}

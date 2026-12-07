@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -604,6 +606,78 @@ class TestAuditEndpoint:
         }
         assert store._tickets[ticket_id] == snapshot
         assert persisted.read_bytes() == before
+
+    @pytest.mark.parametrize("container", [[], "x", 5, None])
+    def test_non_object_approval_container_blocks_reads_and_writes(
+        self, client: TestClient, container: object
+    ) -> None:
+        ticket_id = _create_malformed_pending_ticket(client)
+        store = client.app.state.store
+        ticket = store._tickets[ticket_id]
+        ticket.custom_fields["approval_requests"] = container
+        store._persist_ticket(ticket)
+        persisted = store._persist_dir / f"{ticket_id}.json"
+        before = persisted.read_bytes()
+        collection = "/api/v1/tickets"
+        path = f"{collection}/{ticket_id}"
+        approvals = f"{path}/approvals"
+        body = {
+            "validation_id": "val-1",
+            "presented_run_file_digest": "a" * 64,
+            "execution_intent_digest": "b" * 64,
+        }
+        for response in (
+            client.get(path),
+            client.get(collection),
+            client.get(collection, params={"exclude_status": "closed"}),
+            client.get(f"{collection}/since/0"),
+            client.get(approvals),
+            client.post(approvals, json=body),
+            client.post(f"{approvals}/unknown/consume", json=body),
+            client.post(f"{approvals}/unknown/resolve", json={"decision": "cancelled"}),
+            client.post(f"{path}/comments", json={"author": "alice", "body": "hi"}),
+        ):
+            assert response.status_code == 409
+            assert response.json() == {"detail": {"reason": "malformed_approval"}}
+
+        stop = client.post("/api/v1/stop-all", json={"mode": "hard"})
+        assert stop.status_code == 200
+        assert stop.json() == {
+            "count": 0,
+            "affected": [],
+            "skipped": [
+                {
+                    "id": ticket_id,
+                    "approval_request_id": "-",
+                    "reason": "malformed_approval",
+                }
+            ],
+        }
+        assert persisted.read_bytes() == before
+
+    def test_lease_takeover_reports_malformed_approval_container(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        acquire = "/api/v1/control/orchestrator-lease/acquire"
+        lease = {
+            "instance_name": "test",
+            "host": "localhost",
+            "pid": 1,
+            "process_start_id": "test",
+            "ttl_seconds": 60,
+        }
+        assert (
+            client.post(acquire, json={**lease, "session_id": str(uuid4())}).status_code
+            == 200
+        )
+        ticket_id = _create_malformed_pending_ticket(client)
+        store = client.app.state.store
+        store._tickets[ticket_id].custom_fields["approval_requests"] = None
+        later = store._lease_now() + timedelta(minutes=2)
+        monkeypatch.setattr(store, "_clock", lambda: later)
+        takeover = client.post(acquire, json={**lease, "session_id": str(uuid4())})
+        assert takeover.status_code == 409
+        assert takeover.json() == {"detail": {"reason": "malformed_approval"}}
 
     def test_malformed_pending_marker_stays_listable(self, client):
         ticket_id = _create_malformed_pending_ticket(client)

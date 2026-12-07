@@ -31,6 +31,7 @@ from providers.benchmark_identity import (
     benchmark_intent_identity,
     comparison_fingerprint,
     comparison_step_requested,
+    normalize_comparison_steps,
     validation_approvals,
 )
 from providers.events import EventBus
@@ -1064,6 +1065,8 @@ async def _confirm_benchmark_boots(
 
     cf = ticket.get("custom_fields") or {}
     plan = cf.get("execution_plan") or {}
+    if normalize_comparison_steps(plan) is None:
+        return False, "execution plan steps must be a list of objects"
     current = plan.get("current_step")
     if current is None:
         return True, ""
@@ -1158,11 +1161,24 @@ async def _advance_plan(
         ticket = r.json()
         cf = ticket.get("custom_fields", {})
         plan = cf.get("execution_plan")
-        if not plan:
+        if (
+            plan is None
+            or cf.get("abort_requested")
+            or ticket.get("status") == "awaiting_customer_guidance"
+        ):
+            return
+        steps = normalize_comparison_steps(plan)
+        if steps is None:
+            response = await client.post(
+                f"{store_url}/api/v1/tickets/{ticket_id}/transition",
+                json={
+                    "status": "awaiting_customer_guidance",
+                    "comment": "Repair execution_plan.steps so it is an ordered list of step objects, then resume the ticket.",
+                },
+            )
+            response.raise_for_status()
             return
         expected_execution_plan = copy.deepcopy(plan)
-
-        steps = plan.get("steps", [])
         current = plan.get("current_step", 0)
 
         if current >= len(steps):
@@ -1192,14 +1208,6 @@ async def _advance_plan(
         agent_routed = completed_status in AGENT_ROUTED_PLAN_STATUSES
         if agent_routed and ticket_status == completed_status:
             return
-        if ticket_status == "awaiting_customer_guidance":
-            logger.debug(
-                f"[advance-plan] {ticket_id}: ticket is at guidance, deferring"
-            )
-            return
-        if cf.get("abort_requested"):
-            return
-
         if step.get("agent_type") == "provision":
             if not cf.get("provisioning_complete", False):
                 hosts = cf.get("hosts_provisioned", [])
@@ -2103,7 +2111,7 @@ async def run_agent_task(
                     if r.status_code == 200:
                         cf = r.json().get("custom_fields", {})
                         plan = cf.get("execution_plan") or {}
-                        steps = plan.get("steps") or []
+                        steps = normalize_comparison_steps(plan) or []
                         changed = False
                         for s in steps:
                             if s.get("status") == "pending":

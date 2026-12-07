@@ -335,8 +335,13 @@ def _check_executing_benchmark(ticket: dict[str, Any]) -> tuple[bool, str]:
         )
 
     plan = cf.get("execution_plan", {})
+    from providers.benchmark_identity import normalize_comparison_steps
+
+    steps = normalize_comparison_steps(plan)
+    if steps is None:
+        return False, "execution plan steps must be a list of objects"
     current_step = plan.get("current_step")
-    if current_step is not None and plan.get("steps"):
+    if current_step is not None and steps:
         from providers.kernel_plan import preceding_kernel_step
 
         prev_kernel = preceding_kernel_step(plan, current_step)

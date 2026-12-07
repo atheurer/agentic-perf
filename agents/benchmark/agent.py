@@ -13,6 +13,10 @@ from agents.mcp_client import _MCP_TIMEOUT_CANCELLATION, AgentMCPClient
 from agents.prompt_context import bounded_prompt_value
 from agents.skill_context import skill_context_prompt
 from agents.tool_ownership import selected_harness_from_ticket
+from providers.benchmark_identity import (
+    normalize_comparison_steps,
+    plan_mv_params_fingerprint,
+)
 from providers.events import EventBus
 from providers.kill_reason import format_kill_reason
 from providers.llm.base import LLMProvider, LLMResponse, ToolDefinition
@@ -1312,22 +1316,7 @@ class BenchmarkAgent(AgentBase):
             }
         )
 
-    @staticmethod
-    def _compute_params_fingerprint(cf: dict[str, Any]) -> str:
-        """SHA-256 fingerprint of the current execution plan step's mv_params."""
-        plan = cf.get("execution_plan")
-        if not plan:
-            return "no-plan"
-        steps = plan.get("steps", [])
-        idx = plan.get("current_step", 0)
-        if idx >= len(steps):
-            return "no-plan"
-        mv_params = steps[idx].get("params", {}).get("mv_params")
-        if not mv_params:
-            return "no-mv-params"
-        return hashlib.sha256(
-            json.dumps(mv_params, sort_keys=True).encode()
-        ).hexdigest()
+    _compute_params_fingerprint = staticmethod(plan_mv_params_fingerprint)
 
     def _build_messages(self, ticket: dict[str, Any]) -> list[dict[str, Any]]:
         cf = ticket.get("custom_fields", {})
@@ -1451,9 +1440,9 @@ class BenchmarkAgent(AgentBase):
                     content += f"- `{doc['path']}`\n"
 
         plan = cf.get("execution_plan")
-        if plan:
+        if isinstance(plan, dict):
             current_idx = plan.get("current_step", 0)
-            steps = plan.get("steps", [])
+            steps = normalize_comparison_steps(plan) or []
             if current_idx < len(steps):
                 step = steps[current_idx]
                 step_params = step.get("params", {})

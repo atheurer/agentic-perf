@@ -24,6 +24,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from providers.benchmark_identity import normalize_comparison_steps
 from providers.rhel_kernel import (
     _MAX_RELEASE_LEN,
     _PACKAGE_NAME_RE,
@@ -176,7 +177,7 @@ def build_kernel_comparison_plan(
     if normalized is None:
         return None, err
 
-    steps = plan.get("steps") or []
+    steps = normalize_comparison_steps(plan)
     if not steps:
         return None, "execution plan has no benchmark step to build the comparison from"
     bench_indexes = [
@@ -294,7 +295,9 @@ def build_kernel_comparison_plan(
 def kernel_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
     """Return all provision steps that have a kernel param."""
     return [
-        step for step in plan.get("steps", []) if step.get("params", {}).get("kernel")
+        step
+        for step in normalize_comparison_steps(plan) or []
+        if step.get("params", {}).get("kernel")
     ]
 
 
@@ -308,9 +311,9 @@ def preceding_kernel_step(
     benchmark may run (orchestrator/handoff.py::
     _check_executing_benchmark).
     """
-    steps = plan.get("steps", [])
+    steps = normalize_comparison_steps(plan)
     result = None
-    for step in steps:
+    for step in steps or []:
         if step["id"] >= benchmark_step_id:
             break
         if step.get("params", {}).get("kernel"):

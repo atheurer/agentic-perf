@@ -2639,3 +2639,17 @@ async def test_execute_uses_typed_approval_rejection(
     error = ValueError("unrelated validation failure")
     with pytest.raises(ValueError, match="unrelated validation failure"):
         await case.execute()
+
+
+async def test_malformed_steps_block_terminal_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, calls = _crucible_fixture(tmp_path, monkeypatch)
+    await _execute()
+    assert len(calls) == 1
+    benchmark_server._ticket["custom_fields"]["execution_plan"] = {
+        "steps": {"0": "broken"},
+        "current_step": 0,
+    }
+    assert (await _execute())["reason_code"] == "workload_group_step_missing"
+    assert len(calls) == 1

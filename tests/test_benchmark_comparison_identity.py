@@ -1160,3 +1160,72 @@ async def test_comparison_internal_error_is_not_mislabeled_malformed(
 
     with pytest.raises(ValueError, match="arbitrary comparison fingerprint failure"):
         await _advance(monkeypatch, cf, operation)
+
+
+@pytest.mark.parametrize(
+    "steps", [{"0": "broken"}, "broken", None, [{"id": 0}, "broken"], [{"id": 0}]]
+)
+def test_step_container_fails_closed(steps: object) -> None:
+    ticket = {"custom_fields": {"execution_plan": {"current_step": 0, "steps": steps}}}
+    malformed = steps != [{"id": 0}]
+    assert comparison_requested(ticket) is malformed
+    assert benchmark_server.comparison_step_requested(ticket) is malformed
+    assert (
+        bool(benchmark_server._check_workload_group_drift(ticket, "abc")) is malformed
+    )
+
+
+@pytest.mark.parametrize("steps", [{"0": "broken"}, "broken", None, ["broken"]])
+async def test_advance_pauses_for_malformed_steps(
+    monkeypatch: pytest.MonkeyPatch, steps: object
+) -> None:
+    cf, _, operation = _example()
+    plan = cf["execution_plan"]
+    plan["steps"] = steps
+    before = copy.deepcopy(plan)
+    client = await _advance(monkeypatch, cf, operation)
+    assert plan == before
+    assert not client.patch_attempts
+    assert not client.operation_reads
+    ((url, kwargs),) = client.posts
+    assert url.endswith("/transition")
+    assert kwargs["json"]["status"] == "awaiting_customer_guidance"
+    assert "repair" in kwargs["json"]["comment"].lower()
+    assert "steps" in kwargs["json"]["comment"]
+
+
+@pytest.mark.parametrize(
+    "plan", [{"steps": {"0": "broken"}, "current_step": 0}, "broken"]
+)
+async def test_malformed_steps_block_benchmark_handoff_and_validation(
+    tmp_path, plan: object
+) -> None:
+    from agents.benchmark.agent import BenchmarkAgent
+    from orchestrator.handoff import _check_executing_benchmark
+
+    cf, record, _ = _example()
+    cf.update(
+        provisioning_complete=True,
+        hosts_provisioned=["controller"],
+        assigned_hardware_ips={"controller": "controller"},
+        provisioning_verification={"status": "verified", "details": "checked"},
+    )
+    cf["execution_plan"] = plan
+    ticket = {"custom_fields": cf}
+    for allowed, reason in (
+        _check_executing_benchmark(ticket),
+        await orchestrator._confirm_benchmark_boots(ticket, "http://store"),
+    ):
+        assert not allowed
+        assert "steps" in reason
+    for fingerprint in (
+        BenchmarkAgent._compute_params_fingerprint,
+        benchmark_server._compute_params_fingerprint,
+        benchmark_server._execution_plan_fingerprint,
+    ):
+        assert fingerprint(cf) == "malformed-plan"
+    store = TicketStore(persist_dir=tmp_path)
+    stored = store.create_ticket(CreateTicketRequest(summary="broken", description=""))
+    stored.custom_fields["execution_plan"] = cf["execution_plan"]
+    with pytest.raises(ValueError, match="steps"):
+        store.create_validation(stored.id, record, 0)
