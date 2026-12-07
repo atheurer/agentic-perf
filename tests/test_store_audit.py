@@ -550,6 +550,46 @@ class TestAuditEndpoint:
         assert store._tickets[ticket.id] == snapshot
         assert persisted.read_bytes() == before
 
+    def test_cleared_schema_invalid_approval_fails_closed(
+        self, client: TestClient
+    ) -> None:
+        ticket_id = _create_malformed_pending_ticket(client)
+        store = client.app.state.store
+        ticket = store._tickets[ticket_id]
+        key, entry = next(iter(ticket.custom_fields["approval_requests"].items()))
+        del entry["audit_pending"]
+        store._persist_ticket(ticket)
+        snapshot = ticket.model_copy(deep=True)
+        persisted = store._persist_dir / f"{ticket_id}.json"
+        before = persisted.read_bytes()
+
+        path = f"/api/v1/tickets/{ticket_id}"
+        for response in (
+            client.get(path),
+            client.get(f"{path}/approvals"),
+            client.post(
+                f"{path}/approvals/{key}/resolve", json={"decision": "cancelled"}
+            ),
+        ):
+            assert response.status_code == 409
+            assert response.json() == {"detail": {"reason": "malformed_approval"}}
+
+        stop = client.post("/api/v1/stop-all", json={"mode": "hard"})
+        assert stop.status_code == 200
+        assert stop.json() == {
+            "affected": [],
+            "count": 0,
+            "skipped": [
+                {
+                    "id": ticket_id,
+                    "reason": "malformed_approval",
+                    "approval_request_id": key,
+                }
+            ],
+        }
+        assert store._tickets[ticket_id] == snapshot
+        assert persisted.read_bytes() == before
+
     def test_malformed_pending_marker_stays_listable(self, client):
         ticket_id = _create_malformed_pending_ticket(client)
 
@@ -558,6 +598,9 @@ class TestAuditEndpoint:
         ticket = next(t for t in listing.json() if t["id"] == ticket_id)
         marker = ticket["custom_fields"]["approval_requests"]["apr-" + "b" * 32]
         assert marker["audit_pending"] == {"audit": {"attributes": "broken"}}
+        approvals = client.get(f"/api/v1/tickets/{ticket_id}/approvals")
+        assert approvals.status_code == 409
+        assert approvals.json() == {"detail": {"reason": "malformed_approval"}}
         assert client.get("/api/v1/tickets/since/0").status_code == 200
 
     @pytest.mark.parametrize("paused_conflict", [False, True])
@@ -655,6 +698,9 @@ class TestAuditEndpoint:
         approvals[second] = {
             "approval_request_id": second,
             "ticket_id": ticket_id,
+            "validation_id": "val-1",
+            "presented_run_file_digest": "a" * 64,
+            "execution_intent_digest": "b" * 64,
             "audit_pending": {"audit": audit.model_dump(mode="json")},
         }
 

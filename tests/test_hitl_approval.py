@@ -779,7 +779,9 @@ def test_legacy_automatic_approvals_upgrade_in_creation_order(
 
 
 @pytest.mark.parametrize("missing", ["attempt_no", "validation_id"])
-def test_upgrade_skips_malformed_automatic_approval(tmp_path, missing: str) -> None:
+def test_upgrade_skips_malformed_automatic_approval(
+    tmp_path: Path, missing: str
+) -> None:
     from providers.benchmark_identity import AUTOMATIC_APPROVAL_SUMMARY
 
     store = TicketStore(persist_dir=tmp_path)
@@ -790,6 +792,8 @@ def test_upgrade_skips_malformed_automatic_approval(tmp_path, missing: str) -> N
         "ticket_id": ticket.id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "validation_id": "v",
+        "presented_run_file_digest": "a" * 64,
+        "execution_intent_digest": "b" * 64,
         "created_by": "deployment",
         "tool_call_id": "execute-benchmark-autoapproval",
         "summary": AUTOMATIC_APPROVAL_SUMMARY,
@@ -801,7 +805,12 @@ def test_upgrade_skips_malformed_automatic_approval(tmp_path, missing: str) -> N
     ticket.custom_fields["validated_run_file"] = {"validation_id": "v"}
     ticket.custom_fields["approval_requests"] = {key: entry.copy()}
     store._persist_ticket(ticket)
-    assert store.get_ticket(ticket.id).custom_fields["approval_requests"][key] == entry
+    if missing == "validation_id":
+        with pytest.raises(MalformedApprovalEnvelopeError):
+            store.get_ticket(ticket.id)
+    else:
+        store.get_ticket(ticket.id)
+    assert store._tickets[ticket.id].custom_fields["approval_requests"][key] == entry
 
 
 def test_approval_creation_rejects_missing_fence(tmp_path):

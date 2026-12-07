@@ -1617,7 +1617,7 @@ th.col-right { text-align: right; }
     <div class="health-stats" id="health-stats"></div>
     <div class="identity-info" id="identity-info"></div>
     <button class="toolbar-btn btn-settings" id="btn-settings" title="Token settings" style="display:none">&#9881;</button>
-    <button class="toolbar-btn btn-stop-all" id="btn-stop-all-header" title="Stop all running agents">Stop All Tickets</button>
+    <button class="toolbar-btn btn-stop-all" id="btn-stop-all-header" title="Request a stop for all dispatchable nonterminal tickets">Stop All Tickets</button>
   </div>
 </header>
 
@@ -1966,7 +1966,7 @@ function showStopAllConfirm() {
   overlay.innerHTML =
     '<div class="stop-confirm-dialog">' +
       '<h3>Stop All Tickets</h3>' +
-      '<p>This will request a stop for all active (non-terminal) tickets. ' +
+      '<p>This will request a stop for all dispatchable nonterminal tickets. Paused tickets and tickets with approval conflicts are skipped. ' +
         'Graceful stop lets agents finish their current action. ' +
         'Hard stop kills agents immediately.</p>' +
       '<div class="stop-confirm-actions">' +
@@ -1993,9 +1993,11 @@ async function doStopAll(mode, btn) {
     var overlay = btn.closest('.stop-confirm-overlay');
     if (overlay) overlay.remove();
     var label = mode === 'hard' ? 'Hard stop' : 'Graceful stop';
-    var message = label + ' requested for ' + data.count + ' ticket(s).';
+    var message = label + ' requested for ' + data.count + ' dispatchable ticket(s).';
     if (data.skipped && data.skipped.length) {
-      message += '\nSkipped: ' + data.skipped.map(t => t.id + ' (' + t.reason + ')').join(', ');
+      message += '\nSkipped: ' + data.skipped.map(t =>
+        t.id + ' (' + t.reason + (t.approval_request_id ? ', approval_request_id=' + t.approval_request_id : '') + ')'
+      ).join(', ');
     }
     alert(message);
   } catch (err) {

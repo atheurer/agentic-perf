@@ -73,8 +73,8 @@ class MalformedApprovalEnvelopeError(ValueError):
         super().__init__(detail or self.reason_code)
 
 
-class MalformedApprovalIdentityError(MalformedApprovalEnvelopeError):
-    """A persisted approval lacks a usable outer identity."""
+class MalformedApprovalEntryError(MalformedApprovalEnvelopeError):
+    """A malformed approval entry identified by its storage key."""
 
     def __init__(self, ticket_id: str, approval_id: str, field: str) -> None:
         self.approval_id = approval_id
@@ -83,6 +83,10 @@ class MalformedApprovalIdentityError(MalformedApprovalEnvelopeError):
         super().__init__(
             f"Cannot use approval {approval_id} on {ticket_id}: approval request state is malformed ({field})"
         )
+
+
+class MalformedApprovalIdentityError(MalformedApprovalEntryError):
+    """A persisted approval lacks a usable outer identity."""
 
 
 class ApprovalEnvelopeBindingError(RuntimeError):

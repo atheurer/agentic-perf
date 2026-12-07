@@ -2376,6 +2376,7 @@ async def test_legacy_timestamp_rejects_execution_and_comparison(
     timestamp_fields: dict,
     consumed: bool,
 ) -> None:
+    from providers.benchmark_identity import MalformedApprovalEnvelopeError
     from state_store.trace_store import TraceStore
     from tests.test_benchmark_comparison_identity import _advance
 
@@ -2420,15 +2421,25 @@ async def test_legacy_timestamp_rejects_execution_and_comparison(
     )
     case.store._persist_ticket(ticket)
 
-    fields = case.store.get_ticket(ticket.id).custom_fields
-    approvals = fields["approval_requests"]
+    if timestamp_fields.get("created_at") == "not-a-date":
+        with pytest.raises(MalformedApprovalEnvelopeError):
+            case.store.get_ticket(ticket.id)
+        fields = _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)[
+            "custom_fields"
+        ]
+        approvals = fields["approval_requests"]
+        assert "attempt_no" not in approvals[first_id]
+        assert "attempt_no" not in approvals[second_id]
+    else:
+        fields = case.store.get_ticket(ticket.id).custom_fields
+        approvals = fields["approval_requests"]
+        assert approvals[first_id]["attempt_no"] == 1
+        assert approvals[second_id]["attempt_no"] == 2
+        assert (
+            approvals[second_id]["previous_execution_intent_id"]
+            == approvals[first_id]["execution_intent_id"]
+        )
     assert approvals[bad_id] == bad
-    assert approvals[first_id]["attempt_no"] == 1
-    assert approvals[second_id]["attempt_no"] == 2
-    assert (
-        approvals[second_id]["previous_execution_intent_id"]
-        == approvals[first_id]["execution_intent_id"]
-    )
     _, operation, rejection = await benchmark_server._lookup_attempt_operation(
         case.record, approvals[bad_id], "controller", "crucible", replay=True
     )

@@ -328,10 +328,14 @@ const alert = text => { message = text; };
 (async () => {
   global.fetch = async () => ({status: 409, ok: false, json: async () => ({detail: {message: 'repair instructions'}})});
   await assert.rejects(api('/tickets'), {message: 'repair instructions'});
-  global.fetch = async () => ({ok: true, json: async () => ({count: 1, skipped: [{id: 'PERF-X', reason: 'approval_envelope_binding_mismatch'}]})});
+  const skipped = [
+    {id: 'PERF-X', reason: 'approval_envelope_binding_mismatch', approval_request_id: 'apr-1'},
+    {id: 'PERF-Y', reason: 'paused'}
+  ];
+  global.fetch = async () => ({ok: true, json: async () => ({count: 1, skipped})});
   await doStopAll('hard', {closest: () => null});
-  assert.match(message, /requested for 1 ticket/);
-  assert.match(message, /PERF-X .*approval_envelope_binding_mismatch/);
+  assert.equal(message, 'Hard stop requested for 1 dispatchable ticket(s).\\n' +
+    'Skipped: PERF-X (approval_envelope_binding_mismatch, approval_request_id=apr-1), PERF-Y (paused)');
 })();
 """
     )

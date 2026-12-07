@@ -14,10 +14,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from pydantic import ValidationError
+
 from paths import TICKET_DIR as DEFAULT_PERSIST_DIR
 from providers import package_policy
 from providers.benchmark_identity import (
     ApprovalEnvelopeBindingError,
+    MalformedApprovalEntryError,
     MalformedApprovalEnvelopeError,
     MalformedApprovalIdentityError,
     approval_audit_envelopes,
@@ -123,6 +126,17 @@ class TicketDispatchBlocked(Exception):
     """A ticket is intentionally prevented from entering agent execution."""
 
     pass
+
+
+def _parse_approval_entry(
+    ticket_id: str, approval_id: str, entry: dict
+) -> ApprovalRequest:
+    try:
+        return ApprovalRequest.model_validate(entry)
+    except ValidationError as exc:
+        raise MalformedApprovalEntryError(
+            ticket_id, approval_id, "approval body"
+        ) from exc
 
 
 def _updated_approval_entry(previous: dict, approval: ApprovalRequest) -> dict:
@@ -395,7 +409,7 @@ class TicketStore:
         for approval_id, value in list(raw.items()):
             if not isinstance(value, dict):
                 continue
-            current = ApprovalRequest.model_validate(value)
+            current = _parse_approval_entry(ticket.id, approval_id, value)
             if (
                 current.status == "pending"
                 and current.expires_at is not None
@@ -1056,7 +1070,7 @@ class TicketStore:
                     self._validate_pending_approval_envelopes(ticket)
                 except (
                     ApprovalEnvelopeBindingError,
-                    MalformedApprovalIdentityError,
+                    MalformedApprovalEntryError,
                 ) as exc:
                     if not skip_misbound:
                         raise
@@ -2952,17 +2966,17 @@ class TicketStore:
         ticket or approval raises ApprovalEnvelopeBindingError.  The marker is
         never repaired or cleared here.
         """
-        return approval_audit_envelopes(
-            ticket.custom_fields["approval_requests"][approval_id],
-            approval_id,
-            ticket.id,
-        )
+        entry = ticket.custom_fields["approval_requests"][approval_id]
+        events = approval_audit_envelopes(entry, approval_id, ticket.id)
+        _parse_approval_entry(ticket.id, approval_id, entry)
+        return events
 
     def _validate_pending_approval_envelopes(self, ticket: Ticket) -> None:
-        """Read-only binding validation of pending approval markers.
+        """Validate persisted approvals before reading or mutating the ticket.
 
         Structurally malformed markers stay readable (and are rejected by
-        consumers), matching ``_resolve``.  A misbound marker raises
+        consumers) if the outer identity resolves. An unusable outer identity
+        or a schema-invalid cleared entry fails closed. A misbound marker raises
         ApprovalEnvelopeBindingError and is never repaired or cleared.
         """
         raw = ticket.custom_fields.get("approval_requests", {})
