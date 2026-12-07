@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from providers.benchmark_identity import ApprovalEnvelopeBindingError
 from providers.cost import estimate_cost
 from providers.event_projection import event_order_key
 from providers.usage import summarize_usage_events
@@ -486,6 +487,9 @@ def get_usage_summary(request: Request):
     Active tickets are read from the filtered usage-event stream. Closed
     tickets use a snapshot persisted when they close. Historical tickets
     without one are cached in memory, so this GET endpoint stays read-only.
+    A ticket whose pending approval audit marker is bound to another identity
+    is excluded from the aggregate (with a warning) rather than failing the
+    whole summary; use the ticket routes to see the 409 conflict.
     """
     global _closed_ticket_usage_cache, _summary_cache, _summary_cache_ts
 
@@ -496,7 +500,16 @@ def get_usage_summary(request: Request):
 
         event_bus = getattr(request.app.state, "event_bus", None)
         store = request.app.state.store
-        tickets = store.list_tickets()
+        try:
+            tickets = store.list_tickets()
+        except ApprovalEnvelopeBindingError as exc:
+            # One misbound marker must not hide the whole aggregate: drop the
+            # offending ticket from the stats and keep the summary readable.
+            logger.warning(
+                "Usage summary excludes tickets with misbound approval audit markers: %s",
+                exc,
+            )
+            tickets = store.list_tickets(skip_misbound=True)
 
         empty_global = {
             "total_tokens": 0,

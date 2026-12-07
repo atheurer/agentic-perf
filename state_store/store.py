@@ -1025,7 +1025,19 @@ class TicketStore:
                 )
             return counts
 
-    def list_tickets(self, status: TicketStatus | None = None) -> list[Ticket]:
+    def list_tickets(
+        self,
+        status: TicketStatus | None = None,
+        *,
+        skip_misbound: bool = False,
+    ) -> list[Ticket]:
+        """List tickets with pending approval audit markers validated.
+
+        Read paths never repair or clear a pending marker.  A marker bound to
+        another ticket or approval raises ApprovalEnvelopeBindingError unless
+        ``skip_misbound`` is set, in which case that ticket is excluded from
+        the result and a warning is logged so aggregate views do not fail.
+        """
         with self._lock:
             tickets = list(self._tickets.values())
             # Load deferred tickets when the caller needs them.
@@ -1039,7 +1051,21 @@ class TicketStore:
                         tickets.append(t)
             if status is not None:
                 tickets = [t for t in tickets if t.status == status]
-            return [t.model_copy() for t in tickets]
+            readable: list[Ticket] = []
+            for ticket in tickets:
+                try:
+                    self._validate_pending_approval_envelopes(ticket)
+                except ApprovalEnvelopeBindingError:
+                    if not skip_misbound:
+                        raise
+                    logger.warning(
+                        "Excluding %s from listing: pending approval audit "
+                        "marker is bound to another identity",
+                        ticket.id,
+                    )
+                    continue
+                readable.append(ticket)
+            return [t.model_copy() for t in readable]
 
     def list_ticket_claim_reconciliation_page(
         self,
@@ -2892,14 +2918,19 @@ class TicketStore:
             )
             return approval
 
-    def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
-        # Resubmit the exact committed envelopes. Either insert and the final
-        # ticket replacement may have succeeded before reporting an error.
+    def _approval_envelope_events(
+        self, ticket: Ticket, approval_id: str
+    ) -> dict[str, TraceEventV1]:
+        """Validate a pending approval audit marker without writing.
+
+        Returns the committed envelopes keyed by kind.  Structural defects
+        raise MalformedApprovalEnvelopeError; an envelope bound to another
+        ticket or approval raises ApprovalEnvelopeBindingError.  The marker is
+        never repaired or cleared here.
+        """
         events = approval_audit_envelopes(
             ticket.custom_fields["approval_requests"][approval_id]
         )
-        if not events:
-            return
         for kind, event in events.items():
             attributes = event.attributes
             if kind == "audit":
@@ -2912,12 +2943,39 @@ class TicketStore:
             if not isinstance(attributes, dict):
                 raise MalformedApprovalEnvelopeError()
             bound_approval_id = attributes.get("approval_request_id")
-            if not isinstance(bound_approval_id, str):
+            if not isinstance(bound_approval_id, str) or not bound_approval_id.strip():
                 raise MalformedApprovalEnvelopeError()
             if event.ticket_id != ticket.id or bound_approval_id != approval_id:
                 raise ApprovalEnvelopeBindingError(
-                    f"Cannot repair approval {approval_id} on {ticket.id}: pending {kind} envelope identity mismatch"
+                    f"Cannot use approval {approval_id} on {ticket.id}: pending {kind} envelope identity mismatch"
                 )
+        return events
+
+    def _validate_pending_approval_envelopes(self, ticket: Ticket) -> None:
+        """Read-only binding validation of pending approval markers.
+
+        Structurally malformed markers stay readable (and are rejected by
+        consumers), matching ``_resolve``.  A misbound marker raises
+        ApprovalEnvelopeBindingError and is never repaired or cleared.
+        """
+        raw = ticket.custom_fields.get("approval_requests")
+        if not isinstance(raw, dict):
+            return
+        for key, entry in raw.items():
+            if not isinstance(entry, dict) or "audit_pending" not in entry:
+                continue
+            try:
+                self._approval_envelope_events(ticket, key)
+            except MalformedApprovalEnvelopeError:
+                # Keep the marker readable for inspection and rejection by consumers.
+                continue
+
+    def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
+        # Resubmit the exact committed envelopes. Either insert and the final
+        # ticket replacement may have succeeded before reporting an error.
+        events = self._approval_envelope_events(ticket, approval_id)
+        if not events:
+            return
         if "audit" in events:
             if self._audit is None:
                 raise RuntimeError("Approval audit store is unavailable")
@@ -3316,11 +3374,10 @@ class TicketStore:
             return resolved
 
     def get_tickets_since(self, since_seq: int) -> list[Ticket]:
+        """Return tickets changed after ``since_seq`` with markers validated."""
         with self._lock:
             tickets = [
-                t.model_copy()
-                for t in self._tickets.values()
-                if t.transition_seq > since_seq
+                t for t in self._tickets.values() if t.transition_seq > since_seq
             ]
             deferred_ids = [
                 ticket_id
@@ -3330,8 +3387,10 @@ class TicketStore:
             for ticket_id in deferred_ids:
                 ticket = self._load_deferred(ticket_id)
                 if ticket is not None and ticket.transition_seq > since_seq:
-                    tickets.append(ticket.model_copy())
-            return tickets
+                    tickets.append(ticket)
+            for ticket in tickets:
+                self._validate_pending_approval_envelopes(ticket)
+            return [ticket.model_copy() for ticket in tickets]
 
     def claim_ticket(
         self,

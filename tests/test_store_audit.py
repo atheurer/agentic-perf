@@ -13,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from state_store.audit import AuditLog, set_actor
-from state_store.main import create_app
+from state_store.main import APPROVAL_ENVELOPE_BINDING_CONFLICT, create_app
 from state_store.models import (
     AddCommentRequest,
     CreateTicketRequest,
@@ -305,13 +305,26 @@ def _create_misbound_ticket(client) -> str:
     return ticket_id
 
 
+def _create_malformed_pending_ticket(client) -> str:
+    """Persist a pending audit marker that is structurally malformed."""
+    response = client.post(
+        "/api/v1/tickets",
+        json={"summary": "malformed approval", "description": "desc"},
+    )
+    ticket_id = response.json()["id"]
+    approval_id = "apr-" + "b" * 32
+    store = client.app.state.store
+    ticket = store._tickets[ticket_id]
+    ticket.custom_fields["approval_requests"] = {
+        approval_id: {"audit_pending": {"audit": {"attributes": "broken"}}}
+    }
+    store._persist_ticket(ticket)
+    return ticket_id
+
+
 def _assert_binding_conflict(response) -> None:
     assert response.status_code == 409
-    detail = response.json()["detail"]
-    assert detail["reason"] == "approval_envelope_binding_mismatch"
-    assert "different ticket or approval" in detail["message"]
-    assert "preserved" in detail["message"]
-    assert "investigate/recreate" in detail["message"]
+    assert response.json() == {"detail": APPROVAL_ENVELOPE_BINDING_CONFLICT}
 
 
 class TestAuditEndpoint:
@@ -379,6 +392,77 @@ class TestAuditEndpoint:
         )
 
         _assert_binding_conflict(response)
+
+    def test_misbound_approval_marker_conflicts_on_ticket_collection(self, client):
+        _create_misbound_ticket(client)
+        client.post(
+            "/api/v1/tickets",
+            json={"summary": "healthy ticket", "description": "desc"},
+        )
+
+        _assert_binding_conflict(client.get("/api/v1/tickets"))
+
+    def test_misbound_approval_marker_conflicts_on_tickets_since(self, client):
+        _create_misbound_ticket(client)
+
+        _assert_binding_conflict(client.get("/api/v1/tickets/since/0"))
+
+    def test_malformed_pending_marker_stays_listable(self, client):
+        ticket_id = _create_malformed_pending_ticket(client)
+
+        listing = client.get("/api/v1/tickets")
+        assert listing.status_code == 200
+        assert ticket_id in [t["id"] for t in listing.json()]
+        assert client.get("/api/v1/tickets/since/0").status_code == 200
+
+    def test_ticket_collection_and_usage_summary_without_misbound_marker(self, client):
+        from state_store.api import events as events_mod
+
+        events_mod.invalidate_summary_cache()
+        ticket_id = client.post(
+            "/api/v1/tickets",
+            json={"summary": "healthy ticket", "description": "desc"},
+        ).json()["id"]
+
+        listing = client.get("/api/v1/tickets")
+        assert listing.status_code == 200
+        assert [t["id"] for t in listing.json()] == [ticket_id]
+        assert client.get("/api/v1/tickets/since/0").status_code == 200
+
+        summary = client.get("/api/v1/usage/summary")
+        assert summary.status_code == 200
+        assert summary.json()["global"]["llm_calls"] == 0
+
+    def test_usage_summary_excludes_misbound_approval_ticket(self, client, monkeypatch):
+        from state_store.api import events as events_mod
+
+        events_mod.invalidate_summary_cache()
+        healthy_id = client.post(
+            "/api/v1/tickets",
+            json={"summary": "healthy ticket", "description": "desc"},
+        ).json()["id"]
+        poisoned_id = _create_misbound_ticket(client)
+
+        bus = client.app.state.event_bus
+        monkeypatch.setattr(
+            bus,
+            "get_usage_events",
+            lambda ticket_ids=None: [
+                {
+                    "ticket_id": ticket_id,
+                    "event_type": "llm_usage",
+                    "data": {"input_tokens": 10, "output_tokens": 1},
+                }
+                for ticket_id in sorted(ticket_ids or [])
+            ],
+        )
+
+        response = client.get("/api/v1/usage/summary")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert healthy_id in body["by_ticket"]
+        assert poisoned_id not in body["by_ticket"]
 
     def test_audit_filter_by_ticket(self, client):
         r1 = client.post(

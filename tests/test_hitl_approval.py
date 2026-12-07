@@ -361,9 +361,13 @@ def test_approval_repair_rejects_misbound_envelopes(
         ("audit", "data"),
         ("audit", "missing_approval_request_id"),
         ("audit", "mistyped_approval_request_id"),
+        ("audit", "empty_approval_request_id"),
+        ("audit", "whitespace_approval_request_id"),
         ("trace", "attributes"),
         ("trace", "missing_approval_request_id"),
         ("trace", "mistyped_approval_request_id"),
+        ("trace", "empty_approval_request_id"),
+        ("trace", "whitespace_approval_request_id"),
     ],
 )
 def test_approval_repair_classifies_structural_defects_as_malformed(
@@ -414,6 +418,14 @@ def test_approval_repair_classifies_structural_defects_as_malformed(
                 ] = 7
             else:
                 envelope["attributes"]["approval_request_id"] = 7
+        elif fault in ("empty_approval_request_id", "whitespace_approval_request_id"):
+            blank = "" if fault == "empty_approval_request_id" else "   "
+            if kind == "audit":
+                envelope["attributes"]["legacy_audit"]["data"][
+                    "approval_request_id"
+                ] = blank
+            else:
+                envelope["attributes"]["approval_request_id"] = blank
         ticket.custom_fields["approval_requests"] = {
             approval_id: {"audit_pending": pending}
         }
