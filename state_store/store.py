@@ -2974,6 +2974,8 @@ class TicketStore:
                     )
                 try:
                     self._approval_envelope_events(ticket, key)
+                except MalformedApprovalIdentityError:
+                    raise
                 except MalformedApprovalEnvelopeError:
                     # Only pending markers have a read-only inspection exception.
                     if "audit_pending" not in entry:

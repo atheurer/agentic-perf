@@ -414,3 +414,47 @@ def test_correct_hosts_sends_reviewed_snapshot_once(monkeypatch, status):
         "bindings": {"H1": {"host": "new.test"}},
         "expected_bindings": {},
     }
+
+
+@pytest.mark.parametrize("include_skipped", [False, True])
+def test_stop_all_reports_skipped_tickets(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    include_skipped: bool,
+) -> None:
+    skipped = [
+        {"id": "paused", "reason": "non_dispatchable_status"},
+        {
+            "id": "active",
+            "reason": "approval_envelope_binding_mismatch",
+            "approval_request_id": "apr-1",
+        },
+    ]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/api/v1/stop-all"
+        assert json.loads(request.content) == {"mode": "hard"}
+        return httpx.Response(
+            200, json={"count": 1, "skipped": skipped if include_skipped else []}
+        )
+
+    with httpx.Client(
+        base_url="http://store", transport=httpx.MockTransport(handle)
+    ) as client:
+        monkeypatch.setattr(cli, "get_client", lambda args: (client, "http://store"))
+        monkeypatch.setattr(
+            sys, "argv", ["agentic-perf", "stop-all", "--yes", "--hard"]
+        )
+        cli.main()
+
+    expected = ["Hard stop requested for 1 active ticket(s)."]
+    if include_skipped:
+        expected.extend(
+            [
+                "Warning: the following tickets were NOT stopped:",
+                "  paused (non_dispatchable_status)",
+                "  active (approval_envelope_binding_mismatch, approval_request_id=apr-1)",
+            ]
+        )
+    assert capsys.readouterr().out.splitlines() == expected

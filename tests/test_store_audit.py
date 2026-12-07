@@ -16,11 +16,13 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from providers.benchmark_identity import MalformedApprovalIdentityError
 from state_store.audit import AuditLog, set_actor
 from state_store.main import APPROVAL_ENVELOPE_BINDING_CONFLICT, create_app
 from state_store.models import (
     AddCommentRequest,
     CreateTicketRequest,
+    ResolveApprovalRequest,
     TicketStatus,
     TransitionRequest,
 )
@@ -479,6 +481,46 @@ class TestAuditEndpoint:
         _create_misbound_ticket(client)
 
         _assert_binding_conflict(client.get("/api/v1/tickets/since/0"))
+
+    @pytest.mark.parametrize("missing", [False, True], ids=["blank", "missing"])
+    def test_pending_marker_requires_outer_ticket_id(
+        self, client: TestClient, missing: bool
+    ) -> None:
+        store = client.app.state.store
+        ticket = store.create_ticket(
+            CreateTicketRequest(summary="pending", description="")
+        )
+        key = "apr-" + "a" * 32
+        audit = client.app.state.audit_log.prepare_event(
+            "approval_requested", ticket.id, {"approval_request_id": key}
+        )
+        entry = {
+            "approval_request_id": key,
+            "validation_id": "val-1",
+            "presented_run_file_digest": "a" * 64,
+            "execution_intent_digest": "b" * 64,
+            "audit_pending": {"audit": audit.model_dump(mode="json")},
+        }
+        if not missing:
+            entry["ticket_id"] = ""
+        stored = store._tickets[ticket.id]
+        stored.custom_fields["approval_requests"] = {key: entry}
+        store._persist_ticket(stored)
+
+        path = f"/api/v1/tickets/{ticket.id}"
+        resolution = ResolveApprovalRequest(decision="cancelled")
+        for response in (
+            client.get(path),
+            client.post(
+                f"{path}/approvals/{key}/resolve", json=resolution.model_dump()
+            ),
+        ):
+            assert response.status_code == 409
+            assert response.json() == {"detail": {"reason": "malformed_approval"}}
+        with pytest.raises(MalformedApprovalIdentityError):
+            store.resolve_approval_request(
+                ticket.id, key, resolution, resolved_by="user"
+            )
 
     def test_malformed_pending_marker_stays_listable(self, client):
         ticket_id = _create_malformed_pending_ticket(client)
