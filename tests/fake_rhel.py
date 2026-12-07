@@ -412,6 +412,7 @@ class FakeKernelStore:
 
     ticket: dict[str, Any] = {}
     approvals: dict[str, dict[str, Any]] = {}
+    lease: dict[str, Any] | None = None
     patches: list[dict[str, Any]] = []
     posts: list[tuple[str, dict[str, Any]]] = []
     consumes: list[dict[str, Any]] = []
@@ -423,6 +424,7 @@ class FakeKernelStore:
     def reset(cls, ticket: dict[str, Any]) -> None:
         cls.ticket = ticket
         cls.approvals = {}
+        cls.lease = None
         cls.patches = []
         cls.posts = []
         cls.consumes = []
@@ -484,6 +486,8 @@ class FakeKernelStore:
         url = str(url)
         if url.endswith("/approvals"):
             return _FakeResponse(200, {"approvals": list(self.approvals.values())})
+        if url.endswith("/control/orchestrator-lease"):
+            return _FakeResponse(200, {"lease": self.lease})
         ticket = json.loads(json.dumps(self.ticket))
         if self.tamper_versions:
             for record in (

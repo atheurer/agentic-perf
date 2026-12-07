@@ -3666,6 +3666,46 @@ class TestConfigureXps:
         assert '"cpus":"%s"' in xps_cmd
 
     @pytest.mark.asyncio
+    async def test_numa_preflight_reads_are_non_mutating(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        ssh = MockSSHExecutor(
+            results={
+                "for d in": SSHResult(stdout=_xps_readback({0: [192]})),
+                "cat /sys/devices/system/cpu/possible": SSHResult(stdout="0-767"),
+                "cat /sys/class/net/eno16695np0/device/numa_node": SSHResult(
+                    stdout="1"
+                ),
+                "node1/cpulist": SSHResult(stdout="192-767"),
+                "ls /sys/class/net/eno16695np0/queues/": SSHResult(stdout="tx-0\n"),
+            }
+        )
+        run = AsyncMock(wraps=ssh.run)
+        monkeypatch.setattr(ssh, "run", run)
+        result = await make_handlers(ssh)["configure_xps"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            mapping=[{"queue": 0, "cpus": [192]}],
+        )
+        assert result["status"] == "ok", result
+
+        calls = [(call.args[1], call.kwargs) for call in run.await_args_list]
+        reads = [
+            kwargs
+            for command, kwargs in calls
+            if "numa_node" in command or "cpulist" in command
+        ]
+        assert len(reads) == 2
+        assert all(kwargs.get("mutating") is False for kwargs in reads)
+        writes = [
+            kwargs
+            for command, kwargs in calls
+            if command.startswith("printf") and "xps_cpus" in command
+        ]
+        assert writes
+        assert all(kwargs.get("mutating") is not False for kwargs in writes)
+
+    @pytest.mark.asyncio
     async def test_counts_partially_malformed_readback_lines(self):
         ssh = MockSSHExecutor(
             results={
@@ -4979,6 +5019,258 @@ async def test_applied_qdisc_topology_reboot_gate(
         checked = await handlers["verify_host_tuning"](**pair, expected={"qdisc": "fq"})
         assert checked["all_ok"]
         assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
+
+
+async def test_deliberate_flatten_drops_mq_root_only_after_verification(
+    qdisc_ticket,
+) -> None:
+    from agents.provisioning.host_state import contract_field
+    from tests.fake_rhel import FakeKernelStore
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    first = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert first["results"][host]["status"] == "ok", first
+    key = contract_field(host)
+    assert "mq_root" in cf[key]["interfaces"][iface]["elements"]
+
+    hook = "qdisc clsact ffff: parent ffff:fff1"
+    ssh._results["tc qdisc show"] = SSHResult(stdout="qdisc fq 8001: root\n" + hook)
+    FakeKernelStore.patches.clear()
+    result = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "preserve_multiqueue": False}]
+    )
+    tuned = result["results"][host]
+    assert tuned["status"] == "ok", tuned
+    verify = next(step["verify"] for step in tuned["steps"] if "verify" in step)
+    assert verify["all_ok"] and verify["checks"]["qdisc"]["ok"]
+    elements = cf[key]["interfaces"][iface]["elements"]
+    assert "mq_root" not in elements
+
+    # The durable pre-apply declaration keeps the applied mq identity until the
+    # verified non-mq readback is recorded; only that rewrite retires it.
+    contracts = [
+        (field, body["fields"][field])
+        for body in FakeKernelStore.patches
+        for field in body.get("fields", {})
+        if field.startswith("tuning_contract:")
+    ]
+    declared = [
+        entry["interfaces"][iface]["elements"]
+        for _, entry in contracts
+        if entry.get("reason") == "apply requested host tuning"
+    ]
+    rewritten = [
+        entry["interfaces"][iface]["elements"]
+        for _, entry in contracts
+        if entry.get("reason") == "record applied qdisc topology"
+    ]
+    assert declared and all("mq_root" in written for written in declared)
+    assert rewritten and all("mq_root" not in written for written in rewritten)
+
+
+async def test_failed_flatten_keeps_retained_mq_root(qdisc_ticket) -> None:
+    from agents.provisioning.host_state import contract_field
+    from tests.fake_rhel import FakeKernelStore
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    first = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert first["results"][host]["status"] == "ok", first
+    key = contract_field(host)
+
+    ssh._results["tc qdisc replace dev eno1 root"] = SSHResult(
+        stdout="RTNETLINK answers: Operation not supported", exit_code=1
+    )
+    FakeKernelStore.patches.clear()
+    result = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "preserve_multiqueue": False}]
+    )
+    tuned = result["results"][host]
+    assert tuned["status"] == "error", tuned
+    assert any("tc qdisc replace eno1 root" in e for e in tuned["errors"]), tuned
+    assert "mq_root" in cf[key]["interfaces"][iface]["elements"]
+    assert not any(
+        entry.get("reason") == "record applied qdisc topology"
+        for body in FakeKernelStore.patches
+        for entry in body.get("fields", {}).values()
+        if isinstance(entry, dict)
+    )
+
+
+async def test_flatten_one_interface_preserves_other_mq_contract(
+    qdisc_ticket,
+) -> None:
+    from agents.provisioning.host_state import contract_field
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host = pair["host"]
+    first = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq"}, {**pair, "interface": "eno2", "qdisc": "fq"}]
+    )
+    assert first["results"][host]["status"] == "ok", first
+    key = contract_field(host)
+    assert "mq_root" in cf[key]["interfaces"]["eno2"]["elements"]
+
+    hook = "qdisc clsact ffff: parent ffff:fff1"
+    ssh._results["tc qdisc show"] = SSHResult(stdout="qdisc fq 8001: root\n" + hook)
+    result = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "preserve_multiqueue": False}],
+        replace_contract=False,
+    )
+    tuned = result["results"][host]
+    assert tuned["status"] == "ok", tuned
+    interfaces = cf[key]["interfaces"]
+    assert "mq_root" not in interfaces["eno1"]["elements"]
+    assert "mq_root" in interfaces["eno2"]["elements"]
+
+
+async def test_flatten_after_provisioning_keeps_durable_mq_contract(
+    qdisc_ticket, monkeypatch
+) -> None:
+    from agents.provisioning.host_state import contract_field
+    from tests.fake_rhel import FakeKernelStore
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    first = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert first["results"][host]["status"] == "ok", first
+    key = contract_field(host)
+
+    # Outside provisioning _record_tuning_verification records no evidence and
+    # rewrites no contract, so the pre-apply declaration is the only durable
+    # write and must never launder an mq loss. A benchmark claim keeps the
+    # ticket active for the tool's host-reference guard.
+    FakeKernelStore.ticket["status"] = "executing_benchmark"
+    FakeKernelStore.custom_fields()["claim"] = {
+        "claim_id": "claim-test",
+        "session_id": "session-test",
+        "epoch": 1,
+        "owner": "benchmark",
+        "status": "executing_benchmark",
+        "expires": "2999-01-01T00:00:00+00:00",
+    }
+    FakeKernelStore.lease = {
+        "session_id": "session-test",
+        "epoch": 1,
+        "expires_at": "2999-01-01T00:00:00+00:00",
+        "instance_name": "test",
+        "host": "localhost",
+        "pid": 1,
+    }
+    monkeypatch.setenv("AGENTIC_PERF_ORCHESTRATOR_SESSION_ID", "session-test")
+    monkeypatch.setenv("AGENTIC_PERF_ORCHESTRATOR_EPOCH", "1")
+    monkeypatch.setenv("AGENTIC_PERF_CLAIM_ID", "claim-test")
+    ssh._results["tc qdisc replace dev eno1 root"] = SSHResult(
+        stdout="RTNETLINK answers: Operation not supported", exit_code=1
+    )
+    failed = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "preserve_multiqueue": False}]
+    )
+    assert failed["results"][host]["status"] == "error", failed
+    assert "mq_root" in cf[key]["interfaces"][iface]["elements"]
+
+    hook = "qdisc clsact ffff: parent ffff:fff1"
+    ssh._results.pop("tc qdisc replace dev eno1 root")
+    ssh._results["tc qdisc show"] = SSHResult(stdout="qdisc fq 8001: root\n" + hook)
+    applied = await handlers["tune_hosts"](
+        targets=[{**pair, "qdisc": "fq", "preserve_multiqueue": False}]
+    )
+    # Outside provisioning the tool reports the missing evidence as a tool
+    # error while live verification itself passed.
+    payload = json.loads(
+        applied.content[0].text if hasattr(applied, "content") else applied
+    )
+    tuned = payload["results"][host]
+    assert tuned["status"] == "ok", tuned
+    verify = next(step["verify"] for step in tuned["steps"] if "verify" in step)
+    assert verify["all_ok"] and not verify["evidence_recorded"]
+    assert "mq_root" in cf[key]["interfaces"][iface]["elements"]
+
+
+async def test_default_preserve_reapply_fails_on_mq_drift(qdisc_ticket) -> None:
+    from agents.provisioning.host_state import contract_field, gate_for_ticket
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    first = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert first["results"][host]["status"] == "ok", first
+    key = contract_field(host)
+
+    # Post-reboot drift: the live root is no longer mq.
+    boot = "22222222-2222-2222-2222-222222222222"
+    cf["kernel_transitions"] = {"1": {"hosts": {host: {"post_boot_id": boot}}}}
+    ssh._results["/proc/sys/kernel/random/boot_id"] = SSHResult(stdout=boot)
+    ssh._results["tc qdisc show"] = SSHResult(
+        stdout="qdisc fq 8001: root\nqdisc clsact ffff: parent ffff:fff1"
+    )
+    ssh.calls.clear()
+    retry = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    tuned = retry["results"][host]
+    assert tuned["status"] == "error", tuned
+    assert any("expected mq root" in e for e in tuned["errors"]), tuned
+    assert not any(call["command"].startswith("tc qdisc replace") for call in ssh.calls)
+    assert "mq_root" in cf[key]["interfaces"][iface]["elements"]
+    assert gate_for_ticket(cf, 1)[host]["action"] == "hold"
+
+
+async def test_default_preserve_non_mq_readback_keeps_mq_contract(
+    qdisc_ticket, monkeypatch
+) -> None:
+    from agents.provisioning import server
+    from agents.provisioning.host_state import contract_field
+    from tests.fake_rhel import FakeKernelStore
+
+    handlers, ssh, pair, cf = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    first = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert first["results"][host]["status"] == "ok", first
+    key = contract_field(host)
+
+    # Simulate an apply that reports success while the live root is no longer
+    # mq: the default-preserve expectation must not accept the replacement.
+    hook = "qdisc clsact ffff: parent ffff:fff1"
+    flattened = "qdisc fq 8001: root\n" + hook
+    original_run = ssh.run
+    shows = {"count": 0}
+
+    async def run(h, command, timeout=300, mutating=None, **kwargs):
+        if "tc qdisc show" in command:
+            shows["count"] += 1
+            if shows["count"] > 1:
+                ssh._results["tc qdisc show"] = SSHResult(stdout=flattened)
+        return await original_run(h, command, timeout=timeout, mutating=mutating)
+
+    async def applied(*args, **kwargs):
+        parsed = server.parse_tc_qdisc(flattened, strict=True)
+        return {
+            "host": host,
+            "status": "ok",
+            "sysctls": {},
+            "tc_qdisc": {
+                **server._qdisc_result(parsed),
+                "interface": iface,
+                "ok": True,
+            },
+            "errors": [],
+        }
+
+    monkeypatch.setattr(ssh, "run", run)
+    monkeypatch.setattr(server, "_tune_tcp_one", applied)
+    FakeKernelStore.patches.clear()
+    result = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    tuned = result["results"][host]
+    assert tuned["status"] == "error", tuned
+    verify = next(step["verify"] for step in tuned["steps"] if "verify" in step)
+    assert not verify["checks"]["qdisc"]["ok"]
+    assert "expected mq root" in verify["checks"]["qdisc"]["error"]
+    assert "mq_root" in cf[key]["interfaces"][iface]["elements"]
+    assert not any(
+        entry.get("reason") == "record applied qdisc topology"
+        for body in FakeKernelStore.patches
+        for entry in body.get("fields", {}).values()
+        if isinstance(entry, dict)
+    )
 
 
 async def test_firewall_failure_preserves_applied_qdisc_topology_for_reboot_gate(

@@ -2957,6 +2957,7 @@ async def _configure_xps_one(
     node_r = await _ssh.run(
         host,
         f"cat /sys/class/net/{shlex.quote(interface)}/device/numa_node 2>/dev/null",
+        mutating=False,
     )
     node_text = node_r.stdout.strip()
     device_node: int | None = int(node_text) if node_text.isdigit() else None
@@ -2965,6 +2966,7 @@ async def _configure_xps_one(
         rn = await _ssh.run(
             host,
             f"cat /sys/devices/system/node/node{device_node}/cpulist 2>/dev/null",
+            mutating=False,
         )
         if rn.stdout.strip():
             try:
@@ -6466,7 +6468,14 @@ async def _interface_exists(host: str, interface: str) -> bool:
 
 
 def _retain_applied_topology(interfaces: dict, previous: dict) -> dict:
-    """Keep the last applied identity until a re-apply proves its replacement."""
+    """Keep the last applied identity until a re-apply proves its replacement.
+
+    The pre-apply declaration always retains the applied topology, including a
+    preserved mq root. Only the in-memory expectation of an explicit flatten
+    drops mq_root, and the verified evidence update is what later removes it
+    from the durable contract. Dropping it here would launder an mq loss whose
+    replacement never applied.
+    """
     requested = dict(interfaces)
     for nic, entry in interfaces.items():
         old = previous.get("interfaces", {}).get(nic)
@@ -6489,6 +6498,7 @@ async def _declare_tuning_interfaces(
     warnings_by_host: dict[str, list[str]] | None = None,
     fields: dict | None = None,
     saved_revisions: dict[str, int] | None = None,
+    resolved: dict[str, dict[str, dict]] | None = None,
 ) -> dict:
     ticket_id = os.environ.get("TICKET_ID", "").strip()
     try:
@@ -6581,6 +6591,9 @@ async def _declare_tuning_interfaces(
                         saved_revisions.update(
                             (key, saved[key]["revision"]) for key in updates
                         )
+                    if resolved is not None:
+                        for host in declarations:
+                            resolved[host] = saved[contract_field(host)]["interfaces"]
                     notes = {
                         host: saved[contract_field(host)].get("warnings", [])
                         for host in declarations
@@ -6807,8 +6820,10 @@ async def tune_hosts(
     queues, so the tool inspects the layout again before applying the qdisc.
     A qdisc failure skips the remaining steps, including final verification.
     By default an mq root is preserved, with one SSH replacement per TX queue
-    (64–128 on some NICs). Set preserve_multiqueue=False to deliberately
-    flatten the hierarchy. False forms include false, 0, "false", "0", "no", "off".
+    (64–128 on some NICs). An interface with a declared mq root must still show
+    that root, so drift fails before any mutation. Set
+    preserve_multiqueue=False to deliberately flatten the hierarchy. False
+    forms include false, 0, "false", "0", "no", "off".
     True forms include true, 1, "true", "1", "yes", "on".
     String values are case-insensitive.
     """
@@ -6818,6 +6833,7 @@ async def tune_hosts(
     # batch first so a later conflict cannot partially execute a request.
     try:
         global_targets: dict[str, dict[str, dict]] = {}
+        flatten_targets: set[tuple[str, str]] = set()
         ticket_id = os.environ.get("TICKET_ID", "").strip()
         fields = (await fetch_ticket(ticket_id))["custom_fields"] if ticket_id else {}
         stored = contracts_by_host(fields)
@@ -6828,7 +6844,13 @@ async def tune_hosts(
                         "host-level qdisc verification requires an interface"
                     )
                 _validate_tcp_qdisc(canonical_value("qdisc", target["qdisc"]))
-                _parse_preserve_multiqueue(target.get("preserve_multiqueue"))
+                if not _parse_preserve_multiqueue(target.get("preserve_multiqueue")):
+                    flatten_targets.add(
+                        (
+                            canonical_host(target["host"], fields),
+                            target["interface"],
+                        )
+                    )
             pin_requested = target.get("pin_irq") or any(
                 target.get(k) is not None
                 for k in ("irq_cpus", "irq_numa_node", "irq_name_pattern")
@@ -7000,6 +7022,7 @@ async def tune_hosts(
                 )
 
     saved_revisions: dict[str, int] = {}
+    resolved: dict[str, dict[str, dict]] = {}
     declaration_warnings = []
     if verifiable or not targets or remove_interfaces:
         declaration = await _declare_tuning_interfaces(
@@ -7011,6 +7034,7 @@ async def tune_hosts(
             warnings_by_host=warnings_by_host,
             saved_revisions=saved_revisions,
             fields=fields,
+            resolved=resolved,
         )
         if declaration.get("error"):
             return json.dumps(declaration)
@@ -7020,16 +7044,29 @@ async def tune_hosts(
         h = t.get("host", "")
         iface = t.get("interface", "")
         qdisc = t.get("qdisc")
-        require_mq = False
+        canonical = canonical_host(h, fields)
+        flatten = (canonical, iface) in flatten_targets
+        # Apply the same retention the declaration wrote, so the expectation
+        # asserts the applied identity instead of only this target's settings.
+        retained = (resolved.get(canonical, {}).get(iface) or {}).get("elements") or {}
+        # A default-preserve target with a verified mq identity must fail before
+        # mutation if the live root drifted, never replace it as a flatten.
+        require_mq = (
+            qdisc is not None
+            and not flatten
+            and isinstance(retained.get("mq_root"), dict)
+        )
         tune_nic_requested = any(
             t.get(key) is not None
             for key in ("channels", "ring_rx", "ring_tx", "offloads", "coalesce")
         )
         try:
-            if qdisc is not None and tune_nic_requested:
+            if qdisc is not None and (tune_nic_requested or require_mq):
                 preserve = _parse_preserve_multiqueue(t.get("preserve_multiqueue"))
-                before, _, _ = await _inspect_qdisc_targets(h, iface, preserve)
-                require_mq = before["root"] == "mq"
+                before, _, _ = await _inspect_qdisc_targets(
+                    h, iface, preserve, require_mq=require_mq
+                )
+                require_mq = require_mq or before["root"] == "mq"
         except Exception as exc:
             error = _qdisc_diagnostic(str(exc) or type(exc).__name__)
             if isinstance(exc, _ProtectedQueueError) and t.get("channels") is not None:
@@ -7043,7 +7080,7 @@ async def tune_hosts(
                 "steps": [],
                 "errors": [error],
             }
-        expected = dict(declarations[h][iface])
+        expected = dict(retained or declarations[h][iface])
         steps = []
         errors = []
 
@@ -7089,6 +7126,11 @@ async def tune_hosts(
             if qdisc is not None:
                 expected["qdisc"] = qdisc
                 expected.update(_qdisc_topology(r["tc_qdisc"]))
+                if flatten and r["tc_qdisc"].get("root") != "mq":
+                    # Only an explicit flatten retires the preserved identity.
+                    # The verified evidence update persists the drop; a
+                    # default-preserve re-apply keeps asserting mq.
+                    expected.pop("mq_root", None)
 
         # Flow steering — must run after tune_nic, before pin_irq
         if t.get("flow_steering_rules") is not None:
