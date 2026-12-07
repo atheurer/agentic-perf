@@ -430,28 +430,65 @@ def test_approval_repair_classifies_structural_defects_as_malformed(
         )
 
 
-def test_get_ticket_preserves_marker_bound_to_another_ticket(
-    pending_approval: tuple[TicketStore, AuditLog, ApprovalRequest, dict],
-    tmp_path: Path,
+@pytest.mark.parametrize("kind", ["audit", "trace"])
+@pytest.mark.parametrize("field", ["ticket_id", "approval_request_id"])
+def test_get_ticket_preserves_marker_bound_to_another_identity(
+    tmp_path, monkeypatch, kind, field
 ) -> None:
-    store, audit, approval, marker = pending_approval
-    ticket_id, approval_id = approval.ticket_id, approval.approval_request_id
-    misbound = {**marker, "audit": {**marker["audit"], "ticket_id": "other-ticket"}}
-    ticket = store._tickets[ticket_id]
-    ticket.custom_fields["approval_requests"][approval_id]["audit_pending"] = misbound
-    store._persist_ticket(ticket)
+    from providers.tracing import new_trace_context
+    from state_store.trace_store import TraceStore
 
-    with pytest.raises(
-        ApprovalEnvelopeBindingError, match="pending audit envelope identity mismatch"
-    ):
-        store.get_ticket(ticket_id)
+    with TraceStore(tmp_path / "trace.db") as traces:
+        audit = AuditLog(path=tmp_path / "audit.jsonl", trace_store=traces)
+        store = TicketStore(
+            persist_dir=tmp_path / "tickets", audit_log=audit, trace_store=traces
+        )
+        ticket = store.create_ticket(
+            CreateTicketRequest(summary="repair", description="")
+        )
+        context = new_trace_context(ticket_id=ticket.id)
+        monkeypatch.setattr("state_store.store.current_trace_context", lambda: context)
+        approval_id = "apr-test"
+        data = {"approval_request_id": approval_id}
+        pending = {
+            "audit": audit.prepare_event(
+                "approval_requested", ticket.id, data
+            ).model_dump(mode="json"),
+            "trace": store._mutation_event(
+                ticket.id, "approval_requested", attributes=data
+            ).model_dump(mode="json"),
+        }
+        envelope = pending[kind]
+        if field == "ticket_id":
+            envelope[field] = "other-ticket"
+        elif kind == "audit":
+            envelope["attributes"]["legacy_audit"]["data"][field] = "other-approval"
+        else:
+            envelope["attributes"][field] = "other-approval"
+        ticket.custom_fields["approval_requests"] = {
+            approval_id: {"audit_pending": pending}
+        }
+        store._persist_ticket(ticket)
 
-    persisted = json.loads((tmp_path / f"{ticket_id}.json").read_text())
-    assert (
-        persisted["custom_fields"]["approval_requests"][approval_id]["audit_pending"]
-        == misbound
-    )
-    assert not any(e["mutation"] == "approval_requested" for e in audit.read(ticket_id))
+        with pytest.raises(
+            ApprovalEnvelopeBindingError,
+            match=f"pending {kind} envelope identity mismatch",
+        ):
+            store.get_ticket(ticket.id)
+
+        persisted = json.loads((tmp_path / "tickets" / f"{ticket.id}.json").read_text())
+        assert (
+            persisted["custom_fields"]["approval_requests"][approval_id][
+                "audit_pending"
+            ]
+            == pending
+        )
+        for candidate in (ticket.id, "other-ticket"):
+            assert all(
+                e.action.target != "approval_requested"
+                and e.action.phase != "approval_requested"
+                for e in traces.list_events(candidate)
+            )
 
 
 @pytest.mark.parametrize(
