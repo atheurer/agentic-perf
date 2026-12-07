@@ -305,7 +305,10 @@ async def test_plugin_input_is_staged_with_stdin_not_a_heredoc(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_concurrent_identical_plugin_executions_allow_exactly_one(monkeypatch):
+@pytest.mark.parametrize("poll_loss", [False, True])
+async def test_concurrent_identical_plugin_executions_allow_exactly_one(
+    monkeypatch, poll_loss
+):
     """Two identical plugin executions: the second fails closed at the fence."""
     import asyncio
 
@@ -335,6 +338,13 @@ async def test_concurrent_identical_plugin_executions_allow_exactly_one(monkeypa
             return await super().run(
                 host, command, timeout=timeout, mutating=mutating, **kwargs
             )
+
+        async def run_with_progress(self, host, command, progress_callback=None):
+            if poll_loss:
+                from providers.ssh import SSHRemoteOutcomeUncertain
+
+                raise SSHRemoteOutcomeUncertain(97, "/remote/plugin")
+            return await super().run_with_progress(host, command, progress_callback)
 
     ssh = BlockingPluginSSH()
 
@@ -377,5 +387,13 @@ async def test_concurrent_identical_plugin_executions_allow_exactly_one(monkeypa
 
     allow_release.set()
     first_result = json.loads(await asyncio.wait_for(first, timeout=10))
+    if poll_loss:
+        assert first_result["status"] == "indeterminate"
+        assert first_result["remote_pid"] == 97
+        assert (
+            InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"]
+            == first_result["launch_fence_id"]
+        )
+        return
     assert first_result.get("plugin_image")
     assert InMemoryLaunchFenceClient.fences == {}

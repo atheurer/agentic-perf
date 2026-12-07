@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import secrets
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -30,10 +32,12 @@ from ..store import (
     ExecutionPlanChangedError,
     HostBindingsChangedError,
     HostBindingsFenceNarrowingError,
+    LaunchFenceConflict,
     TicketDispatchBlocked,
     TicketNotFound,
     ValidationSupersededError,
 )
+from ..trace_store import TraceStoreWriteError
 from .action_hints import after_create
 from .fencing import mutation_fence
 
@@ -608,8 +612,20 @@ def claim_host_bindings_launch_fence(
         ).model_dump(mode="json")
     except TicketNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LaunchFenceConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "reason": "active_fence",
+                "active_launch_id": exc.active_launch_id,
+                "message": str(exc),
+            },
+        ) from exc
     except HostBindingsChangedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "fingerprint_changed", "message": str(exc)},
+        ) from exc
     except ClaimFenceError as exc:
         raise HTTPException(
             status_code=409,
@@ -633,6 +649,7 @@ def release_host_bindings_launch_fence(
         return store.release_host_bindings_launch_fence(
             ticket_id,
             launch_id=launch_id,
+            claim_token=request.headers.get("X-Launch-Claim-Token"),
             session_id=session_id,
             epoch=epoch,
             claim_id=claim_id,
@@ -640,8 +657,13 @@ def release_host_bindings_launch_fence(
         ).model_dump(mode="json")
     except TicketNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except HostBindingsChangedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LaunchFenceConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "active_fence", "active_launch_id": exc.active_launch_id},
+        ) from exc
     except ClaimFenceError as exc:
         raise HTTPException(
             status_code=409,
@@ -661,6 +683,10 @@ def reconcile_release_host_bindings_launch_fence(
     principal = _get_principal(request)
     if principal.kind != "service":
         raise HTTPException(status_code=403, detail="service authentication required")
+    secret = os.environ.get("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "")
+    presented = request.headers.get("X-Fence-Reconciler-Token", "")
+    if not secret or not secrets.compare_digest(secret.encode(), presented.encode()):
+        raise HTTPException(status_code=403, detail="reconciler capability required")
     try:
         session_id, epoch, claim_id, leader_only = mutation_fence(request)
         return store.release_host_bindings_launch_fence(
@@ -675,8 +701,15 @@ def reconcile_release_host_bindings_launch_fence(
         ).model_dump(mode="json")
     except TicketNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except HostBindingsChangedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LaunchFenceConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "active_fence", "active_launch_id": exc.active_launch_id},
+        ) from exc
+    except TraceStoreWriteError as exc:
+        raise HTTPException(
+            status_code=503, detail="reconciliation audit could not be persisted"
+        ) from exc
     except ClaimFenceError as exc:
         raise HTTPException(
             status_code=409,

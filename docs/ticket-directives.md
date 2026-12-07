@@ -133,6 +133,27 @@ with `resolution` set to `launch_confirmed` or `launch_not_started` and a
 reconciliation record reference. The state store records that resolution in
 its audit trail before allowing corrections again.
 
+### Reconciling a retained launch fence
+
+Use the service API for this procedure. There is no CLI release command.
+
+1. Authenticate to the state store with the service bearer token and GET
+   `/api/v1/tickets/{ticket_id}`. Read
+   `custom_fields.host_bindings_launch_fence.launch_id`. An active-fence
+   conflict also returns that ID in `detail.active_launch_id`.
+2. Check the controller or workflow engine using the idempotency key, job ID,
+   workflow ID, or remote PID and run directory in the operation evidence.
+   Record the verified outcome. Keep the fence held while the outcome is unknown.
+3. POST to the reconcile-release URL above with the service bearer token and
+   the separate `X-Fence-Reconciler-Token` capability. Configure its value
+   through `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` on the state-store process
+   and supply it only to trusted reconcilers. Supply a JSON `resolution` and
+   `resolution_reference` pointing to the verification record. Choose
+   `launch_not_started` only after verifying no launch occurred.
+4. Fetch the ticket again to confirm removal. Ordinary DELETE uses the
+   original attempt's `X-Launch-Claim-Token`. Fences from before claim
+   digests were introduced require reconciliation.
+
 ## Submitting Directives
 
 ### Via API

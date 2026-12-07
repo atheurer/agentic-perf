@@ -30,6 +30,7 @@ from agents.server_utils import (
     HostBindingsLaunchFenceReleaseUncertain,
     fetch_ticket,
     launch_fence_claim_uncertain_message,
+    launch_fence_retained_note,
     launch_operation_identity,
     ssh_key_policy_refresh_rejection,
     ticket_launch_fence,
@@ -37,6 +38,7 @@ from agents.server_utils import (
 from agents.tool_ownership import ownership_metadata, require_ticket_harness
 from providers.benchmark_identity import comparison_step_requested
 from providers.directives import restricts_ssh_keys, ssh_key_rejection
+from providers.ssh import SSHRemoteOutcomeUncertain
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +241,7 @@ async def get_plugin_schema(
                 "reason_code": "host_bindings_launch_fence_claim_uncertain",
                 "launch_fence_id": exc.launch_id,
                 "message": launch_fence_claim_uncertain_message(
-                    fence_ticket_id, exc.launch_id, reusable=True
+                    fence_ticket_id, exc.launch_id
                 ),
             }
         )
@@ -422,7 +424,8 @@ async def execute_arcaflow_plugin(
             harness=_ARCAFLOW_PLUGIN_OWNER,
             ticket_id=fence_ticket_id or None,
             validation_id=fence_operation_id,
-        ):
+            retain_on_error=SSHRemoteOutcomeUncertain.requires_reconciliation,
+        ) as fence:
             if is_local:
                 import shutil
 
@@ -541,6 +544,20 @@ async def execute_arcaflow_plugin(
 
                 # Clean up
                 await _ssh.run(target, f"rm -f {input_path}", timeout=10)
+    except SSHRemoteOutcomeUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "remote_pid": exc.pid,
+                "remote_run_dir": exc.run_dir,
+                "launch_fence_id": fence.launch_id,
+                "message": launch_fence_retained_note(
+                    fence.ticket_id, fence.launch_id, "SSH"
+                )
+                if fence.launch_id
+                else str(exc),
+            }
+        )
     except HostBindingsLaunchFenceClaimRejected as exc:
         payload: dict[str, Any] = {
             "status": "rejected",
@@ -557,7 +574,7 @@ async def execute_arcaflow_plugin(
                 "reason_code": "host_bindings_launch_fence_claim_uncertain",
                 "launch_fence_id": exc.launch_id,
                 "message": launch_fence_claim_uncertain_message(
-                    fence_ticket_id, exc.launch_id, reusable=True
+                    fence_ticket_id, exc.launch_id
                 ),
             }
         )

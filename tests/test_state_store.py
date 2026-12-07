@@ -446,6 +446,7 @@ def test_non_crucible_launch_fence_refuses_narrowing_patch(
     store.claim_host_bindings_launch_fence(
         ticket.id,
         launch_id="launch-ioscale",
+        claim_token="owner",
         validation_id="ioscale-run",
         expected_fingerprint=host_bindings_fingerprint(bindings),
         expected_directives_fingerprint=ssh_key_policy_fingerprint(
@@ -470,7 +471,9 @@ def test_non_crucible_launch_fence_refuses_narrowing_patch(
         == "launch-ioscale"
     )
 
-    store.release_host_bindings_launch_fence(ticket.id, launch_id="launch-ioscale")
+    store.release_host_bindings_launch_fence(
+        ticket.id, launch_id="launch-ioscale", claim_token="owner"
+    )
 
 
 def test_fenced_narrowing_patch_returns_409(tmp_path):
@@ -570,6 +573,8 @@ def test_active_fence_rejects_concurrent_claims_and_allows_attempt_retry(
             expected_directives_fingerprint=directives_fingerprint,
         )
 
+    import hashlib
+
     claim("attempt-a")
     # The same claim sequence may confirm its committed claim after a lost
     # response; anything else must fail closed while the fence is active.
@@ -580,13 +585,15 @@ def test_active_fence_rejects_concurrent_claims_and_allows_attempt_retry(
         claim(None)
     assert (
         store.get_ticket(ticket.id).custom_fields["host_bindings_launch_fence"][
-            "claim_token"
+            "claim_token_digest"
         ]
-        == "attempt-a"
+        == hashlib.sha256(b"attempt-a").hexdigest()
     )
 
     # Release while a second launch is active, then a new attempt may claim.
-    store.release_host_bindings_launch_fence(ticket.id, launch_id="launch-identical")
+    store.release_host_bindings_launch_fence(
+        ticket.id, launch_id="launch-identical", claim_token="attempt-a"
+    )
     claim("attempt-c")
     with pytest.raises(HostBindingsChangedError):
         claim("attempt-d")

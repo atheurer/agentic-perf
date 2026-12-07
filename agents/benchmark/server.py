@@ -65,6 +65,7 @@ from agents.server_utils import (
     is_self_host,
     launch_fence_claim_uncertain_message,
     launch_fence_release_guidance,
+    launch_fence_retained_note,
     launch_operation_identity,
     read_skill_documents,
     ssh_key_policy_refresh_rejection,
@@ -134,6 +135,7 @@ from providers.skills.crucible import (
     extract_crucible_endpoint_identities,
 )
 from providers.skills.multi import DEFAULT_HARNESS
+from providers.ssh import SSHRemoteOutcomeUncertain
 
 logger = logging.getLogger(__name__)
 
@@ -713,16 +715,22 @@ async def _claim_host_bindings_launch_fence(
     validation_id: str,
     ticket: dict[str, Any],
     launch_id: str,
+    *,
+    claim_token: str | None = None,
 ) -> str | None:
     """Claim the shared host-bindings/SSH-policy fence."""
     return await _shared_claim_host_bindings_launch_fence(
-        ticket_id, validation_id, ticket, launch_id
+        ticket_id, validation_id, ticket, launch_id, claim_token=claim_token
     )
 
 
-async def _release_host_bindings_launch_fence(ticket_id: str, launch_id: str) -> None:
+async def _release_host_bindings_launch_fence(
+    ticket_id: str, launch_id: str, *, claim_token: str
+) -> None:
     """Release the exact fence, retrying the same idempotent DELETE once."""
-    return await _shared_release_host_bindings_launch_fence(ticket_id, launch_id)
+    return await _shared_release_host_bindings_launch_fence(
+        ticket_id, launch_id, claim_token=claim_token
+    )
 
 
 def _fence_release_guidance(outcome: str, ticket_id: str, launch_id: str) -> str:
@@ -1001,11 +1009,11 @@ async def _persist_validated_runfile(
 
 
 _HARNESS_ALLOWED_BINARIES: dict[str, frozenset[str]] = {
-    "crucible": frozenset({"crucible"}),
-    "zathras": frozenset({"burden"}),
+    "crucible": frozenset({"crucible", "/usr/local/bin/crucible"}),
+    "zathras": frozenset({"burden", "/opt/zathras/bin/burden"}),
     "kube-burner": frozenset({"kube-burner"}),
-    "vstorm": frozenset({"vstorm"}),
-    "forge": frozenset({"run_cli"}),
+    "vstorm": frozenset({"vstorm", "/opt/vstorm/vstorm"}),
+    "forge": frozenset({"run_cli", "/opt/forge/bin/run_cli"}),
     "clusterbuster": frozenset({"clusterbuster"}),
     "k8s-netperf": frozenset({"k8s-netperf"}),
 }
@@ -1032,15 +1040,9 @@ def _validate_run_command(
     try:
         tokens = shlex.split(run_command)
     except ValueError:
-        tokens = run_command.split()
+        return False, "run_command is malformed"
 
-    binary = ""
-    for token in tokens:
-        if "=" in token and not token.startswith("-"):
-            continue
-        binary = Path(token).name
-        break
-
+    binary = tokens[0] if tokens else ""
     if not binary:
         return False, "run_command is empty after parsing"
 
@@ -4000,7 +4002,7 @@ async def setup_passwordless_ssh(
                 "reason_code": "host_bindings_launch_fence_claim_uncertain",
                 "launch_fence_id": exc.launch_id,
                 "message": launch_fence_claim_uncertain_message(
-                    fence_ticket_id, exc.launch_id, reusable=True
+                    fence_ticket_id, exc.launch_id
                 ),
             }
         )
@@ -6920,6 +6922,8 @@ async def execute_benchmark(
                                 controller=controller,
                             )
                         )
+            except SSHRemoteOutcomeUncertain:
+                raise
             except Exception as exc:
                 logger.exception("[benchmark] k8s-netperf execution failed")
                 response = {
@@ -7003,8 +7007,7 @@ async def execute_benchmark(
         fence_ticket: dict[str, Any] | None = None
         # Legacy non-Crucible calls have no validation lifecycle. Derive the
         # fence identity from the durable request (ticket, harness, run-file)
-        # so a retry of the same ambiguous attempt adopts the persisted claim
-        # instead of minting a new fence ID.
+        # so a blocked retry can identify the original intent.
         fence_operation_id = launch_operation_identity(
             ticket_id=fence_ticket_id,
             harness=harness_name,
@@ -7052,8 +7055,23 @@ async def execute_benchmark(
                 validation_id=validation_id or fence_operation_id,
                 claim=_claim_host_bindings_launch_fence,
                 release=_release_host_bindings_launch_fence,
-            ):
+                retain_on_error=SSHRemoteOutcomeUncertain.requires_reconciliation,
+            ) as fence:
                 outcome = await _run_non_crucible_branch()
+        except SSHRemoteOutcomeUncertain as exc:
+            return json.dumps(
+                {
+                    "status": "indeterminate",
+                    "remote_pid": exc.pid,
+                    "remote_run_dir": exc.run_dir,
+                    "launch_fence_id": fence.launch_id,
+                    "message": launch_fence_retained_note(
+                        fence.ticket_id, fence.launch_id, "SSH"
+                    )
+                    if fence.launch_id
+                    else str(exc),
+                }
+            )
         except HostBindingsLaunchFenceClaimRejected as exc:
             payload: dict[str, Any] = {
                 "status": "rejected",
@@ -7072,7 +7090,6 @@ async def execute_benchmark(
                     "message": launch_fence_claim_uncertain_message(
                         fence_ticket_id,
                         exc.launch_id,
-                        reusable=True,
                     ),
                 }
             )
@@ -7248,6 +7265,7 @@ async def execute_benchmark(
         """Release through the shared manager's shielded, idempotent path."""
         nonlocal launch_fence_id, fence_release_unconfirmed
         if fence_handle is None:
+            launch_fence_id = None
             return True
         released = await fence_handle.release()
         fence_release_unconfirmed = fence_handle.release_unconfirmed
@@ -7334,6 +7352,15 @@ async def execute_benchmark(
                 response["previous_execution_intent_id"] = approval.get(
                     "previous_execution_intent_id"
                 )
+        if fence_handle and fence_handle.retained and launch_fence_id:
+            response["launch_fence_id"] = launch_fence_id
+            response["message"] = (
+                str(response.get("message") or "")
+                + " "
+                + launch_fence_retained_note(
+                    launch_fence_ticket_id, launch_fence_id, "Crucible"
+                )
+            ).strip()
         if fence_release_unconfirmed and launch_fence_id:
             response.setdefault("launch_fence_id", launch_fence_id)
             response["launch_fence_cleanup"] = "unconfirmed"
@@ -7664,17 +7691,10 @@ async def execute_benchmark(
             start_result = decode_mcp_result(raw_start)
             job = start_result.get("job")
             mcp_job_id = job.get("mcp_job_id") if isinstance(job, dict) else ""
-            if not isinstance(mcp_job_id, str) or not mcp_job_id:
-                cleanup_ok = await release_launch_fence()
+            if not isinstance(mcp_job_id, str) or not mcp_job_id.strip():
+                if fence_handle:
+                    fence_handle.retained = True
                 message = "MCP start succeeded but did not return a job identity."
-                if not cleanup_ok:
-                    message += (
-                        f" Fence {launch_fence_id} could not be confirmed "
-                        "released; verify whether Crucible started the run "
-                        "before reconciling."
-                    )
-                if cleanup_ok:
-                    await pause_for_reconciliation(message)
                 return await finish_execution(
                     {
                         "status": "indeterminate",
@@ -7686,7 +7706,7 @@ async def execute_benchmark(
                         "message": message,
                     },
                     "indeterminate",
-                    reconcile=False,
+                    reconcile=True,
                 )
 
             external_ids = {
@@ -7707,6 +7727,8 @@ async def execute_benchmark(
                         "external-id", operation_record, external_ids=external_ids
                     )
                 except Exception:
+                    if fence_handle:
+                        fence_handle.retained = True
                     await operation_guard.terminalize(
                         operation_record,
                         "indeterminate",
@@ -7728,6 +7750,11 @@ async def execute_benchmark(
                             "crucible_mcp_job_id": mcp_job_id,
                             "launch_fence_id": launch_fence_id,
                             "reason_code": "external_id_persistence_failed",
+                            "message": launch_fence_retained_note(
+                                launch_fence_ticket_id, launch_fence_id, "Crucible"
+                            )
+                            if launch_fence_id
+                            else "Reconcile the recorded job ID.",
                         }
                     )
             boundary_completed = True
@@ -7784,9 +7811,7 @@ async def execute_benchmark(
                         {
                             "status": "rejected",
                             "validation_id": validation_id,
-                            "launch_fence_id": fence_handle.launch_id
-                            if fence_handle is not None
-                            else launch_fence_id,
+                            "launch_fence_id": exc.launch_id,
                             "reason_code": "host_bindings_launch_fence_failed",
                             "message": str(exc),
                         },
@@ -7794,7 +7819,7 @@ async def execute_benchmark(
                     )
                 except HostBindingsLaunchFenceClaimUncertain as exc:
                     message = launch_fence_claim_uncertain_message(
-                        launch_fence_ticket_id, exc.launch_id, reusable=True
+                        launch_fence_ticket_id, exc.launch_id
                     )
                     await pause_for_reconciliation(message)
                     return await finish_execution(
@@ -8198,7 +8223,16 @@ async def execute_benchmark(
         cancellation_uncertain = (
             fence_claim_in_flight or launch_attempted or start_response_received
         )
-        if launch_fence_id and not fence_claim_in_flight and not launch_attempted:
+        if (
+            launch_fence_id
+            and not fence_claim_in_flight
+            and not launch_attempted
+            and not (fence_handle and fence_handle.retained)
+            and (
+                not start_response_received
+                or (boundary_completed and fence_release_unconfirmed)
+            )
+        ):
             try:
                 await asyncio.shield(release_launch_fence())
             except BaseException:

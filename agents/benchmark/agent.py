@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from agents.base import AgentBase
-from agents.mcp_client import _MCP_TIMEOUT_CANCELLATION, AgentMCPClient
+from agents.mcp_client import (
+    _MCP_TIMEOUT_CANCELLATION,
+    AgentMCPClient,
+    MCPToolCallError,
+)
 from agents.prompt_context import bounded_prompt_value
 from agents.skill_context import skill_context_prompt
 from agents.tool_ownership import selected_harness_from_ticket
@@ -1104,7 +1108,7 @@ class BenchmarkAgent(AgentBase):
             execution_id: str,
             *,
             deadline: float,
-        ) -> None:
+        ) -> bool:
             cancel_task = asyncio.create_task(
                 mcp.call_internal_tool(
                     WORKFLOW_EXECUTION_CANCEL,
@@ -1116,9 +1120,9 @@ class BenchmarkAgent(AgentBase):
                 operation="cancel",
                 deadline=deadline,
             ):
-                return
+                return False
             try:
-                cancel_task.result()
+                return json.loads(cancel_task.result()).get("cancelled") is True
             except (asyncio.CancelledError, Exception) as e:
                 logger.warning(
                     "Arcaflow cancellation cleanup outcome is indeterminate "
@@ -1126,6 +1130,7 @@ class BenchmarkAgent(AgentBase):
                     execution_id,
                     type(e).__name__,
                 )
+                return False
 
         # 1. Load the workflow
         load_args: dict[str, Any] = {"source": workflow_source}
@@ -1164,6 +1169,7 @@ class BenchmarkAgent(AgentBase):
             HostBindingsLaunchFenceClaimUncertain,
             HostBindingsLaunchFenceReleaseUncertain,
             launch_fence_claim_uncertain_message,
+            launch_fence_retained_note,
             launch_operation_identity,
             ssh_key_policy_refresh_rejection,
             ticket_launch_fence,
@@ -1189,7 +1195,23 @@ class BenchmarkAgent(AgentBase):
                 "input": input,
             },
         )
-        exec_data: dict[str, Any] | None = None
+        launch_attempted = False
+        execution_id = ""
+        cancel_confirmed = False
+        terminal = False
+
+        def retain_launch(exc: BaseException) -> bool:
+            if not launch_attempted or terminal or cancel_confirmed:
+                return False
+            if not execution_id and isinstance(exc, MCPToolCallError):
+                return exc.retry_classification not in {
+                    "transport_before_send",
+                    "validation",
+                    "request_rejected",
+                    "service_unavailable",
+                }
+            return True
+
         try:
             async with ticket_launch_fence(
                 ticket,
@@ -1197,7 +1219,9 @@ class BenchmarkAgent(AgentBase):
                 harness="arcaflow-workflows",
                 ticket_id=ticket_id,
                 validation_id=fence_operation_id,
-            ):
+                retain_on_error=retain_launch,
+            ) as fence:
+                launch_attempted = True
                 launch_task = asyncio.create_task(
                     mcp.call_internal_tool(
                         WORKFLOW_EXECUTE,
@@ -1206,7 +1230,10 @@ class BenchmarkAgent(AgentBase):
                 )
                 try:
                     exec_result = await asyncio.shield(launch_task)
-                    exec_data = json.loads(exec_result)
+                    execution_id = json.loads(exec_result).get("execution_id")
+                    if not isinstance(execution_id, str) or not execution_id.strip():
+                        execution_id = ""
+                        raise ValueError("Workflow launch returned no execution ID")
                 except asyncio.CancelledError as launch_cancellation:
                     # The engine may have accepted the launch before
                     # cancellation interrupted its response. Let the audited
@@ -1239,9 +1266,12 @@ class BenchmarkAgent(AgentBase):
                             late_result = launch_task.result()
                             late_data = json.loads(late_result)
                             late_id = late_data.get("execution_id", "")
-                            if isinstance(late_id, str):
+                            if isinstance(late_id, str) and late_id.strip():
                                 execution_id = late_id
                         except (asyncio.CancelledError, Exception) as e:
+                            if not retain_launch(e):
+                                launch_attempted = False
+                                raise launch_cancellation
                             logger.warning(
                                 "Arcaflow launch response unavailable after cancellation; "
                                 "execution outcome is indeterminate (error_type=%s)",
@@ -1253,19 +1283,44 @@ class BenchmarkAgent(AgentBase):
                             "after caller cancellation; remote outcome is indeterminate"
                         )
                     if execution_id:
-                        await _cancel_execution_after_cancellation(
+                        cancel_confirmed = await _cancel_execution_after_cancellation(
                             execution_id,
                             deadline=reconciliation_deadline,
                         )
                     raise launch_cancellation
-                except Exception as e:
-                    return json.dumps(
-                        {
-                            "status": "failed",
-                            "run_id": f"arcaflow-wf-{run_uuid}",
-                            "error": f"workflow_execute failed: {e}",
-                        }
+
+                max_polls = 360
+                try:
+                    for _ in range(max_polls):
+                        try:
+                            status_result = await mcp.call_internal_tool(
+                                WORKFLOW_EXECUTION_STATUS,
+                                {"execution_id": execution_id},
+                            )
+                            state = json.loads(status_result).get("state")
+                            if state in ("completed", "failed", "cancelled"):
+                                terminal = True
+                                break
+                        except Exception:
+                            pass
+                        await asyncio.sleep(5)
+                    else:
+                        raise TimeoutError(
+                            "Workflow execution timed out after 30 minutes"
+                        )
+                except (asyncio.CancelledError, TimeoutError):
+                    cancel_confirmed = await _cancel_execution_after_cancellation(
+                        execution_id,
+                        deadline=asyncio.get_running_loop().time()
+                        + _ARCAFLOW_CANCELLATION_RECONCILIATION_TIMEOUT_SECONDS,
                     )
+                    raise
+        except asyncio.CancelledError as exc:
+            if execution_id and not cancel_confirmed:
+                exc.add_note(
+                    f"Verify Arcaflow execution {execution_id} before retrying."
+                )
+            raise
         except HostBindingsLaunchFenceClaimRejected as exc:
             payload: dict[str, Any] = {
                 "status": "rejected",
@@ -1282,7 +1337,7 @@ class BenchmarkAgent(AgentBase):
                     "reason_code": "host_bindings_launch_fence_claim_uncertain",
                     "launch_fence_id": exc.launch_id,
                     "message": launch_fence_claim_uncertain_message(
-                        ticket_id or "", exc.launch_id, reusable=True
+                        ticket_id or "", exc.launch_id
                     ),
                 }
             )
@@ -1304,66 +1359,23 @@ class BenchmarkAgent(AgentBase):
                     ),
                 }
             )
-        if exec_data is None:
-            return json.dumps(
-                {
-                    "status": "indeterminate",
-                    "run_id": f"arcaflow-wf-{run_uuid}",
-                    "reason_code": "workflow_execute_unconfirmed",
-                    "message": "The Arcaflow workflow response was not captured.",
-                }
-            )
+        except Exception as exc:
+            payload = {
+                "run_id": execution_id or f"arcaflow-wf-{run_uuid}",
+                "execution_id": execution_id,
+                "status": "indeterminate" if retain_launch(exc) else "failed",
+                "error": f"workflow_execute failed: {exc}",
+            }
+            if launch_attempted and fence.retained:
+                payload.update(
+                    launch_fence_id=fence.launch_id,
+                    message=launch_fence_retained_note(
+                        fence.ticket_id, fence.launch_id, "Arcaflow"
+                    ),
+                )
+            return json.dumps(payload)
 
-        # 4. Poll until terminal
-        execution_id = exec_data.get("execution_id", "")
-        run_id = execution_id or f"arcaflow-wf-{run_uuid}"
-        max_polls = 360  # 30 minutes at 5s intervals
-        try:
-            for _ in range(max_polls):
-                try:
-                    status_result = await mcp.call_internal_tool(
-                        WORKFLOW_EXECUTION_STATUS,
-                        {"execution_id": execution_id},
-                    )
-                    status_data = json.loads(status_result)
-                    state = status_data.get("state", "")
-                    if state in ("completed", "failed", "cancelled"):
-                        break
-                except Exception:
-                    pass
-                await asyncio.sleep(5)
-            else:
-                # Cancel the orphaned workflow before returning.
-                try:
-                    await mcp.call_internal_tool(
-                        WORKFLOW_EXECUTION_CANCEL,
-                        {"execution_id": execution_id},
-                    )
-                except Exception:
-                    pass
-                return json.dumps(
-                    {
-                        "status": "failed",
-                        "run_id": run_id,
-                        "execution_id": execution_id,
-                        "error": "Workflow execution timed out after 30 minutes",
-                    }
-                )
-        except asyncio.CancelledError:
-            # Best-effort cleanup must not turn caller cancellation into a
-            # successful return. Finish the audited cancel request before
-            # re-raising caller cancellation.
-            if execution_id:
-                deadline = (
-                    asyncio.get_running_loop().time()
-                    + _ARCAFLOW_CANCELLATION_RECONCILIATION_TIMEOUT_SECONDS
-                )
-                await _cancel_execution_after_cancellation(
-                    execution_id,
-                    deadline=deadline,
-                )
-            raise
-
+        run_id = execution_id
         # 5. Get output
         try:
             output_result = await mcp.call_internal_tool(

@@ -553,7 +553,7 @@ class ArcaflowPluginSkillProvider(SkillProvider):
         self,
         cache_ttl: int = _CACHE_TTL_SECONDS,
         schema_cache_dir: Path | None = None,
-        discover_schemas: bool = True,
+        discover_schemas: bool = False,
         mcp_client: Any | None = None,
     ) -> None:
         self._cache_ttl = cache_ttl

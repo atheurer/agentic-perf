@@ -590,3 +590,40 @@ class TestMCPDiscovery:
             description="test",
         )
         assert suite_empty.architectures == []
+
+
+async def test_legacy_no_changes_ticket_catalog_does_not_start_podman(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from agents.benchmark.agent import BenchmarkAgent
+    from providers.execution import AuditedSubprocessRunner
+    from providers.skills.base import EXECUTION_MODEL_DIRECT
+
+    provider = ArcaflowPluginSkillProvider(schema_cache_dir=tmp_path)
+    monkeypatch.setattr(
+        provider,
+        "_discover_from_quay",
+        AsyncMock(return_value={"arcaflow-plugin-fio": "1"}),
+    )
+    monkeypatch.setattr(
+        "providers.skills.arcaflow_plugins.shutil.which", lambda name: "/usr/bin/podman"
+    )
+    start = AsyncMock(side_effect=AssertionError("unexpected local discovery"))
+    monkeypatch.setattr(AuditedSubprocessRunner, "start", start)
+    agent = BenchmarkAgent.__new__(BenchmarkAgent)
+    agent._skill_provider = Mock(get_provider=Mock(return_value=provider))
+    model = await agent._prepare_legacy_execution_model(
+        {
+            "id": "ticket",
+            "custom_fields": {
+                "directives": {
+                    "harness": "arcaflow-plugins",
+                    "ssh_key_management": "no_changes",
+                }
+            },
+        }
+    )
+    assert model == EXECUTION_MODEL_DIRECT
+    start.assert_not_called()

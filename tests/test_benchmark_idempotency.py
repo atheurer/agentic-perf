@@ -152,7 +152,7 @@ def _crucible_fixture(
                 if not launch_id or not isinstance(fingerprint, str):
                     self.status_code = 422
                 else:
-                    existing = self.fences.get(launch_id)
+                    existing = next(iter(self.fences.values()), None)
                     if existing is not None and existing != payload:
                         self.status_code = 409
                         return self
@@ -183,6 +183,14 @@ def _crucible_fixture(
                     release_lost[0] = None
                     raise ConnectionError("release committed, response lost")
             return self
+
+        def json(self):
+            return {
+                "detail": {
+                    "reason": "active_fence",
+                    "active_launch_id": next(iter(self.fences), None),
+                }
+            }
 
         def raise_for_status(self):
             if self.status_code >= 400:
@@ -309,11 +317,13 @@ async def test_fence_claim_cancellation_records_id_and_resumes_after_restart(
     # A resumed process computes the same ID, but an active fence rejects any
     # new claim (including this one). It must fail closed with reconciliation
     # guidance instead of adopting the interrupted launch.
-    rejection = await benchmark_server._claim_host_bindings_launch_fence(
-        "T-788", "val-788", benchmark_server._ticket, launch_id
-    )
-    assert rejection is not None
-    assert "reconcile-release" in rejection
+    with pytest.raises(
+        server_utils.HostBindingsLaunchFenceClaimRejected, match="reconcile-release"
+    ) as rejected:
+        await benchmark_server._claim_host_bindings_launch_fence(
+            "T-788", "val-788", benchmark_server._ticket, "different-intent"
+        )
+    assert rejected.value.launch_id == launch_id
     assert len(client.AuditedAsyncHTTPClient.fences) == 1
 
 
@@ -352,7 +362,7 @@ async def test_expired_plan_retry_releases_fence_when_no_run_started(
         options["retry_prepare_error"] = asyncio.CancelledError()
     else:
         options["retry_start_error"] = MCPToolCallError(
-            "request rejected before send", "not_sent"
+            "request rejected before send", "transport_before_send"
         )
     _crucible_fixture(tmp_path, monkeypatch, **options)
 
@@ -739,7 +749,11 @@ async def test_execute_postlaunch_crash_is_indeterminate_and_replay_never_relaun
     tmp_path, monkeypatch
 ):
     _, calls = _crucible_fixture(
-        tmp_path, monkeypatch, run_error=ConnectionError("lost response after launch")
+        tmp_path,
+        monkeypatch,
+        run_error=MCPToolCallError(
+            "lost response after launch", "ambiguous_after_send"
+        ),
     )
     first = await _execute()
     assert first["status"] == "indeterminate"
@@ -2955,20 +2969,12 @@ async def test_expired_plan_retry_rechecks_no_key_capability_before_second_start
     assert client.AuditedAsyncHTTPClient.fences == {}
 
 
-def test_claim_uncertain_message_only_promises_reuse_for_stable_ids():
-    from agents.server_utils import launch_fence_claim_uncertain_message
-
-    stable = launch_fence_claim_uncertain_message(
-        "T-788", "launch-stable", reusable=True
+def test_claim_uncertain_requires_reconciliation_before_fresh_claim():
+    message = server_utils.launch_fence_claim_uncertain_message(
+        "T-788", "launch-stable"
     )
-    unstable = launch_fence_claim_uncertain_message(
-        "T-788", "launch-random", reusable=False
-    )
-    assert "reuses the same fence ID" in stable
-    assert "reuses the same fence ID" not in unstable
-    assert "could not derive a stable fence ID" in unstable
-    assert "reconcile-release" in stable
-    assert "reconcile-release" in unstable
+    assert "fresh claim cannot adopt" in message
+    assert "launch-stable/reconcile-release" in message
 
 
 class _BlockingLaunchSSH:
@@ -2980,6 +2986,7 @@ class _BlockingLaunchSSH:
         self._inner = MockSSHExecutor()
         self.launch_started = asyncio.Event()
         self.release = asyncio.Event()
+        self.poll_loss = False
         self.launch_runs = 0
         self.calls = self._inner.calls
 
@@ -2995,6 +3002,10 @@ class _BlockingLaunchSSH:
         self.launch_runs += 1
         self.launch_started.set()
         await self.release.wait()
+        if self.poll_loss:
+            from providers.ssh import SSHRemoteOutcomeUncertain
+
+            raise SSHRemoteOutcomeUncertain(91, "/remote/capture")
         return SSHResult(exit_code=0, stdout="ok")
 
 
@@ -3016,8 +3027,10 @@ async def _wait_for_signal_or_failure(task, event, *, timeout=5.0):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("poll_loss", [False, True])
 async def test_concurrent_identical_non_crucible_launch_allows_exactly_one(
     monkeypatch,
+    poll_loss,
 ):
     """Two identical non-Crucible launches: the second must fail closed."""
     import agents.server_utils
@@ -3044,6 +3057,7 @@ async def test_concurrent_identical_non_crucible_launch_allows_exactly_one(
     provider = MockSkillProvider()
     provider.generic_execution_supported = True
     ssh = _BlockingLaunchSSH()
+    ssh.poll_loss = poll_loss
     handlers = make_benchmark_handlers(ssh=ssh, skill_provider=provider)
 
     def launch():
@@ -3066,6 +3080,14 @@ async def test_concurrent_identical_non_crucible_launch_allows_exactly_one(
 
     ssh.release.set()
     first_result = await asyncio.wait_for(first, timeout=10)
+    if poll_loss:
+        assert first_result["status"] == "indeterminate"
+        assert (
+            InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"]
+            == first_result["launch_fence_id"]
+        )
+        assert first_result["remote_pid"] == 91
+        return
     assert first_result["status"] == "completed"
     assert InMemoryLaunchFenceClient.fences == {}
 
@@ -3215,7 +3237,7 @@ async def test_normal_release_survives_cancellation_and_records_fence():
     async def claim(*_args, **_kwargs):
         return None
 
-    async def release(_ticket_id, _launch_id):
+    async def release(_ticket_id, _launch_id, *, claim_token):
         release_started.set()
         await asyncio.sleep(0.05)
         release_finished.set()
@@ -3255,7 +3277,7 @@ async def test_release_handles_a_second_cancellation_while_pending():
     async def claim(*_args, **_kwargs):
         return None
 
-    async def release(_ticket_id, _launch_id):
+    async def release(_ticket_id, _launch_id, *, claim_token):
         release_started.set()
         await allow_release.wait()
         release_finished.set()
@@ -3298,7 +3320,7 @@ async def test_body_error_release_failure_records_fence_and_keeps_the_error():
     async def claim(*_args, **_kwargs):
         return None
 
-    async def release(_ticket_id, _launch_id):
+    async def release(_ticket_id, _launch_id, *, claim_token):
         raise RuntimeError("delete failed")
 
     with pytest.raises(HostBindingsLaunchFenceReleaseUncertain) as caught:
@@ -3320,7 +3342,11 @@ async def test_body_error_release_failure_records_fence_and_keeps_the_error():
 async def test_ambiguous_start_retains_fence_until_reconciled(tmp_path, monkeypatch):
     """An ambiguous start keeps the fence, blocking any other launch."""
     record, calls = _crucible_fixture(
-        tmp_path, monkeypatch, run_error=ConnectionError("lost response after launch")
+        tmp_path,
+        monkeypatch,
+        run_error=MCPToolCallError(
+            "lost response after launch", "ambiguous_after_send"
+        ),
     )
 
     result = await _execute()
@@ -3332,11 +3358,130 @@ async def test_ambiguous_start_retains_fence_until_reconciled(tmp_path, monkeypa
     assert launch_id in client.AuditedAsyncHTTPClient.fences
     assert len([call for call in calls if call[0] == "launch"]) == 1
 
-    rejection = await benchmark_server._claim_host_bindings_launch_fence(
-        "T-788", "val-788", benchmark_server._ticket, launch_id
-    )
-    assert rejection is not None
-    assert "reconcile-release" in rejection
+    with pytest.raises(
+        server_utils.HostBindingsLaunchFenceClaimRejected, match="reconcile-release"
+    ) as rejected:
+        await benchmark_server._claim_host_bindings_launch_fence(
+            "T-788", "val-788", benchmark_server._ticket, "different-intent"
+        )
+    assert rejected.value.launch_id == launch_id
 
-    await benchmark_server._release_host_bindings_launch_fence("T-788", launch_id)
-    assert client.AuditedAsyncHTTPClient.fences == {}
+    assert launch_id in result["message"] and "reconcile-release" in result["message"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "persist", "cancel"])
+async def test_unreconciled_start_blocks_another_intent(tmp_path, monkeypatch, fault):
+    record, _ = _crucible_fixture(tmp_path, monkeypatch)
+    client = __import__(
+        "providers.execution", fromlist=["AuditedAsyncHTTPClient"]
+    ).AuditedAsyncHTTPClient
+    launch_id = _crucible_fence_id(record)
+    original_call = benchmark_server._crucible_mcp.call_tool
+
+    async def call(name, args):
+        if fault == "missing" and name == "start_run":
+            return "{}"
+        return await original_call(name, args)
+
+    monkeypatch.setattr(benchmark_server._crucible_mcp, "call_tool", call)
+    transition = _BenchmarkOperation.transition
+
+    async def fail_transition(self, action, record, **kwargs):
+        if action == "external-id" and "crucible_mcp_job_id" in kwargs.get(
+            "external_ids", {}
+        ):
+            if fault == "cancel":
+                raise asyncio.CancelledError()
+            if fault == "persist":
+                raise OSError("durable write failed")
+        return await transition(self, action, record, **kwargs)
+
+    monkeypatch.setattr(_BenchmarkOperation, "transition", fail_transition)
+    if fault == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await _execute()
+    else:
+        result = await _execute()
+        assert result["reason_code"] == (
+            "mcp_job_id_missing"
+            if fault == "missing"
+            else "external_id_persistence_failed"
+        )
+        assert result["launch_fence_id"] == launch_id
+        assert launch_id + "/reconcile-release" in result["message"]
+        if fault == "persist":
+            assert result["crucible_mcp_job_id"]
+    assert launch_id in client.fences
+    with pytest.raises(server_utils.HostBindingsLaunchFenceClaimRejected) as conflict:
+        await benchmark_server._claim_host_bindings_launch_fence(
+            "T-788", "other", benchmark_server._ticket, "different"
+        )
+    assert conflict.value.launch_id == launch_id
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 422, 408, 429, 503])
+async def test_launch_claim_http_classification(monkeypatch, status):
+    from tests.conftest import FenceTestResponse, InMemoryLaunchFenceClient
+
+    post = AsyncMock(return_value=FenceTestResponse(status))
+    monkeypatch.setattr(InMemoryLaunchFenceClient, "post", post)
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+    retryable = status in (408, 429, 503)
+    with pytest.raises(
+        server_utils.HostBindingsLaunchFenceClaimUncertain
+        if retryable
+        else server_utils.HostBindingsLaunchFenceClaimRejected
+    ):
+        await server_utils.claim_host_bindings_launch_fence(
+            "ticket", "validation", {"custom_fields": {}}, "launch"
+        )
+    assert post.await_count == (2 if retryable else 1)
+
+
+async def test_preclaim_cancellation_omits_unclaimed_fence(tmp_path, monkeypatch):
+    _crucible_fixture(tmp_path, monkeypatch)
+    transition = _BenchmarkOperation.transition
+    terminalize = _BenchmarkOperation.terminalize
+    recorded = []
+
+    async def cancel(self, action, record, **kwargs):
+        if action == "external-id" and "host_bindings_launch_fence_id" in kwargs.get(
+            "external_ids", {}
+        ):
+            raise asyncio.CancelledError()
+        return await transition(self, action, record, **kwargs)
+
+    async def capture(self, record, outcome, descriptor):
+        recorded.append(descriptor)
+        return await terminalize(self, record, outcome, descriptor)
+
+    monkeypatch.setattr(_BenchmarkOperation, "transition", cancel)
+    monkeypatch.setattr(_BenchmarkOperation, "terminalize", capture)
+    with pytest.raises(asyncio.CancelledError):
+        await _execute()
+    assert recorded[-1]["reason_code"] == "ticket_cancelled_before_launch"
+    assert "host_bindings_launch_fence_id" not in recorded[-1]["known_external_ids"]
+
+
+@pytest.mark.parametrize("reason", ["claim_expired", "fingerprint_changed"])
+async def test_stale_claim_revalidates_without_releasing_another_fence(
+    monkeypatch, reason
+):
+    from tests.conftest import FenceTestResponse, InMemoryLaunchFenceClient
+
+    post = AsyncMock(return_value=FenceTestResponse(409, {"reason": reason}))
+    monkeypatch.setattr(InMemoryLaunchFenceClient, "post", post)
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+    with pytest.raises(
+        server_utils.HostBindingsLaunchFenceClaimRejected, match=reason
+    ) as rejected:
+        await server_utils.claim_host_bindings_launch_fence(
+            "ticket", "validation", {"custom_fields": {}}, "proposed"
+        )
+    assert rejected.value.launch_id is None
+    assert "reconcile-release" not in str(rejected.value)
+    post.assert_awaited_once()

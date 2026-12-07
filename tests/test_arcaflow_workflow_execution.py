@@ -712,14 +712,33 @@ async def test_workflow_execute_claim_rejection_blocks_engine_dispatch(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_concurrent_identical_workflow_launches_allow_exactly_one(monkeypatch):
-    """Two identical workflow executions: the second fails closed."""
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "complete",
+        "ambiguous",
+        "hung",
+        "cancel_unconfirmed",
+        "cancel_confirmed",
+        "pre_send",
+    ],
+)
+async def test_workflow_launch_blocks_other_intents_until_reconciled(
+    monkeypatch, outcome
+):
+    """A second intent remains blocked until the first execution is resolved."""
     import agents.server_utils as server_utils
     from tests.conftest import InMemoryLaunchFenceClient
 
     execute_started = asyncio.Event()
     allow_release = asyncio.Event()
+    poll_started = asyncio.Event()
     executes = 0
+    monkeypatch.setattr(
+        benchmark_agent_module,
+        "_ARCAFLOW_CANCELLATION_RECONCILIATION_TIMEOUT_SECONDS",
+        0.05,
+    )
 
     class BlockingWorkflowMCP(_WorkflowMCP):
         async def call_tool(self, name: str, arguments: dict) -> str:
@@ -728,6 +747,20 @@ async def test_concurrent_identical_workflow_launches_allow_exactly_one(monkeypa
                 executes += 1
                 execute_started.set()
                 await allow_release.wait()
+                from agents.mcp_client import MCPToolCallError
+
+                if outcome in ("ambiguous", "pre_send"):
+                    raise MCPToolCallError(
+                        "dispatch failed",
+                        "ambiguous_after_send"
+                        if outcome == "ambiguous"
+                        else "transport_before_send",
+                    )
+            if name == "workflow_execution_status" and outcome.startswith("cancel_"):
+                poll_started.set()
+                await asyncio.Event().wait()
+            if name == "workflow_execution_cancel":
+                return json.dumps({"cancelled": outcome == "cancel_confirmed"})
             return await super().call_tool(name, arguments)
 
     ticket = {
@@ -751,10 +784,10 @@ async def test_concurrent_identical_workflow_launches_allow_exactly_one(monkeypa
         "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
     )
 
-    def launch():
+    def launch(duration="5m"):
         return agent._execute_arcaflow_workflow(
             "https://example.test/workflow.yaml",
-            {"duration": "5m"},
+            {"duration": duration},
             "benchmark",
         )
 
@@ -763,14 +796,39 @@ async def test_concurrent_identical_workflow_launches_allow_exactly_one(monkeypa
         execute_started, first, operation="workflow_execute"
     )
 
-    second = json.loads(await launch())
+    second = json.loads(await asyncio.wait_for(launch("10m"), 2))
     assert second["status"] == "rejected"
     assert second["reason_code"] == "host_bindings_launch_fence_failed"
     assert "reconcile-release" in second["message"]
     assert executes == 1
     assert len(InMemoryLaunchFenceClient.fences) == 1
 
-    allow_release.set()
+    active_id = InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"]
+    assert second["launch_fence_id"] == active_id
+    if outcome != "hung":
+        allow_release.set()
+    if outcome.startswith("cancel_"):
+        await _wait_for_event_or_producer(poll_started, first, operation="poll")
+    if outcome == "hung" or outcome.startswith("cancel_"):
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await asyncio.wait_for(first, 5)
+        if outcome == "cancel_confirmed":
+            assert InMemoryLaunchFenceClient.fences == {}
+        else:
+            assert (
+                InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"] == active_id
+            )
+            assert active_id + "/reconcile-release" in str(cancelled.value.__notes__)
+        return
     first_result = json.loads(await asyncio.wait_for(first, timeout=10))
-    assert first_result["status"] == "completed"
+    if outcome == "ambiguous":
+        assert first_result["status"] == "indeterminate"
+        assert first_result["launch_fence_id"] == active_id
+        assert active_id + "/reconcile-release" in first_result["message"]
+        assert InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"] == active_id
+        return
+    assert first_result["status"] == (
+        "failed" if outcome == "pre_send" else "completed"
+    )
     assert InMemoryLaunchFenceClient.fences == {}

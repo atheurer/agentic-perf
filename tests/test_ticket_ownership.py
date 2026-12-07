@@ -701,7 +701,21 @@ class TestHostBindingsRegistry:
             app.state.store.get_ticket(ticket_id).custom_fields["host_bindings"]
             == initial
         )
-        client.delete(f"{path}/launch-fence/launch-1").raise_for_status()
+        client.delete(
+            f"{path}/launch-fence/launch-1",
+            headers={"X-Launch-Claim-Token": "attempt-1"},
+        ).raise_for_status()
+
+        fence_audit = {
+            entry["mutation"]: entry["data"]
+            for entry in app.state.audit_log.read(ticket_id)
+            if entry["mutation"].startswith("host_bindings_launch_fence")
+        }
+        assert "attempt-1" not in str(fence_audit["host_bindings_launch_fenced"])
+        assert (
+            fence_audit["host_bindings_launch_fence_released"]["resolution"]
+            == "owner_released"
+        )
 
         response = client.patch(path, json=body)
         response.raise_for_status()
@@ -896,7 +910,7 @@ class TestHostBindingsRegistry:
         assert store.get_ticket(ticket_id).custom_fields.get("host_bindings", {}) == (
             before_bindings
         )
-        restarted = TicketStore(persist_dir=store._persist_dir)
+        restarted = TicketStore(persist_dir=store._persist_dir, audit_log=store._audit)
         assert (
             restarted.get_ticket(ticket_id).custom_fields.get("host_bindings", {})
             == before_bindings
@@ -927,6 +941,7 @@ class TestHostBindingsRegistry:
         store.claim_host_bindings_launch_fence(
             ticket_id,
             launch_id="launch-1",
+            claim_token="owner",
             validation_id="val-a",
             expected_fingerprint=checked_digest,
             expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
@@ -944,7 +959,9 @@ class TestHostBindingsRegistry:
         assert fenced["host_bindings"] == assigned
         assert fenced["host_bindings_launch_fence"]["launch_id"] == "launch-1"
 
-        store.release_host_bindings_launch_fence(ticket_id, launch_id="launch-1")
+        store.release_host_bindings_launch_fence(
+            ticket_id, launch_id="launch-1", claim_token="owner"
+        )
         corrected = {"H1": {"host": "corrected.example.test", "roles": ["controller"]}}
         store.update_host_bindings(
             ticket_id,
@@ -999,7 +1016,7 @@ class TestHostBindingsRegistry:
         assert claim_trace[-1][0][1] == "host_bindings_launch_fenced"
         assert claim_trace[-1][1]["attributes"]["launch_id"] == ("launch-before-crash")
 
-        restarted = TicketStore(persist_dir=store._persist_dir)
+        restarted = TicketStore(persist_dir=store._persist_dir, audit_log=store._audit)
         assert (
             restarted.get_ticket(ticket_id).custom_fields["host_bindings_launch_fence"][
                 "launch_id"
@@ -1122,7 +1139,9 @@ class TestHostBindingsRegistry:
                 {"ssh_hardware_ips": {"controller": "198.51.100.99"}},
             )
 
-    def test_launch_fence_api_serializes_late_correction(self, admin_client):
+    def test_launch_fence_api_serializes_late_correction(
+        self, admin_client, app, monkeypatch
+    ):
         from providers.directives import ssh_key_policy_fingerprint
         from providers.host_identity import (
             controller_assignment_fingerprint,
@@ -1191,8 +1210,59 @@ class TestHostBindingsRegistry:
         )
         assert correction.status_code == 409
 
+        url = f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/launch-after-final-check"
+        another = {
+            "launch_id": "different",
+            "validation_id": "other",
+            "claim_token": "other",
+            "host_bindings_fingerprint": host_bindings_fingerprint(bindings),
+            "directives_fingerprint": ssh_key_policy_fingerprint({}),
+        }
+        conflict = admin_client.post(url.rsplit("/", 1)[0], json=another)
+        assert conflict.status_code == 409
+        assert (
+            conflict.json()["detail"]["active_launch_id"] == "launch-after-final-check"
+        )
+        assert conflict.json()["detail"]["reason"] == "active_fence"
+        assert "attempt-final-check" not in claimed.text
+        assert (
+            admin_client.delete(
+                url, headers={"X-Launch-Claim-Token": "other"}
+            ).status_code
+            == 403
+        )
+        reconcile = {
+            "resolution": "launch_not_started",
+            "resolution_reference": "operator verification",
+        }
+        monkeypatch.setenv("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "trusted")
+        assert (
+            admin_client.post(url + "/reconcile-release", json=reconcile).status_code
+            == 403
+        )
+        from state_store.trace_store import TraceStoreWriteError
+
+        with monkeypatch.context() as broken:
+
+            def fail(event):
+                raise TraceStoreWriteError("unavailable")
+
+            broken.setattr(app.state.store._audit._trace_store, "insert_event", fail)
+            unavailable = admin_client.post(
+                url + "/reconcile-release",
+                json=reconcile,
+                headers={"X-Fence-Reconciler-Token": "trusted"},
+            )
+            assert unavailable.status_code == 503
+        assert (
+            app.state.store.get_ticket(ticket_id).custom_fields[
+                "host_bindings_launch_fence"
+            ]["launch_id"]
+            == "launch-after-final-check"
+        )
         released = admin_client.post(
             f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/launch-after-final-check/reconcile-release",
+            headers={"X-Fence-Reconciler-Token": "trusted"},
             json={
                 "resolution": "launch_not_started",
                 "resolution_reference": "RECON-1490-2",
@@ -1203,6 +1273,10 @@ class TestHostBindingsRegistry:
             f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/launch-after-final-check"
         )
         assert duplicate_release.status_code == 200
+        another["host_bindings_fingerprint"] = "b" * 64
+        stale = admin_client.post(url.rsplit("/", 1)[0], json=another)
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["reason"] == "fingerprint_changed"
 
     def test_failed_fence_persistence_does_not_publish_live_claim(
         self, admin_client, app, monkeypatch

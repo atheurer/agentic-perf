@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -106,6 +107,12 @@ class ComparisonEvidenceChangedError(ValueError):
 
 class HostBindingsChangedError(ValueError):
     """A host registry update was based on a stale ticket snapshot."""
+
+
+class LaunchFenceConflict(HostBindingsChangedError):
+    def __init__(self, message: str, active_launch_id: str | None) -> None:
+        super().__init__(message)
+        self.active_launch_id = active_launch_id
 
 
 class HostBindingsFenceNarrowingError(ValueError):
@@ -2133,10 +2140,13 @@ class TicketStore:
                     "ticket SSH key policy changed after benchmark validation"
                 )
             current = ticket.custom_fields.get("host_bindings_launch_fence")
+            digest = (
+                hashlib.sha256(claim_token.encode()).hexdigest() if claim_token else ""
+            )
             fence = {
                 "launch_id": launch_id,
                 "validation_id": validation_id,
-                "claim_token": claim_token,
+                "claim_token_digest": digest,
                 "host_bindings_fingerprint": expected_fingerprint,
                 "controller_assignment_fingerprint": current_assignment_fingerprint,
                 "directives_fingerprint": current_directives_fingerprint,
@@ -2150,9 +2160,11 @@ class TicketStore:
                 # Re-claiming a stale fence requires the explicit operator
                 # reconcile-release path first.
                 if (
-                    claim_token is not None
+                    claim_token
                     and isinstance(current, dict)
-                    and current.get("claim_token") == claim_token
+                    and hmac.compare_digest(
+                        current.get("claim_token_digest", ""), digest
+                    )
                     and current.get("launch_id") == launch_id
                     and current.get("validation_id") == validation_id
                     and current.get("host_bindings_fingerprint") == expected_fingerprint
@@ -2162,10 +2174,11 @@ class TicketStore:
                     == current_directives_fingerprint
                 ):
                     return ticket.model_copy(deep=True)
-                raise HostBindingsChangedError(
+                raise LaunchFenceConflict(
                     "another benchmark launch currently fences host bindings; "
                     "verify no run started and reconcile the existing fence "
-                    "before retrying"
+                    "before retrying",
+                    current.get("launch_id") if isinstance(current, dict) else None,
                 )
             working = ticket.model_copy(deep=True)
             working.custom_fields["host_bindings_launch_fence"] = fence
@@ -2178,7 +2191,7 @@ class TicketStore:
                 {
                     "launch_id": launch_id,
                     "validation_id": validation_id,
-                    "claim_token": claim_token,
+                    "claim_token_digest": digest,
                     "host_bindings_fingerprint": expected_fingerprint,
                     "controller_assignment_fingerprint": (
                         current_assignment_fingerprint
@@ -2206,7 +2219,8 @@ class TicketStore:
         ticket_id: str,
         *,
         launch_id: str,
-        resolution: str = "start_response_received",
+        claim_token: str | None = None,
+        resolution: str = "owner_released",
         resolution_reference: str | None = None,
         session_id: uuid.UUID | None = None,
         epoch: int | None = None,
@@ -2225,23 +2239,37 @@ class TicketStore:
                 # successful release whose response was lost.
                 return ticket.model_copy(deep=True)
             if not isinstance(current, dict) or current.get("launch_id") != launch_id:
-                raise HostBindingsChangedError(
-                    "host bindings launch fence is missing or owned by another launch"
+                raise LaunchFenceConflict(
+                    "host bindings launch fence is missing or owned by another launch",
+                    current.get("launch_id") if isinstance(current, dict) else None,
+                )
+            details = {
+                "launch_id": launch_id,
+                "resolution": resolution,
+                "resolution_reference": resolution_reference,
+            }
+            if resolution_reference is None:
+                if not claim_token or not hmac.compare_digest(
+                    current.get("claim_token_digest", ""),
+                    hashlib.sha256(claim_token.encode()).hexdigest(),
+                ):
+                    raise PermissionError("launch fence claim token mismatch")
+            else:
+                # Record the authorization before changing the ticket. A failed
+                # ticket write can leave an authorized release pending retry.
+                if self._audit is None:
+                    raise RuntimeError("reconciliation requires a durable audit log")
+                self._audit.log_required(
+                    "host_bindings_launch_fence_reconcile_authorized",
+                    ticket_id,
+                    details,
                 )
             working = ticket.model_copy(deep=True)
             working.custom_fields.pop("host_bindings_launch_fence", None)
             working.updated_at = datetime.now(timezone.utc)
             self._persist_ticket(working, require_durable=True)
             self._tickets[working.id] = working
-            self._audit_log(
-                "host_bindings_launch_fence_released",
-                ticket_id,
-                {
-                    "launch_id": launch_id,
-                    "resolution": resolution,
-                    "resolution_reference": resolution_reference,
-                },
-            )
+            self._audit_log("host_bindings_launch_fence_released", ticket_id, details)
             self._trace_mutation(
                 ticket_id,
                 "host_bindings_launch_fence_released",

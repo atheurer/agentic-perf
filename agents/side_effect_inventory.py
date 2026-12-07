@@ -8,6 +8,21 @@ to be consumed.  Each tuple is (relative path, enclosing symbol, category).
 from __future__ import annotations
 
 INVENTORIED_SIDE_EFFECTS = (
+    # Constructor-chained calls through the audited subprocess runner.
+    (
+        "agents/benchmark/arcaflow_plugin_server.py",
+        "execute_arcaflow_plugin",
+        "subprocess",
+    ),
+    ("providers/quads.py", "_copy_ssh_key", "subprocess"),
+    ("providers/quads.py", "cleanup_ssh_keys", "subprocess"),
+    ("providers/quads.py", "setup_ssh", "subprocess"),
+    ("providers/skills/arcaflow_plugins.py", "discover_plugin_schema", "subprocess"),
+    ("providers/skills/crucible.py", "_git_revision", "subprocess"),
+    ("providers/skills/crucible.py", "_revision", "subprocess"),
+    ("providers/skills/gateway.py", "search", "subprocess"),
+    ("providers/workspace/manager.py", "_filter_chart_json", "subprocess"),
+    ("providers/workspace/manager.py", "jq_query", "subprocess"),
     # Audited: the skill gateway probes the controller over ssh ONLY to decide whether
     # installed Crucible context should win over upstream context. Read-only, hosts the
     # ticket already targets, no writes; the result only picks a context source.
@@ -1073,6 +1088,70 @@ INVENTORIED_SIDE_EFFECTS = (
 
 # Exact review disposition for every checked-in boundary.
 INVENTORY_DISPOSITIONS = {
+    (
+        "agents/benchmark/arcaflow_plugin_server.py",
+        "execute_arcaflow_plugin",
+        "subprocess",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/arcaflow_plugin_server.py:execute_arcaflow_plugin",
+        "2027-12-31",
+    ),
+    ("providers/quads.py", "_copy_ssh_key", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/quads.py:_copy_ssh_key",
+        "2027-12-31",
+    ),
+    ("providers/quads.py", "cleanup_ssh_keys", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/quads.py:cleanup_ssh_keys",
+        "2027-12-31",
+    ),
+    ("providers/quads.py", "setup_ssh", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/quads.py:setup_ssh",
+        "2027-12-31",
+    ),
+    ("providers/skills/arcaflow_plugins.py", "discover_plugin_schema", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/skills/arcaflow_plugins.py:discover_plugin_schema",
+        "2027-12-31",
+    ),
+    ("providers/skills/crucible.py", "_git_revision", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/skills/crucible.py:_git_revision",
+        "2027-12-31",
+    ),
+    ("providers/skills/crucible.py", "_revision", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/skills/crucible.py:_revision",
+        "2027-12-31",
+    ),
+    ("providers/skills/gateway.py", "search", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/skills/gateway.py:search",
+        "2027-12-31",
+    ),
+    ("providers/workspace/manager.py", "_filter_chart_json", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/workspace/manager.py:_filter_chart_json",
+        "2027-12-31",
+    ),
+    ("providers/workspace/manager.py", "jq_query", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/workspace/manager.py:jq_query",
+        "2027-12-31",
+    ),
     (
         "agents/skill_gateway.py",
         "_controller_install_state",

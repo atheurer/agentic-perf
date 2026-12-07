@@ -454,8 +454,12 @@ def make_resource_handlers(
 
 
 class FenceTestResponse:
-    def __init__(self, status_code: int) -> None:
+    def __init__(self, status_code: int, detail: dict | None = None) -> None:
         self.status_code = status_code
+        self.detail = detail or {}
+
+    def json(self) -> dict:
+        return {"detail": self.detail}
 
     def raise_for_status(self) -> None:
         if self.status_code >= 400:
@@ -467,7 +471,7 @@ class InMemoryLaunchFenceClient:
 
     A claim is accepted only when the exact per-attempt token already owns the
     fence (a retried POST after a lost response). Any other concurrent claim
-    for the same launch ID is a 409, mirroring the store.
+    for the same ticket is a 409, mirroring the store.
     """
 
     fences: dict[str, dict[str, Any]] = {}
@@ -493,11 +497,12 @@ class InMemoryLaunchFenceClient:
         if str(url).endswith("/host-bindings/launch-fence"):
             payload = dict(kwargs.get("json") or {})
             type(self).claim_posts.append(payload)
-            launch_id = str(payload.get("launch_id"))
-            existing = type(self).fences.get(launch_id)
+            ticket_id = url.split("/tickets/")[1].split("/")[0]
+            existing = type(self).fences.get(ticket_id)
             if existing is not None and any(
                 existing.get(key) != payload.get(key)
                 for key in (
+                    "launch_id",
                     "claim_token",
                     "validation_id",
                     "host_bindings_fingerprint",
@@ -505,8 +510,14 @@ class InMemoryLaunchFenceClient:
                     "directives_fingerprint",
                 )
             ):
-                return FenceTestResponse(409)
-            type(self).fences[launch_id] = payload
+                return FenceTestResponse(
+                    409,
+                    {
+                        "reason": "active_fence",
+                        "active_launch_id": existing["launch_id"],
+                    },
+                )
+            type(self).fences[ticket_id] = payload
             if type(self).drop_next_claim_response:
                 type(self).drop_next_claim_response = False
                 raise ConnectionError("claim committed, response lost")
@@ -514,7 +525,14 @@ class InMemoryLaunchFenceClient:
 
     async def delete(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:
         launch_id = str(url).rsplit("/", 1)[-1]
-        type(self).fences.pop(launch_id, None)
+        ticket_id = url.split("/tickets/")[1].split("/")[0]
+        current = type(self).fences.get(ticket_id)
+        if current and (
+            current["launch_id"] != launch_id
+            or kwargs["headers"]["X-Launch-Claim-Token"] != current["claim_token"]
+        ):
+            return FenceTestResponse(403)
+        type(self).fences.pop(ticket_id, None)
         return FenceTestResponse(200)
 
     async def get(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:

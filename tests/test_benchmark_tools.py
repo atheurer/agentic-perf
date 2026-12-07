@@ -1419,14 +1419,14 @@ async def test_execution_fences_correction_after_final_check_before_start(
     monkeypatch.setattr(
         server,
         "_claim_host_bindings_launch_fence",
-        lambda _ticket_id, _validation_id, snapshot, launch_id: _async_claim(
+        lambda _ticket_id, _validation_id, snapshot, launch_id, **kw: _async_claim(
             fence_store, snapshot, launch_id
         ),
     )
     monkeypatch.setattr(
         server,
         "_release_host_bindings_launch_fence",
-        lambda _ticket_id, launch_id: _async_release(fence_store, launch_id),
+        lambda _ticket_id, launch_id, **kw: _async_release(fence_store, launch_id),
     )
     handlers = _benchmark_handlers_with_mcp()
     validation = await handlers["validate_benchmark"](
@@ -2763,3 +2763,12 @@ async def test_non_crucible_exception_release_failure_surfaces_fence(monkeypatch
     assert "reconcile-release" in result["message"]
     claim.assert_awaited_once()
     release.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "command", ["PATH=/tmp/evil crucible", "/tmp/evil/crucible", "crucible '"]
+)
+def test_run_command_requires_exact_harness_executable(command):
+    from agents.benchmark.server import _validate_run_command
+
+    assert not _validate_run_command(command, "crucible")[0]

@@ -71,6 +71,26 @@ def annotate_host_key_error(stderr: str) -> str:
     )
 
 
+class SSHRemoteOutcomeUncertain(RuntimeError):
+    def __init__(self, pid: int | None, run_dir: str) -> None:
+        self.pid = pid
+        self.run_dir = run_dir
+        super().__init__(
+            f"Remote command exit unconfirmed (PID {pid}, run directory {run_dir})"
+        )
+
+    @staticmethod
+    def requires_reconciliation(exc: BaseException) -> bool:
+        # Cleanup can raise while an uncertain outcome is propagating.
+        seen: set[int] = set()
+        while exc is not None and id(exc) not in seen:
+            if isinstance(exc, SSHRemoteOutcomeUncertain):
+                return True
+            seen.add(id(exc))
+            exc = exc.__cause__ or exc.__context__
+        return False
+
+
 @dataclass
 class _ProgressState:
     """Per-task state that lets the public progress wrapper close safely."""
@@ -81,6 +101,7 @@ class _ProgressState:
     run_dir: str | None
     key_path: str | None
     remote_pid: int | None = None
+    awaiting_exit: bool = False
 
 
 _PROGRESS_STATE: ContextVar[_ProgressState | None] = ContextVar(
@@ -376,7 +397,7 @@ class SSHExecutor:
                 host, command, progress_callback, poll_interval, key_path, mutating
             )
             return result
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             state = _PROGRESS_STATE.get()
             if state is not None:
                 state.action.terminal(
@@ -385,6 +406,10 @@ class SSHExecutor:
                     capture_status="captured",
                     cancelled=True,
                 )
+                if state.awaiting_exit and state.run_dir:
+                    raise exc from SSHRemoteOutcomeUncertain(
+                        state.remote_pid, state.run_dir
+                    )
             raise
         except BaseException as exc:
             primary_error = exc
@@ -396,10 +421,22 @@ class SSHExecutor:
                     capture_status="captured",
                     error_type=type(exc).__name__,
                 )
+                if (
+                    state.awaiting_exit
+                    and state.run_dir
+                    and not isinstance(exc, SSHRemoteOutcomeUncertain)
+                ):
+                    raise SSHRemoteOutcomeUncertain(
+                        state.remote_pid, state.run_dir
+                    ) from exc
             raise
         finally:
             state = state or _PROGRESS_STATE.get()
-            if state is not None and state.run_dir is not None:
+            if (
+                state is not None
+                and state.run_dir is not None
+                and not state.awaiting_exit
+            ):
                 cleanup_failed = False
                 cleanup_exit_code: int | None = None
                 try:
@@ -521,6 +558,7 @@ class SSHExecutor:
         state = _PROGRESS_STATE.get()
         if state is not None:
             state.run_dir = run_dir
+            state.awaiting_exit = True
 
         escaped = command.replace("'", "'\\''")
         bg_cmd = (
@@ -541,11 +579,7 @@ class SSHExecutor:
                 capture_status="missing" if pid is None else "launch_failed",
                 exit_code=launch.exit_code,
             )
-            return SSHResult(
-                stdout=launch.stdout or "",
-                stderr=launch.stderr or "Failed to launch background command",
-                exit_code=launch.exit_code or 1,
-            )
+            raise SSHRemoteOutcomeUncertain(pid, run_dir)
         logger.info(f"[ssh] {host}: background pid={pid} for: {command[:120]}")
         state = _PROGRESS_STATE.get()
         if state is not None:
@@ -597,14 +631,7 @@ class SSHExecutor:
                         poll_failures=consecutive_ssh_failures,
                         exit_code=1,
                     )
-                    return SSHResult(
-                        stdout="",
-                        stderr=(
-                            f"Lost SSH connectivity to {host} after"
-                            f" {consecutive_ssh_failures} consecutive failures"
-                        ),
-                        exit_code=1,
-                    )
+                    raise SSHRemoteOutcomeUncertain(pid, run_dir)
                 logger.warning(
                     f"[ssh] {host}: SSH poll failure #{consecutive_ssh_failures}"
                     f" for pid={pid}"
@@ -614,6 +641,8 @@ class SSHExecutor:
                 consecutive_ssh_failures = 0
 
             finished = done_check.exit_code == 0
+            if finished and state is not None:
+                state.awaiting_exit = False
 
             if progress_callback:
                 tail = await child().run(

@@ -2974,7 +2974,7 @@ class HostBindingsLaunchFenceReleaseUncertain(RuntimeError):
 
 
 def host_bindings_launch_fence_id(ticket_id: str, operation_id: str) -> str:
-    """Stable launch fence identity so a retry adopts a persisted claim."""
+    """Stable launch fence identity for reconciliation of the original intent."""
     name = f"agentic-perf-host-bindings-launch:{ticket_id}:{operation_id}"
     return f"launch-{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
 
@@ -3097,28 +3097,41 @@ async def claim_host_bindings_launch_fence(
             for _attempt in range(2):
                 try:
                     response = await client.post(url, json=payload)
-                    if response.status_code == 409:
-                        return (
-                            "Another launch currently owns this ticket's launch "
-                            f"fence {launch_id}, or its bound host bindings, "
-                            "controller assignment, or SSH key policy changed; no "
-                            "side effect was attempted. Revalidate the ticket "
-                            "before retrying. If a previous launch's fence is "
-                            "stale, verify no run started, then POST "
-                            f"/api/v1/tickets/{ticket_id}/host-bindings/"
-                            f"launch-fence/{launch_id}/reconcile-release with "
-                            "resolution=launch_not_started and a "
-                            "resolution_reference."
-                        )
-                    response.raise_for_status()
-                    return None
-                except Exception as exc:
+                except (httpx.TransportError, ConnectionError, TimeoutError) as exc:
                     last_error = exc
-                    logger.warning(
-                        "Launch fence claim attempt failed for %s; retrying the same ID",
-                        launch_id,
-                        exc_info=True,
+                    continue
+                if response.status_code == 409:
+                    try:
+                        detail = response.json().get("detail", {})
+                    except (ValueError, AttributeError):
+                        detail = {}
+                    reason = detail.get("reason") if isinstance(detail, dict) else None
+                    active = (
+                        detail.get("active_launch_id")
+                        if reason == "active_fence"
+                        else None
                     )
+                    message = f"Launch fence claim rejected ({reason or 'conflict'}). Revalidate the ticket before retrying."
+                    if active:
+                        message += " " + launch_fence_retained_note(
+                            ticket_id, active, "Previous"
+                        )
+                    raise HostBindingsLaunchFenceClaimRejected(active, message)
+                if 400 <= response.status_code < 500 and response.status_code not in (
+                    408,
+                    429,
+                ):
+                    raise HostBindingsLaunchFenceClaimRejected(
+                        None,
+                        f"Launch fence claim rejected (HTTP {response.status_code}). No side effect was attempted.",
+                    )
+                if response.status_code in (408, 429) or response.status_code >= 500:
+                    last_error = RuntimeError(f"HTTP {response.status_code}")
+                    continue
+                response.raise_for_status()
+                return None
+    except HostBindingsLaunchFenceClaimRejected:
+        raise
     except Exception as exc:
         last_error = exc
     if last_error is not None and last_error.__traceback__ is not None:
@@ -3136,7 +3149,9 @@ async def claim_host_bindings_launch_fence(
     )
 
 
-async def release_host_bindings_launch_fence(ticket_id: str, launch_id: str) -> None:
+async def release_host_bindings_launch_fence(
+    ticket_id: str, launch_id: str, *, claim_token: str
+) -> None:
     """Release the exact fence, retrying the same idempotent DELETE once."""
     from providers.execution import AuditedAsyncHTTPClient
 
@@ -3150,7 +3165,9 @@ async def release_host_bindings_launch_fence(ticket_id: str, launch_id: str) -> 
     ) as client:
         for _attempt in range(2):
             try:
-                response = await client.delete(url)
+                response = await client.delete(
+                    url, headers={"X-Launch-Claim-Token": claim_token}
+                )
                 response.raise_for_status()
                 return
             except Exception as exc:
@@ -3162,18 +3179,11 @@ async def release_host_bindings_launch_fence(ticket_id: str, launch_id: str) -> 
     )
 
 
-def launch_fence_claim_uncertain_message(
-    ticket_id: str, launch_id: str, *, reusable: bool
-) -> str:
-    """Explain an unconfirmed claim and, only when true, promise ID reuse."""
-    reuse = (
-        " A retry of the same execution reuses the same fence ID."
-        if reusable
-        else " This attempt could not derive a stable fence ID; reconcile before retrying."
-    )
+def launch_fence_claim_uncertain_message(ticket_id: str, launch_id: str) -> str:
     return (
         f"The launch fence claim for {launch_id} could not be confirmed after "
-        f"retry; no benchmark was launched.{reuse} If the ticket remains fenced, "
+        "retry. No benchmark was launched by this caller. A fresh claim cannot "
+        "adopt an active fence. Before retrying, "
         "verify no run started, then POST "
         f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}"
         "/reconcile-release with resolution=launch_not_started and a "
@@ -3281,11 +3291,15 @@ async def ticket_launch_fence(
     claim_fn = claim or claim_host_bindings_launch_fence
     release_fn = release or release_host_bindings_launch_fence
 
+    claim_token = uuid.uuid4().hex
+
     async def release_fence() -> bool:
         """Release once, shielded from cancellation; True when confirmed."""
         if not handle.held:
             return True
-        release_task = asyncio.ensure_future(release_fn(effective_ticket_id, launch_id))
+        release_task = asyncio.ensure_future(
+            release_fn(effective_ticket_id, launch_id, claim_token=claim_token)
+        )
         cancellation: asyncio.CancelledError | None = None
         failure: BaseException | None = None
         while True:
@@ -3341,6 +3355,7 @@ async def ticket_launch_fence(
             validation_id or operation_id,
             ticket,
             launch_id,
+            claim_token=claim_token,
         )
     except (
         HostBindingsLaunchFenceClaimRejected,

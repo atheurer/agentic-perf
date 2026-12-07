@@ -72,8 +72,10 @@ async def test_progress_missing_pid_records_closed_failure(tmp_path: Path) -> No
         return SSHResult("/tmp/run\n", "", 0) if calls == 1 else SSHResult("bad", "", 0)
 
     executor.run = fake_run
-    result = await executor.run_with_progress("host", "command")
-    assert result.exit_code == 1
+    from providers.ssh import SSHRemoteOutcomeUncertain
+
+    with pytest.raises(SSHRemoteOutcomeUncertain):
+        await executor.run_with_progress("host", "command")
     progress = [event for event in events if event.action.phase == "ssh_progress"]
     assert progress[-1].lifecycle.state == LifecycleState.FAILED
     assert progress[-1].attributes["capture_status"] == "missing"
@@ -108,10 +110,13 @@ async def test_progress_poll_loss_closes_parent_failure() -> None:
     original_sleep = asyncio.sleep
     asyncio.sleep = lambda _: original_sleep(0)
     try:
-        result = await executor.run_with_progress("host", "command", poll_interval=1)
+        from providers.ssh import SSHRemoteOutcomeUncertain
+
+        with pytest.raises(SSHRemoteOutcomeUncertain) as lost:
+            await executor.run_with_progress("host", "command", poll_interval=1)
     finally:
         asyncio.sleep = original_sleep
-    assert result.exit_code == 1
+    assert lost.value.pid == 9 and lost.value.run_dir == "/tmp/run"
     progress = [event for event in events if event.action.phase == "ssh_progress"]
     assert progress[-1].lifecycle.state == LifecycleState.FAILED
 
@@ -778,8 +783,8 @@ async def test_progress_collection_failures_still_attempt_cleanup(failure: str) 
     assert "rm -rf /tmp/run" in commands
 
 
-async def test_progress_post_launch_cancellation_attempts_cleanup() -> None:
-    """Cancellation after PID capture has a cancelled parent and cleanup action."""
+async def test_progress_post_launch_cancellation_preserves_capture() -> None:
+    """Cancellation preserves the capture directory for remote reconciliation."""
     events: list[object] = []
     executor = SSHExecutor(
         trace_context=new_trace_context(ticket_id="PERF-SSH"),
@@ -803,11 +808,14 @@ async def test_progress_post_launch_cancellation_attempts_cleanup() -> None:
     original_sleep = asyncio.sleep
     asyncio.sleep = cancelled
     try:
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as cancelled_error:
             await executor.run_with_progress("host", "command", poll_interval=1)
     finally:
         asyncio.sleep = original_sleep
-    assert "rm -rf /tmp/run" in commands
+    from providers.ssh import SSHRemoteOutcomeUncertain
+
+    assert SSHRemoteOutcomeUncertain.requires_reconciliation(cancelled_error.value)
+    assert "rm -rf /tmp/run" not in commands
     progress = [event for event in events if event.action.phase == "ssh_progress"]
     assert progress[-1].lifecycle.state == LifecycleState.CANCELLED
 
