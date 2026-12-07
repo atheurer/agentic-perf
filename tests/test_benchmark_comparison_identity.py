@@ -16,7 +16,7 @@ import agents.benchmark.arcaflow_plugin_server as plugin_server
 import agents.benchmark.server as benchmark_server
 import agents.server_utils as server_utils
 import orchestrator.main as orchestrator
-from providers.benchmark_identity import benchmark_intent_identity
+from providers.benchmark_identity import benchmark_intent_identity, comparison_requested
 from state_store.api.router import api_router
 from state_store.auth import make_auth_dependency
 from state_store.models import AcquireOrchestratorLeaseRequest, CreateTicketRequest
@@ -953,6 +953,21 @@ async def test_generic_comparison_rejected_before_adapter_support_check(monkeypa
 
     ticket["custom_fields"]["execution_plan"]["steps"][0]["params"] = {}
     assert not benchmark_server.comparison_step_requested(ticket)
+
+
+@pytest.mark.parametrize("params", ["broken", ["broken"]])
+def test_malformed_comparison_params_fail_closed(params: str | list[str]) -> None:
+    cf, _, _ = _example()
+    ticket = {"custom_fields": cf}
+    step = cf["execution_plan"]["steps"][0]
+    step["params"] = params
+    assert comparison_requested(ticket)
+    assert benchmark_server.comparison_step_requested(ticket)
+    assert benchmark_server.plan_step_params(ticket) is None
+    assert (
+        benchmark_server._check_workload_group_drift(ticket, "digest")
+        == "step 0 has malformed plan params"
+    )
 
 
 @pytest.mark.asyncio

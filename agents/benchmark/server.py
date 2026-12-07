@@ -4242,7 +4242,8 @@ def plan_step_params(ticket: dict[str, Any]) -> dict[str, Any] | None:
     step = next(
         (s for s in steps if isinstance(s, dict) and s.get("id") == current_id), None
     )
-    return (step or {}).get("params") or None
+    params = (step or {}).get("params")
+    return params if isinstance(params, dict) and params else None
 
 
 def _normalize_plan_mv_params(plan_mv_params):
@@ -4509,7 +4510,10 @@ def _check_workload_group_drift(
             "plan step; refusing to run a workload-group benchmark "
             "without a verified step identity"
         )
-    group = (current.get("params") or {}).get("workload_group")
+    params = current.get("params")
+    if params is not None and not isinstance(params, dict):
+        return f"step {current_id} has malformed plan params"
+    group = (params or {}).get("workload_group")
     if not group:
         return ""
 
@@ -4524,7 +4528,10 @@ def _check_workload_group_drift(
     for step in steps:
         if not isinstance(step, dict) or step.get("id", -1) >= current_id:
             continue
-        if (step.get("params") or {}).get("workload_group") != group:
+        params = step.get("params")
+        if params is not None and not isinstance(params, dict):
+            return f"step {step.get('id')} has malformed plan params"
+        if (params or {}).get("workload_group") != group:
             continue
         results = step.get("results") or {}
         prior = results.get("runfile_fingerprint")

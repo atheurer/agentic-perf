@@ -1067,7 +1067,9 @@ class TicketStore:
                 if ticket.status not in selected:
                     continue
                 try:
-                    self._validate_pending_approval_envelopes(ticket)
+                    self._validate_pending_approval_envelopes(
+                        ticket, strict_pending=skip_misbound
+                    )
                 except (
                     ApprovalEnvelopeBindingError,
                     MalformedApprovalEntryError,
@@ -2971,13 +2973,16 @@ class TicketStore:
         _parse_approval_entry(ticket.id, approval_id, entry)
         return events
 
-    def _validate_pending_approval_envelopes(self, ticket: Ticket) -> None:
+    def _validate_pending_approval_envelopes(
+        self, ticket: Ticket, *, strict_pending: bool = False
+    ) -> None:
         """Validate persisted approvals before reading or mutating the ticket.
 
         Structurally malformed markers stay readable (and are rejected by
         consumers) if the outer identity resolves. An unusable outer identity
-        or a schema-invalid cleared entry fails closed. A misbound marker raises
-        ApprovalEnvelopeBindingError and is never repaired or cleared.
+        or a schema-invalid body under a valid envelope fails closed. Aggregate
+        operations also exclude unreadable pending envelopes before selecting
+        tickets. Misbound markers always raise ApprovalEnvelopeBindingError.
         """
         raw = ticket.custom_fields.get("approval_requests", {})
         if isinstance(raw, dict):
@@ -2988,12 +2993,14 @@ class TicketStore:
                     )
                 try:
                     self._approval_envelope_events(ticket, key)
-                except MalformedApprovalIdentityError:
+                except MalformedApprovalEntryError:
                     raise
-                except MalformedApprovalEnvelopeError:
+                except MalformedApprovalEnvelopeError as exc:
                     # Only pending markers have a read-only inspection exception.
-                    if "audit_pending" not in entry:
-                        raise
+                    if strict_pending or "audit_pending" not in entry:
+                        raise MalformedApprovalEntryError(
+                            ticket.id, key, "audit_pending"
+                        ) from exc
         self._warned_misbound.pop(ticket.id, None)
 
     def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
@@ -3271,8 +3278,8 @@ class TicketStore:
             if not isinstance(raw, dict):
                 return []
             return [
-                ApprovalRequest.model_validate(value)
-                for value in raw.values()
+                _parse_approval_entry(ticket.id, key, value)
+                for key, value in raw.items()
                 if isinstance(value, dict)
             ]
 
@@ -3325,13 +3332,15 @@ class TicketStore:
             )
             if not isinstance(current_raw, dict):
                 raise TicketNotFound("approval request not found")
-            current = ApprovalRequest.model_validate(current_raw)
+            current = _parse_approval_entry(ticket_id, approval_request_id, current_raw)
             self._expire_pending_approvals_unlocked(ticket)
             current_raw = (
                 raw.get(approval_request_id) if isinstance(raw, dict) else None
             )
             if isinstance(current_raw, dict):
-                current = ApprovalRequest.model_validate(current_raw)
+                current = _parse_approval_entry(
+                    ticket_id, approval_request_id, current_raw
+                )
             if current.status != "pending":
                 # Idempotent replay (#1386): a client that lost the response
                 # retries the identical resolution. Accept it only when the

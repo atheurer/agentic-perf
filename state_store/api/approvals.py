@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
 
+from providers.benchmark_identity import MalformedApprovalEntryError
+
 from ..auth import require_write_access
 from ..models import (
     ConsumeApprovalRequest,
@@ -109,6 +111,8 @@ def resolve_approval(
         )
     except TicketNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MalformedApprovalEntryError:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return approval.model_dump(mode="json")

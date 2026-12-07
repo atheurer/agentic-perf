@@ -115,6 +115,9 @@ uses the same selection. Stop-all reports every skipped nonterminal ticket
 alongside its affected count.
 Paused tickets carry `non_dispatchable_status`. An invalid approval takes
 precedence and includes the affected `approval_request_id` in the skip record.
+A malformed pending marker or invalid approval body excludes the ticket from
+stop-all before any stop request is written. Approval listing and resolution
+return HTTP 409 with `detail.reason` set to `malformed_approval` for an invalid body.
 Usage summary excludes misbound tickets and reads closed usage snapshots from the listing.
 A bounded in-memory cache holds read-only legacy ticket projections between
 summary refreshes. These reads never replay pending approvals. Skip warnings

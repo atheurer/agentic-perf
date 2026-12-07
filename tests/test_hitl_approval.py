@@ -334,7 +334,7 @@ def pending_audit_and_trace(tmp_path, monkeypatch):
         )
         context = new_trace_context(ticket_id=ticket.id)
         monkeypatch.setattr("state_store.store.current_trace_context", lambda: context)
-        approval_id = "apr-test"
+        approval_id = "apr-" + "a" * 32
         data = {"approval_request_id": approval_id}
         pending = {
             "audit": audit.prepare_event(
@@ -350,6 +350,8 @@ def pending_audit_and_trace(tmp_path, monkeypatch):
                 "ticket_id": ticket.id,
                 "approval_request_id": approval_id,
                 "validation_id": "val-1",
+                "presented_run_file_digest": "a" * 64,
+                "execution_intent_digest": "b" * 64,
             }
         }
         store._persist_ticket(ticket)

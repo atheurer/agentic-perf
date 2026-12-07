@@ -1308,7 +1308,10 @@ async def _advance_plan(
                 return
 
         comparison_receipt = None
-        workload_group = (step.get("params") or {}).get("workload_group")
+        params = step.get("params")
+        workload_group = (
+            params.get("workload_group") if isinstance(params, dict) else None
+        )
         if step.get("agent_type") == "benchmark" and (
             workload_group or comparison_step_requested(ticket, step)
         ):

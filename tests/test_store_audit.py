@@ -550,14 +550,21 @@ class TestAuditEndpoint:
         assert store._tickets[ticket.id] == snapshot
         assert persisted.read_bytes() == before
 
-    def test_cleared_schema_invalid_approval_fails_closed(
-        self, client: TestClient
+    @pytest.mark.parametrize("marker", ["cleared", "valid_pending"])
+    def test_schema_invalid_approval_fails_closed(
+        self, client: TestClient, marker: str
     ) -> None:
         ticket_id = _create_malformed_pending_ticket(client)
         store = client.app.state.store
         ticket = store._tickets[ticket_id]
         key, entry = next(iter(ticket.custom_fields["approval_requests"].items()))
-        del entry["audit_pending"]
+        if marker == "cleared":
+            del entry["audit_pending"]
+        else:
+            event = client.app.state.audit_log.prepare_event(
+                "approval_requested", ticket_id, {"approval_request_id": key}
+            )
+            entry["audit_pending"] = {"audit": event.model_dump(mode="json")}
         store._persist_ticket(ticket)
         snapshot = ticket.model_copy(deep=True)
         persisted = store._persist_dir / f"{ticket_id}.json"
@@ -566,6 +573,7 @@ class TestAuditEndpoint:
         path = f"/api/v1/tickets/{ticket_id}"
         for response in (
             client.get(path),
+            client.get("/api/v1/tickets"),
             client.get(f"{path}/approvals"),
             client.post(
                 f"{path}/approvals/{key}/resolve", json={"decision": "cancelled"}
@@ -602,6 +610,38 @@ class TestAuditEndpoint:
         assert approvals.status_code == 409
         assert approvals.json() == {"detail": {"reason": "malformed_approval"}}
         assert client.get("/api/v1/tickets/since/0").status_code == 200
+
+    def test_resolve_malformed_pending_body_returns_typed_conflict(
+        self, client: TestClient
+    ) -> None:
+        ticket_id = _create_malformed_pending_ticket(client)
+        key = "apr-" + "b" * 32
+        response = client.post(
+            f"/api/v1/tickets/{ticket_id}/approvals/{key}/resolve",
+            json={"decision": "cancelled"},
+        )
+        assert response.status_code == 409
+        assert response.json() == {"detail": {"reason": "malformed_approval"}}
+
+    def test_stop_all_skips_malformed_pending_ticket(self, client: TestClient) -> None:
+        ticket_id = _create_malformed_pending_ticket(client)
+        store = client.app.state.store
+        persisted = store._persist_dir / f"{ticket_id}.json"
+        before = persisted.read_bytes()
+        response = client.post("/api/v1/stop-all", json={"mode": "hard"})
+        assert response.status_code == 200
+        assert response.json() == {
+            "affected": [],
+            "count": 0,
+            "skipped": [
+                {
+                    "id": ticket_id,
+                    "approval_request_id": "apr-" + "b" * 32,
+                    "reason": "malformed_approval",
+                }
+            ],
+        }
+        assert persisted.read_bytes() == before
 
     @pytest.mark.parametrize("paused_conflict", [False, True])
     def test_stop_all_skips_misbound_ticket(
@@ -715,6 +755,11 @@ class TestAuditEndpoint:
             assert expected_warning in messages[0]
 
         poll(first)
+        approvals[first].update(
+            validation_id="val-1",
+            presented_run_file_digest="a" * 64,
+            execution_intent_digest="b" * 64,
+        )
         approvals[first]["audit_pending"]["audit"]["ticket_id"] = ticket_id
         poll(second)
         del approvals[second]["audit_pending"]

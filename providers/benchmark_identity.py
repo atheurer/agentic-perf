@@ -279,10 +279,16 @@ def comparison_requested(ticket: dict[str, Any]) -> bool:
         return True
     plan = fields.get("execution_plan") or {}
     steps = plan.get("steps") if isinstance(plan, dict) else []
-    return any(
-        isinstance(step, dict) and (step.get("params") or {}).get("workload_group")
-        for step in (steps or [])
-    )
+    for step in steps or []:
+        if not isinstance(step, dict):
+            continue
+        params = step.get("params", {})
+        if isinstance(params, dict):
+            if params.get("workload_group"):
+                return True
+        elif params is not None and step.get("agent_type") == "benchmark":
+            return True
+    return False
 
 
 def comparison_step_requested(
@@ -310,7 +316,10 @@ def comparison_step_requested(
     step = step or {}
     if step.get("agent_type") != "benchmark":
         return False
-    params = step.get("params") or {}
+    params = step.get("params", {})
+    if params is not None and not isinstance(params, dict):
+        return True
+    params = params or {}
     if params.get("workload_group") or params.get("kernel_role"):
         return True
 
@@ -321,10 +330,8 @@ def comparison_step_requested(
     marked = any(
         isinstance(candidate, dict)
         and candidate.get("agent_type") == "benchmark"
-        and (
-            (candidate.get("params") or {}).get("workload_group")
-            or (candidate.get("params") or {}).get("kernel_role")
-        )
+        and isinstance(params := candidate.get("params"), dict)
+        and (params.get("workload_group") or params.get("kernel_role"))
         for candidate in (steps or [])
     )
     # If a directive is present but the plan lost every comparison marker,
