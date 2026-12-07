@@ -467,22 +467,34 @@ class TicketStore:
             )
         for ticket_id in pending:
             self._cancel_pending_approvals_unlocked(
-                self._resolve(ticket_id), reason=reason
+                self._resolve(ticket_id), reason=reason, persist=True
             )
 
     def _preflight_lease_approvals(self) -> list[str]:
         """Inspect the entire batch under the lease lock before any side effects."""
         pending = []
         for ticket_id in sorted(self._tickets.keys() | self._deferred_approval_ids):
-            if ticket_id in self._pending_iteration_writes:
-                ticket = self._verified_iteration_write(ticket_id)
-            elif ticket_id in self._deferred_paths:
-                ticket = self._read_deferred(ticket_id, self._deferred_paths[ticket_id])
-                if ticket is None:
-                    continue
-            else:
-                ticket = self._tickets[ticket_id]
-            self._check_approval_envelopes(ticket, strict_pending=True)
+            try:
+                if ticket_id in self._pending_iteration_writes:
+                    ticket = self._verified_iteration_write(ticket_id)
+                elif ticket_id in self._deferred_paths:
+                    ticket = self._read_deferred(
+                        ticket_id, self._deferred_paths[ticket_id]
+                    )
+                    if ticket is None:
+                        continue
+                else:
+                    ticket = self._tickets[ticket_id]
+                self._check_approval_envelopes(ticket, strict_pending=True)
+            except (
+                ApprovalEnvelopeBindingError,
+                MalformedApprovalEntryError,
+                UnverifiedIterationWrite,
+            ) as exc:
+                logger.warning(
+                    "Skipping %s during lease maintenance: %s", ticket_id, exc
+                )
+                continue
             if any(
                 entry.get("status", "pending") == "pending"
                 for entry in ticket.custom_fields.get("approval_requests", {}).values()
@@ -3064,12 +3076,20 @@ class TicketStore:
         self._persist_iteration_ticket(cleared)
 
     def _cancel_pending_approvals_unlocked(
-        self, ticket: Ticket, *, reason: str, validation_id: str | None = None
+        self,
+        ticket: Ticket,
+        *,
+        reason: str,
+        validation_id: str | None = None,
+        persist: bool = False,
     ) -> None:
+        if persist:
+            ticket = ticket.model_copy(deep=True)
         raw = ticket.custom_fields.get("approval_requests", {})
         if not isinstance(raw, dict):
             return
         now = datetime.now(timezone.utc)
+        cancellations: list[ApprovalRequest] = []
         for approval_id, value in list(raw.items()):
             if (
                 not isinstance(value, dict)
@@ -3089,24 +3109,33 @@ class TicketStore:
                 }
             )
             raw[approval_id] = _updated_approval_entry(value, cancelled)
-            # Keep cancellation causal and durable; approval data remains
-            # queryable without relying on comment ordering.
-            self._audit_log(
-                "approval_cancelled",
-                ticket.id,
-                {
-                    "approval_request_id": approval_id,
-                    "validation_id": current.validation_id,
-                    "execution_intent_digest": current.execution_intent_digest,
-                    "reason": reason,
-                    "actor": "system",
-                },
-            )
-            self._trace_mutation(
-                ticket.id,
-                "approval_cancelled",
-                attributes={"approval_request_id": approval_id, "reason": reason},
-            )
+            cancellations.append(cancelled)
+
+        def record_cancellations() -> None:
+            for current in cancellations:
+                approval_id = current.approval_request_id
+                self._audit_log(
+                    "approval_cancelled",
+                    ticket.id,
+                    {
+                        "approval_request_id": approval_id,
+                        "validation_id": current.validation_id,
+                        "execution_intent_digest": current.execution_intent_digest,
+                        "reason": reason,
+                        "actor": "system",
+                    },
+                )
+                self._trace_mutation(
+                    ticket.id,
+                    "approval_cancelled",
+                    attributes={"approval_request_id": approval_id, "reason": reason},
+                )
+
+        if persist and cancellations:
+            ticket.updated_at = now
+            self._persist_iteration_ticket(ticket, on_commit=record_cancellations)
+        else:
+            record_cancellations()
 
     def consume_approval_request(
         self,

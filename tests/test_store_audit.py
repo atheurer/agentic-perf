@@ -661,6 +661,10 @@ class TestAuditEndpoint:
         [
             "container",
             "deferred-container",
+            "deferred-naive-expiry",
+            "misbound",
+            "write-before",
+            "write-after",
             "ambiguous-container",
             "marker",
             "corrupt-closed",
@@ -700,15 +704,30 @@ class TestAuditEndpoint:
                 "execution_intent_digest": "b" * 64,
             }
         }
+        second_key = "apr-" + "c" * 32
+        approvals = healthy.custom_fields["approval_requests"]
+        approvals[second_key] = {**approvals[key], "approval_request_id": second_key}
         store._persist_ticket(healthy)
         path = store._persist_dir / f"{healthy.id}.json"
-        before = path.read_bytes()
-        snapshot = healthy.model_copy(deep=True)
-        if fault:
-            ticket_id = _create_malformed_pending_ticket(client)
+        write_failure = fault in {"write-before", "write-after"}
+        if fault and not write_failure:
+            ticket_id = (
+                _create_misbound_ticket(client)
+                if fault == "misbound"
+                else _create_malformed_pending_ticket(client)
+            )
             damaged = store._tickets[ticket_id]
-            if fault != "marker":
+            if fault == "deferred-naive-expiry":
+                damaged.custom_fields["approval_requests"] = {
+                    key: {
+                        **healthy.custom_fields["approval_requests"][key],
+                        "ticket_id": ticket_id,
+                        "expires_at": "2026-01-01T00:00:00",
+                    }
+                }
+            elif fault not in {"marker", "misbound"}:
                 damaged.custom_fields["approval_requests"] = None
+                store._persist_ticket(damaged)
             if fault == "ambiguous-container":
                 candidate = damaged.model_copy(deep=True)
                 store._persist_ticket(candidate)
@@ -725,7 +744,13 @@ class TestAuditEndpoint:
                     store._persist_ticket(
                         damaged.model_copy(update={"summary": "different write"})
                     )
-            if fault in {"deferred-container", "corrupt-closed"}:
+            if fault in {
+                "deferred-container",
+                "deferred-naive-expiry",
+                "corrupt-closed",
+            }:
+                healthy.status = TicketStatus.CLOSED
+                store._persist_ticket(healthy)
                 damaged.status = TicketStatus.CLOSED
                 store._persist_ticket(damaged)
                 if fault == "corrupt-closed":
@@ -755,42 +780,74 @@ class TestAuditEndpoint:
                 monkeypatch.setattr(Path, "read_text", read_candidate)
         later = store._lease_now() + timedelta(minutes=2)
         monkeypatch.setattr(store, "_clock", lambda: later)
-        files_before = {p: p.read_bytes() for p in store._persist_dir.glob("*.json")}
+        if fault and not write_failure:
+            damaged_path = store._persist_dir / f"{ticket_id}.json"
+            damaged_before = damaged_path.read_bytes()
+        if write_failure:
+            persist = store._persist_ticket
+
+            def fail_write(ticket: Ticket, *, require_durable: bool = False) -> None:
+                assert require_durable
+                if fault == "write-after":
+                    persist(ticket, require_durable=True)
+                raise OSError("injected write failure")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_persist_ticket", fail_write)
+                with pytest.raises(OSError, match="injected write failure"):
+                    client.post(acquire, json={**lease, "session_id": str(uuid4())})
+            assert json.loads(store._lease_path.read_bytes())["epoch"] == 1
+            committed = fault == "write-after"
+            disk = json.loads(path.read_bytes())["custom_fields"]["approval_requests"]
+            assert (
+                disk == store.get_ticket(healthy.id).custom_fields["approval_requests"]
+            )
+            assert (disk[key].get("status") == "cancelled") == committed
+            assert sum(
+                e["mutation"] == "approval_cancelled"
+                for e in client.app.state.audit_log.read()
+            ) == 2 * int(committed)
         takeover = client.post(acquire, json={**lease, "session_id": str(uuid4())})
+        assert takeover.status_code == 200
+        assert takeover.json()["epoch"] == 2
+        assert json.loads(store._lease_path.read_bytes()) == takeover.json()
+        disk = json.loads(path.read_bytes())["custom_fields"]["approval_requests"]
+        assert {k: v["status"] for k, v in disk.items()} == dict.fromkeys(
+            (key, second_key), "cancelled"
+        )
+        assert store.get_ticket(healthy.id).custom_fields["approval_requests"] == disk
         mutations = [
             event["mutation"] for event in client.app.state.audit_log.read(limit=100)
         ]
-        if fault and fault != "corrupt-closed":
-            assert {p: p.read_bytes() for p in files_before} == files_before
-            assert takeover.status_code == 409
-            assert takeover.json() == {
-                "detail": {
-                    "reason": "unverified_iteration_write"
-                    if fault in {"corrupt-ambiguous", "divergent-ambiguous"}
-                    else "malformed_approval"
-                }
-            }
-            assert path.read_bytes() == before
-            assert store._tickets[healthy.id] == snapshot
-            if fault == "deferred-container":
-                assert ticket_id in store._deferred_paths
-            if fault == "ambiguous-container":
-                assert ticket_id in store._pending_iteration_writes
-            assert "approval_cancelled" not in mutations
-            assert "orchestrator_lease_expire" not in mutations
-        else:
-            assert takeover.status_code == 200
-            assert takeover.json()["epoch"] == 2
+        assert sorted(
+            e["data"]["approval_request_id"]
+            for e in client.app.state.audit_log.read()
+            if e["mutation"] == "approval_cancelled"
+        ) == sorted((key, second_key))
+        if not write_failure:
+            assert mutations.count("orchestrator_lease_expire") == 1
+        assert mutations.index("orchestrator_lease_expire") < mutations.index(
+            "approval_cancelled"
+        )
+        assert mutations[-1] == "orchestrator_lease_acquire"
+        if fault and not write_failure:
+            assert damaged_path.read_bytes() == damaged_before
             if fault == "corrupt-closed":
                 assert ticket_id in store._unreadable_ticket_paths
-            assert (
-                store._tickets[healthy.id].custom_fields["approval_requests"][key][
-                    "status"
-                ]
-                == "cancelled"
-            )
-            assert mutations.count("approval_cancelled") == 1
-            assert mutations.count("orchestrator_lease_expire") == 1
+            elif fault == "marker":
+                assert client.get(f"/api/v1/tickets/{ticket_id}").status_code == 200
+            else:
+                response = client.get(f"/api/v1/tickets/{ticket_id}")
+                if fault == "misbound":
+                    _assert_binding_conflict(response)
+                else:
+                    assert response.status_code == 409
+                    reason = (
+                        "unverified_iteration_write"
+                        if fault in {"corrupt-ambiguous", "divergent-ambiguous"}
+                        else "malformed_approval"
+                    )
+                    assert response.json() == {"detail": {"reason": reason}}
 
     @pytest.mark.parametrize("fault", ["body", "naive-expiry", None])
     def test_inspection_preflights_expiry(
@@ -848,25 +905,23 @@ class TestAuditEndpoint:
             for e in client.app.state.audit_log.read()
             if e["mutation"] in {"approval_expired", "orchestrator_lease_expire"}
         ]
-        if fault:
-            assert response.status_code == 409
-            assert response.json() == {"detail": {"reason": "malformed_approval"}}
-            assert {path: path.read_bytes() for path in before} == before
-            assert not events
-        else:
-            assert response.status_code == 200
-            assert response.json() == {"lease": None}
-            assert not store._lease_path.exists()
-            assert events == [
-                "approval_expired",
-                "approval_expired",
-                "orchestrator_lease_expire",
-            ]
-            for path in before.keys() - {store._lease_path}:
+        assert response.status_code == 200
+        assert response.json() == {"lease": None}
+        assert not store._lease_path.exists()
+        assert events == ["approval_expired"] * (1 if fault else 2) + [
+            "orchestrator_lease_expire"
+        ]
+        for ticket_path in before.keys() - {store._lease_path}:
+            if fault and ticket_path == path:
+                assert ticket_path.read_bytes() == before[ticket_path]
+                response = client.get(f"/api/v1/tickets/{ticket_path.stem}")
+                assert response.status_code == 409
+                assert response.json() == {"detail": {"reason": "malformed_approval"}}
+            else:
                 assert (
-                    json.loads(path.read_bytes())["custom_fields"]["approval_requests"][
-                        key
-                    ]["status"]
+                    json.loads(ticket_path.read_bytes())["custom_fields"][
+                        "approval_requests"
+                    ][key]["status"]
                     == "expired"
                 )
 

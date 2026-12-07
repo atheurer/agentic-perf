@@ -111,6 +111,23 @@ class LeaderLeaseClient:
                     f"{max_attempts} attempts: {exc}"
                 ) from exc
             if response.status_code == 409:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                detail = payload.get("detail") if isinstance(payload, dict) else None
+                # Older stores identify the holder conflict with detail.error.
+                reason = (
+                    detail.get("reason", detail.get("error"))
+                    if isinstance(detail, dict)
+                    else detail
+                )
+                if reason != "lease_held":
+                    raise httpx.HTTPStatusError(
+                        f"Leader lease acquire rejected (HTTP 409): {reason or 'unknown conflict'}",
+                        request=response.request,
+                        response=response,
+                    )
                 if attempt < max_attempts:
                     logger.warning(
                         "Leader lease held by another session, retrying in %.1fs "

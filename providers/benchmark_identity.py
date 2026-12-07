@@ -315,7 +315,8 @@ class ComparisonSteps:
 def normalize_comparison_steps(plan: object) -> ComparisonSteps:
     """Resolve current_step by step ID first, then by legacy zero-based position.
 
-    Integer and decimal-string cursors can address sparse numeric IDs.
+    Generators emit positional integer IDs, so both lookups agree. A hand-authored
+    decimal-string ID at a different position takes precedence over that position.
     String labels retain their identity in receipts and cursor writes.
     """
     if plan is None:
