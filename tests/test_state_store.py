@@ -471,3 +471,69 @@ def test_non_crucible_launch_fence_refuses_narrowing_patch(
     )
 
     store.release_host_bindings_launch_fence(ticket.id, launch_id="launch-ioscale")
+
+
+def test_fenced_narrowing_patch_returns_409(tmp_path):
+    """A narrowing PATCH under a held fence is a conflict, not a schema error."""
+    from fastapi.testclient import TestClient
+
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.auth import make_auth_dependency
+    from state_store.identity import UserStore
+    from state_store.main import create_app, mount_routers
+    from state_store.models import CreateTicketRequest
+    from state_store.store import TicketStore
+
+    application = create_app(initialize_immediately=True)
+    application.state.store = TicketStore(persist_dir=tmp_path)
+    token = application.state.api_token
+    users = UserStore(persist_path=tmp_path / "users.json")
+    application.state.multi_user = True
+    application.state.user_store = users
+    auth = make_auth_dependency(
+        token, multi_user=True, user_store=users, token_ttl_days=0
+    )
+    application.state.auth_dependency = auth
+    application.router.routes.clear()
+    mount_routers(application, auth)
+
+    client = TestClient(application)
+    store = application.state.store
+    initial = {"harness": "ioscale", "ssh_key_management": "allow"}
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="fenced narrowing",
+            description="test",
+            custom_fields={"directives": initial},
+        )
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id, bindings, {}, source="ticket_allocation", actor="service"
+    )
+    store.claim_host_bindings_launch_fence(
+        ticket.id,
+        launch_id="launch-narrow",
+        validation_id="run-narrow",
+        expected_fingerprint=host_bindings_fingerprint(bindings),
+        expected_directives_fingerprint=ssh_key_policy_fingerprint(
+            {"directives": initial}
+        ),
+    )
+
+    response = client.patch(
+        f"/api/v1/tickets/{ticket.id}/fields",
+        json={
+            "fields": {
+                "directives": {
+                    "harness": "ioscale",
+                    "ssh_key_management": "no_changes",
+                }
+            }
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert "cannot be narrowed" in response.json()["detail"]

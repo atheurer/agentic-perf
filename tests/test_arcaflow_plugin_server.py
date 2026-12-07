@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -198,6 +200,16 @@ async def test_plugin_execute_rechecks_key_policy_after_which_podman(monkeypatch
     monkeypatch.setattr(plugin, "_ticket", allow)
     monkeypatch.setattr(plugin, "fetch_ticket", refreshed_ticket)
     monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+    monkeypatch.setattr(
+        server_utils,
+        "claim_host_bindings_launch_fence",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        server_utils,
+        "release_host_bindings_launch_fence",
+        AsyncMock(return_value=None),
+    )
 
     result = json.loads(
         await plugin.execute_arcaflow_plugin(
@@ -211,3 +223,82 @@ async def test_plugin_execute_rechecks_key_policy_after_which_podman(monkeypatch
     assert result["status"] == "rejected"
     assert result["reason_code"] == "ssh_key_management_restricted"
     assert [call["command"] for call in ssh.calls] == ["which podman"]
+
+
+@pytest.mark.asyncio
+async def test_plugin_input_is_staged_with_stdin_not_a_heredoc(monkeypatch):
+    """Hostile input must travel as stdin_data, never in the shell command."""
+    import agents.benchmark.arcaflow_plugin_server as plugin
+    import agents.server_utils as server_utils
+    from tests.conftest import MockSSHExecutor, SSHResult
+
+    allow = {
+        "id": "PERF-PLUGIN-STDIN",
+        "custom_fields": {
+            "directives": {"harness": "arcaflow-plugins"},
+            "assigned_hardware_ips": {"controller": "10.0.0.10"},
+        },
+    }
+    hostile = "ARCAEOF\n; rm -rf / `id` 'single' \"double\" $(touch /tmp/pwned)"
+
+    class CaptureSSH(MockSSHExecutor):
+        async def run(
+            self, host, command, timeout=300, mutating=None, **kwargs
+        ) -> SSHResult:
+            self.calls.append(
+                {
+                    "method": "run",
+                    "host": host,
+                    "command": command,
+                    "stdin_data": kwargs.get("stdin_data"),
+                }
+            )
+            return SSHResult(exit_code=0, stdout="ok")
+
+    ssh = CaptureSSH()
+
+    async def ticket(*_args, **_kwargs):
+        return allow
+
+    monkeypatch.setenv("TICKET_ID", allow["id"])
+    monkeypatch.setattr(plugin, "_initialized", True)
+    monkeypatch.setattr(plugin, "_ssh", ssh)
+    monkeypatch.setattr(plugin, "_ticket", allow)
+    monkeypatch.setattr(plugin, "fetch_ticket", ticket)
+    monkeypatch.setattr(server_utils, "fetch_ticket", ticket)
+    monkeypatch.setattr(
+        server_utils,
+        "claim_host_bindings_launch_fence",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        server_utils,
+        "release_host_bindings_launch_fence",
+        AsyncMock(return_value=None),
+    )
+
+    result = json.loads(
+        await plugin.execute_arcaflow_plugin(
+            "quay.io/arcalot/arcaflow-plugin-fio:latest",
+            "run",
+            {"payload": hostile},
+            host="10.0.0.10",
+        )
+    )
+
+    assert result["status"] == "completed"
+    staging = [
+        call
+        for call in ssh.calls
+        if call["command"].startswith("cat > /tmp/arcaflow-input-")
+    ]
+    assert len(staging) == 1
+    assert re.fullmatch(
+        r"cat > /tmp/arcaflow-input-[0-9a-f]{8}\.yaml", staging[0]["command"]
+    )
+    assert staging[0]["stdin_data"] is not None
+    assert b"ARCAEOF" in staging[0]["stdin_data"]
+    assert "ARCAEOF" not in staging[0]["command"]
+    assert ";" not in staging[0]["command"]
+    assert "`" not in staging[0]["command"]
+    assert all("<<" not in call["command"] for call in ssh.calls)

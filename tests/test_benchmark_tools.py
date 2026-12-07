@@ -2704,3 +2704,45 @@ async def test_vstorm_rechecks_key_policy_before_final_command(monkeypatch) -> N
     assert result["status"] == "rejected"
     assert result["reason_code"] == "ssh_key_management_restricted"
     assert ssh.calls == []
+
+
+@pytest.mark.asyncio
+async def test_non_crucible_exception_release_failure_surfaces_fence(monkeypatch):
+    """A release failure while propagating a branch error is not swallowed."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = _non_crucible_ticket("PERF-RELEASE-ERR", "kube-burner")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    claim = AsyncMock(return_value=None)
+    release = AsyncMock(side_effect=RuntimeError("delete failed"))
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim)
+    monkeypatch.setattr(server, "_release_host_bindings_launch_fence", release)
+
+    class ExplodingSSH(MockSSHExecutor):
+        async def run(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+            raise RuntimeError("mkdir failed")
+
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+    handlers = make_benchmark_handlers(
+        ssh=ExplodingSSH(), skill_provider=skill_provider
+    )
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="kube-burner",
+        run_file={"config": {}, "templates": {}},
+    )
+
+    assert result["status"] == "indeterminate"
+    assert result["reason_code"] == "host_bindings_launch_fence_release_uncertain"
+    assert result["launch_fence_id"]
+    assert "mkdir failed" in result["message"]
+    assert "reconcile-release" in result["message"]
+    claim.assert_awaited_once()
+    release.assert_awaited_once()

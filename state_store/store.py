@@ -108,6 +108,10 @@ class HostBindingsChangedError(ValueError):
     """A host registry update was based on a stale ticket snapshot."""
 
 
+class HostBindingsFenceNarrowingError(ValueError):
+    """A policy PATCH tried to narrow SSH key use under a held launch fence."""
+
+
 class ClaimFenceError(Exception):
     """A claim mutation was rejected by the state-store fencing contract."""
 
@@ -1791,7 +1795,7 @@ class TicketStore:
                     and not restricts_ssh_keys(ticket.custom_fields)
                     and restricts_ssh_keys(incoming)
                 ):
-                    raise ValueError(
+                    raise HostBindingsFenceNarrowingError(
                         "ssh_key_management cannot be narrowed while a benchmark "
                         "launch owns the host-bindings fence; retry after the "
                         "launch completes or reconcile the launch."
@@ -2858,9 +2862,13 @@ class TicketStore:
                         item.get("automatic_attempt_no") is not None
                         for item in previous
                     )
-                    if (ticket.custom_fields.get("directives") or {}).get(
-                        "user_pre_run_approval"
-                    ) is not False or request.automatic_attempt_no != auto_count + 1:
+                    if (
+                        ticket_directives(ticket.custom_fields).get(
+                            "user_pre_run_approval"
+                        )
+                        is not False
+                        or request.automatic_attempt_no != auto_count + 1
+                    ):
                         raise ValueError(
                             "automatic approval attempt does not match ticket state"
                         )

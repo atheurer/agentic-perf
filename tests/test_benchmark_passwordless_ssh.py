@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -551,6 +552,12 @@ async def test_no_changes_patch_before_append_loop_blocks_authorized_keys(monkey
     monkeypatch.setenv("TICKET_ID", "PERF-APPEND-RACE")
     monkeypatch.setattr(server, "fetch_ticket", fetch)
     monkeypatch.setattr(server_utils, "fetch_ticket", fetch)
+    monkeypatch.setattr(
+        server, "_claim_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        server, "_release_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
 
     result = await handlers["setup_passwordless_ssh"](
         source="controller.example", targets=["endpoint.example"]
@@ -583,6 +590,61 @@ async def test_no_changes_patch_before_each_append_blocks_authorized_keys(monkey
     monkeypatch.setenv("TICKET_ID", "PERF-TARGET-RACE")
     monkeypatch.setattr(server, "fetch_ticket", fetch)
     monkeypatch.setattr(server_utils, "fetch_ticket", fetch)
+    monkeypatch.setattr(
+        server, "_claim_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        server, "_release_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
+
+    result = await handlers["setup_passwordless_ssh"](
+        source="controller.example", targets=["endpoint.example"]
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert not any("authorized_keys" in command for command in _commands(ssh))
+
+
+@pytest.mark.asyncio
+async def test_no_changes_patch_during_access_probe_blocks_authorized_keys(monkeypatch):
+    """A policy flip during the fake SSH access check stops before injection."""
+    import agents.benchmark.server as server
+    import agents.server_utils as server_utils
+
+    allow = _policy_snapshot(None)
+    restricted = _policy_snapshot("no_changes")
+    state = {"restricted": False}
+
+    async def fetch(*_args, **_kwargs):
+        return restricted if state["restricted"] else allow
+
+    class FlipOnHostname(SequenceSSH):
+        async def run(
+            self, host, command, timeout=300, mutating=None, **kwargs
+        ) -> SSHResult:
+            result = await super().run(
+                host, command, timeout=timeout, mutating=mutating, **kwargs
+            )
+            if "hostname" in command:
+                state["restricted"] = True
+            return result
+
+    ssh = FlipOnHostname(
+        [SSHResult(exit_code=1)],
+        _key_results("/root/.ssh/id_ed25519.pub", OLD_KEY),
+    )
+    handlers = _handlers(monkeypatch, ssh)
+
+    monkeypatch.setenv("TICKET_ID", "PERF-ACCESS-RACE")
+    monkeypatch.setattr(server, "fetch_ticket", fetch)
+    monkeypatch.setattr(server_utils, "fetch_ticket", fetch)
+    monkeypatch.setattr(
+        server, "_claim_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        server, "_release_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
 
     result = await handlers["setup_passwordless_ssh"](
         source="controller.example", targets=["endpoint.example"]

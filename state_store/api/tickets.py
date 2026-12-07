@@ -29,6 +29,7 @@ from ..store import (
     ComparisonEvidenceChangedError,
     ExecutionPlanChangedError,
     HostBindingsChangedError,
+    HostBindingsFenceNarrowingError,
     TicketDispatchBlocked,
     TicketNotFound,
     ValidationSupersededError,
@@ -487,6 +488,8 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
     except ExecutionPlanChangedError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ComparisonEvidenceChangedError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except HostBindingsFenceNarrowingError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e

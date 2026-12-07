@@ -15,6 +15,7 @@ import os
 import posixpath
 import shlex
 import sys
+import uuid
 import weakref
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -27,6 +28,7 @@ import httpx  # noqa: F401 - retained as a stable test patch seam
 
 from providers.directives import (
     restricts_ssh_keys,
+    ssh_key_policy_fingerprint,
     ssh_key_rejection,
     ticket_directives,
 )
@@ -2945,6 +2947,334 @@ async def ssh_key_policy_refresh_rejection(
     if restricts_ssh_keys(fields):
         return ssh_key_rejection(harness, behavior)
     return None
+
+
+class HostBindingsLaunchFenceClaimRejected(RuntimeError):
+    """A launch fence claim was refused before any external side effect."""
+
+    def __init__(self, launch_id: str | None, message: str):
+        super().__init__(message)
+        self.launch_id = launch_id
+
+
+class HostBindingsLaunchFenceClaimUncertain(RuntimeError):
+    """The fence claim could not be confirmed after an idempotent retry."""
+
+    def __init__(self, launch_id: str, detail: str):
+        super().__init__(detail)
+        self.launch_id = launch_id
+
+
+class HostBindingsLaunchFenceReleaseUncertain(RuntimeError):
+    """The fence release may have committed, but its response is unconfirmed."""
+
+    def __init__(self, launch_id: str, detail: str):
+        super().__init__(detail)
+        self.launch_id = launch_id
+
+
+def host_bindings_launch_fence_id(ticket_id: str, operation_id: str) -> str:
+    """Stable launch fence identity so a retry adopts a persisted claim."""
+    name = f"agentic-perf-host-bindings-launch:{ticket_id}:{operation_id}"
+    return f"launch-{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
+
+
+def launch_operation_identity(
+    *,
+    ticket_id: str,
+    harness: str,
+    validation_id: str | None = None,
+    scoped_intent: str | None = None,
+    intent_key: str | None = None,
+    run_file: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    """Return a durable identity for a launch attempt.
+
+    Prefer a scoped intent or idempotent operation key when the caller has
+    one. Otherwise hash the durable request identity so a retry of the same
+    ambiguous attempt derives the same fence instead of minting a new one.
+    """
+    if scoped_intent:
+        return str(scoped_intent)
+    if intent_key:
+        return str(intent_key)
+    if validation_id:
+        return str(validation_id)
+    payload: dict[str, Any] = {"ticket": ticket_id, "harness": harness}
+    if run_file is not None:
+        payload["run_file"] = run_file
+    if extra is not None:
+        payload["extra"] = extra
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return f"legacy-{digest}"
+
+
+def _ticket_host_bindings_digest(ticket: dict[str, Any]) -> str:
+    fields = ticket.get("custom_fields") if isinstance(ticket, dict) else None
+    bindings = fields.get("host_bindings", {}) if isinstance(fields, dict) else {}
+    from providers.host_identity import host_bindings_fingerprint
+
+    return host_bindings_fingerprint(bindings)
+
+
+def _ticket_controller_assignment_digest(ticket: dict[str, Any]) -> str:
+    from providers.host_identity import controller_assignment_fingerprint
+
+    return controller_assignment_fingerprint(ticket)
+
+
+async def claim_host_bindings_launch_fence(
+    ticket_id: str,
+    validation_id: str,
+    ticket: dict[str, Any],
+    launch_id: str,
+) -> str | None:
+    """Atomically fence the checked registry snapshot before a launch."""
+    from providers.execution import AuditedAsyncHTTPClient
+
+    try:
+        fingerprint = _ticket_host_bindings_digest(ticket)
+        assignment_fingerprint = _ticket_controller_assignment_digest(ticket)
+    except ValueError as exc:
+        return str(exc)
+    url = (
+        f"{os.environ.get('STATE_STORE_URL', 'http://localhost:8090')}"
+        f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence"
+    )
+    payload = {
+        "launch_id": launch_id,
+        "validation_id": validation_id,
+        "host_bindings_fingerprint": fingerprint,
+        "controller_assignment_fingerprint": assignment_fingerprint,
+        "directives_fingerprint": ssh_key_policy_fingerprint(
+            ticket.get("custom_fields", {})
+        ),
+    }
+    last_error: Exception | None = None
+    try:
+        async with AuditedAsyncHTTPClient(
+            timeout=10.0, headers=ticket_state_headers()
+        ) as client:
+            for _attempt in range(2):
+                try:
+                    response = await client.post(url, json=payload)
+                    if response.status_code == 409:
+                        return (
+                            "Ticket host bindings, controller assignment, or SSH "
+                            "key policy changed, or another launch owns the fence; "
+                            "revalidate or reconcile before execution."
+                        )
+                    response.raise_for_status()
+                    return None
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "Launch fence claim attempt failed for %s; retrying the same ID",
+                        launch_id,
+                        exc_info=True,
+                    )
+    except Exception as exc:
+        last_error = exc
+    if last_error is not None and last_error.__traceback__ is not None:
+        logger.error(
+            "Could not confirm launch fence claim %s",
+            launch_id,
+            exc_info=(type(last_error), last_error, last_error.__traceback__),
+        )
+    else:
+        logger.error("Could not confirm launch fence claim %s", launch_id)
+    raise HostBindingsLaunchFenceClaimUncertain(
+        launch_id,
+        f"Could not confirm launch fence {launch_id} after retry "
+        f"({type(last_error).__name__ if last_error else 'unknown error'}).",
+    )
+
+
+async def release_host_bindings_launch_fence(ticket_id: str, launch_id: str) -> None:
+    """Release the exact fence, retrying the same idempotent DELETE once."""
+    from providers.execution import AuditedAsyncHTTPClient
+
+    url = (
+        f"{os.environ.get('STATE_STORE_URL', 'http://localhost:8090')}"
+        f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}"
+    )
+    last_error: Exception | None = None
+    async with AuditedAsyncHTTPClient(
+        timeout=10.0, headers=ticket_state_headers()
+    ) as client:
+        for _attempt in range(2):
+            try:
+                response = await client.delete(url)
+                response.raise_for_status()
+                return
+            except Exception as exc:
+                last_error = exc
+    raise HostBindingsLaunchFenceReleaseUncertain(
+        launch_id,
+        f"Could not confirm release of launch fence {launch_id} "
+        f"({type(last_error).__name__ if last_error else 'unknown error'}).",
+    )
+
+
+def launch_fence_claim_uncertain_message(
+    ticket_id: str, launch_id: str, *, reusable: bool
+) -> str:
+    """Explain an unconfirmed claim and, only when true, promise ID reuse."""
+    reuse = (
+        " A retry of the same execution reuses the same fence ID."
+        if reusable
+        else " This attempt could not derive a stable fence ID; reconcile before retrying."
+    )
+    return (
+        f"The launch fence claim for {launch_id} could not be confirmed after "
+        f"retry; no benchmark was launched.{reuse} If the ticket remains fenced, "
+        "verify no run started, then POST "
+        f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}"
+        "/reconcile-release with resolution=launch_not_started and a "
+        "resolution_reference."
+    )
+
+
+def launch_fence_release_guidance(outcome: str, ticket_id: str, launch_id: str) -> str:
+    """Attach reconcile guidance to a result whose fence release is unknown."""
+    message = (
+        f"launch fence {launch_id} could not be confirmed released. Verify no "
+        "other launch is running, then POST "
+        f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}"
+        "/reconcile-release with a resolution and reference."
+    )
+    try:
+        payload = json.loads(outcome)
+    except (TypeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        payload.setdefault("launch_fence_id", launch_id)
+        payload["launch_fence_cleanup"] = "unconfirmed"
+        existing = payload.get("message")
+        payload["message"] = f"{existing} {message}" if existing else message
+        return json.dumps(payload)
+    return json.dumps(
+        {
+            "status": "indeterminate",
+            "launch_fence_id": launch_id,
+            "launch_fence_cleanup": "unconfirmed",
+            "reason_code": "host_bindings_launch_fence_release_uncertain",
+            "message": message,
+        }
+    )
+
+
+@asynccontextmanager
+async def ticket_launch_fence(
+    ticket: dict[str, Any] | None,
+    *,
+    operation_id: str,
+    harness: str,
+    ticket_id: str | None = None,
+    validation_id: str | None = None,
+    claim: Any | None = None,
+    release: Any | None = None,
+) -> AsyncIterator[SimpleNamespace]:
+    """Hold a host-bindings/SSH-policy fence across one external launch.
+
+    The state store refuses a narrowing ``ssh_key_management`` PATCH while
+    this fence is held. Claim before dispatch, hold through the external
+    effect, and release or report reconcile guidance on every exit. Callers
+    keep their per-side-effect policy rechecks as defense in depth.
+    """
+    effective_ticket_id = str(
+        ticket_id or (ticket or {}).get("id") or os.environ.get("TICKET_ID", "") or ""
+    )
+    handle = SimpleNamespace(
+        ticket_id=effective_ticket_id,
+        launch_id=None,
+        operation_id=operation_id,
+        held=False,
+    )
+    if not effective_ticket_id:
+        yield handle
+        return
+    if not isinstance(ticket, dict) or not isinstance(
+        ticket.get("custom_fields"), dict
+    ):
+        raise HostBindingsLaunchFenceClaimRejected(
+            None,
+            "Could not verify the ticket's host bindings and "
+            "ssh_key_management policy before launch; no side effect was "
+            "attempted.",
+        )
+    launch_id = host_bindings_launch_fence_id(effective_ticket_id, operation_id)
+    handle.launch_id = launch_id
+    claim_fn = claim or claim_host_bindings_launch_fence
+    release_fn = release or release_host_bindings_launch_fence
+    try:
+        fence_error = await claim_fn(
+            effective_ticket_id,
+            validation_id or operation_id,
+            ticket,
+            launch_id,
+        )
+    except (
+        HostBindingsLaunchFenceClaimRejected,
+        HostBindingsLaunchFenceClaimUncertain,
+    ):
+        raise
+    except Exception as exc:
+        raise HostBindingsLaunchFenceClaimRejected(
+            launch_id,
+            f"Could not claim launch fence {launch_id}: {exc} No side effect "
+            "was attempted.",
+        ) from exc
+    if fence_error:
+        raise HostBindingsLaunchFenceClaimRejected(
+            launch_id, f"{fence_error} No side effect was attempted."
+        )
+    handle.held = True
+    try:
+        yield handle
+    except BaseException as exc:
+        try:
+            await asyncio.shield(release_fn(effective_ticket_id, launch_id))
+        except Exception as release_exc:
+            logger.exception(
+                "Could not release %s launch fence %s after an error",
+                harness,
+                launch_id,
+            )
+            uncertainty = HostBindingsLaunchFenceReleaseUncertain(
+                launch_id,
+                f"Could not confirm release of {harness} launch fence "
+                f"{launch_id} after an error "
+                f"({type(release_exc).__name__}).",
+            )
+            if isinstance(exc, asyncio.CancelledError):
+                # Preserve cancellation semantics while recording the fence
+                # identity for an operator to reconcile.
+                exc.add_note(str(uncertainty))
+                raise
+            raise uncertainty from exc
+        handle.held = False
+        raise
+    else:
+        try:
+            await release_fn(effective_ticket_id, launch_id)
+        except Exception as exc:
+            logger.exception(
+                "Could not confirm release of %s launch fence %s",
+                harness,
+                launch_id,
+            )
+            if isinstance(exc, HostBindingsLaunchFenceReleaseUncertain):
+                raise
+            raise HostBindingsLaunchFenceReleaseUncertain(
+                launch_id,
+                f"Could not confirm release of {harness} launch fence "
+                f"{launch_id} ({type(exc).__name__}).",
+            ) from exc
+        handle.held = False
 
 
 async def build_ssh_from_ticket(

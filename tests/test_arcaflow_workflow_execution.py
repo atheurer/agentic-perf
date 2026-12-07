@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -621,3 +622,90 @@ async def test_arcaflow_output_retrieval_failure_is_not_reported_as_completed():
     assert result["output"] is None
     assert "workflow_execution_output failed" in result["error"]
     assert "engine output unavailable" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_workflow_execute_holds_and_releases_launch_fence(monkeypatch):
+    """The workflow launch claims and releases the shared host-policy fence."""
+    import agents.server_utils as server_utils
+
+    allow = {
+        "id": "PERF-ARCA-FENCE",
+        "custom_fields": {"directives": {"harness": "arcaflow-workflows"}},
+    }
+    mcp = _WorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = allow["id"]
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return allow
+
+    async def refreshed_ticket(_ticket_id: str | None = None) -> dict:
+        return allow
+
+    claim = AsyncMock(return_value=None)
+    release = AsyncMock(return_value=None)
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+    monkeypatch.setattr(server_utils, "claim_host_bindings_launch_fence", claim)
+    monkeypatch.setattr(server_utils, "release_host_bindings_launch_fence", release)
+
+    result = json.loads(
+        await agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+    )
+
+    assert result["status"] == "completed"
+    claim.assert_awaited_once()
+    release.assert_awaited_once()
+    assert any(name == "workflow_execute" for name, _ in mcp.calls)
+
+
+@pytest.mark.asyncio
+async def test_workflow_execute_claim_rejection_blocks_engine_dispatch(monkeypatch):
+    """A refused fence claim stops WORKFLOW_EXECUTE before any engine call."""
+    import agents.server_utils as server_utils
+
+    allow = {
+        "id": "PERF-ARCA-CLAIM-REJECT",
+        "custom_fields": {"directives": {"harness": "arcaflow-workflows"}},
+    }
+    mcp = _WorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = allow["id"]
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return allow
+
+    async def refreshed_ticket(_ticket_id: str | None = None) -> dict:
+        return allow
+
+    async def refuse(*_args, **_kwargs):
+        raise server_utils.HostBindingsLaunchFenceClaimRejected(
+            "launch-refused", "another launch owns the fence"
+        )
+
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+    monkeypatch.setattr(server_utils, "claim_host_bindings_launch_fence", refuse)
+    monkeypatch.setattr(
+        server_utils,
+        "release_host_bindings_launch_fence",
+        AsyncMock(return_value=None),
+    )
+
+    result = json.loads(
+        await agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "host_bindings_launch_fence_failed"
+    assert result["launch_fence_id"] == "launch-refused"
+    assert not any(name == "workflow_execute" for name, _ in mcp.calls)

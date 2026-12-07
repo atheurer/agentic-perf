@@ -2824,3 +2824,129 @@ async def test_restriction_landing_before_autoapproval_resolve_stops_it(
         "approval_requests" not in case.store.get_ticket(case.ticket.id).custom_fields
     )
     assert not [call for call in case.calls if call[0] in {"launch", "pause"}]
+
+
+def test_legacy_non_crucible_fence_identity_is_stable_across_retries():
+    """A retry of the same ambiguous legacy launch derives the same fence."""
+    from agents.server_utils import (
+        host_bindings_launch_fence_id,
+        launch_operation_identity,
+    )
+
+    run_file = {"config": {"jobs": 1}, "templates": {"t.yml": "x: 1"}}
+    first = launch_operation_identity(
+        ticket_id="T-LEGACY",
+        harness="kube-burner",
+        run_file=run_file,
+    )
+    second = launch_operation_identity(
+        ticket_id="T-LEGACY",
+        harness="kube-burner",
+        run_file=run_file,
+    )
+    assert first == second
+    assert host_bindings_launch_fence_id(
+        "T-LEGACY", first
+    ) == host_bindings_launch_fence_id("T-LEGACY", second)
+    assert first != launch_operation_identity(
+        ticket_id="T-LEGACY",
+        harness="kube-burner",
+        run_file={"config": {"jobs": 2}, "templates": {"t.yml": "x: 1"}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_run_rechecks_no_key_capability_after_fence(tmp_path, monkeypatch):
+    """A cached contract downgrade between preflight and start_run fails closed."""
+
+    state = {"fenced": False, "post_fence_probes": 0}
+
+    def mark_fenced() -> None:
+        state["fenced"] = True
+
+    _record, calls = _crucible_fixture(
+        tmp_path, monkeypatch, on_fence_claim=mark_fenced
+    )
+    ticket = benchmark_server._ticket
+    ticket["custom_fields"]["directives"] = {"ssh_key_management": "no_changes"}
+    adapter = benchmark_server._crucible_mcp
+    adapter.contract_info = {
+        "mcp_contract_version": "3",
+        "execution_supported": True,
+        "ssh_key_management_modes": ["no_changes"],
+    }
+
+    async def health_check() -> None:
+        # The post-claim recheck sees a healthy contract. The next live probe,
+        # immediately before start_run, observes the downgrade.
+        if state["fenced"]:
+            state["post_fence_probes"] += 1
+            if state["post_fence_probes"] >= 2:
+                adapter.contract_info = {
+                    "mcp_contract_version": "3",
+                    "execution_supported": True,
+                }
+
+    adapter.health_check = health_check
+
+    result = await _execute()
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert not [call for call in calls if call[0] == "launch"]
+    client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
+    assert client.AuditedAsyncHTTPClient.fences == {}
+
+
+@pytest.mark.asyncio
+async def test_expired_plan_retry_rechecks_no_key_capability_before_second_start(
+    tmp_path, monkeypatch
+):
+    """The retry start_run also re-probes the live no-key contract."""
+    _record, calls = _crucible_fixture(tmp_path, monkeypatch, expire_first_start=True)
+    ticket = benchmark_server._ticket
+    ticket["custom_fields"]["directives"] = {"ssh_key_management": "no_changes"}
+    benchmark_server._crucible_mcp.contract_info = {
+        "mcp_contract_version": "3",
+        "execution_supported": True,
+        "ssh_key_management_modes": ["no_changes"],
+    }
+    original_probe = benchmark_server._crucible_no_key_capability_rejection
+    probes = {"count": 0}
+
+    async def probe():
+        probes["count"] += 1
+        if probes["count"] == 2:
+            benchmark_server._crucible_mcp.contract_info = {
+                "mcp_contract_version": "3",
+                "execution_supported": True,
+            }
+        return await original_probe()
+
+    monkeypatch.setattr(
+        benchmark_server, "_crucible_no_key_capability_rejection", probe
+    )
+
+    result = await _execute()
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert len([call for call in calls if call[0] == "launch"]) == 1
+    client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
+    assert client.AuditedAsyncHTTPClient.fences == {}
+
+
+def test_claim_uncertain_message_only_promises_reuse_for_stable_ids():
+    from agents.server_utils import launch_fence_claim_uncertain_message
+
+    stable = launch_fence_claim_uncertain_message(
+        "T-788", "launch-stable", reusable=True
+    )
+    unstable = launch_fence_claim_uncertain_message(
+        "T-788", "launch-random", reusable=False
+    )
+    assert "reuses the same fence ID" in stable
+    assert "reuses the same fence ID" not in unstable
+    assert "could not derive a stable fence ID" in unstable
+    assert "reconcile-release" in stable
+    assert "reconcile-release" in unstable
