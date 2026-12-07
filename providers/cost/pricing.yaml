@@ -9,7 +9,7 @@
 # Model names use prefix matching: "claude-sonnet-4" matches
 # "claude-sonnet-4-6", "claude-sonnet-4-20260501", etc.
 #
-# Last updated: 2026-10-04
+# Last updated: 2026-12-06
 #
 # Pricing sources:
 #   Anthropic: https://www.anthropic.com/pricing
@@ -192,8 +192,55 @@ models:
     context_window: 200000
 
   # --- OpenAI ---
-  # Source: https://developers.openai.com/api/docs/pricing
-  # Cache: 50% - 90% discount on reads depending on model
+  # GPT-6+ inventory. Sources:
+  #   Pricing: https://developers.openai.com/api/docs/pricing
+  #   Context: https://developers.openai.com/api/docs/models
+  # Each GPT-6+ text/reasoning model must carry its native context_window,
+  # not the conservative 128K fallback. Access-gated variants such as -law
+  # and -healthcare inherit their base model through longest-prefix matching.
+  gpt-6.2-astra:
+    input_per_token: 0.000008        # $8.00 / 1M tokens
+    cache_read_per_token: 0.0000004  # $0.40 / 1M tokens
+    cache_write_per_token: 0.00001   # $10.00 / 1M tokens
+    output_per_token: 0.00004        # $40.00 / 1M tokens
+    context_window: 1050000
+    context_tiers:
+      - input_tokens_gt: 272000
+        input_per_token: 0.000016        # $16.00 / 1M tokens
+        cache_read_per_token: 0.0000008  # $0.80 / 1M tokens
+        cache_write_per_token: 0.00002   # $20.00 / 1M tokens
+        output_per_token: 0.00006        # $60.00 / 1M tokens
+
+  gpt-6.2-sol:
+    input_per_token: 0.000002        # $2.00 / 1M tokens
+    cache_read_per_token: 0.0000001  # $0.10 / 1M tokens
+    cache_write_per_token: 0.0000025 # $2.50 / 1M tokens
+    output_per_token: 0.00001        # $10.00 / 1M tokens
+    context_window: 1050000
+    context_tiers:
+      - input_tokens_gt: 272000
+        input_per_token: 0.000004        # $4.00 / 1M tokens
+        cache_read_per_token: 0.0000002  # $0.20 / 1M tokens
+        cache_write_per_token: 0.000005  # $5.00 / 1M tokens
+        output_per_token: 0.000015       # $15.00 / 1M tokens
+
+  gpt-6.1-terra:
+    input_per_token: 0.000001         # $1.00 / 1M tokens
+    cache_read_per_token: 0.00000005  # $0.05 / 1M tokens
+    cache_write_per_token: 0.00000125 # $1.25 / 1M tokens
+    output_per_token: 0.000005        # $5.00 / 1M tokens
+    context_window: 1050000
+    context_tiers:
+      - input_tokens_gt: 272000
+        input_per_token: 0.000002         # $2.00 / 1M tokens
+        cache_read_per_token: 0.0000001   # $0.10 / 1M tokens
+        cache_write_per_token: 0.0000025  # $2.50 / 1M tokens
+        output_per_token: 0.0000075       # $7.50 / 1M tokens
+
+  # The catalog lists no 30-minute cache write price for gpt-6-astra-law,
+  # gpt-6-astra-healthcare, or gpt-6.1-sol-healthcare. Prefix matching uses
+  # the base model's cache_write rate in each tier, so the estimate would
+  # overstate cost if these variants reported cache_creation_input_tokens.
   gpt-6-astra:
     input_per_token: 0.00001          # $10.00 / 1M tokens
     cache_read_per_token: 0.000001    # $1.00 / 1M tokens
@@ -246,6 +293,21 @@ models:
         cache_write_per_token: 0.00000025  # $0.25 / 1M tokens
         output_per_token: 0.00000075       # $0.75 / 1M tokens
 
+  gpt-6-cyber:
+    input_per_token: 0.00002          # $20.00 / 1M tokens
+    cache_read_per_token: 0.000002    # $2.00 / 1M tokens
+    cache_write_per_token: 0.000025   # $25.00 / 1M tokens
+    output_per_token: 0.0001          # $100.00 / 1M tokens
+    context_window: 1050000
+    context_tiers:
+      - input_tokens_gt: 272000
+        input_per_token: 0.00004          # $40.00 / 1M tokens
+        cache_read_per_token: 0.000004    # $4.00 / 1M tokens
+        cache_write_per_token: 0.00005    # $50.00 / 1M tokens
+        output_per_token: 0.00015         # $150.00 / 1M tokens
+
+  # Pre-GPT-6 models remain for compatibility and historical cost estimates;
+  # they are outside this inventory's completeness guarantee.
   gpt-5.6-sol:
     input_per_token: 0.000004         # $4.00 / 1M tokens
     cache_read_per_token: 0.0000004   # $0.40 / 1M tokens
@@ -493,6 +555,21 @@ models:
     cache_read_per_token: 0.000000175 # $0.175 / 1M tokens
     output_per_token: 0.000014       # $14.00 / 1M tokens
     context_window: 400000
+
+  # Access-gated GPT-6 life-sciences model. OpenAI publishes its token prices
+  # but no standalone model page; context follows the GPT-6 family.
+  gpt-6-rosalind:
+    input_per_token: 0.00001         # $10.00 / 1M tokens
+    cache_read_per_token: 0.000001   # $1.00 / 1M tokens
+    cache_write_per_token: 0.0000125 # $12.50 / 1M tokens
+    output_per_token: 0.00005        # $50.00 / 1M tokens
+    context_window: 1050000
+    context_tiers:
+      - input_tokens_gt: 272000
+        input_per_token: 0.00002          # $20.00 / 1M tokens
+        cache_read_per_token: 0.000002    # $2.00 / 1M tokens
+        cache_write_per_token: 0.000025   # $25.00 / 1M tokens
+        output_per_token: 0.000075        # $75.00 / 1M tokens
 
   # Access-limited model; billing starts October 5, 2026.
   gpt-rosalind-research:
