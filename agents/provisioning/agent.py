@@ -871,7 +871,7 @@ class ProvisioningAgent(AgentBase):
 
         if current_kernel_step({"custom_fields": cf}) is None:
             return False
-        mode = (cf.get("directives") or {}).get("kernel_step_mode", "deterministic")
+        mode = ticket_directives(cf).get("kernel_step_mode", "deterministic")
         return mode != "llm"
 
     async def _kernel_tool(
@@ -1069,11 +1069,9 @@ class ProvisioningAgent(AgentBase):
             and (candidate.get("params") or {}).get("kernel")
         ]
         harness = self._effective_harness(
-            cf.get("directives", {}), getattr(self, "_skill_provider", None)
+            ticket_directives(cf), getattr(self, "_skill_provider", None)
         )
-        reboot_policy = (cf.get("directives") or {}).get(
-            "kernel_reboot_policy", "always"
-        )
+        reboot_policy = ticket_directives(cf).get("kernel_reboot_policy", "always")
         requested_source = self._display_kernel_source(spec.repo_url)
         if not hosts:
             await self._kernel_step_stop(
@@ -2330,7 +2328,7 @@ class ProvisioningAgent(AgentBase):
             ticket = await self._get_ticket(ticket_id)
             cf = ticket.get("custom_fields", {})
             harness = self._effective_harness(
-                cf.get("directives", {}), getattr(self, "_skill_provider", None)
+                ticket_directives(cf), getattr(self, "_skill_provider", None)
             )
             self._harness_self_installing = await self._is_self_installing(harness)
             is_jumpstarter = cf.get("resource_provider") == "jumpstarter"
@@ -2469,7 +2467,7 @@ class ProvisioningAgent(AgentBase):
 
     def _system_prompt(self, ticket: dict[str, Any]) -> str:
         cf = ticket.get("custom_fields", {})
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         provider = cf.get("resource_provider") or directives.get("resource_provider")
         endpoint = directives.get("endpoint_type", "remotehosts")
         harness = self._effective_harness(
@@ -2568,8 +2566,8 @@ class ProvisioningAgent(AgentBase):
             content += (
                 "\n**Fresh Host:** true (freshly provisioned, no existing harness)\n"
             )
-        if cf.get("directives"):
-            content += f"\n## User Directives\n```json\n{json.dumps(cf['directives'], indent=2)}\n```\n"
+        if directives := ticket_directives(cf):
+            content += f"\n## User Directives\n```json\n{json.dumps(directives, indent=2)}\n```\n"
         if cf.get("benchmark_suite"):
             content += f"\n**Benchmark Suite:** {cf['benchmark_suite']}\n"
         if cf.get("resource_provider_metadata"):

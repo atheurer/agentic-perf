@@ -689,6 +689,7 @@ class TestHostBindingsRegistry:
             json={
                 "launch_id": "launch-1",
                 "validation_id": "val-1",
+                "claim_token": "attempt-1",
                 "host_bindings_fingerprint": host_bindings_fingerprint(initial),
                 "directives_fingerprint": ssh_key_policy_fingerprint({}),
             },
@@ -853,6 +854,7 @@ class TestHostBindingsRegistry:
             json={
                 "launch_id": "agent-or-user-forgery",
                 "validation_id": "val-a",
+                "claim_token": "attempt-forgery",
                 "host_bindings_fingerprint": "a" * 64,
                 "directives_fingerprint": ssh_key_policy_fingerprint({}),
             },
@@ -1004,17 +1006,22 @@ class TestHostBindingsRegistry:
             ]
             == "launch-before-crash"
         )
-        # A client that lost the original POST response can safely retry the
-        # same claim after the state-store process restarts.
-        reclaimed = restarted.claim_host_bindings_launch_fence(
-            ticket_id,
-            launch_id="launch-before-crash",
-            validation_id="val-a",
-            expected_fingerprint=host_bindings_fingerprint(bindings),
-            expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
-        )
+        # A client that lost the original POST response cannot adopt an active
+        # fence after the state-store restarts: an automatic retry that does
+        # not carry the original per-attempt claim token must fail closed and
+        # send the operator to the reconcile path.
+        with pytest.raises(HostBindingsChangedError, match="reconcile"):
+            restarted.claim_host_bindings_launch_fence(
+                ticket_id,
+                launch_id="launch-before-crash",
+                validation_id="val-a",
+                expected_fingerprint=host_bindings_fingerprint(bindings),
+                expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
+            )
         assert (
-            reclaimed.custom_fields["host_bindings_launch_fence"]["launch_id"]
+            restarted.get_ticket(ticket_id).custom_fields["host_bindings_launch_fence"][
+                "launch_id"
+            ]
             == "launch-before-crash"
         )
         with pytest.raises(HostBindingsChangedError, match="fenced"):
@@ -1140,6 +1147,7 @@ class TestHostBindingsRegistry:
             json={
                 "launch_id": "launch-after-final-check",
                 "validation_id": "val-a",
+                "claim_token": "attempt-final-check",
                 "host_bindings_fingerprint": host_bindings_fingerprint(bindings),
                 "directives_fingerprint": ssh_key_policy_fingerprint({}),
                 "controller_assignment_fingerprint": controller_assignment_fingerprint(

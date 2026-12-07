@@ -209,6 +209,9 @@ async def get_plugin_schema(
     fence_operation_id = launch_operation_identity(
         ticket_id=fence_ticket_id,
         harness=_ARCAFLOW_PLUGIN_OWNER,
+        operation_type="arcaflow-schema",
+        controller=target,
+        run_command=cmd,
         extra={"action": "schema", "plugin_image": plugin_image, "host": target},
     )
     try:
@@ -402,6 +405,9 @@ async def execute_arcaflow_plugin(
     fence_operation_id = launch_operation_identity(
         ticket_id=fence_ticket_id,
         harness=_ARCAFLOW_PLUGIN_OWNER,
+        operation_type="arcaflow-plugin",
+        controller=target,
+        run_command=" ".join(["podman", "run", *container_args]),
         extra={
             "plugin_image": plugin_image,
             "plugin_step": plugin_step,

@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable
 
 from agents.server_utils import is_self_host
 from providers.benchmark_identity import comparison_step_requested
+from providers.directives import ticket_directives
 from providers.execution import (
     AuditedFilesystem,
     AuditedSubprocessRunner,
@@ -423,7 +424,7 @@ async def run_boot_time_test(
     # Opt out per-ticket with directive: configure_bootdelay=false
     # Force on for non-S32G boards with: configure_bootdelay=true
     _uboot_custom_fields = fields if ctx.ticket else {}
-    _uboot_directives = _uboot_custom_fields.get("directives", {})
+    _uboot_directives = ticket_directives(_uboot_custom_fields)
     _uboot_meta = _js_meta if ctx.ticket else {}  # extracted in SSH-wait section
     _board_target = str(_uboot_meta.get("board_target", "")).lower()
     _board_selector = str(_uboot_meta.get("selector", "")).lower()
@@ -832,7 +833,7 @@ async def run_boot_time_test(
         fields = ctx.ticket.get("custom_fields", {})
         metadata = fields.get("resource_provider_metadata", {})
         lease_id = metadata.get("lease_id", "")
-        directives = fields.get("directives", {})
+        directives = ticket_directives(fields)
         serial_enabled = directives.get("jumpstarter_serial", False)
         is_jumpstarter = lease_id and fields.get("resource_provider") == "jumpstarter"
         # Resolve reboot method once — used by both branches.
@@ -919,7 +920,7 @@ async def run_boot_time_test(
                 {},
             )
             _lease_id = _metadata.get("lease_id", "")
-            _directives = _fields.get("directives", {})
+            _directives = ticket_directives(_fields)
             # Default to serial capture for Jumpstarter boards.
             # Serial output is the only diagnostic evidence when
             # boards fail to come back from reboots.
@@ -1690,9 +1691,7 @@ async def run_boot_time_test(
         # Check both canonical (reboot_method) and legacy (boot_type)
         # directive keys for the user's requested reboot method.
         _directives = (
-            ctx.ticket.get("custom_fields", {}).get("directives", {})
-            if ctx.ticket
-            else {}
+            ticket_directives(ctx.ticket.get("custom_fields", {})) if ctx.ticket else {}
         )
         requested_method = _directives.get("reboot_method", "") or _directives.get(
             "boot_type", ""

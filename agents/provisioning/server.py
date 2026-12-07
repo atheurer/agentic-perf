@@ -2188,12 +2188,8 @@ async def ensure_prerequisites(
     """
     await _ensure_init()
     custom_fields = _call_fields()
-    directives = custom_fields.get("directives", {})
-    endpoint_type = (
-        directives.get("endpoint_type", "remotehosts")
-        if isinstance(directives, dict)
-        else "remotehosts"
-    )
+    directives = ticket_directives(custom_fields)
+    endpoint_type = directives.get("endpoint_type", "remotehosts")
     if endpoint_type not in {"remotehosts", "kube"}:
         return json.dumps({"error": "endpoint_type must be 'remotehosts' or 'kube'."})
     extras = extra_packages or []
@@ -8688,10 +8684,9 @@ async def prepare_kernel_change(
         actions_list,
         inventories,
         addresses=ctx["addresses"],
-        reboot_policy=ctx["ticket"]
-        .get("custom_fields", {})
-        .get("directives", {})
-        .get("kernel_reboot_policy", "always"),
+        reboot_policy=ticket_directives(ctx["ticket"].get("custom_fields", {})).get(
+            "kernel_reboot_policy", "always"
+        ),
     )
     await write_intent(ctx["ticket_id"], intent)
 
@@ -9880,9 +9875,7 @@ async def _write_repo_cleanup_checkpoint(
             hosts,
             intent_id=None,
             approval_request_id=None,
-            reboot_policy=(cf.get("directives") or {}).get(
-                "kernel_reboot_policy", "always"
-            ),
+            reboot_policy=ticket_directives(cf).get("kernel_reboot_policy", "always"),
         )
         transition["addresses"] = dict(addresses)
         transition["requested_hosts"] = sorted(hosts)

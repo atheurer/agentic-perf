@@ -595,6 +595,7 @@ def claim_host_bindings_launch_fence(
             ticket_id,
             launch_id=body.launch_id,
             validation_id=body.validation_id,
+            claim_token=body.claim_token,
             expected_fingerprint=body.host_bindings_fingerprint,
             expected_controller_assignment_fingerprint=(
                 body.controller_assignment_fingerprint

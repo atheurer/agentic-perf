@@ -433,7 +433,7 @@ class BenchmarkAgent(AgentBase):
                     "message": "Controller or target is not assigned to this ticket.",
                 }
             )
-        directives = (ticket.get("custom_fields") or {}).get("directives") or {}
+        directives = ticket_directives(ticket.get("custom_fields"))
         if not isinstance(directives, dict):
             return json.dumps(
                 {"status": "rejected", "message": "Ticket directives are malformed."}
@@ -1182,6 +1182,7 @@ class BenchmarkAgent(AgentBase):
         fence_operation_id = launch_operation_identity(
             ticket_id=ticket_id or "",
             harness="arcaflow-workflows",
+            operation_type="arcaflow-workflow",
             extra={
                 "workflow_source": workflow_source,
                 "workflow_name": workflow_name or "",
@@ -1483,8 +1484,8 @@ class BenchmarkAgent(AgentBase):
         if cf.get("ssh_user"):
             content += f"\n**SSH User:** {cf['ssh_user']}\n"
 
-        if cf.get("directives"):
-            content += f"\n## User Directives\n```json\n{json.dumps(cf['directives'], indent=2)}\n```\n"
+        if directives := ticket_directives(cf):
+            content += f"\n## User Directives\n```json\n{json.dumps(directives, indent=2)}\n```\n"
 
         directives = ticket_directives(cf)
         if directives.get("workflow_source"):

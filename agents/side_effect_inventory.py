@@ -85,13 +85,13 @@ INVENTORIED_SIDE_EFFECTS = (
         "mutating_http_state",
     ),
     (
-        "agents/benchmark/server.py",
-        "_claim_host_bindings_launch_fence",
+        "agents/server_utils.py",
+        "claim_host_bindings_launch_fence",
         "mutating_http_state",
     ),
     (
-        "agents/benchmark/server.py",
-        "_release_host_bindings_launch_fence",
+        "agents/server_utils.py",
+        "release_host_bindings_launch_fence",
         "mutating_http_state",
     ),
     ("providers/crucible_runs.py", "find_local_crucible_run_over_ssh", "ssh"),
@@ -129,11 +129,12 @@ INVENTORIED_SIDE_EFFECTS = (
         "_record_subprocess_kill_reason",
         "mutating_http_state",
     ),
-    ("agents/benchmark/server.py", "execute_benchmark", "filesystem"),
+    ("agents/benchmark/server.py", "_run_non_crucible_branch", "filesystem"),
     ("agents/benchmark/server.py", "execute_benchmark", "mcp"),
     ("agents/benchmark/server.py", "execute_benchmark", "mutating_http_state"),
+    ("agents/benchmark/server.py", "run_crucible_start_boundary", "mcp"),
     ("agents/benchmark/server.py", "_crucible_identity_preflight", "ssh"),
-    ("agents/benchmark/server.py", "execute_benchmark", "ssh"),
+    ("agents/benchmark/server.py", "_run_non_crucible_branch", "ssh"),
     ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"),
     ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"),
     (
@@ -1414,10 +1415,10 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/harnesses/boot_time.py:_record_subprocess_kill_reason",
         "2027-12-31",
     ),
-    ("agents/benchmark/server.py", "execute_benchmark", "filesystem"): (
+    ("agents/benchmark/server.py", "_run_non_crucible_branch", "filesystem"): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/server.py:execute_benchmark",
+        "agents/benchmark/server.py:_run_non_crucible_branch",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "execute_benchmark", "mutating_http_state"): (
@@ -1438,16 +1439,22 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/server.py:start_crucible_run",
         "2027-12-31",
     ),
+    ("agents/benchmark/server.py", "run_crucible_start_boundary", "mcp"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:run_crucible_start_boundary",
+        "2027-12-31",
+    ),
     ("agents/benchmark/server.py", "_crucible_identity_preflight", "ssh"): (
         "audited",
         "observability-maintainers",
         "agents/benchmark/server.py:_crucible_identity_preflight",
         "2027-12-31",
     ),
-    ("agents/benchmark/server.py", "execute_benchmark", "ssh"): (
+    ("agents/benchmark/server.py", "_run_non_crucible_branch", "ssh"): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/server.py:execute_benchmark",
+        "agents/benchmark/server.py:_run_non_crucible_branch",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"): (
@@ -1547,23 +1554,23 @@ INVENTORY_DISPOSITIONS = {
         "2027-12-31",
     ),
     (
-        "agents/benchmark/server.py",
-        "_claim_host_bindings_launch_fence",
+        "agents/server_utils.py",
+        "claim_host_bindings_launch_fence",
         "mutating_http_state",
     ): (
         "audited",
         "state-store-maintainers",
-        "agents/benchmark/server.py:_claim_host_bindings_launch_fence",
+        "agents/server_utils.py:claim_host_bindings_launch_fence",
         "2027-12-31",
     ),
     (
-        "agents/benchmark/server.py",
-        "_release_host_bindings_launch_fence",
+        "agents/server_utils.py",
+        "release_host_bindings_launch_fence",
         "mutating_http_state",
     ): (
         "audited",
         "state-store-maintainers",
-        "agents/benchmark/server.py:_release_host_bindings_launch_fence",
+        "agents/server_utils.py:release_host_bindings_launch_fence",
         "2027-12-31",
     ),
     ("providers/crucible_runs.py", "find_local_crucible_run_over_ssh", "ssh"): (

@@ -2342,7 +2342,7 @@ class TestValidateRunCommand:
             ("bash -c 'rm -rf /'", "crucible"),
             ("ssh root@host 'ip addr'", "crucible"),
             ("rm -rf /tmp", "zathras"),
-            ("python3 -c 'print(1)'", "kube-burner"),
+            ("python3 -c print", "kube-burner"),
             ("curl http://evil.com", "vstorm"),
         ],
     )
@@ -2360,12 +2360,29 @@ class TestValidateRunCommand:
             "crucible run $(whoami)",
             "crucible run `id`",
             "crucible run | tee /etc/passwd",
+            "crucible run & ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519",
+            "crucible run\nssh-keygen -t ed25519",
+            "crucible run\rssh-keygen -t ed25519",
+            "crucible run < /etc/passwd",
+            "crucible run > /etc/passwd",
+            "crucible run (id)",
+            "crucible run )id(",
         ],
     )
     def test_reject_shell_injection(self, run_command):
         allowed, reason = _validate_run_command(run_command, "crucible")
         assert not allowed
         assert "shell metacharacters" in reason
+
+    def test_first_token_binary_check_still_applies(self):
+        """Metacharacter hardening does not replace the binary allowlist."""
+        allowed, reason = _validate_run_command("ssh-keygen -t ed25519", "crucible")
+        assert not allowed
+        assert "not allowed" in reason
+        allowed, reason = _validate_run_command(
+            "/usr/local/bin/crucible run --config x.yml", "crucible"
+        )
+        assert allowed, reason
 
     def test_reject_unknown_harness(self):
         allowed, reason = _validate_run_command("some-binary", "unknown-harness")

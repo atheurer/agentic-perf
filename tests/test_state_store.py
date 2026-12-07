@@ -537,3 +537,56 @@ def test_fenced_narrowing_patch_returns_409(tmp_path):
 
     assert response.status_code == 409, response.text
     assert "cannot be narrowed" in response.json()["detail"]
+
+
+def test_active_fence_rejects_concurrent_claims_and_allows_attempt_retry(
+    store: TicketStore,
+) -> None:
+    """Only the owning claim sequence may confirm; a concurrent one is 409."""
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+    from state_store.store import HostBindingsChangedError
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(summary="concurrent fence", description="test")
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id, bindings, {}, source="ticket_allocation", actor="service"
+    )
+    fingerprint = host_bindings_fingerprint(bindings)
+    directives_fingerprint = ssh_key_policy_fingerprint(
+        store.get_ticket(ticket.id).custom_fields
+    )
+
+    def claim(token: str | None):
+        return store.claim_host_bindings_launch_fence(
+            ticket.id,
+            launch_id="launch-identical",
+            validation_id="val-identical",
+            claim_token=token,
+            expected_fingerprint=fingerprint,
+            expected_directives_fingerprint=directives_fingerprint,
+        )
+
+    claim("attempt-a")
+    # The same claim sequence may confirm its committed claim after a lost
+    # response; anything else must fail closed while the fence is active.
+    claim("attempt-a")
+    with pytest.raises(HostBindingsChangedError, match="currently fences"):
+        claim("attempt-b")
+    with pytest.raises(HostBindingsChangedError, match="reconcile"):
+        claim(None)
+    assert (
+        store.get_ticket(ticket.id).custom_fields["host_bindings_launch_fence"][
+            "claim_token"
+        ]
+        == "attempt-a"
+    )
+
+    # Release while a second launch is active, then a new attempt may claim.
+    store.release_host_bindings_launch_fence(ticket.id, launch_id="launch-identical")
+    claim("attempt-c")
+    with pytest.raises(HostBindingsChangedError):
+        claim("attempt-d")

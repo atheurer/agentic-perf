@@ -449,6 +449,79 @@ def make_resource_handlers(
 
 
 # ---------------------------------------------------------------------------
+# In-memory launch-fence state store
+# ---------------------------------------------------------------------------
+
+
+class FenceTestResponse:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"unexpected test response: {self.status_code}")
+
+
+class InMemoryLaunchFenceClient:
+    """Stand-in for AuditedAsyncHTTPClient with state-store claim semantics.
+
+    A claim is accepted only when the exact per-attempt token already owns the
+    fence (a retried POST after a lost response). Any other concurrent claim
+    for the same launch ID is a 409, mirroring the store.
+    """
+
+    fences: dict[str, dict[str, Any]] = {}
+    claim_posts: list[dict[str, Any]] = []
+    drop_next_claim_response = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.fences = {}
+        cls.claim_posts = []
+        cls.drop_next_claim_response = False
+
+    async def __aenter__(self) -> "InMemoryLaunchFenceClient":
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    async def post(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:
+        if str(url).endswith("/host-bindings/launch-fence"):
+            payload = dict(kwargs.get("json") or {})
+            type(self).claim_posts.append(payload)
+            launch_id = str(payload.get("launch_id"))
+            existing = type(self).fences.get(launch_id)
+            if existing is not None and any(
+                existing.get(key) != payload.get(key)
+                for key in (
+                    "claim_token",
+                    "validation_id",
+                    "host_bindings_fingerprint",
+                    "controller_assignment_fingerprint",
+                    "directives_fingerprint",
+                )
+            ):
+                return FenceTestResponse(409)
+            type(self).fences[launch_id] = payload
+            if type(self).drop_next_claim_response:
+                type(self).drop_next_claim_response = False
+                raise ConnectionError("claim committed, response lost")
+        return FenceTestResponse(200)
+
+    async def delete(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:
+        launch_id = str(url).rsplit("/", 1)[-1]
+        type(self).fences.pop(launch_id, None)
+        return FenceTestResponse(200)
+
+    async def get(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:
+        return FenceTestResponse(200)
+
+
+# ---------------------------------------------------------------------------
 # Test sandbox cleanup
 # ---------------------------------------------------------------------------
 

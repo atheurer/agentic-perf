@@ -117,10 +117,8 @@ def assignment_metadata(
 
 
 def request_fingerprint(cf: dict[str, Any]) -> str:
-    directives = cf.get("directives", {})
-    request = (
-        directives.get("platform_reinstall") if isinstance(directives, dict) else None
-    )
+    directives = ticket_directives(cf)
+    request = directives.get("platform_reinstall")
     if not isinstance(request, dict):
         raise ForemanError("configuration", "Invalid platform reinstall request")
     metadata, _directive = assignment_metadata(cf)
@@ -142,7 +140,7 @@ def reinstall_verified(cf: dict[str, Any]) -> bool:
     if not isinstance(state, dict) or state.get("status") != "verified":
         return False
     try:
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         hosts = selected_hosts(cf, directives["platform_reinstall"])
         records = state.get("hosts")
         return (

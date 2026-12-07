@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from providers.directives import ticket_directives
 from providers.tracing import TraceEventV1
 
 
@@ -208,7 +209,7 @@ def comparison_fingerprint(record: dict[str, Any]) -> str:
 def comparison_requested(ticket: dict[str, Any]) -> bool:
     """Recognize comparison tickets even when the current step is malformed."""
     fields = ticket.get("custom_fields") or {}
-    directives = fields.get("directives") or {}
+    directives = ticket_directives(fields)
     if isinstance(directives, dict) and "kernel_comparison" in directives:
         return True
     plan = fields.get("execution_plan") or {}
@@ -248,7 +249,7 @@ def comparison_step_requested(
     if params.get("workload_group") or params.get("kernel_role"):
         return True
 
-    directives = fields.get("directives") or {}
+    directives = ticket_directives(fields)
     if not isinstance(directives, dict) or "kernel_comparison" not in directives:
         return False
     steps = plan.get("steps") if isinstance(plan, dict) else []

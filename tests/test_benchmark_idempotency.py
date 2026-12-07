@@ -203,6 +203,21 @@ async def _execute():
     )
 
 
+def _crucible_fence_id(
+    record: dict,
+    validation_id: str = "val-788",
+    scoped_intent: str | None = None,
+) -> str:
+    """Recompute the Crucible fence ID the start boundary derives."""
+    operation_id = benchmark_server._crucible_launch_operation_id(
+        ticket_id="T-788",
+        record=record,
+        validation_id=validation_id,
+        scoped_intent=scoped_intent,
+    )
+    return benchmark_server._host_bindings_launch_fence_id("T-788", operation_id)
+
+
 @pytest.mark.asyncio
 async def test_fence_claim_lost_response_retries_same_id_and_launches_once(
     tmp_path, monkeypatch
@@ -241,7 +256,7 @@ async def test_unconfirmed_fence_claim_returns_recovery_id_without_start(
 
     result = await _execute()
 
-    expected_id = benchmark_server._host_bindings_launch_fence_id("T-788", "val-788")
+    expected_id = _crucible_fence_id(record)
     assert result["status"] == "indeterminate"
     assert result["reason_code"] == "host_bindings_launch_fence_claim_uncertain"
     assert result["launch_fence_id"] == expected_id
@@ -272,7 +287,7 @@ async def test_fence_claim_cancellation_records_id_and_resumes_after_restart(
         await _execute()
 
     client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
-    launch_id = benchmark_server._host_bindings_launch_fence_id("T-788", "val-788")
+    launch_id = _crucible_fence_id(record)
     assert launch_id in client.AuditedAsyncHTTPClient.fences
     assert not [
         call for call in benchmark_server._crucible_mcp.calls if call[0] == "start_run"
@@ -291,13 +306,14 @@ async def test_fence_claim_cancellation_records_id_and_resumes_after_restart(
     )
     await operation.close()
 
-    # A resumed process computes the same ID and adopts the existing claim.
-    assert (
-        await benchmark_server._claim_host_bindings_launch_fence(
-            "T-788", "val-788", benchmark_server._ticket, launch_id
-        )
-        is None
+    # A resumed process computes the same ID, but an active fence rejects any
+    # new claim (including this one). It must fail closed with reconciliation
+    # guidance instead of adopting the interrupted launch.
+    rejection = await benchmark_server._claim_host_bindings_launch_fence(
+        "T-788", "val-788", benchmark_server._ticket, launch_id
     )
+    assert rejection is not None
+    assert "reconcile-release" in rejection
     assert len(client.AuditedAsyncHTTPClient.fences) == 1
 
 
@@ -2837,11 +2853,13 @@ def test_legacy_non_crucible_fence_identity_is_stable_across_retries():
     first = launch_operation_identity(
         ticket_id="T-LEGACY",
         harness="kube-burner",
+        operation_type="benchmark-launch",
         run_file=run_file,
     )
     second = launch_operation_identity(
         ticket_id="T-LEGACY",
         harness="kube-burner",
+        operation_type="benchmark-launch",
         run_file=run_file,
     )
     assert first == second
@@ -2851,6 +2869,7 @@ def test_legacy_non_crucible_fence_identity_is_stable_across_retries():
     assert first != launch_operation_identity(
         ticket_id="T-LEGACY",
         harness="kube-burner",
+        operation_type="benchmark-launch",
         run_file={"config": {"jobs": 2}, "templates": {"t.yml": "x: 1"}},
     )
 
@@ -2950,3 +2969,374 @@ def test_claim_uncertain_message_only_promises_reuse_for_stable_ids():
     assert "could not derive a stable fence ID" in unstable
     assert "reconcile-release" in stable
     assert "reconcile-release" in unstable
+
+
+class _BlockingLaunchSSH:
+    """Block the actual harness launch until the test releases it."""
+
+    def __init__(self) -> None:
+        from tests.conftest import MockSSHExecutor
+
+        self._inner = MockSSHExecutor()
+        self.launch_started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.launch_runs = 0
+        self.calls = self._inner.calls
+
+    async def run(self, *args, **kwargs):
+        return await self._inner.run(*args, **kwargs)
+
+    async def run_with_progress(self, host, command, progress_callback=None):
+        from tests.conftest import SSHResult
+
+        self.calls.append(
+            {"method": "run_with_progress", "host": host, "command": command}
+        )
+        self.launch_runs += 1
+        self.launch_started.set()
+        await self.release.wait()
+        return SSHResult(exit_code=0, stdout="ok")
+
+
+async def _wait_for_signal_or_failure(task, event, *, timeout=5.0):
+    waiter = asyncio.create_task(event.wait())
+    done, _ = await asyncio.wait(
+        {waiter, task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+    )
+    if event.is_set():
+        await asyncio.gather(waiter, return_exceptions=True)
+        return
+    waiter.cancel()
+    await asyncio.gather(waiter, return_exceptions=True)
+    if task in done:
+        pytest.fail(
+            f"launch finished before entering its fenced body: {task.result()!r}"
+        )
+    pytest.fail("launch did not enter its fenced body in time")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_non_crucible_launch_allows_exactly_one(
+    monkeypatch,
+):
+    """Two identical non-Crucible launches: the second must fail closed."""
+    import agents.server_utils
+    from tests.conftest import (
+        InMemoryLaunchFenceClient,
+        MockSkillProvider,
+        make_benchmark_handlers,
+    )
+
+    ticket = {
+        "id": "PERF-CONCURRENT-NONCRUCIBLE",
+        "status": "executing_benchmark",
+        "custom_fields": {"directives": {"harness": "kube-burner"}},
+    }
+    monkeypatch.setattr(benchmark_server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    InMemoryLaunchFenceClient.reset()
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    provider = MockSkillProvider()
+    provider.generic_execution_supported = True
+    ssh = _BlockingLaunchSSH()
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=provider)
+
+    def launch():
+        return handlers["execute_benchmark"](
+            controller="controller.example",
+            harness="kube-burner",
+            run_file={"config": {}, "templates": {}},
+        )
+
+    first = asyncio.create_task(launch())
+    await _wait_for_signal_or_failure(first, ssh.launch_started)
+
+    second = await launch()
+    assert second["status"] == "rejected"
+    assert second["reason_code"] == "host_bindings_launch_fence_failed"
+    assert "reconcile-release" in second["message"]
+    assert second["launch_fence_id"]
+    assert ssh.launch_runs == 1
+    assert len(InMemoryLaunchFenceClient.fences) == 1
+
+    ssh.release.set()
+    first_result = await asyncio.wait_for(first, timeout=10)
+    assert first_result["status"] == "completed"
+    assert InMemoryLaunchFenceClient.fences == {}
+
+    third = await launch()
+    assert third["status"] == "completed"
+    assert ssh.launch_runs == 2
+
+
+@pytest.mark.asyncio
+async def test_non_crucible_claim_response_loss_retries_the_same_claim(monkeypatch):
+    """A lost claim response retries the same token and launches once."""
+    import agents.server_utils
+    from tests.conftest import (
+        InMemoryLaunchFenceClient,
+        MockSkillProvider,
+        make_benchmark_handlers,
+    )
+
+    ticket = {
+        "id": "PERF-CLAIM-LOSS",
+        "status": "executing_benchmark",
+        "custom_fields": {"directives": {"harness": "kube-burner"}},
+    }
+    monkeypatch.setattr(benchmark_server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    InMemoryLaunchFenceClient.reset()
+    InMemoryLaunchFenceClient.drop_next_claim_response = True
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    provider = MockSkillProvider()
+    provider.generic_execution_supported = True
+    ssh = _BlockingLaunchSSH()
+    ssh.release.set()
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=provider)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="kube-burner",
+        run_file={"config": {}, "templates": {}},
+    )
+
+    assert result["status"] == "completed"
+    assert ssh.launch_runs == 1
+    posts = InMemoryLaunchFenceClient.claim_posts
+    assert len(posts) == 2
+    assert len({post["launch_id"] for post in posts}) == 1
+    assert len({post["claim_token"] for post in posts}) == 1
+    assert InMemoryLaunchFenceClient.fences == {}
+
+
+def test_launch_operation_identity_separates_commands_keys_and_types():
+    """Different intents never derive the same fence identity."""
+    from agents.server_utils import launch_operation_identity
+
+    base = {
+        "ticket_id": "T-1",
+        "harness": "kube-burner",
+        "operation_type": "benchmark-launch",
+        "validation_id": "val-1",
+        "controller": "controller.example",
+        "run_command": "kube-burner init",
+    }
+    reference = launch_operation_identity(**base)
+    assert launch_operation_identity(**base) == reference
+    assert (
+        launch_operation_identity(**{**base, "run_command": "kube-burner init & x"})
+        != reference
+    )
+    assert (
+        launch_operation_identity(**{**base, "operation_type": "setup-passwordless"})
+        != reference
+    )
+    assert (
+        launch_operation_identity(**{**base, "controller": "other-controller.example"})
+        != reference
+    )
+    passwordless = {
+        "ticket_id": "T-1",
+        "harness": "zathras",
+        "operation_type": "setup-passwordless",
+        "controller": "controller.example",
+        "run_command": "printf key >> authorized_keys",
+        "source_key_digest": "a" * 64,
+    }
+    assert launch_operation_identity(**passwordless) != launch_operation_identity(
+        **{**passwordless, "source_key_digest": "b" * 64}
+    )
+    operation_types = [
+        "benchmark-launch",
+        "setup-passwordless",
+        "arcaflow-schema",
+        "arcaflow-plugin",
+        "arcaflow-workflow",
+    ]
+    identities = {
+        launch_operation_identity(
+            ticket_id="T-1",
+            harness="kube-burner",
+            operation_type=operation_type,
+            validation_id="val-1",
+        )
+        for operation_type in operation_types
+    }
+    assert len(identities) == len(operation_types)
+
+
+@pytest.mark.asyncio
+async def test_crucible_start_boundary_uses_the_shared_fence(tmp_path, monkeypatch):
+    """The Crucible start boundary must run inside ticket_launch_fence."""
+    from agents.server_utils import ticket_launch_fence as shared_fence
+
+    observed: list[dict] = []
+
+    def spy(*args, **kwargs):
+        observed.append(kwargs)
+        return shared_fence(*args, **kwargs)
+
+    _crucible_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(benchmark_server, "ticket_launch_fence", spy)
+
+    result = await _execute()
+
+    assert result["status"] == "completed"
+    assert len(observed) == 1
+    assert observed[0]["harness"] == "crucible"
+    assert observed[0]["operation_id"]
+    assert observed[0]["claim"] is benchmark_server._claim_host_bindings_launch_fence
+    assert (
+        observed[0]["release"] is benchmark_server._release_host_bindings_launch_fence
+    )
+    assert callable(observed[0]["retain_on_error"])
+
+
+@pytest.mark.asyncio
+async def test_normal_release_survives_cancellation_and_records_fence():
+    """Cancellation during the normal-path release keeps the release running."""
+    from agents.server_utils import host_bindings_launch_fence_id, ticket_launch_fence
+
+    release_started = asyncio.Event()
+    release_finished = asyncio.Event()
+    body_entered = asyncio.Event()
+
+    async def claim(*_args, **_kwargs):
+        return None
+
+    async def release(_ticket_id, _launch_id):
+        release_started.set()
+        await asyncio.sleep(0.05)
+        release_finished.set()
+
+    async def run_body():
+        async with ticket_launch_fence(
+            {"id": "T-CANCEL", "custom_fields": {}},
+            operation_id="op-cancel",
+            harness="demo",
+            claim=claim,
+            release=release,
+        ):
+            body_entered.set()
+
+    task = asyncio.create_task(run_body())
+    await asyncio.wait_for(body_entered.wait(), 5)
+    await asyncio.wait_for(release_started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as caught:
+        await task
+    expected_id = host_bindings_launch_fence_id("T-CANCEL", "op-cancel")
+    assert release_finished.is_set()
+    notes = " ".join(getattr(caught.value, "__notes__", []))
+    assert expected_id in notes
+
+
+@pytest.mark.asyncio
+async def test_release_handles_a_second_cancellation_while_pending():
+    """A second cancellation must not abandon the shielded release."""
+    from agents.server_utils import host_bindings_launch_fence_id, ticket_launch_fence
+
+    release_started = asyncio.Event()
+    release_finished = asyncio.Event()
+    allow_release = asyncio.Event()
+    body_entered = asyncio.Event()
+
+    async def claim(*_args, **_kwargs):
+        return None
+
+    async def release(_ticket_id, _launch_id):
+        release_started.set()
+        await allow_release.wait()
+        release_finished.set()
+
+    async def run_body():
+        async with ticket_launch_fence(
+            {"id": "T-CANCEL2", "custom_fields": {}},
+            operation_id="op-cancel2",
+            harness="demo",
+            claim=claim,
+            release=release,
+        ):
+            body_entered.set()
+
+    task = asyncio.create_task(run_body())
+    await asyncio.wait_for(body_entered.wait(), 5)
+    await asyncio.wait_for(release_started.wait(), 5)
+    task.cancel()
+    await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.01)
+    assert not task.done()
+    allow_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    expected_id = host_bindings_launch_fence_id("T-CANCEL2", "op-cancel2")
+    assert release_finished.is_set()
+    assert expected_id
+
+
+@pytest.mark.asyncio
+async def test_body_error_release_failure_records_fence_and_keeps_the_error():
+    """A failed release after a body error surfaces the fence, not silence."""
+    from agents.server_utils import (
+        HostBindingsLaunchFenceReleaseUncertain,
+        host_bindings_launch_fence_id,
+        ticket_launch_fence,
+    )
+
+    async def claim(*_args, **_kwargs):
+        return None
+
+    async def release(_ticket_id, _launch_id):
+        raise RuntimeError("delete failed")
+
+    with pytest.raises(HostBindingsLaunchFenceReleaseUncertain) as caught:
+        async with ticket_launch_fence(
+            {"id": "T-ERR", "custom_fields": {}},
+            operation_id="op-err",
+            harness="demo",
+            claim=claim,
+            release=release,
+        ):
+            raise ValueError("body failed")
+
+    assert caught.value.launch_id == host_bindings_launch_fence_id("T-ERR", "op-err")
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert caught.value.launch_id in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_start_retains_fence_until_reconciled(tmp_path, monkeypatch):
+    """An ambiguous start keeps the fence, blocking any other launch."""
+    record, calls = _crucible_fixture(
+        tmp_path, monkeypatch, run_error=ConnectionError("lost response after launch")
+    )
+
+    result = await _execute()
+
+    assert result["status"] == "indeterminate"
+    assert result["reason_code"] == "mcp_execution_outcome_unknown"
+    client = __import__("providers.execution", fromlist=["AuditedAsyncHTTPClient"])
+    launch_id = _crucible_fence_id(record)
+    assert launch_id in client.AuditedAsyncHTTPClient.fences
+    assert len([call for call in calls if call[0] == "launch"]) == 1
+
+    rejection = await benchmark_server._claim_host_bindings_launch_fence(
+        "T-788", "val-788", benchmark_server._ticket, launch_id
+    )
+    assert rejection is not None
+    assert "reconcile-release" in rejection
+
+    await benchmark_server._release_host_bindings_launch_fence("T-788", launch_id)
+    assert client.AuditedAsyncHTTPClient.fences == {}

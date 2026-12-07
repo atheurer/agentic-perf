@@ -302,7 +302,7 @@ def _reservation_ticket_context(
         or _ticket.get("id", ""),
         "required_hosts": required_hosts if isinstance(required_hosts, list) else [],
     }
-    if reserve_without_os_requested(fields.get("directives")):
+    if reserve_without_os_requested(ticket_directives(fields)):
         context["reserve_without_os"] = True
     return context
 
@@ -2342,5 +2342,5 @@ def _get_board_selector(ticket: dict) -> str:
     behavior.
     """
     cf = ticket.get("custom_fields", {})
-    directives = cf.get("directives", {})
+    directives = ticket_directives(cf)
     return directives.get("board_selector", "") or cf.get("board_selector", "")

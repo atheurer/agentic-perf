@@ -483,3 +483,46 @@ def test_analyzing_not_in_non_dispatchable():
     )
 
     assert TicketStatus.ANALYZING not in NON_DISPATCHABLE_STATUSES
+
+
+@pytest.mark.asyncio
+async def test_search_tickets_reads_legacy_null_directives(monkeypatch):
+    """A persisted ``directives: null`` must not break ticket search."""
+    from agents.analyze import server as analyze_server
+
+    tickets = [
+        {
+            "id": "PERF-NULL-DIRECTIVES",
+            "status": "closed",
+            "summary": "legacy ticket",
+            "custom_fields": {"directives": None, "verdict": "pass"},
+        }
+    ]
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return tickets
+
+    class Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def get(self, url, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr("providers.execution.AuditedAsyncHTTPClient", Client)
+
+    result = json.loads(await analyze_server.search_tickets(status="closed"))
+
+    assert result["tickets"][0]["ticket_id"] == "PERF-NULL-DIRECTIVES"

@@ -57,6 +57,7 @@ from agents.server_utils import (
 )
 from agents.tool_ownership import selected_harness_from_ticket
 from providers.crucible_service import CrucibleServiceProbe
+from providers.directives import ticket_directives
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -524,12 +525,8 @@ def _requires_ssh_context(tool: Any) -> Any:
         if tool.__name__ == "verify_ssh_path":
             from agents.tool_ownership import selected_harness_from_ticket
 
-            directives = fields.get("directives", {})
-            endpoint_type = (
-                directives.get("endpoint_type")
-                if isinstance(directives, dict)
-                else None
-            )
+            directives = ticket_directives(fields)
+            endpoint_type = directives.get("endpoint_type")
             crucible_remotehosts = selected_harness_from_ticket(
                 ticket
             ) == "crucible" and endpoint_type in {None, "remotehosts"}

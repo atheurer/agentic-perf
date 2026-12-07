@@ -313,21 +313,23 @@ state store refuses a narrowing PATCH, so the policy cannot change under a
 running launch. As defense in depth, launch and key-copy paths also re-read the
 ticket immediately before each final key or privileged side effect; a
 `no_changes` update observed after an earlier preflight still stops execution.
-With this directive, execution requires the selected harness to prove it will
-not create, copy, or authorize keys. For Crucible, the live `crucible_info`
-response must advertise `"ssh_key_management_modes": ["no_changes"]`. This opts
-the controller into a contract to enforce `ssh_key_management: "no_changes"` on
-`start_run` before making any key changes, including on failure. Stock
-controllers that generate run keys cannot pass this check. An endpoint SSH
-profile does not establish this capability.
+With this directive, execution requires the selected harness to prove there is
+no runfile-derived shell interpolation: no ticket- or runfile-controlled text is
+placed into a controller shell command. For Crucible, the live `crucible_info`
+response must advertise `"ssh_key_management_modes": ["no_changes"]`; that opts
+the controller into enforcing `ssh_key_management: "no_changes"` on `start_run`
+before making any key changes, including on failure. Stock controllers that
+generate run keys cannot pass this check. An endpoint SSH profile does not
+establish this capability.
 
 Only a harness whose remote launch command is fixed — no runfile-derived text
 reaches the controller shell — is permitted under `no_changes`. Today that is
 `boot-time` alone: its only directly-issued SSH probe is a fixed `echo ALIVE`,
 and its helper scripts receive an argv list, so a hostile runfile cannot inject
-text into that command. That is a statement about command construction, not a
-proof that the boot-time helper scripts (external, trusted repository content)
-never touch SSH keys; this repository does not audit them for key changes.
+text into that command. The guarantee is exactly that: no runfile-derived shell
+interpolation. Boot-time helper scripts are trusted external repository content
+and are not key-mutation-audited by this repository; this allowlist does not
+claim they are proven key-free.
 Every other harness interpolates runfile-controlled values into a
 remote shell command: `benchmark-runner` (container image, kubeconfig and
 artifacts paths), `clusterbuster` (kubeconfig), `forge` (presets and

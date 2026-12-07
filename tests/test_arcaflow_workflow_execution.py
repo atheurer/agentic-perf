@@ -709,3 +709,68 @@ async def test_workflow_execute_claim_rejection_blocks_engine_dispatch(monkeypat
     assert result["reason_code"] == "host_bindings_launch_fence_failed"
     assert result["launch_fence_id"] == "launch-refused"
     assert not any(name == "workflow_execute" for name, _ in mcp.calls)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_workflow_launches_allow_exactly_one(monkeypatch):
+    """Two identical workflow executions: the second fails closed."""
+    import agents.server_utils as server_utils
+    from tests.conftest import InMemoryLaunchFenceClient
+
+    execute_started = asyncio.Event()
+    allow_release = asyncio.Event()
+    executes = 0
+
+    class BlockingWorkflowMCP(_WorkflowMCP):
+        async def call_tool(self, name: str, arguments: dict) -> str:
+            nonlocal executes
+            if name == "workflow_execute":
+                executes += 1
+                execute_started.set()
+                await allow_release.wait()
+            return await super().call_tool(name, arguments)
+
+    ticket = {
+        "id": "PERF-ARCA-CONCURRENT",
+        "custom_fields": {"directives": {"harness": "arcaflow-workflows"}},
+    }
+    mcp = BlockingWorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = ticket["id"]
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return ticket
+
+    async def fetch_ticket(_ticket_id: str | None = None) -> dict:
+        return ticket
+
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", fetch_ticket)
+    InMemoryLaunchFenceClient.reset()
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+
+    def launch():
+        return agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+
+    first = asyncio.create_task(launch())
+    await _wait_for_event_or_producer(
+        execute_started, first, operation="workflow_execute"
+    )
+
+    second = json.loads(await launch())
+    assert second["status"] == "rejected"
+    assert second["reason_code"] == "host_bindings_launch_fence_failed"
+    assert "reconcile-release" in second["message"]
+    assert executes == 1
+    assert len(InMemoryLaunchFenceClient.fences) == 1
+
+    allow_release.set()
+    first_result = json.loads(await asyncio.wait_for(first, timeout=10))
+    assert first_result["status"] == "completed"
+    assert InMemoryLaunchFenceClient.fences == {}

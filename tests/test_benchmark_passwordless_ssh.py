@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 import subprocess
@@ -653,3 +654,131 @@ async def test_no_changes_patch_during_access_probe_blocks_authorized_keys(monke
     assert result["status"] == "rejected"
     assert result["reason_code"] == "ssh_key_management_restricted"
     assert not any("authorized_keys" in command for command in _commands(ssh))
+
+
+class _BlockingInjectSSH(SequenceSSH):
+    """Hold the authorized_keys append so a second launch can race it."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            [SSHResult(exit_code=1), SSHResult(exit_code=1)],
+            _key_results("/root/.ssh/id_ed25519.pub", OLD_KEY),
+        )
+        self.inject_started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.injects = 0
+
+    async def run(
+        self, host, command, timeout=300, mutating=None, **kwargs
+    ) -> SSHResult:
+        if "authorized_keys" in command and ">>" in command:
+            self.injects += 1
+            self.inject_started.set()
+            await self.release.wait()
+            return SSHResult(exit_code=0)
+        return await super().run(
+            host, command, timeout=timeout, mutating=mutating, **kwargs
+        )
+
+
+def _passwordless_ticket(ticket_id: str) -> dict:
+    return {
+        "id": ticket_id,
+        "custom_fields": {"directives": {"harness": "zathras"}},
+    }
+
+
+def _patch_passwordless_fence(monkeypatch, ticket: dict):
+    import agents.benchmark.server as server
+    import agents.server_utils as server_utils
+    from tests.conftest import InMemoryLaunchFenceClient
+
+    async def fetch(*_args, **_kwargs):
+        return ticket
+
+    monkeypatch.setattr(server, "fetch_ticket", fetch)
+    monkeypatch.setattr(server_utils, "fetch_ticket", fetch)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    InMemoryLaunchFenceClient.reset()
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+    return InMemoryLaunchFenceClient
+
+
+async def _wait_for_inject_or_failure(task, event, *, timeout=5.0):
+    waiter = asyncio.create_task(event.wait())
+    done, _ = await asyncio.wait(
+        {waiter, task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+    )
+    if event.is_set():
+        await asyncio.gather(waiter, return_exceptions=True)
+        return
+    waiter.cancel()
+    await asyncio.gather(waiter, return_exceptions=True)
+    if task in done:
+        pytest.fail(
+            f"passwordless setup ended before its fenced body: {task.result()!r}"
+        )
+    pytest.fail("passwordless setup did not reach its fenced body in time")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_passwordless_setup_allows_exactly_one(monkeypatch):
+    """Two identical setup calls: only the first may change authorized_keys."""
+    ticket = _passwordless_ticket("PERF-PW-CONCURRENT")
+    client = _patch_passwordless_fence(monkeypatch, ticket)
+    ssh = _BlockingInjectSSH()
+    handlers = _handlers(monkeypatch, ssh)
+
+    def setup():
+        return handlers["setup_passwordless_ssh"](
+            source="controller.example", targets=["endpoint.example"]
+        )
+
+    first = asyncio.create_task(setup())
+    await _wait_for_inject_or_failure(first, ssh.inject_started)
+
+    second = await setup()
+    assert second["status"] == "rejected"
+    assert second["reason_code"] == "host_bindings_launch_fence_failed"
+    assert "reconcile-release" in second["message"]
+    assert ssh.injects == 1
+    assert len(client.fences) == 1
+
+    ssh.release.set()
+    first_result = await asyncio.wait_for(first, timeout=10)
+    assert first_result["results"]["endpoint.example"]["status"] == "configured"
+    assert client.fences == {}
+
+
+@pytest.mark.asyncio
+async def test_passwordless_fence_identity_binds_the_source_key(monkeypatch):
+    """A different source public key yields a different fence identity."""
+    ticket = _passwordless_ticket("PERF-PW-KEY-ID")
+    client = _patch_passwordless_fence(monkeypatch, ticket)
+    ssh = SequenceSSH(
+        [
+            SSHResult(exit_code=1),
+            SSHResult(exit_code=0, stdout="endpoint"),
+            SSHResult(exit_code=1),
+            SSHResult(exit_code=0, stdout="endpoint"),
+        ],
+        _key_results("/root/.ssh/id_ed25519.pub", ED25519_KEY),
+    )
+    handlers = _handlers(monkeypatch, ssh)
+
+    first = await handlers["setup_passwordless_ssh"](
+        source="controller.example", targets=["endpoint.example"]
+    )
+    assert first["results"]["endpoint.example"]["status"] == "configured"
+
+    ssh._results = _key_results("/root/.ssh/id_ed25519.pub", RSA_KEY)
+    second = await handlers["setup_passwordless_ssh"](
+        source="controller.example", targets=["endpoint.example"]
+    )
+    assert second["results"]["endpoint.example"]["status"] == "configured"
+
+    launch_ids = [post["launch_id"] for post in client.claim_posts]
+    assert len(launch_ids) == 2
+    assert launch_ids[0] != launch_ids[1]

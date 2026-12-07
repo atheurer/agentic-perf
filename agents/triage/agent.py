@@ -11,6 +11,7 @@ from typing import Any
 from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
 
@@ -1725,7 +1726,7 @@ class TriageAgent(AgentBase):
         # Surface existing directives so the LLM knows
         # what the user already specified (e.g., workflow_source,
         # board_selector set at ticket creation).
-        existing_directives = cf.get("directives", {})
+        existing_directives = ticket_directives(cf)
         if existing_directives:
             content += "\n## User-Provided Directives\n\n"
             content += (
@@ -1834,7 +1835,7 @@ class TriageAgent(AgentBase):
         # (e.g., image_version, system_config).
         ticket = await self._get_ticket(ticket_id)
         cf = ticket.get("custom_fields", {})
-        user_directives = cf.get("directives", {})
+        user_directives = ticket_directives(cf)
         if user_directives:
             merged = dict(directives)
             merged.update(user_directives)

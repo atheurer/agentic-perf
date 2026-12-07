@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from providers.directives import ticket_directives
+
 TOOL_OWNERSHIP_META_KEY = "agentic-perf-tool-ownership"
 
 
@@ -76,9 +78,7 @@ def selected_harness_from_ticket(
     custom_fields = ticket.get("custom_fields", {})
     if not isinstance(custom_fields, dict):
         custom_fields = {}
-    directives = custom_fields.get("directives", {})
-    if not isinstance(directives, dict):
-        directives = {}
+    directives = ticket_directives(custom_fields)
     if directives.get("workflow_source"):
         return WORKFLOW_HARNESS.strip().lower()
 

@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from providers.directives import ticket_directives
 from providers.host_identity import resolve_app_host_reference
 
 
@@ -81,10 +82,8 @@ def restriction(
     mutation_required: bool = True,
 ) -> str:
     """Return the reason to skip, or an empty string when the action is permitted."""
-    directives = fields.get("directives", {})
-    policy = (
-        directives.get("package_mutation", {}) if isinstance(directives, dict) else None
-    )
+    directives = ticket_directives(fields)
+    policy = directives.get("package_mutation", {})
     if not isinstance(policy, dict) or any(
         k not in {"controller", "target"} or v not in ("allow", "read_only")
         for k, v in policy.items()

@@ -2084,6 +2084,7 @@ class TicketStore:
         *,
         launch_id: str,
         validation_id: str,
+        claim_token: str | None = None,
         expected_fingerprint: str,
         expected_controller_assignment_fingerprint: str | None = None,
         expected_directives_fingerprint: str | None = None,
@@ -2135,14 +2136,23 @@ class TicketStore:
             fence = {
                 "launch_id": launch_id,
                 "validation_id": validation_id,
+                "claim_token": claim_token,
                 "host_bindings_fingerprint": expected_fingerprint,
                 "controller_assignment_fingerprint": current_assignment_fingerprint,
                 "directives_fingerprint": current_directives_fingerprint,
                 "claimed_at": datetime.now(timezone.utc).isoformat(),
             }
             if current:
-                if current == fence or (
-                    isinstance(current, dict)
+                # An active fence rejects every new claim, including a
+                # concurrent launch that derives the same deterministic ID.
+                # Only the exact claim sequence (same per-attempt token) may
+                # confirm an already-committed claim after a lost response.
+                # Re-claiming a stale fence requires the explicit operator
+                # reconcile-release path first.
+                if (
+                    claim_token is not None
+                    and isinstance(current, dict)
+                    and current.get("claim_token") == claim_token
                     and current.get("launch_id") == launch_id
                     and current.get("validation_id") == validation_id
                     and current.get("host_bindings_fingerprint") == expected_fingerprint
@@ -2153,7 +2163,9 @@ class TicketStore:
                 ):
                     return ticket.model_copy(deep=True)
                 raise HostBindingsChangedError(
-                    "another benchmark launch currently fences host bindings"
+                    "another benchmark launch currently fences host bindings; "
+                    "verify no run started and reconcile the existing fence "
+                    "before retrying"
                 )
             working = ticket.model_copy(deep=True)
             working.custom_fields["host_bindings_launch_fence"] = fence
@@ -2166,6 +2178,7 @@ class TicketStore:
                 {
                     "launch_id": launch_id,
                     "validation_id": validation_id,
+                    "claim_token": claim_token,
                     "host_bindings_fingerprint": expected_fingerprint,
                     "controller_assignment_fingerprint": (
                         current_assignment_fingerprint

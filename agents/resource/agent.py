@@ -141,7 +141,7 @@ def _auto_reservation_selection(
     fallback, except Jumpstarter's documented one-board selector behavior.
     """
     cf = ticket.get("custom_fields", {})
-    directives = cf.get("directives", {})
+    directives = ticket_directives(cf)
     allowed_fields = {
         "jumpstarter": {
             "jumpstarter_selector",
@@ -1032,7 +1032,7 @@ class ResourceAgent(AgentBase):
             return False
 
         fields = ticket.get("custom_fields", {})
-        directives = fields.get("directives", {})
+        directives = ticket_directives(fields)
         recorded_provider = fields.get("resource_provider")
         current_provider = recorded_provider
         if not current_provider and fields.get("quads_assignment_id"):
@@ -1320,7 +1320,7 @@ class ResourceAgent(AgentBase):
         logger.info(f"[resource-agent] Teardown for ticket {ticket_id}")
         ticket = await self._get_ticket(ticket_id)
         fields = ticket.get("custom_fields", {})
-        directives = fields.get("directives", {})
+        directives = ticket_directives(fields)
         is_aborted = bool(fields.get("abort_requested"))
 
         async def pause_teardown(message: str) -> bool:
@@ -1903,7 +1903,7 @@ class ResourceAgent(AgentBase):
 
     def _system_prompt(self, ticket: dict[str, Any]) -> str:
         cf = ticket.get("custom_fields", {})
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         provider = directives.get("resource_provider") or cf.get("resource_provider")
         endpoint = directives.get("endpoint_type", "remotehosts")
 
@@ -1933,7 +1933,7 @@ class ResourceAgent(AgentBase):
             )
 
         fields = ticket.get("custom_fields", {})
-        directives = fields.get("directives", {})
+        directives = ticket_directives(fields)
         if directives:
             content += "\n## Directives\n"
             for key, val in directives.items():

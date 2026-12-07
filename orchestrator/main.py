@@ -1685,8 +1685,7 @@ def _resource_reconciliation_required_before_resume(status: str, ticket: dict) -
     fields = ticket.get("custom_fields", {})
     if not isinstance(fields, dict):
         return True
-    directives = fields.get("directives", {})
-    directives = directives if isinstance(directives, dict) else {}
+    directives = ticket_directives(fields)
     provider = fields.get("resource_provider")
     if not provider and fields.get("quads_assignment_id"):
         provider = "quads"

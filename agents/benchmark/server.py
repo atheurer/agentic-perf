@@ -119,6 +119,7 @@ from providers.directives import (
     restricts_ssh_keys,
     ssh_key_capability_unverified,
     ssh_key_rejection,
+    ticket_directives,
 )
 from providers.execution import (
     AuditedFilesystem,
@@ -323,7 +324,7 @@ def _apply_runfile_safety_directives(run_file: dict[str, Any]) -> dict[str, Any]
     forbids host mounts, violates the request just as a populated value would.
     Remove the key rather than relying on the model to infer that distinction.
     """
-    directives = _ticket.get("custom_fields", {}).get("directives", {})
+    directives = ticket_directives(_ticket.get("custom_fields", {}))
     if not isinstance(directives, dict) or not directives.get("no_host_mounts"):
         return run_file
 
@@ -671,8 +672,40 @@ async def _current_registry_rejection(
 
 
 def _host_bindings_launch_fence_id(ticket_id: str, execution_id: str) -> str:
-    """Stable launch fence identity so a retry adopts a persisted claim."""
+    """Stable launch fence identity for one launch attempt."""
     return _shared_host_bindings_launch_fence_id(ticket_id, execution_id)
+
+
+def _crucible_launch_operation_id(
+    *,
+    ticket_id: str,
+    record: dict[str, Any],
+    validation_id: str,
+    scoped_intent: str | None = None,
+) -> str:
+    """Derive the Crucible fence identity from the validated launch intent.
+
+    The validated record immutably binds the controller, run command, and
+    runfile; the operation-type discriminator keeps a Crucible launch from
+    ever sharing a fence ID with another kind of launch.
+    """
+    return launch_operation_identity(
+        ticket_id=ticket_id,
+        harness="crucible",
+        operation_type="benchmark-launch",
+        validation_id=validation_id,
+        scoped_intent=scoped_intent,
+        controller=str(record.get("controller") or ""),
+        run_command=str(record.get("run_command") or "crucible run"),
+        run_file=record.get("run_file"),
+        extra={
+            "runfile_fingerprint": str(record.get("runfile_fingerprint") or ""),
+            "params_fingerprint": str(record.get("params_fingerprint") or ""),
+            "execution_plan_fingerprint": str(
+                record.get("execution_plan_fingerprint") or ""
+            ),
+        },
+    )
 
 
 async def _claim_host_bindings_launch_fence(
@@ -977,9 +1010,11 @@ _HARNESS_ALLOWED_BINARIES: dict[str, frozenset[str]] = {
     "k8s-netperf": frozenset({"k8s-netperf"}),
 }
 
-_SHELL_INJECTION_RE = re.compile(
-    r";|&&|\|\||`|\$\(|\|",
-)
+# Reject every shell control/grouping/redirection metacharacter, including a
+# single ``&`` (backgrounds the first command and runs the rest) and newlines
+# (start a second command line). The first-token binary allowlist below still
+# applies on top of this check.
+_SHELL_INJECTION_RE = re.compile(r"[;&|<>()`\n\r]|\$\(")
 
 
 def _validate_run_command(
@@ -1018,20 +1053,23 @@ def _validate_run_command(
     return True, "OK"
 
 
-# Harnesses that may run without SSH key changes because every remote command
-# they build is a fixed script: no runfile-derived text ever reaches the
-# controller shell. The bar for adding a harness here is deliberate. Most
-# "binary-only" branches still interpolate runfile fields into an unquoted
-# remote command (kube-burner config/templates, benchmark-runner
-# container_image/kubeconfig_path/artifacts_dir, zathras host_config_name,
-# isoscale kubeconfig, vstorm cli_args, forge presets/cli_args, clusterbuster
-# kubeconfig), so a hostile runfile could inject ``;``, ``$()``, or backticks
-# and run arbitrary commands (for example ssh-keygen) under no_changes.
-# boot-time qualifies: its only SSHExecutor command is the fixed
-# ``echo ALIVE`` probe in agents/benchmark/harnesses/boot_time.py, and its
-# install/metadata subprocesses take an argv list, not a remote shell command.
-# isoscale also runs ssh-keygen directly. Arcaflow and setup_passwordless_ssh
-# keep their own key-managing guards.
+# Harnesses admitted under ssh_key_management=no_changes because no
+# runfile-derived text is interpolated into a controller shell command. The
+# bar for adding one is deliberate. Most "binary-only" branches still
+# interpolate runfile fields into an unquoted remote command (kube-burner
+# config/templates, benchmark-runner container_image/kubeconfig_path/
+# artifacts_dir, zathras host_config_name, isoscale kubeconfig, vstorm
+# cli_args, forge presets/cli_args, clusterbuster kubeconfig), so a hostile
+# runfile could inject ``;``, ``$()``, or backticks and run arbitrary commands
+# (for example ssh-keygen) under no_changes. boot-time qualifies only in the
+# narrow sense that its controller-side SSH command is the fixed ``echo ALIVE``
+# probe in agents/benchmark/harnesses/boot_time.py and its install/metadata
+# subprocesses take an argv list. That is a statement about this repository's
+# command construction: the boot-time helper scripts themselves are trusted
+# external repository content and are not audited here for key mutation. This
+# set is an interpolation guarantee, not a proof that a harness never touches
+# SSH keys. isoscale runs ssh-keygen directly; Arcaflow and
+# setup_passwordless_ssh keep their own key-managing guards.
 _KEY_FREE_HARNESSES: frozenset[str] = frozenset({"boot-time"})
 
 
@@ -3882,9 +3920,14 @@ async def setup_passwordless_ssh(
     fence_ticket_id = str(
         (ticket or {}).get("id") or os.environ.get("TICKET_ID", "") or ""
     )
+    inject_command = _authorized_keys_append_command(pubkey, user)
     fence_operation_id = launch_operation_identity(
         ticket_id=fence_ticket_id,
         harness=harness,
+        operation_type="setup-passwordless",
+        controller=source,
+        run_command=inject_command,
+        source_key_digest=hashlib.sha256(pubkey.encode()).hexdigest(),
         extra={
             "source": source,
             "targets": list(targets),
@@ -3902,7 +3945,6 @@ async def setup_passwordless_ssh(
             claim=_claim_host_bindings_launch_fence,
             release=_release_host_bindings_launch_fence,
         ):
-            inject_command = _authorized_keys_append_command(pubkey, user)
             for target, ssh_host in inaccessible:
                 if refusal := await ssh_key_policy_refresh_rejection(
                     harness,
@@ -4011,7 +4053,7 @@ async def _autoconsume_runfile_approval(
     ticket_id = ticket.get("id") or os.environ.get("TICKET_ID", "")
     if not ticket_id:
         return {"status": "not_eligible"}
-    directives = (ticket.get("custom_fields") or {}).get("directives") or {}
+    directives = ticket_directives(ticket.get("custom_fields"))
     if directives.get("user_pre_run_approval") is not False:
         return {"status": "not_eligible"}
 
@@ -6966,7 +7008,10 @@ async def execute_benchmark(
         fence_operation_id = launch_operation_identity(
             ticket_id=fence_ticket_id,
             harness=harness_name,
+            operation_type="benchmark-launch",
             validation_id=validation_id,
+            controller=controller or "",
+            run_command=run_command or "",
             run_file=run_file,
         )
         if fence_ticket_id:
@@ -7150,6 +7195,7 @@ async def execute_benchmark(
     fence_claim_in_flight = False
     launch_fence_id: str | None = None
     launch_fence_ticket_id = ""
+    fence_handle: Any | None = None
     fence_release_unconfirmed = False
     mcp_job_id: str | None = None
 
@@ -7199,23 +7245,15 @@ async def execute_benchmark(
         return result
 
     async def release_launch_fence() -> bool:
+        """Release through the shared manager's shielded, idempotent path."""
         nonlocal launch_fence_id, fence_release_unconfirmed
-        if not launch_fence_id:
+        if fence_handle is None:
             return True
-        try:
-            await _release_host_bindings_launch_fence(
-                launch_fence_ticket_id, launch_fence_id
-            )
-        except Exception:
-            fence_release_unconfirmed = True
-            logger.exception(
-                "Could not confirm release of Crucible launch fence %s",
-                launch_fence_id,
-            )
-            return False
-        launch_fence_id = None
-        fence_release_unconfirmed = False
-        return True
+        released = await fence_handle.release()
+        fence_release_unconfirmed = fence_handle.release_unconfirmed
+        if released:
+            launch_fence_id = None
+        return released
 
     async def reject_if_no_key_capability_lost() -> str | None:
         """Re-probe the controller immediately before each start_run."""
@@ -7467,12 +7505,12 @@ async def execute_benchmark(
                         }
                     )
 
-        registry_rejection, current_ticket = await refresh_launch_policy()
-        if registry_rejection is not None:
-            return await finish_execution(registry_rejection, "fail")
-        if current_ticket is not None:
-            _ticket = current_ticket
-
+        # The shared launch-fence manager owns the whole start boundary:
+        # claim, final policy refresh, live capability probe, start_run,
+        # response decode, and durable job-id persistence. It releases only
+        # once the job identity is durable, and stays held when a launch may
+        # have happened but cannot be confirmed.
+        #
         # A ticket object also establishes ticket scope. Missing TICKET_ID is
         # rejected before this point, so it cannot silently skip the fence.
         launch_fence_ticket_id = str(
@@ -7480,72 +7518,17 @@ async def execute_benchmark(
             or active_check.get("id")
             or os.environ.get("TICKET_ID", "")
         )
-        if harness_name == "crucible" and launch_fence_ticket_id:
-            launch_fence_id = _host_bindings_launch_fence_id(
-                launch_fence_ticket_id, scoped_intent or validation_id
-            )
-            if operation_guard and operation_owned:
-                assert operation_record is not None
-                operation_record = await operation_guard.transition(
-                    "external-id",
-                    operation_record,
-                    external_ids={
-                        **(operation_record.get("external_ids") or {}),
-                        "host_bindings_launch_fence_id": launch_fence_id,
-                    },
-                )
-            try:
-                fence_claim_in_flight = True
-                fence_error = await _claim_host_bindings_launch_fence(
-                    launch_fence_ticket_id,
-                    validation_id,
-                    current_ticket or _ticket or {},
-                    launch_fence_id,
-                )
-                fence_claim_in_flight = False
-            except HostBindingsLaunchFenceClaimUncertain as exc:
-                fence_claim_in_flight = False
-                message = launch_fence_claim_uncertain_message(
-                    launch_fence_ticket_id, exc.launch_id, reusable=True
-                )
-                await pause_for_reconciliation(message)
-                return await finish_execution(
-                    {
-                        "status": "indeterminate",
-                        "validation_id": validation_id,
-                        "launch_fence_id": exc.launch_id,
-                        "reason_code": "host_bindings_launch_fence_claim_uncertain",
-                        "message": message,
-                    },
-                    "indeterminate",
-                )
-            except Exception:
-                fence_claim_in_flight = False
-                raise
-            if fence_error:
-                return await finish_execution(
-                    {
-                        "status": "rejected",
-                        "validation_id": validation_id,
-                        "launch_fence_id": launch_fence_id,
-                        "reason_code": "host_bindings_launch_fence_failed",
-                        "message": fence_error,
-                    },
-                    "fail",
-                )
+        boundary_completed = False
 
-        # The store refuses a narrowing ssh_key_management PATCH while the
-        # fence is held, so the policy cannot change under the launch. This
-        # post-claim re-read is defense in depth: it fails closed if a
-        # restriction is observed for any other reason (for example a reader
-        # that bypasses the store or a stale snapshot) before the one external
-        # launch call.
-        if launch_fence_id:
-            try:
-                rejection, current_ticket = await refresh_launch_policy()
-            except BaseException:
-                await asyncio.shield(release_launch_fence())
-                raise
+        async def run_crucible_start_boundary() -> str | None:
+            """Run the fenced start boundary; return a final payload if any."""
+            global _ticket
+
+            nonlocal plan_handle, mcp_job_id, boundary_completed
+            nonlocal launch_attempted, start_response_received
+            nonlocal operation_record
+
+            rejection, current_ticket = await refresh_launch_policy()
             if rejection is not None:
                 if not await release_launch_fence():
                     return await finish_execution(
@@ -7553,7 +7536,9 @@ async def execute_benchmark(
                             "status": "indeterminate",
                             "validation_id": validation_id,
                             "launch_fence_id": launch_fence_id,
-                            "reason_code": "host_bindings_launch_fence_release_uncertain",
+                            "reason_code": (
+                                "host_bindings_launch_fence_release_uncertain"
+                            ),
                             "message": (
                                 "A newly observed launch restriction stopped the "
                                 "start, but the launch fence could not be confirmed "
@@ -7571,156 +7556,320 @@ async def execute_benchmark(
             if current_ticket is not None:
                 _ticket = current_ticket
 
-        if capability_rejection := await reject_if_no_key_capability_lost():
-            return capability_rejection
+            if capability_rejection := await reject_if_no_key_capability_lost():
+                return capability_rejection
 
-        try:
-            raw_start = await start_crucible_run(plan_handle)
-        except MCPToolCallError as exc:
-            if not _is_expired_plan_handle(exc):
-                if not launch_attempted and launch_fence_id:
-                    await release_launch_fence()
-                raise
-            launch_attempted = False
             try:
-                rejection, _ = await refresh_launch_policy()
-                if rejection:
-                    await release_launch_fence()
-                    return await finish_execution(rejection, "fail")
-                raw_plan = await _crucible_mcp.call_tool(
-                    "prepare_run",
-                    {"document": run_file, "persist": True},
-                )
-                plan = decode_mcp_result(raw_plan)
-                plan_validation = plan.get("validation")
-                retry_handle = plan.get("plan_handle")
-                if (
-                    not isinstance(plan_validation, dict)
-                    or plan_validation.get("valid") is not True
-                    or not isinstance(retry_handle, str)
-                    or not retry_handle
-                ):
-                    raise ValueError(
-                        "Crucible could not prepare the expired plan retry"
+                raw_start = await start_crucible_run(plan_handle)
+            except MCPToolCallError as exc:
+                if not _is_expired_plan_handle(exc):
+                    raise
+                # The controller definitively rejected the first start as
+                # expired, so the fence still protects a not-yet-happened
+                # launch while the plan is re-prepared and started again.
+                launch_attempted = False
+                try:
+                    rejection, _ = await refresh_launch_policy()
+                    if rejection:
+                        if not await release_launch_fence():
+                            return await finish_execution(
+                                {
+                                    "status": "indeterminate",
+                                    "validation_id": validation_id,
+                                    "launch_fence_id": launch_fence_id,
+                                    "reason_code": (
+                                        "host_bindings_launch_fence_release_uncertain"
+                                    ),
+                                    "message": (
+                                        "The first start attempt was definitively "
+                                        "rejected as expired, but the launch fence "
+                                        "could not be confirmed released. Verify no "
+                                        "run was started, then POST "
+                                        f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                        "host-bindings/launch-fence/"
+                                        f"{launch_fence_id}/reconcile-release with "
+                                        "resolution=launch_not_started and a "
+                                        "resolution_reference."
+                                    ),
+                                },
+                                "indeterminate",
+                            )
+                        return await finish_execution(rejection, "fail")
+                    raw_plan = await _crucible_mcp.call_tool(
+                        "prepare_run",
+                        {"document": run_file, "persist": True},
                     )
+                    plan = decode_mcp_result(raw_plan)
+                    plan_validation = plan.get("validation")
+                    retry_handle = plan.get("plan_handle")
+                    if (
+                        not isinstance(plan_validation, dict)
+                        or plan_validation.get("valid") is not True
+                        or not isinstance(retry_handle, str)
+                        or not retry_handle
+                    ):
+                        raise ValueError(
+                            "Crucible could not prepare the expired plan retry"
+                        )
+                    if operation_guard and operation_owned:
+                        assert operation_record is not None
+                        operation_record = await operation_guard.transition(
+                            "external-id",
+                            operation_record,
+                            external_ids={
+                                **(operation_record.get("external_ids") or {}),
+                                "crucible_plan_handle": retry_handle,
+                                "crucible_idempotency_key": idempotency_key,
+                            },
+                        )
+                    plan_handle = retry_handle
+                    registry_rejection, current_ticket = await refresh_launch_policy()
+                    if registry_rejection is not None:
+                        if not await release_launch_fence():
+                            message = (
+                                "The first start attempt was definitively "
+                                "rejected as expired, but the launch fence could "
+                                "not be confirmed released. Verify no run was "
+                                "started, then POST "
+                                f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                "host-bindings/launch-fence/"
+                                f"{launch_fence_id}/reconcile-release with "
+                                "resolution=launch_not_started and a "
+                                "resolution_reference."
+                            )
+                            return await finish_execution(
+                                {
+                                    "status": "indeterminate",
+                                    "validation_id": validation_id,
+                                    "launch_fence_id": launch_fence_id,
+                                    "reason_code": (
+                                        "host_bindings_launch_fence_release_uncertain"
+                                    ),
+                                    "message": message,
+                                },
+                                "indeterminate",
+                            )
+                        return await finish_execution(registry_rejection, "fail")
+                    if current_ticket is not None:
+                        _ticket = current_ticket
+                    if capability_rejection := (
+                        await reject_if_no_key_capability_lost()
+                    ):
+                        return capability_rejection
+                    raw_start = await start_crucible_run(plan_handle)
+                except BaseException:
+                    # The shared manager releases (no start could have
+                    # happened) or retains (the retry start is ambiguous).
+                    raise
+            start_result = decode_mcp_result(raw_start)
+            job = start_result.get("job")
+            mcp_job_id = job.get("mcp_job_id") if isinstance(job, dict) else ""
+            if not isinstance(mcp_job_id, str) or not mcp_job_id:
+                cleanup_ok = await release_launch_fence()
+                message = "MCP start succeeded but did not return a job identity."
+                if not cleanup_ok:
+                    message += (
+                        f" Fence {launch_fence_id} could not be confirmed "
+                        "released; verify whether Crucible started the run "
+                        "before reconciling."
+                    )
+                if cleanup_ok:
+                    await pause_for_reconciliation(message)
+                return await finish_execution(
+                    {
+                        "status": "indeterminate",
+                        "harness": "crucible",
+                        "validation_id": validation_id,
+                        "crucible_idempotency_key": idempotency_key,
+                        "launch_fence_id": launch_fence_id,
+                        "reason_code": "mcp_job_id_missing",
+                        "message": message,
+                    },
+                    "indeterminate",
+                    reconcile=False,
+                )
+
+            external_ids = {
+                **((operation_record or {}).get("external_ids") or {}),
+                "crucible_mcp_job_id": mcp_job_id,
+                "crucible_idempotency_key": idempotency_key,
+                **(
+                    {"host_bindings_launch_fence_id": launch_fence_id}
+                    if launch_fence_id
+                    else {}
+                ),
+            }
+
+            if operation_guard and operation_owned:
+                assert operation_record is not None
+                try:
+                    operation_record = await operation_guard.transition(
+                        "external-id", operation_record, external_ids=external_ids
+                    )
+                except Exception:
+                    await operation_guard.terminalize(
+                        operation_record,
+                        "indeterminate",
+                        {
+                            "outcome": "indeterminate",
+                            "external_id_persist_failed": True,
+                            "known_external_ids": external_ids,
+                        },
+                    )
+                    await operation_guard.close()
+                    await pause_for_reconciliation(
+                        "MCP job identity could not be persisted"
+                    )
+                    return json.dumps(
+                        {
+                            **await record_key_evidence(),
+                            "status": "indeterminate",
+                            "operation_id": intent_key,
+                            "crucible_mcp_job_id": mcp_job_id,
+                            "launch_fence_id": launch_fence_id,
+                            "reason_code": "external_id_persistence_failed",
+                        }
+                    )
+            boundary_completed = True
+            return None
+
+        if harness_name == "crucible":
+            if not launch_fence_ticket_id:
+                # No ticket scope: nothing to fence, but the start
+                # boundary and its persistence still run.
+                final_payload = await run_crucible_start_boundary()
+                if final_payload is not None:
+                    return final_payload
+            else:
+                fence_operation_id = _crucible_launch_operation_id(
+                    ticket_id=launch_fence_ticket_id,
+                    record=record,
+                    validation_id=validation_id,
+                    scoped_intent=scoped_intent,
+                )
+                launch_fence_id = _host_bindings_launch_fence_id(
+                    launch_fence_ticket_id, fence_operation_id
+                )
                 if operation_guard and operation_owned:
                     assert operation_record is not None
+                    # Record the fence identity before the claim so a cancellation
+                    # or crash during the claim is still reconcilable.
                     operation_record = await operation_guard.transition(
                         "external-id",
                         operation_record,
                         external_ids={
                             **(operation_record.get("external_ids") or {}),
-                            "crucible_plan_handle": retry_handle,
-                            "crucible_idempotency_key": idempotency_key,
+                            "host_bindings_launch_fence_id": launch_fence_id,
                         },
                     )
-                plan_handle = retry_handle
-                registry_rejection, current_ticket = await refresh_launch_policy()
-                if registry_rejection is not None:
-                    if not await release_launch_fence():
-                        message = (
-                            "The first start attempt was definitively rejected as "
-                            "expired, but the launch fence could not be confirmed "
-                            "released. Verify no run was started, then POST "
-                            f"/api/v1/tickets/{launch_fence_ticket_id}/"
-                            "host-bindings/launch-fence/"
-                            f"{launch_fence_id}/reconcile-release with "
-                            "resolution=launch_not_started and a "
-                            "resolution_reference."
+                final_payload: str | None = None
+                fence_claim_in_flight = True
+                try:
+                    async with ticket_launch_fence(
+                        _ticket or {},
+                        operation_id=fence_operation_id,
+                        harness="crucible",
+                        ticket_id=launch_fence_ticket_id,
+                        validation_id=validation_id,
+                        claim=_claim_host_bindings_launch_fence,
+                        release=_release_host_bindings_launch_fence,
+                        retain_on_error=lambda _exc: (
+                            launch_attempted or start_response_received
+                        ),
+                    ) as fence_handle:
+                        fence_claim_in_flight = False
+                        final_payload = await run_crucible_start_boundary()
+                except HostBindingsLaunchFenceClaimRejected as exc:
+                    return await finish_execution(
+                        {
+                            "status": "rejected",
+                            "validation_id": validation_id,
+                            "launch_fence_id": fence_handle.launch_id
+                            if fence_handle is not None
+                            else launch_fence_id,
+                            "reason_code": "host_bindings_launch_fence_failed",
+                            "message": str(exc),
+                        },
+                        "fail",
+                    )
+                except HostBindingsLaunchFenceClaimUncertain as exc:
+                    message = launch_fence_claim_uncertain_message(
+                        launch_fence_ticket_id, exc.launch_id, reusable=True
+                    )
+                    await pause_for_reconciliation(message)
+                    return await finish_execution(
+                        {
+                            "status": "indeterminate",
+                            "validation_id": validation_id,
+                            "launch_fence_id": exc.launch_id,
+                            "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                            "message": message,
+                        },
+                        "indeterminate",
+                    )
+                except HostBindingsLaunchFenceReleaseUncertain as exc:
+                    fence_release_unconfirmed = True
+                    launch_fence_id = exc.launch_id
+                    if boundary_completed:
+                        # The job identity is durable and the start outcome is
+                        # known, so keep monitoring; finish_execution attaches the
+                        # fence-release reconcile guidance to the final result.
+                        pass
+                    elif launch_attempted or start_response_received:
+                        # The start outcome is known but its fence release is not;
+                        # report the job and reconcile guidance.
+                        return await finish_execution(
+                            {
+                                "status": "indeterminate",
+                                "harness": "crucible",
+                                "validation_id": validation_id,
+                                "crucible_idempotency_key": idempotency_key,
+                                "crucible_mcp_job_id": mcp_job_id,
+                                "launch_fence_id": exc.launch_id,
+                                "reason_code": str(exc),
+                                "message": (
+                                    "The MCP run response was decoded but launch "
+                                    f"fence {exc.launch_id} could not be confirmed "
+                                    "released. Verify the run outcome, then POST "
+                                    f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                    "host-bindings/launch-fence/"
+                                    f"{exc.launch_id}/reconcile-release with "
+                                    "resolution=launch_confirmed and the run ID as "
+                                    "resolution_reference."
+                                ),
+                            },
+                            "indeterminate",
+                            reconcile=True,
                         )
+                    else:
                         return await finish_execution(
                             {
                                 "status": "indeterminate",
                                 "validation_id": validation_id,
-                                "launch_fence_id": launch_fence_id,
-                                "reason_code": "host_bindings_launch_fence_release_uncertain",
-                                "message": message,
+                                "launch_fence_id": exc.launch_id,
+                                "reason_code": (
+                                    "host_bindings_launch_fence_release_uncertain"
+                                ),
+                                "message": (
+                                    "The start was stopped before launch, but launch "
+                                    f"fence {exc.launch_id} could not be confirmed "
+                                    "released. Verify no run was started, then POST "
+                                    f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                    "host-bindings/launch-fence/"
+                                    f"{exc.launch_id}/reconcile-release with "
+                                    "resolution=launch_not_started and a "
+                                    "resolution_reference."
+                                ),
                             },
                             "indeterminate",
                         )
-                    return await finish_execution(registry_rejection, "fail")
-                if current_ticket is not None:
-                    _ticket = current_ticket
-                if capability_rejection := (await reject_if_no_key_capability_lost()):
-                    return capability_rejection
-                raw_start = await start_crucible_run(plan_handle)
-            except BaseException:
-                if not launch_attempted and launch_fence_id:
-                    await asyncio.shield(release_launch_fence())
-                raise
-        start_result = decode_mcp_result(raw_start)
-        job = start_result.get("job")
-        mcp_job_id = job.get("mcp_job_id") if isinstance(job, dict) else ""
-        if not isinstance(mcp_job_id, str) or not mcp_job_id:
-            cleanup_ok = await release_launch_fence()
-            message = "MCP start succeeded but did not return a job identity."
-            if not cleanup_ok:
-                message += (
-                    f" Fence {launch_fence_id} could not be confirmed released; "
-                    "verify whether Crucible started the run before reconciling."
-                )
-            if cleanup_ok:
-                await pause_for_reconciliation(message)
-            return await finish_execution(
-                {
-                    "status": "indeterminate",
-                    "harness": "crucible",
-                    "validation_id": validation_id,
-                    "crucible_idempotency_key": idempotency_key,
-                    "launch_fence_id": launch_fence_id,
-                    "reason_code": "mcp_job_id_missing",
-                    "message": message,
-                },
-                "indeterminate",
-                reconcile=False,
-            )
-
-        external_ids = {
-            **((operation_record or {}).get("external_ids") or {}),
-            "crucible_mcp_job_id": mcp_job_id,
-            "crucible_idempotency_key": idempotency_key,
-            **(
-                {"host_bindings_launch_fence_id": launch_fence_id}
-                if launch_fence_id
-                else {}
-            ),
-        }
-
-        if operation_guard and operation_owned:
-            assert operation_record is not None
-            try:
-                operation_record = await operation_guard.transition(
-                    "external-id", operation_record, external_ids=external_ids
-                )
-            except Exception:
-                await operation_guard.terminalize(
-                    operation_record,
-                    "indeterminate",
-                    {
-                        "outcome": "indeterminate",
-                        "external_id_persist_failed": True,
-                        "known_external_ids": external_ids,
-                    },
-                )
-                await operation_guard.close()
-                await pause_for_reconciliation(
-                    "MCP job identity could not be persisted"
-                )
-                return json.dumps(
-                    {
-                        **await record_key_evidence(),
-                        "status": "indeterminate",
-                        "operation_id": intent_key,
-                        "crucible_mcp_job_id": mcp_job_id,
-                        "launch_fence_id": launch_fence_id,
-                        "reason_code": "external_id_persistence_failed",
-                    }
-                )
-
-        if launch_fence_id:
-            # The returned job identity is now durable. A lost DELETE response
-            # can be retried safely, and must not erase the known run ID.
-            await release_launch_fence()
+                finally:
+                    if fence_handle is not None:
+                        fence_release_unconfirmed = fence_handle.release_unconfirmed
+                        if not fence_handle.held:
+                            launch_fence_id = None
+                if final_payload is not None:
+                    return final_payload
 
         response: dict[str, Any] = {
             "status": "running",
@@ -8028,25 +8177,9 @@ async def execute_benchmark(
                 "indeterminate",
                 reconcile=True,
             )
-        if launch_fence_id and not await release_launch_fence():
-            message = (
-                "Crucible start_run was not confirmed as attempted, but launch "
-                f"fence {launch_fence_id} could not be confirmed released. "
-                "Verify that no run started, then POST "
-                f"/api/v1/tickets/{launch_fence_ticket_id}/host-bindings/"
-                f"launch-fence/{launch_fence_id}/reconcile-release with "
-                "resolution=launch_not_started and a resolution_reference."
-            )
-            return await finish_execution(
-                {
-                    "status": "indeterminate",
-                    "validation_id": validation_id,
-                    "launch_fence_id": launch_fence_id,
-                    "reason_code": "host_bindings_launch_fence_release_uncertain",
-                    "message": message,
-                },
-                "indeterminate",
-            )
+        # A fence still held at this point was retained deliberately (an
+        # indeterminate launch or an unconfirmed release); the manager already
+        # released or reported it, so do not release it here.
         return await finish_execution(
             {
                 "status": "failed",

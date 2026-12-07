@@ -302,3 +302,80 @@ async def test_plugin_input_is_staged_with_stdin_not_a_heredoc(monkeypatch):
     assert ";" not in staging[0]["command"]
     assert "`" not in staging[0]["command"]
     assert all("<<" not in call["command"] for call in ssh.calls)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_plugin_executions_allow_exactly_one(monkeypatch):
+    """Two identical plugin executions: the second fails closed at the fence."""
+    import asyncio
+
+    import agents.benchmark.arcaflow_plugin_server as plugin
+    import agents.server_utils as server_utils
+    from tests.conftest import InMemoryLaunchFenceClient, MockSSHExecutor, SSHResult
+
+    ticket = {
+        "id": "PERF-PLUGIN-CONCURRENT",
+        "custom_fields": {
+            "directives": {"harness": "arcaflow-plugins"},
+            "assigned_hardware_ips": {"controller": "10.0.0.10"},
+        },
+    }
+    podman_started = asyncio.Event()
+    allow_release = asyncio.Event()
+    podman_runs = 0
+
+    class BlockingPluginSSH(MockSSHExecutor):
+        async def run(self, host, command, timeout=300, mutating=None, **kwargs):
+            nonlocal podman_runs
+            if "podman" in command:
+                podman_runs += 1
+                podman_started.set()
+                await allow_release.wait()
+                return SSHResult(exit_code=0, stdout="schema: ok")
+            return await super().run(
+                host, command, timeout=timeout, mutating=mutating, **kwargs
+            )
+
+    ssh = BlockingPluginSSH()
+
+    async def fetch_ticket(_ticket_id: str | None = None) -> dict:
+        return ticket
+
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(plugin, "_initialized", True)
+    monkeypatch.setattr(plugin, "_ssh", ssh)
+    monkeypatch.setattr(plugin, "_ticket", ticket)
+    monkeypatch.setattr(plugin, "fetch_ticket", fetch_ticket)
+    monkeypatch.setattr(server_utils, "fetch_ticket", fetch_ticket)
+    InMemoryLaunchFenceClient.reset()
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+
+    def execute():
+        return plugin.execute_arcaflow_plugin(
+            "quay.io/arcalot/arcaflow-plugin-fio:latest",
+            "run",
+            {"size": "1M"},
+            host="10.0.0.10",
+        )
+
+    first = asyncio.create_task(execute())
+    waiter = asyncio.create_task(podman_started.wait())
+    done, _ = await asyncio.wait(
+        {waiter, first}, timeout=5, return_when=asyncio.FIRST_COMPLETED
+    )
+    assert podman_started.is_set(), first.result() if first in done else "no start"
+    await asyncio.gather(waiter, return_exceptions=True)
+
+    second = json.loads(await execute())
+    assert second["status"] == "rejected"
+    assert second["reason_code"] == "host_bindings_launch_fence_failed"
+    assert "reconcile-release" in second["message"]
+    assert podman_runs == 1
+    assert len(InMemoryLaunchFenceClient.fences) == 1
+
+    allow_release.set()
+    first_result = json.loads(await asyncio.wait_for(first, timeout=10))
+    assert first_result.get("plugin_image")
+    assert InMemoryLaunchFenceClient.fences == {}

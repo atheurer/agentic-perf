@@ -389,3 +389,36 @@ class TestHarnessRemovalProvenance:
         cleanup.assert_not_awaited()
         comment = agent._add_comment.call_args[0][1]
         assert "user-provided" in comment
+
+
+def test_legacy_null_directives_do_not_break_resource_selection():
+    """A persisted ``directives: null`` must read as 'no directives'."""
+    from agents.resource.agent import _auto_reservation_selection
+
+    ticket = {
+        "custom_fields": {
+            "directives": None,
+            "quads": {"hostnames": ["cloud01-host01"]},
+        }
+    }
+
+    selection = _auto_reservation_selection("quads", ticket)
+
+    assert selection["hostnames"] == ["cloud01-host01"]
+    assert selection["wipe"] is False
+
+
+def test_legacy_null_directives_do_not_break_resource_prompt():
+    from agents.resource.agent import ResourceAgent
+
+    agent = ResourceAgent.__new__(ResourceAgent)
+    ticket = {
+        "id": "PERF-NULL-DIRECTIVES",
+        "summary": "legacy",
+        "description": "legacy ticket",
+        "custom_fields": {"directives": None},
+    }
+
+    prompt = agent._system_prompt(ticket)
+
+    assert prompt

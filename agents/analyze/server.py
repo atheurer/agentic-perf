@@ -228,7 +228,7 @@ async def search_tickets(
         if status and t.get("status") != status:
             continue
         cf = t.get("custom_fields", {})
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         ticket_harness = directives.get("harness", "")
         # Normalize aliases so searches match across the
         # 'arcaflow' / 'arcaflow-plugins' boundary.
