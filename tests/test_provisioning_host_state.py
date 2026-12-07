@@ -900,12 +900,11 @@ def test_ban_cpu_verification_requires_declared_irq_cpus() -> None:
     values = {"irqbalance_state": "active", "banned_cpus": [2], "config_cpus": [2]}
     record = dict(
         verification(),
-        _parsed_at=VERIFY_AT,
         verified_elements=list(values),
         element_values=values,
     )
     assert (
-        hs._verification_failure(record, BOOT_B, {"irqbalance_mode": "ban_cpu"})
+        hs.verification_failure(record, BOOT_B, {"irqbalance_mode": "ban_cpu"})
         == "ban_cpu requires declared IRQ CPUs"
     )
 
@@ -988,3 +987,54 @@ def test_coalesce_aliases_compare_canonical_values() -> None:
     ) == {"rx_frames_low": 1}
     with pytest.raises(ValueError, match="conflicting"):
         hs.canonical_value("coalesce", {"rx_frame_low": 2, "rx_frames_low": 1})
+
+
+def test_pending_verification_survives_store_restart(tmp_path) -> None:
+    from uuid import UUID
+
+    from state_store.store import TicketStore
+    from tests.test_kernel_change_approval import _claimed_store
+
+    store, ticket, session, claim = _claimed_store(tmp_path)
+    key = hs.contract_field(HOST)
+    evidence = hs.evidence_field(HOST, "eno1")
+    entry = {"elements": {"qdisc": "pfifo_fast"}}
+    contract = {
+        "version": 2,
+        "host": HOST,
+        "complete": True,
+        "interfaces": {"eno1": entry},
+    }
+    fence = {"session_id": UUID(session), "epoch": 1, "claim_id": claim}
+    store.update_fields(
+        ticket.id,
+        {key: contract},
+        expected_contract_versions={key: 0},
+        append_evidence={evidence: verification()},
+        **fence,
+    )
+    transition = {"hosts": {HOST: host_record()}}
+    assert (
+        hs.gate_for_transition(
+            transition, [HOST], store.get_ticket(ticket.id).custom_fields
+        )[HOST]["action"]
+        == hs.OK
+    )
+    store.update_fields(
+        ticket.id,
+        {
+            key: {
+                **contract,
+                "interfaces": {"eno1": {**entry, "pending_verification": True}},
+            }
+        },
+        expected_contract_versions={key: 1},
+        **fence,
+    )
+    restored = TicketStore(persist_dir=tmp_path).get_ticket(ticket.id).custom_fields
+    assert restored[evidence]["records"][-1]["ok"]
+    decision = hs.gate_for_transition(transition, [HOST], restored)[HOST]
+    assert (
+        decision["action"] == hs.HOLD
+        and "eno1: pending verification" in decision["reason"]
+    )

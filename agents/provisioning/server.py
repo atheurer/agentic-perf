@@ -5145,6 +5145,8 @@ async def _apply_interface_qdisc(
         result["error"] = _qdisc_diagnostic(
             f"{operation}: {str(exc) or type(exc).__name__}"
         )
+        if result["root_recreation_state"] != "not_attempted":
+            result["mutation_state"] = "unknown"
         if result["root_recreation_state"] == "unknown":
             # A transport failure can follow a successful remote mutation.
             # A snapshot aids recovery but cannot prove who changed the root.
@@ -5216,6 +5218,7 @@ async def _apply_interface_qdisc(
             f"tc qdisc readback {interface}: {str(exc) or type(exc).__name__}"
         )
     if errors:
+        result["mutation_state"] = "unknown"
         result["error"] = _qdisc_diagnostic("; ".join(errors))
     else:
         result["ok"] = True
@@ -5271,6 +5274,7 @@ async def _tune_tcp_one(
             "status": "error",
             "sysctls": {},
             "tc_qdisc": tc_result,
+            **({"mutation_state": "unknown"} if "mutation_state" in tc_result else {}),
             "errors": [tc_result["error"]],
         }
 
@@ -7739,6 +7743,8 @@ async def _declare_tuning_interfaces(
                     "source": source,
                     "elements": elements,
                 }
+                if source == "tune_hosts":
+                    interfaces[iface]["pending_verification"] = True
             notes[key].extend((warnings_by_host or {}).get(host, []))
         previous = contract_records_by_host(fields)
         for host, interfaces in declarations.items():
@@ -7789,6 +7795,15 @@ async def _declare_tuning_interfaces(
                 )
                 if "field" not in response:
                     saved = response["custom_fields"]
+                    if source == "tune_hosts" and any(
+                        saved[contract_field(host)]["interfaces"][iface].get(
+                            "pending_verification"
+                        )
+                        is not True
+                        for host, requested in declarations.items()
+                        for iface in requested
+                    ):
+                        raise ValueError("store did not confirm pending verification")
                     if saved_revisions is not None:
                         saved_revisions.update(
                             (key, saved[key]["revision"]) for key in updates
@@ -7853,6 +7868,7 @@ async def _record_tuning_verification(
     expected: dict[str, Any] | None,
     *,
     applied_revisions: dict[str, int] | None = None,
+    enrich_topology: bool = False,
 ) -> bool:
     """Append ticket evidence and, when present, the active kernel step's audit."""
     from agents.provisioning.kernel import (
@@ -7893,25 +7909,27 @@ async def _record_tuning_verification(
         )
         key = evidence_field(host, interface)
         cf = ticket["custom_fields"]
-        if applied_revisions is None:
+        if applied_revisions is None or not (record["ok"] or enrich_topology):
             await _patch_tuning_fields(ticket_id, {}, append_evidence={key: record})
         else:
-            # Bind enrichment to the pre-apply declaration. A stale apply must
-            # never restore an interface that a concurrent declaration retired.
+            # Bind proof to the revision observed before apply/readback. A stale
+            # verification must never release a newer declaration's hold.
             field = contract_field(host)
             contract = cf[field]
-            entry = contract["interfaces"][interface]
+            entry = dict(contract["interfaces"][interface])
+            if enrich_topology:
+                entry["elements"] = contract_elements(expected)
             update = {
                 **{
                     k: contract[k]
                     for k in ("version", "host", "complete", "updated_by", "warnings")
                 },
-                "interfaces": {
-                    interface: {**entry, "elements": contract_elements(expected)}
-                },
+                "interfaces": {interface: entry},
                 "replace": False,
                 "updated_at": utc_timestamp(),
-                "reason": "record applied qdisc topology",
+                "reason": "record applied qdisc topology"
+                if enrich_topology
+                else "verify pending tuning",
             }
             response = await _patch_tuning_fields(
                 ticket_id,
@@ -7926,7 +7944,7 @@ async def _record_tuning_verification(
         logger.warning("Could not record tuning verification for %s: %s", host, exc)
         error = (
             "Topology contract write failed; retry tune_hosts."
-            if applied_revisions is not None
+            if enrich_topology
             else "Evidence write failed; retry verification."
         )
         result.update(all_ok=False, evidence_recorded=False, error=error)
@@ -8000,6 +8018,12 @@ async def verify_host_tuning(
     re-identified by name across boots, and per-queue qdisc leaves are checked
     on multiqueue devices instead of only the `mq` root."""
     await _ensure_init()
+    fields = _call_fields()
+    canonical = canonical_host(host, fields)
+    contract = contract_records_by_host(fields).get(canonical, {})
+    revisions = None
+    if contract.get("interfaces", {}).get(interface, {}).get("pending_verification"):
+        revisions = {contract_field(canonical): contract["revision"]}
     try:
         result = await _verify_host_tuning_one(host, interface, expected)
     except ValueError as exc:
@@ -8010,7 +8034,7 @@ async def verify_host_tuning(
             }
         )
     if expected:
-        await _record_tuning_verification(result, expected)
+        await _record_tuning_verification(result, expected, applied_revisions=revisions)
     return json.dumps(_sanitize_host_result(result))
 
 
@@ -8222,10 +8246,23 @@ async def tune_hosts(
         declarations[host][iface] = expected
 
     verifiable = {}
+    replace = replace_contract
     for host, interfaces in declarations.items():
         for iface, expected in interfaces.items():
             if expected:
                 verifiable.setdefault(host, {})[iface] = expected
+            elif ticket_id:
+                # An unverified-only mutation still invalidates any existing proof.
+                prior = stored.get(canonical_host(host, fields), {}).get(iface, {})
+                if not prior.get("elements"):
+                    return json.dumps(
+                        {
+                            "evidence_recorded": False,
+                            "error": f"{host}/{iface}: include a verifiable setting before tuning",
+                        }
+                    )
+                replace = False
+                verifiable.setdefault(host, {})[iface] = prior["elements"]
             elif not await _interface_exists(host, iface):
                 return json.dumps(
                     {
@@ -8242,14 +8279,14 @@ async def tune_hosts(
             verifiable,
             source="tune_hosts",
             reason="apply requested host tuning",
-            replace=replace_contract,
+            replace=replace,
             remove_interfaces=remove_interfaces,
             warnings_by_host=warnings_by_host,
             saved_revisions=saved_revisions,
             fields=fields,
             resolved=resolved,
         )
-        if declaration.get("error"):
+        if declaration.get("evidence_recorded") is False:
             declaration["error"] = _qdisc_diagnostic(str(declaration["error"]))
             return json.dumps(declaration)
         declaration_warnings = declaration["warnings"]
@@ -8468,7 +8505,8 @@ async def tune_hosts(
             await _record_tuning_verification(
                 r,
                 expected,
-                applied_revisions=saved_revisions if qdisc_verified else None,
+                applied_revisions=saved_revisions,
+                enrich_topology=qdisc_verified,
             )
             if not r.get("all_ok"):
                 errors.append(
@@ -8500,10 +8538,14 @@ async def tune_hosts(
             except Exception as exc:
                 errors.append(_diagnostic_text(str(exc) or type(exc).__name__))
                 result = {"status": "error", "steps": steps, "errors": errors}
-            if ticket_id and any(
-                payload.get("mutation_state") == "unknown"
-                for step in steps
-                for payload in step.values()
+            if (
+                ticket_id
+                and (_call_ticket.get() or {}).get("status") == "awaiting_provision"
+                and any(
+                    payload.get("mutation_state") == "unknown"
+                    for step in steps
+                    for payload in step.values()
+                )
             ):
                 target = targets[index]
                 host, iface = target["host"], target["interface"]

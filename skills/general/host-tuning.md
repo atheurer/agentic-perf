@@ -341,6 +341,14 @@ under `interfaces` in parsed specs or applied configuration, even for ambiguous
 values. The gate enforces the declared settings on every declared NIC. Resolve
 ticket prose, interface names and free-form values when making the declaration.
 
+Before changing a ticketed interface, `tune_hosts` marks it pending verification
+in the same ticket write that declares its settings. A failed declaration stops
+the apply. For a ticketed ring or offload change, include a verifiable setting
+or use an interface with an existing contract to recheck. While pending, the
+gate holds even with a pass on the current boot.
+After an interrupted apply or evidence write, run `verify_host_tuning` with the
+full interface contract. Recording a successful verification clears the hold.
+
 For a rename, declare the new name and pass the old one in `remove_interfaces`.
 Replacement retains omitted NICs with passing target-boot evidence. Check
 declaration warnings for retired verified settings or interfaces. The runner

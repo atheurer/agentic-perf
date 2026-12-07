@@ -9316,3 +9316,228 @@ def test_hard_budget_preserves_failed_check_reason() -> None:
     assert "hard" in bounded["truncated"]
     assert "irq" in bounded["checks"] and "affinity drift" in bounded["checks"]
     assert len(json.dumps(bounded).encode()) <= _HOST_RESULT_BYTES_LIMIT
+
+
+@pytest.mark.parametrize(
+    "failure", ["partial_leaf", "flatten", "recreation", "readback"]
+)
+async def test_failed_qdisc_reapply_invalidates_same_boot_pass(
+    qdisc_ticket, failure: str
+) -> None:
+    from agents.provisioning.host_state import (
+        contract_field,
+        evidence_field,
+        gate_for_ticket,
+    )
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    boot = "11111111-1111-1111-1111-111111111111"
+    fields["kernel_transitions"] = {"1": {"hosts": {host: {"post_boot_id": boot}}}}
+    target = {**pair, "qdisc": "fq"}
+    assert (await handlers["tune_hosts"](targets=[target]))["results"][host][
+        "status"
+    ] == "ok"
+    assert gate_for_ticket(fields, 1)[host]["action"] == "ok"
+
+    original = ssh._results["tc qdisc show"]
+    if failure == "recreation":
+        ssh._results["tc qdisc show"] = SSHResult(
+            stdout=original.stdout.replace("8001: root", "0: root").replace(
+                "parent 8001:", "parent :"
+            )
+        )
+    if failure == "flatten":
+        target["preserve_multiqueue"] = False
+    run = ssh.run
+    writes = []
+
+    async def interrupt(host: str, command: str, **kwargs) -> SSHResult:
+        if command.startswith("tc qdisc replace"):
+            writes.append(command)
+            if failure in {"flatten", "recreation"} or (
+                failure == "partial_leaf" and len(writes) == 2
+            ):
+                raise ConnectionError("lost qdisc reply")
+        if failure == "readback" and writes and command.startswith("tc qdisc show"):
+            raise ConnectionError("lost readback")
+        return await run(host, command, **kwargs)
+
+    ssh.run = interrupt
+    tuned = (await handlers["tune_hosts"](targets=[target]))["results"][host]
+    assert tuned["status"] == "error"
+    step = tuned["steps"][0]["tune_tcp"]
+    assert step["mutation_state"] == "unknown"
+    tc = step["tc_qdisc"]
+    if failure == "partial_leaf":
+        assert tc["changed_parents"] == ["8001:1"] and len(writes) == 2
+    elif failure == "recreation":
+        assert tc["root_recreation_state"] == "unknown" and " root handle " in writes[0]
+    elif failure == "flatten":
+        assert " root fq " in writes[0]
+    else:
+        assert tc["changed_parents"] == ["8001:1", "8001:2"]
+    history = fields[evidence_field(host, iface)]["records"]
+    assert [r["ok"] for r in history] == [True, False]
+    assert history[-1]["boot_id"] == boot and history[-1]["failed"] == [
+        "mutation_state:unknown"
+    ]
+    assert gate_for_ticket(fields, 1)[host]["action"] == "hold"
+
+    ssh.run = run
+    ssh._results["tc qdisc show"] = original
+    entry = fields[contract_field(host)]["interfaces"][iface]
+    partial = await handlers["verify_host_tuning"](**pair, expected={"qdisc": "fq"})
+    assert partial["all_ok"] and partial["evidence_recorded"]
+    assert fields[contract_field(host)]["interfaces"][iface]["pending_verification"]
+    expected = entry["elements"]
+    checked = await handlers["verify_host_tuning"](**pair, expected=expected)
+    assert checked["all_ok"] and gate_for_ticket(fields, 1)[host]["action"] == "ok"
+
+
+async def test_store_outage_after_channel_write_holds_until_proof_commits(
+    qdisc_ticket, monkeypatch
+) -> None:
+    from agents.provisioning import server
+    from agents.provisioning.host_state import (
+        contract_field,
+        evidence_field,
+        gate_for_ticket,
+    )
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    fields["kernel_transitions"] = {
+        "1": {"hosts": {host: {"post_boot_id": "11111111-1111-1111-1111-111111111111"}}}
+    }
+    request = [{**pair, "channels": 4}]
+    expected = {"channels": 4}
+    ssh._results["ethtool -l"] = SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE)
+    await handlers["tune_hosts"](targets=request)
+    assert gate_for_ticket(fields, 1)[host]["action"] == "ok"
+    run, patch = ssh.run, server._patch_tuning_fields
+    attempts = []
+
+    async def interrupted(host: str, command: str, **kwargs) -> SSHResult:
+        if command.startswith("ethtool -L"):
+            assert gate_for_ticket(fields, 1)[host]["action"] == "hold"
+            attempts.append(command)
+            raise ConnectionError("reply lost")
+        return await run(host, command, **kwargs)
+
+    async def store_outage(ticket_id: str, updates: dict, **operations) -> dict:
+        if operations.get("append_evidence"):
+            attempts.append("evidence append")
+            raise ValueError("store unavailable")
+        return await patch(ticket_id, updates, **operations)
+
+    ssh.run = interrupted
+    ssh._results["ethtool -l"] = SSHResult(stdout=ETHTOOL_L_ONE_QUEUE)
+    monkeypatch.setattr(server, "_patch_tuning_fields", store_outage)
+    failed = await handlers["tune_hosts"](targets=request)
+    assert failed.is_error and "Evidence write failed" in failed.content[0].text
+    assert len(attempts) == 2 and attempts[-1] == "evidence append"
+    history = fields[evidence_field(host, iface)]["records"]
+    assert len(history) == 1 and history[0]["ok"]
+    assert gate_for_ticket(fields, 1)[host]["action"] == "hold"
+
+    # An ordinary declaration and a passing read with a failed append both
+    # leave the old pass unusable.
+    await handlers["declare_tuning_contract"](
+        host=host, interfaces={iface: expected}, reason="redeclare"
+    )
+    ssh._results["ethtool -l"] = SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE)
+    checked = await handlers["verify_host_tuning"](**pair, expected=expected)
+    assert checked.is_error and "Evidence write failed" in checked.content[0].text
+    assert gate_for_ticket(fields, 1)[host]["action"] == "hold"
+    monkeypatch.setattr(server, "_patch_tuning_fields", patch)
+    checked = await handlers["verify_host_tuning"](**pair, expected=expected)
+    assert checked["all_ok"] and checked["evidence_recorded"]
+    assert (
+        "pending_verification" not in fields[contract_field(host)]["interfaces"][iface]
+    )
+    assert gate_for_ticket(fields, 1)[host]["action"] == "ok"
+
+
+@pytest.mark.parametrize("failure", ["write_error", "missing_marker"])
+async def test_unconfirmed_pending_marker_prevents_mutation(
+    qdisc_ticket, monkeypatch, failure: str
+) -> None:
+    from agents.provisioning import server
+
+    handlers, ssh, pair, _ = qdisc_ticket
+
+    async def failed_declaration(ticket_id: str, updates: dict, **operations) -> dict:
+        if failure == "write_error":
+            raise ConnectionError("store unavailable")
+        for contract in updates.values():
+            contract["revision"] = 1
+            contract["interfaces"][pair["interface"]].pop("pending_verification")
+        return {"custom_fields": updates}
+
+    monkeypatch.setattr(server, "_patch_tuning_fields", failed_declaration)
+    result = await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    assert result.is_error
+    assert [call["command"] for call in ssh.calls] == ["ip link show dev eno1"]
+
+
+async def test_unverified_only_ticket_mutation_requires_contract(qdisc_ticket) -> None:
+    from agents.provisioning.host_state import contract_field
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    request = [{**pair, "offloads": {"gro": "off"}}]
+    rejected = await handlers["tune_hosts"](targets=request)
+    assert (
+        rejected.is_error and "include a verifiable setting" in rejected.content[0].text
+    )
+    assert not ssh.calls
+    await handlers["declare_tuning_contract"](
+        host=pair["host"],
+        interfaces={pair["interface"]: {"channels": 4}},
+        reason="channels",
+    )
+    run = ssh.run
+    observed = []
+
+    async def check_pending(host: str, command: str, **kwargs) -> SSHResult:
+        if command.startswith("ethtool -K"):
+            observed.append(
+                fields[contract_field(host)]["interfaces"][pair["interface"]][
+                    "pending_verification"
+                ]
+            )
+        return await run(host, command, **kwargs)
+
+    ssh.run = check_pending
+    ssh._results["ethtool -l"] = SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE)
+    tuned = await handlers["tune_hosts"](targets=request)
+    assert observed == [True]
+    assert tuned["results"][pair["host"]]["status"] == "ok"
+
+
+async def test_verify_cannot_clear_redeclared_pending_interface(
+    qdisc_ticket, monkeypatch
+) -> None:
+    from agents.provisioning import server
+    from agents.provisioning.host_state import contract_field
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    host, iface = pair["host"], pair["interface"]
+    ssh._results["tc qdisc replace"] = SSHResult(exit_code=255)
+    await handlers["tune_hosts"](targets=[{**pair, "qdisc": "fq"}])
+    verify = server._verify_host_tuning_one
+
+    async def racing_verify(*args, **kwargs) -> dict:
+        result = await verify(*args, **kwargs)
+        assert result["all_ok"]
+        await handlers["declare_tuning_contract"](
+            host=host,
+            interfaces={iface: {"qdisc": "fq"}},
+            reason="redeclare during readback",
+        )
+        return result
+
+    monkeypatch.setattr(server, "_verify_host_tuning_one", racing_verify)
+    checked = await handlers["verify_host_tuning"](**pair, expected={"qdisc": "fq"})
+    assert checked.is_error and "Evidence write failed" in checked.content[0].text
+    assert fields[contract_field(host)]["interfaces"][iface]["pending_verification"]

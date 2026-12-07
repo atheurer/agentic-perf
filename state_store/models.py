@@ -53,6 +53,7 @@ def apply_tuning_updates(
         retained_interfaces,
         target_boot_evidence,
         validate_contract_interfaces,
+        verification_failure,
     )
 
     evidence_updates = {}
@@ -138,6 +139,14 @@ def apply_tuning_updates(
             old, interfaces, replace=not merge, remove=remove, evidence=evidence
         )
         entry["interfaces"] = validate_contract_interfaces({**retained, **interfaces})
+        for nic, item in entry["interfaces"].items():
+            if old.get(nic, {}).get("pending_verification"):
+                # A redeclaration (or failed proof) cannot release an apply hold.
+                proof = append_evidence.get(evidence_field(host, nic), {})
+                if verification_failure(proof, proof.get("boot_id"), item["elements"]):
+                    item["pending_verification"] = True
+                else:
+                    item.pop("pending_verification", None)
         if previous:
             entry["previous"] = {k: v for k, v in previous.items() if k != "previous"}
             interfaces = {nic: entry["interfaces"][nic] for nic in interfaces}

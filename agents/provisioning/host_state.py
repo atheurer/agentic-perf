@@ -766,7 +766,7 @@ def _covers(values: dict, key: str, wanted: Any) -> bool:
     return key in values and _canonical_equal(key, values[key], wanted, stored=True)
 
 
-def _verification_failure(verify: dict, target: str, required: dict) -> str:
+def verification_failure(verify: dict, target: str | None, required: dict) -> str:
     if not valid_boot_id(verify.get("boot_id")):
         return "cannot prove boot identity"
     if verify["boot_id"] != target:
@@ -776,7 +776,7 @@ def _verification_failure(verify: dict, target: str, required: dict) -> str:
     values = verify.get("element_values")
     elements = verify.get("verified_elements")
     if (
-        not verify["_parsed_at"]
+        not parse_timestamp(verify.get("at"))
         or not isinstance(values, dict)
         or not isinstance(elements, list)
         or not all(isinstance(e, str) for e in elements)
@@ -871,10 +871,12 @@ def tuning_gate(
                 failures.append(str(exc))
                 interfaces = {}
             for iface, entry in interfaces.items():
+                if entry.get("pending_verification"):
+                    failures.append(f"{iface}: pending verification after tuning")
                 elements = entry["elements"]
                 verify = latest.get(host, {}).get(iface)
                 failure = (
-                    _verification_failure(verify, target, elements)
+                    verification_failure(verify, target, elements)
                     if verify
                     else "no verification recorded on target boot"
                 )
