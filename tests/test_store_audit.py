@@ -332,7 +332,11 @@ def _create_malformed_pending_ticket(client) -> str:
     store = client.app.state.store
     ticket = store._tickets[ticket_id]
     ticket.custom_fields["approval_requests"] = {
-        approval_id: {"audit_pending": {"audit": {"attributes": "broken"}}}
+        approval_id: {
+            "ticket_id": ticket_id,
+            "approval_request_id": approval_id,
+            "audit_pending": {"audit": {"attributes": "broken"}},
+        }
     }
     store._persist_ticket(ticket)
     return ticket_id
@@ -483,8 +487,11 @@ class TestAuditEndpoint:
         _assert_binding_conflict(client.get("/api/v1/tickets/since/0"))
 
     @pytest.mark.parametrize("missing", [False, True], ids=["blank", "missing"])
+    @pytest.mark.parametrize(
+        "broken_marker", [False, True], ids=["valid-audit", "broken-audit"]
+    )
     def test_pending_marker_requires_outer_ticket_id(
-        self, client: TestClient, missing: bool
+        self, client: TestClient, missing: bool, broken_marker: bool
     ) -> None:
         store = client.app.state.store
         ticket = store.create_ticket(
@@ -501,12 +508,17 @@ class TestAuditEndpoint:
             "execution_intent_digest": "b" * 64,
             "audit_pending": {"audit": audit.model_dump(mode="json")},
         }
+        if broken_marker:
+            entry["audit_pending"]["audit"]["attributes"] = "broken"
         if not missing:
             entry["ticket_id"] = ""
         stored = store._tickets[ticket.id]
         stored.custom_fields["approval_requests"] = {key: entry}
         store._persist_ticket(stored)
 
+        persisted = store._persist_dir / f"{ticket.id}.json"
+        before = persisted.read_bytes()
+        snapshot = stored.model_copy(deep=True)
         path = f"/api/v1/tickets/{ticket.id}"
         resolution = ResolveApprovalRequest(decision="cancelled")
         for response in (
@@ -521,6 +533,22 @@ class TestAuditEndpoint:
             store.resolve_approval_request(
                 ticket.id, key, resolution, resolved_by="user"
             )
+
+        stop = client.post("/api/v1/stop-all", json={"mode": "hard"})
+        assert stop.status_code == 200
+        assert stop.json() == {
+            "affected": [],
+            "count": 0,
+            "skipped": [
+                {
+                    "id": ticket.id,
+                    "reason": "malformed_approval",
+                    "approval_request_id": key,
+                }
+            ],
+        }
+        assert store._tickets[ticket.id] == snapshot
+        assert persisted.read_bytes() == before
 
     def test_malformed_pending_marker_stays_listable(self, client):
         ticket_id = _create_malformed_pending_ticket(client)

@@ -884,7 +884,7 @@ def cmd_stop_all(args: argparse.Namespace) -> None:
         total = r.json().get("total", 0)
         label = "hard-stop" if args.hard else "stop"
         confirm = input(
-            f"Request a {label} for dispatchable tickets ({total} total). Continue? [y/N] "
+            f"Request a {label} for dispatchable tickets ({total} tickets in store). Continue? [y/N] "
         )
         if confirm.lower() not in ("y", "yes"):
             print("Cancelled.")
@@ -897,7 +897,7 @@ def cmd_stop_all(args: argparse.Namespace) -> None:
     data = r.json()
     count = data.get("count", 0)
     label = "Hard stop" if args.hard else "Graceful stop"
-    print(f"{label} requested for {count} active ticket(s).")
+    print(f"{label} requested for {count} dispatchable ticket(s).")
     skipped = data.get("skipped", [])
     if skipped:
         print("Warning: the following tickets were NOT stopped:")

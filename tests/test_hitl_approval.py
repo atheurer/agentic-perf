@@ -555,7 +555,11 @@ def test_get_ticket_preserves_marker_bound_to_another_identity(
         else:
             envelope["attributes"][field] = "other-approval"
         ticket.custom_fields["approval_requests"] = {
-            approval_id: {"audit_pending": pending}
+            approval_id: {
+                "ticket_id": ticket.id,
+                "approval_request_id": approval_id,
+                "audit_pending": pending,
+            }
         }
         store._persist_ticket(ticket)
 

@@ -105,15 +105,14 @@ class ApprovalEnvelopeBindingError(RuntimeError):
 def approval_audit_envelopes(
     approval: dict, approval_id: str, ticket_id: str
 ) -> dict[str, TraceEventV1]:
-    malformed_field = None
     for field, expected in (
         ("ticket_id", ticket_id),
         ("approval_request_id", approval_id),
     ):
         value = approval.get(field)
         if not isinstance(value, str) or not value.strip():
-            malformed_field = field
-        elif value != expected:
+            raise MalformedApprovalIdentityError(ticket_id, approval_id, field)
+        if value != expected:
             raise ApprovalEnvelopeBindingError(ticket_id, approval_id, "outer", field)
     pending = approval.get("audit_pending", {})
     if not isinstance(pending, dict) or not all(
@@ -146,8 +145,6 @@ def approval_audit_envelopes(
             if value == expected:
                 continue
             raise ApprovalEnvelopeBindingError(ticket_id, approval_id, kind, field)
-    if malformed_field is not None:
-        raise MalformedApprovalIdentityError(ticket_id, approval_id, malformed_field)
     return events
 
 

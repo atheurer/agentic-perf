@@ -448,7 +448,7 @@ def test_stop_all_reports_skipped_tickets(
         )
         cli.main()
 
-    expected = ["Hard stop requested for 1 active ticket(s)."]
+    expected = ["Hard stop requested for 1 dispatchable ticket(s)."]
     if include_skipped:
         expected.extend(
             [
@@ -458,3 +458,24 @@ def test_stop_all_reports_skipped_tickets(
             ]
         )
     assert capsys.readouterr().out.splitlines() == expected
+
+
+def test_stop_all_confirmation_labels_store_total(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == "/api/v1/health"
+        return httpx.Response(200, json={"total": 5})
+
+    def decline(prompt: str) -> str:
+        assert "5 tickets in store" in prompt
+        return "n"
+
+    with httpx.Client(
+        base_url="http://store", transport=httpx.MockTransport(handle)
+    ) as client:
+        monkeypatch.setattr(cli, "get_client", lambda args: (client, "http://store"))
+        monkeypatch.setattr("builtins.input", decline)
+        monkeypatch.setattr(sys, "argv", ["agentic-perf", "stop-all"])
+        cli.main()
