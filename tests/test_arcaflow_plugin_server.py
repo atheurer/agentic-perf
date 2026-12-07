@@ -401,7 +401,7 @@ async def test_concurrent_identical_plugin_executions_allow_exactly_one(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "outcome", ["spawn-error", "cancel", "lost", "failed", "success"]
+    "outcome", ["spawn-error", "spawn-cancel", "cancel", "lost", "failed", "success"]
 )
 async def test_local_plugin_fence(
     monkeypatch: pytest.MonkeyPatch, outcome: str
@@ -442,6 +442,8 @@ async def test_local_plugin_fence(
     spawn = AsyncMock(return_value=child)
     if outcome == "spawn-error":
         spawn.side_effect = FileNotFoundError
+    elif outcome == "spawn-cancel":
+        spawn.side_effect = asyncio.CancelledError
     elif outcome == "cancel":
         running = asyncio.Event()
         stopped = asyncio.Event()
@@ -460,9 +462,10 @@ async def test_local_plugin_fence(
     call = plugin.execute_arcaflow_plugin(
         "quay.io/arcalot/arcaflow-plugin-fio:latest", "run", {}, host="localhost"
     )
-    if outcome in {"spawn-error", "cancel", "lost"}:
+    if outcome in {"spawn-error", "spawn-cancel", "cancel", "lost"}:
         error_type = {
             "spawn-error": FileNotFoundError,
+            "spawn-cancel": asyncio.CancelledError,
             "cancel": asyncio.CancelledError,
             "lost": RuntimeError,
         }[outcome]
@@ -478,6 +481,11 @@ async def test_local_plugin_fence(
                 "started",
                 "cancelled",
             ]
+        if outcome == "spawn-cancel":
+            assert [event.args[0].value for event in events.call_args_list] == [
+                "requested",
+                "cancelled",
+            ]
         guidance = " ".join(getattr(error.value, "__notes__", []))
     else:
         result = json.loads(await call)
@@ -486,7 +494,7 @@ async def test_local_plugin_fence(
         )
         guidance = result["message"]
     spawn.assert_awaited_once()
-    if outcome in {"cancel", "lost", "failed"}:
+    if outcome in {"spawn-cancel", "cancel", "lost", "failed"}:
         launch_id = InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"]
         assert f"/{launch_id}/reconcile-release" in guidance
     else:

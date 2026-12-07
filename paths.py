@@ -72,7 +72,7 @@ def resolve_state_store(cfg: dict | None = None) -> tuple[str, int]:
     return url, port
 
 
-def get_instance_name() -> str:
+def get_instance_name(cfg: dict | None = None) -> str:
     """Return the identity name for this agentic-perf deployment.
 
     Resolution order:
@@ -83,14 +83,13 @@ def get_instance_name() -> str:
     env_val = os.environ.get("AGENTIC_PERF_INSTANCE_NAME")
     if env_val:
         return env_val
-    if CONFIG_PATH.exists():
+    if cfg is None:
         try:
             cfg = json.loads(CONFIG_PATH.read_text())
-            name = cfg.get("instance_name")
-            if name:
-                return name
         except (json.JSONDecodeError, OSError):
-            pass
+            cfg = {}
+    if name := cfg.get("instance_name"):
+        return name
     return socket.gethostname().split(".")[0]
 
 

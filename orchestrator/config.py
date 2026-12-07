@@ -6,7 +6,7 @@ import math
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from paths import CONFIG_PATH, get_instance_name, resolve_state_store
 from providers.llm.factory import provider_safety_profile
@@ -32,10 +32,14 @@ class ConfigFileError(ValueError):
     """A config cannot be safely loaded; its message never includes contents."""
 
 
-def _load_config_file(*, strict: bool = False) -> dict:
+def _load_config_file(*, strict: bool = False, stream: TextIO | None = None) -> dict:
     """Read config, refusing invalid present files when auth depends on them."""
     try:
-        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        cfg = (
+            json.load(stream)
+            if stream is not None
+            else json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        )
     except FileNotFoundError:
         return {}
     except json.JSONDecodeError as exc:
@@ -253,7 +257,7 @@ class OrchestratorConfig:
                 ) from exc
         default_repos.update(cfg.get("harness_repos", {}))
         self.harness_repos: dict[str, str] = default_repos
-        self.instance_name: str = get_instance_name()
+        self.instance_name: str = get_instance_name(cfg)
         self.ssh_key = (
             os.environ.get("SSH_KEY") or cfg.get("ssh_key_path") or cfg.get("ssh_key")
         )

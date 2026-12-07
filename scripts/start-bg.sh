@@ -95,7 +95,37 @@ if [[ "$(stat -Lc '%d:%i' .)" != "$home_identity" ]]; then
     echo "ERROR: instance home changed during launcher validation" >&2
     exit 1
 fi
-mkdir -p "$LOG_DIR"
+# Repair parent directories before inspecting their children. Once private,
+# other users cannot replace entries between validation and shell operations.
+python3 - "$CONFIG" "$LAUNCH_LOCK" "$STORE_LOCK" "$ORCH_LOCK" "$ORCH_SUPERVISOR_LOCK" \
+    "$STORE_STATUS_FILE" "$ORCH_STATUS_FILE" "$ORCH_SUPERVISOR_STATUS_FILE" \
+    "$ORCH_SUPERVISOR_STATUS_FILE.tmp.*" state-store.id \
+    "$STORE_PID_FILE" "$STORE_PID_FILE.tmp.*" "$ORCH_SUPERVISOR_PID_FILE" "$ORCH_SUPERVISOR_PID_FILE.tmp.*" \
+    "$STORE_LOG" "$STORE_LOG.[0-9]*" "$ORCH_LOG" "$ORCH_LOG.[0-9]*" \
+    "$ORCH_SUPERVISOR_LOG" "$ORCH_SUPERVISOR_LOG.[0-9]*" secrets/api-token secrets/fence-reconciler-token <<'PY' || exit 1
+import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file, private_directory
+
+try:
+    for directory in ("state", "secrets", "artifacts", "logs"):
+        try:
+            with private_directory(Path(directory), create=directory == "logs"):
+                pass
+        except FileNotFoundError:
+            continue
+    for pattern in sys.argv[1:]:
+        paths = Path(".").glob(pattern) if "*" in pattern else (Path(pattern),)
+        for path in paths:
+            try:
+                with launcher_file(path):
+                    pass
+            except FileNotFoundError:
+                # Another launcher can atomically publish or rotate metadata.
+                continue
+except OSError as exc:
+    sys.exit(f"ERROR: inspect the launcher entry before retrying: {exc}")
+PY
 
 validate_launch_settings() {
     [[ "$LOG_MAX_BYTES" =~ ^[1-9][0-9]*$ ]] || {
@@ -216,12 +246,15 @@ PY
 read_port() {
     python3 - "$CONFIG" <<'PY'
 import json
+import os
 import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file
 
 try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
+    with launcher_file(Path(sys.argv[1])) as fd, os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
         print(json.load(handle).get("state_store", {}).get("port", 8090))
-except (OSError, json.JSONDecodeError, TypeError):
+except (FileNotFoundError, json.JSONDecodeError, TypeError):
     print(8090)
 PY
 }
@@ -232,11 +265,13 @@ import json
 import math
 import os
 import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file
 
 try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
+    with launcher_file(Path(sys.argv[1])) as fd, os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
         config = json.load(handle)
-except (OSError, json.JSONDecodeError, TypeError):
+except (FileNotFoundError, json.JSONDecodeError, TypeError):
     config = {}
 lease = config.get("orchestrator_lease", {}) if isinstance(config, dict) else {}
 if not isinstance(lease, dict):
@@ -285,18 +320,22 @@ initialize_launch_settings() {
 
 validate_application_config() {
     AGENTIC_PERF_HOME=. python3 <<'PY'
+import os
 import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file
 
 from orchestrator.config import ConfigFileError, OrchestratorConfig, _load_config_file
 from state_store.config import validate_runtime_config
 
 try:
-    config = _load_config_file(strict=True)
+    with launcher_file(Path("config.json")) as fd, os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
+        config = _load_config_file(strict=True, stream=handle)
     validate_runtime_config(config)
     # Constructing the read-only config object applies the same lease and
     # state-store parsing that the orchestrator uses at startup.
     OrchestratorConfig(raw_config=config)
-except ConfigFileError as exc:
+except (OSError, ConfigFileError) as exc:
     print(f"ERROR: invalid application configuration: {exc}", file=sys.stderr)
     raise SystemExit(1)
 except Exception:
@@ -1325,17 +1364,32 @@ cmd_supervise_orchestrator() {
 }
 
 acquire_lifecycle_lock() {
-    exec {launch_fd}>"$LAUNCH_LOCK"
-    flock -n "$launch_fd" || {
-        exec {launch_fd}>&-
-        error "another start-bg.sh invocation is starting or stopping $AP_HOME"
-        return 1
-    }
+    # The coprocess owns the checked descriptor. Its stdin closes when the
+    # launcher exits, including on signals. Service processes do not inherit it.
+    coproc LIFECYCLE { exec python3 -c '
+import fcntl
+import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file
+
+try:
+    with launcher_file(Path(sys.argv[1]), lock=True) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print("locked", flush=True)
+        sys.stdin.buffer.read(1)
+except BlockingIOError:
+    sys.exit(f"ERROR: another start-bg.sh invocation is starting or stopping {Path.cwd()}")
+except OSError as exc:
+    sys.exit(f"ERROR: {exc}")
+' "$LAUNCH_LOCK"; }
+    lock_pid=$LIFECYCLE_PID
+    local reply
+    read -r reply <&"${LIFECYCLE[0]}" && [[ "$reply" == locked ]]
 }
 
 release_lifecycle_lock() {
-    flock -u "$launch_fd" || true
-    exec {launch_fd}>&-
+    printf '\n' >&"${LIFECYCLE[1]}"
+    wait "$lock_pid"
 }
 
 prepare_start() {

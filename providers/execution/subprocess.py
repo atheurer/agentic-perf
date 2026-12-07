@@ -353,6 +353,11 @@ class AuditedSubprocessRunner:
                 stdout=stdout,
                 stderr=stderr,
             )
+        except asyncio.CancelledError:
+            await self._record(
+                self._event(LifecycleState.CANCELLED, argv, context=child)
+            )
+            raise
         except OSError:
             if set_spawn_pending is not None:
                 set_spawn_pending(False)

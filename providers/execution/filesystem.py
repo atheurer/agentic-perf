@@ -88,6 +88,35 @@ def private_directory(
         os.close(fd)
 
 
+@contextmanager
+def launcher_file(path: Path, *, lock: bool = False) -> Iterator[int]:
+    """Pin a private regular launcher file before reading, locking or repair."""
+    flags = os.O_RDWR | os.O_CREAT if lock else os.O_RDONLY
+    message = f"{path} must be a singly linked regular file owned by the launcher with mode 0600"
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise PermissionError(message) from exc
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+        ):
+            raise PermissionError(message)
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+            logging.getLogger(__name__).warning(
+                "Set launcher file %s to mode 0600", path
+            )
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def system_token(path: Path, home: Path, *, create: bool) -> str:
     """Read or initialize a deployment credential relative to pinned directories."""
     message = f"{path} must be a nonempty regular non-symlink file owned by the launcher user with mode 0600"

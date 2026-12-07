@@ -1595,7 +1595,8 @@ time.sleep(600)
 def test_fresh_start_waits_for_lock_creation(tmp_path: Path) -> None:
     """A new process may exist briefly before it creates its persistence lock."""
     home = tmp_path / "home"
-    home.mkdir(mode=0o700)
+    home.mkdir()
+    home.chmod(0o755)
     (home / "logs").mkdir()
     (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
@@ -1691,6 +1692,9 @@ exec \"$@\"
         )
 
     first_start = run_launcher("start")
+    for path in (home, home / "logs", home / "secrets"):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    assert stat.S_IMODE((home / "config.json").stat().st_mode) == 0o600
     assert first_start.returncode == 0, first_start.stdout + first_start.stderr
     assert "State store started" in first_start.stdout
     assert "Orchestrator started" in first_start.stdout
@@ -2602,6 +2606,140 @@ prepare_reconciler_token
         assert (
             stat.S_IMODE((directory / "fence-reconciler-token").stat().st_mode) == 0o600
         )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "logs",
+        "secrets",
+        "state",
+        "artifacts",
+        "config.json",
+        "state-store-launch.lock",
+        "state-store.lock",
+        "state-store.id",
+        "orchestrator.pid",
+        "orchestrator-supervisor.lock",
+        "state-store.status",
+        "orchestrator.status",
+        "orchestrator-supervisor.status",
+        "orchestrator-supervisor.status.tmp.42",
+        "logs/state-store.pid",
+        "logs/orchestrator-supervisor.pid",
+        "logs/state-store.pid.tmp.42",
+        "logs/state-store.log",
+        "logs/orchestrator.log",
+        "logs/orchestrator-supervisor.log",
+        "logs/orchestrator.log.1",
+    ],
+)
+def test_launcher_rejects_linked_entry(tmp_path: Path, entry: str) -> None:
+    home = tmp_path / "legacy"
+    path = home / entry
+    path.parent.mkdir(parents=True)
+    home.chmod(0o777)
+    target = tmp_path / "target"
+    if entry in {"logs", "secrets", "state", "artifacts"}:
+        target.mkdir()
+    else:
+        target.write_text("{}")
+    original_mode = target.stat().st_mode
+    path.symlink_to(target)
+    result = subprocess.run(
+        [SCRIPT, "start"],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(home)),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert entry in result.stderr
+    assert path.is_symlink()
+    assert target.stat().st_mode == original_mode
+    if target.is_dir():
+        assert list(target.iterdir()) == []
+    else:
+        assert target.read_text() == "{}"
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "read_port",
+        "read_orchestrator_lease_wait_timeout",
+        "validate_application_config",
+        "acquire_lifecycle_lock",
+    ],
+)
+def test_launcher_rechecks_opened_file(tmp_path: Path, operation: str) -> None:
+    home = tmp_path / "home"
+    entry = (
+        "state-store-launch.lock"
+        if operation == "acquire_lifecycle_lock"
+        else "config.json"
+    )
+    target = tmp_path / "fixture"
+    target.write_text("{}")
+    original_mode = target.stat().st_mode
+    script = """
+source "$1" status >/dev/null
+ln -s -- "$2" "$3"
+"$4"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "test", SCRIPT, target, entry, operation],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(home)),
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert entry in result.stderr
+    assert target.read_text() == "{}"
+    assert target.stat().st_mode == original_mode
+
+
+@pytest.mark.parametrize("lock", [False, True])
+def test_launcher_pins_and_repairs_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock: bool
+) -> None:
+    from providers.execution.filesystem import launcher_file
+
+    path = tmp_path / "metadata"
+    path.write_bytes(b"existing")
+    path.chmod(0o644)
+    original_open = os.open
+
+    def checked_open(name: Path, flags: int, mode: int) -> int:
+        assert flags & os.O_NOFOLLOW
+        assert flags & os.O_NONBLOCK
+        return original_open(name, flags, mode)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", checked_open)
+        with launcher_file(path, lock=lock) as fd:
+            assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+            assert os.read(fd, 8) == b"existing"
+
+
+@pytest.mark.parametrize("invalid", ["fifo", "hardlink", "owner"])
+def test_launcher_file_requires_private_regular_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    from providers.execution.filesystem import launcher_file
+
+    path = tmp_path / "config.json"
+    if invalid == "fifo":
+        os.mkfifo(path)
+    else:
+        path.touch()
+        if invalid == "hardlink":
+            (tmp_path / "second-name").hardlink_to(path)
+        else:
+            monkeypatch.setattr(os, "geteuid", lambda: path.stat().st_uid + 1)
+    with pytest.raises(PermissionError, match="config.json"), launcher_file(path):
+        pytest.fail("unsafe file accepted")
 
 
 @pytest.mark.parametrize(

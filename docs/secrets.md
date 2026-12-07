@@ -11,7 +11,11 @@ Run the launcher as the owner of `AGENTIC_PERF_HOME`. Use an absolute home path 
 the launcher or root, with group and other write permissions disabled. The launcher
 creates the instance home with mode 0700 and keeps umask 077 for its children.
 The launcher warns when it repairs permissions on existing owned directories
-(0700) and token files (0600). Rotate credentials
+(0700) and launcher files (0600). Before start, stop or status, it checks the
+logs, state, secrets and artifacts directories and the config, locks, PID files,
+status, store ID, launcher logs and local token files. If validation names an
+unsafe entry, inspect it and restore a real launcher-owned entry before retrying.
+Rotate credentials
 that may have been exposed.
 
 File-based `api-token` and `fence-reconciler-token` credentials must be nonempty

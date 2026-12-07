@@ -522,6 +522,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/execution/filesystem.py", "create", "filesystem"),
     ("providers/execution/filesystem.py", "create_archive", "filesystem"),
     ("providers/execution/filesystem.py", "hardlink", "filesystem"),
+    ("providers/execution/filesystem.py", "launcher_file", "filesystem"),
     ("providers/execution/filesystem.py", "lock_descriptor", "filesystem"),
     ("providers/execution/filesystem.py", "mkdir", "filesystem"),
     ("providers/execution/filesystem.py", "open_file", "filesystem"),
@@ -3493,6 +3494,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/execution/filesystem.py:hardlink",
+        "2027-12-31",
+    ),
+    ("providers/execution/filesystem.py", "launcher_file", "filesystem"): (
+        "system_only",
+        "state-store-maintainers",
+        "providers/execution/filesystem.py:launcher_file",
         "2027-12-31",
     ),
     ("providers/execution/filesystem.py", "lock_descriptor", "filesystem"): (
