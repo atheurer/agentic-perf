@@ -2630,14 +2630,20 @@ async def _tune_nic_one(
             )
         else:
             channel_info = parse_ethtool_channels(r.stdout)
-            before_channels: int | None = channel_info.get("combined", {}).get(
-                "current"
+            before_channels = _plausible_channel_count(
+                channel_info.get("combined", {}).get("current")
             )
             if before_channels is None:
-                rx_channels = channel_info.get("rx", {}).get("current")
-                tx_channels = channel_info.get("tx", {}).get("current")
+                rx_channels = _plausible_channel_count(
+                    channel_info.get("rx", {}).get("current")
+                )
+                tx_channels = _plausible_channel_count(
+                    channel_info.get("tx", {}).get("current")
+                )
                 if rx_channels is not None and tx_channels is not None:
-                    before_channels = rx_channels + tx_channels
+                    before_channels = _plausible_channel_count(
+                        rx_channels + tx_channels
+                    )
 
             if before_channels is None:
                 detail = r.stdout.strip() or "<empty output>"
@@ -2652,13 +2658,15 @@ async def _tune_nic_one(
                     host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
                 )
                 if r2.exit_code == 0:
-                    applied.append(f"channels: {before_channels} → {channels}")
+                    applied.append(
+                        _diagnostic_text(f"channels: {before_channels} → {channels}")
+                    )
                 else:
                     errors.append(
                         _diagnostic_text(f"ethtool -L failed: {r2.stdout.strip()}")
                     )
             else:
-                applied.append(f"channels: already {channels}")
+                applied.append(_diagnostic_text(f"channels: already {channels}"))
 
     coalesce_before = None
     coalesce_after = None
@@ -3132,7 +3140,9 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
 
     r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
     if r.exit_code == 0:
-        result["channels"] = parse_ethtool_channels(r.stdout)
+        result["channels"] = _sanitize_diagnostic_value(
+            parse_ethtool_channels(r.stdout)
+        )
     else:
         errors.append(_diagnostic_text(f"ethtool -l failed: {r.stdout.strip()}"))
 
@@ -3777,6 +3787,18 @@ _CLASSFUL_QDISCS = {
     "atm",
 }
 _PROTECTED_LEAF_QDISCS = _CLASSFUL_QDISCS | {"mq"}
+# Finite domain for diagnostic rendering. A remote qdisc kind is casefolded by
+# the parser before redaction, so unknown kinds collapse to one marker (#1536).
+_DIAGNOSTIC_QDISCS = (
+    _KNOWN_CLASSLESS_QDISCS
+    | _CLASSFUL_QDISCS
+    | {
+        "mq",
+        "clsact",
+        "ingress",
+    }
+)
+_UNEXPECTED_QDISC = "[unexpected-qdisc]"
 
 
 class _ProtectedQueueError(ValueError):
@@ -3810,6 +3832,7 @@ _VERIFICATION_RENDER_LIMIT = 8
 _VERIFICATION_STRING_LIMIT = 240
 _VERIFICATION_NAME_LIMIT = 80
 _VERIFICATION_ERROR_LIMIT = 160
+_VERIFICATION_ERROR_LINE_LIMIT = 4
 _VERIFICATION_AGGREGATE_LIMIT = 2000
 _VERIFICATION_DEPTH_LIMIT = 5
 # Keep the pass/fail verdict and its reason visible when a detail dict is too
@@ -3846,6 +3869,12 @@ def _qdisc_diagnostic(message: str) -> str:
 def _sanitize_diagnostic_key(value: Any) -> str:
     """Return a redacted, bounded mapping key suitable for diagnostics."""
     raw = "" if value is None else str(value)
+    # The flow-rule parser lowercases unknown labels into ``raw:*`` keys before
+    # redaction can see them, so a mixed-case secret would survive as a
+    # lowercased key. These keys are outside the finite field domain; collapse
+    # them and let the caller report how many were folded together (#1536).
+    if raw.startswith("raw:"):
+        return _UNEXPECTED_COALESCE_FIELD
     sanitized = _diagnostic_text(raw, limit=_DIAGNOSTIC_KEY_LIMIT)
     # Different raw keys can redact to different registered paths. Collapse
     # them to one stable marker so callers can de-duplicate deterministically.
@@ -3916,6 +3945,20 @@ def _bounded_coalesce_value(value: Any) -> Any:
     if isinstance(value, str) and value in _COALESCE_TOKENS:
         return value
     return _UNEXPECTED_COALESCE_VALUE
+
+
+def _plausible_channel_count(value: Any) -> int | None:
+    """Return a usable live channel count, else ``None``.
+
+    ``ethtool -l`` is remote input: a zero-exit read can still report ``-1`` or
+    a thousands-of-digits current count. Only a positive count below the shared
+    integer bound is safe to compare or feed into ``ethtool -L`` (#1536).
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if 1 <= value < _DIAGNOSTIC_INT_LIMIT:
+        return value
+    return None
 
 
 def _sanitize_coalesce(parsed: dict) -> dict:
@@ -4028,24 +4071,38 @@ def _verification_diagnostic(checks: dict) -> str:
 
     failed_names: list[str] = []
     failed_lines: list[str] = []
+    failed_total = 0
     for name, check in checks.items():
         if not is_failed_check(check):
             continue
+        failed_total += 1
         safe_name = _diagnostic_text(str(name), limit=_VERIFICATION_NAME_LIMIT)
-        failed_names.append(json.dumps(safe_name))
+        if len(failed_names) < _VERIFICATION_RENDER_LIMIT:
+            failed_names.append(json.dumps(safe_name))
         error = check.get("error") if isinstance(check, dict) else None
-        if error is not None:
+        if error is not None and len(failed_lines) < _VERIFICATION_ERROR_LINE_LIMIT:
             safe_error = _diagnostic_text(str(error), limit=_VERIFICATION_ERROR_LIMIT)
             failed_lines.append(f"{json.dumps(safe_name)}: {json.dumps(safe_error)}")
 
     rendered = json.dumps(bounded(checks), default=str)
-    verbose = _diagnostic_text(rendered, limit=_VERIFICATION_AGGREGATE_LIMIT)
     if not failed_names:
-        return verbose
-    header = "failed: [" + ", ".join(failed_names) + "]"
+        return _diagnostic_text(rendered, limit=_VERIFICATION_AGGREGATE_LIMIT)
+    header = "failed: [" + ", ".join(failed_names)
+    remaining = failed_total - len(failed_names)
+    if remaining:
+        header += f", ...[{remaining} more failing checks]"
+    header += "]"
     if failed_lines:
         header += "\n" + "\n".join(failed_lines)
-    return header + "\n" + verbose
+    # Reserve the header first so a long failure list cannot push the total
+    # past the aggregate budget; verbose evidence gets only what is left.
+    budget = _VERIFICATION_AGGREGATE_LIMIT - len(header) - 1
+    if budget <= _VERIFICATION_ERROR_LIMIT:
+        return _diagnostic_text(header, limit=_VERIFICATION_AGGREGATE_LIMIT)
+    verbose = _diagnostic_text(rendered, limit=budget)
+    return _diagnostic_text(
+        header + "\n" + verbose, limit=_VERIFICATION_AGGREGATE_LIMIT
+    )
 
 
 def _qdisc_command_error(result: SSHResult) -> str:
@@ -4201,10 +4258,22 @@ def _check_qdisc_hooks(result: dict, snapshot: dict) -> None:
 _QDISC_LIST_LIMIT = 64
 
 
+def _qdisc_kind_diagnostic(kind: str | None) -> str | None:
+    """Render one remote qdisc kind from a finite diagnostic domain.
+
+    ``parse_tc_qdisc`` casefolds kinds before diagnostics run, so a mixed-case
+    secret used as a kind would survive lowercased. Unknown kinds collapse to
+    one bounded marker; callers still evaluate the raw kind (#1536).
+    """
+    if not kind:
+        return None
+    return kind if kind in _DIAGNOSTIC_QDISCS else _UNEXPECTED_QDISC
+
+
 def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
     return [
         {
-            "kind": _qdisc_diagnostic(leaf["kind"]),
+            "kind": _qdisc_kind_diagnostic(leaf["kind"]),
             "parent": _qdisc_diagnostic(leaf["parent"]),
         }
         for leaf in parsed["leaves"][:_QDISC_LIST_LIMIT]
@@ -4213,9 +4282,9 @@ def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
 
 def _qdisc_result(parsed: dict) -> dict:
     kinds = effective_qdisc_kinds(parsed)
-    effective = [_qdisc_diagnostic(kind) for kind in kinds[:_QDISC_LIST_LIMIT]]
+    effective = [_qdisc_kind_diagnostic(kind) for kind in kinds[:_QDISC_LIST_LIMIT]]
     return {
-        "root": _qdisc_diagnostic(parsed["root"]) if parsed["root"] else None,
+        "root": _qdisc_kind_diagnostic(parsed["root"]),
         "root_handle": _qdisc_diagnostic(parsed["root_handle"])
         if parsed["root_handle"]
         else None,
@@ -6210,15 +6279,22 @@ async def _verify_host_tuning_one(
             all_ok = False
         else:
             coalesce_actual = parse_ethtool_coalesce(r_c.stdout)
+            # Compare against the raw parsed values, but only display the
+            # closed-domain sanitized view: the parser lowercases remote text
+            # before redaction and unbounded ints bypass string limits (#1536).
             values = coalesce_actual["values"]
+            safe_values = _sanitize_coalesce(coalesce_actual)["values"]
             reported = {}
             mismatches = []
             not_applicable = []
             for key, want in expected_coalesce.items():
                 have = values.get(key)
-                reported[key] = (
-                    _qdisc_diagnostic(have) if isinstance(have, str) else have
-                )
+                if key in safe_values:
+                    reported[key] = safe_values[key]
+                else:
+                    reported[key] = (
+                        _UNEXPECTED_COALESCE_VALUE if key in values else None
+                    )
                 if have == "n/a":
                     not_applicable.append(key)
                     if want == "n/a":

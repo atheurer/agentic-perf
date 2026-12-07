@@ -14,6 +14,7 @@ import pytest
 
 from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce, parse_tc_qdisc
 from agents.provisioning.server import (
+    _VERIFICATION_AGGREGATE_LIMIT,
     _awk_regex_escape,
     _banned_cpu_mask,
     _cpu_settings_message,
@@ -3633,6 +3634,54 @@ class TestTuneNicCoalesce:
         # A coalesce-only contract must not silently shrink the queue count.
         assert not any("ethtool -L" in c["command"] for c in ssh.calls)
 
+    @pytest.mark.asyncio
+    async def test_tune_hosts_bounds_hostile_coalesce_verification(self, monkeypatch):
+        """Issue #1536 review F2: an unbounded live coalesce int must not leak
+        through the tune_hosts aggregate verification step."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/tune-hosts-coalesce", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        digits = "9" * 3999
+        ssh = MockSSHExecutor(
+            results={
+                "tc qdisc show": SSHResult(stdout="qdisc fq 0: root"),
+                "ethtool -c": SSHResult(
+                    stdout="Coalesce parameters for eth0:\n"
+                    f"rx-usecs: {digits}\n"
+                    f"Adaptive RX: {secret}\n"
+                    "rx-frames: 128\n"
+                ),
+                "ethtool -C": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        result = await make_handlers(ssh)["tune_hosts"](
+            targets=[
+                {
+                    "host": "10.0.0.1",
+                    "interface": "eth0",
+                    "coalesce": {"rx_usecs": 8},
+                }
+            ]
+        )
+        target = result["results"]["10.0.0.1"]
+        assert target["status"] == "error"
+        verify = next(step["verify"] for step in target["steps"] if "verify" in step)
+        coalesce = verify["checks"]["coalesce"]
+        assert coalesce["ok"] is False
+        assert coalesce["actual"]["rx_usecs"] == "[unexpected-value]"
+        assert coalesce["mismatches"][0]["actual"] == "[unexpected-value]"
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert digits not in rendered
+        assert len(rendered) < 20000
+
 
 class TestTuneNicDiagnostics:
     @pytest.mark.asyncio
@@ -3695,6 +3744,56 @@ class TestTuneNicDiagnostics:
         assert any("could not be parsed" in e for e in result["errors"])
         assert not any("channels:" in item for item in result["applied"])
         assert not any("ethtool -L" in call["command"] for call in ssh.calls)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "current",
+        [
+            pytest.param("-1", id="negative"),
+            pytest.param("9" * 3999, id="3999-digits"),
+        ],
+    )
+    async def test_absurd_current_channel_count_fails_closed(self, current):
+        """Issue #1536 review F3: a zero exit with an absurd live count must
+        not reach ethtool -L."""
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(
+                    stdout="Channel parameters for eth0:\n"
+                    "Current hardware settings:\n"
+                    f"Combined:    {current}\n",
+                    exit_code=0,
+                ),
+                "ethtool -L": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", channels=4
+        )
+        assert result["status"] == "error"
+        assert any("could not be parsed" in e for e in result["errors"])
+        assert result["applied"] == []
+        assert not any("ethtool -L" in call["command"] for call in ssh.calls)
+        assert all(len(error) <= 500 for error in result["errors"])
+
+    @pytest.mark.asyncio
+    async def test_applied_channel_text_is_bounded(self):
+        """Issue #1536 review F3: a hostile requested count cannot inflate
+        the applied summary."""
+        digits = int("9" * 3999)
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE),
+                "ethtool -L": SSHResult(stdout="", exit_code=0),
+            }
+        )
+        result = await make_handlers(ssh)["tune_nic"](
+            host="sut", interface="eth0", channels=digits
+        )
+        assert result["status"] == "ok"
+        assert result["applied"]
+        assert all(len(item) <= 500 for item in result["applied"])
+        assert "9" * 3999 not in json.dumps(result)
 
 
 # ---------------------------------------------------------------------------
@@ -4179,6 +4278,33 @@ class TestGetNicState:
             assert "[truncated" in result[field]
             assert len(result[field]) <= 500
 
+    @pytest.mark.asyncio
+    async def test_channels_bounded_but_sane_values_stay_typed(self):
+        """Issue #1536 review F4: hostile channel ints are bounded in the
+        baseline snapshot while sane counts keep their type."""
+        digits = "9" * 3999
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(
+                    stdout="Channel parameters for eth0:\n"
+                    "Pre-set maximums:\n"
+                    f"Combined:    {digits}\n"
+                    "Current hardware settings:\n"
+                    "Combined:    4\n"
+                    "RX:          -1\n"
+                ),
+                "ethtool -c": SSHResult(stdout=COALESCE_TEXT),
+            }
+        )
+        result = await make_handlers(ssh)["get_nic_state"](host="sut", interface="eth0")
+        channels = result["channels"]
+        assert channels["combined"]["current"] == 4
+        assert channels["combined"]["max"] == "[unexpected-value]"
+        assert channels["rx"]["current"] == -1
+        rendered = json.dumps(channels)
+        assert digits not in rendered
+        assert len(rendered) < 4096
+
 
 # ---------------------------------------------------------------------------
 # Extended verify_host_tuning checks (#1371, #1445, #1446, #1447)
@@ -4353,6 +4479,134 @@ class TestVerifyExtended:
             expected={"coalesce": {"rx_frames": 12}},
         )
         assert unavailable["all_ok"] is False
+
+    @pytest.mark.asyncio
+    async def test_coalesce_verification_is_sanitized_but_compares_raw(
+        self, monkeypatch
+    ):
+        """Issue #1536 review F1: verify displays only the closed-domain view
+        while the pass/fail verdict still uses raw parsed values."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/verify-coalesce", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        digits = "9" * 3999
+        at_limit = 10**12
+        ssh = self._base(
+            {
+                "ethtool -c": SSHResult(
+                    stdout="Coalesce parameters for eth0:\n"
+                    f"Adaptive RX: {secret}\n"
+                    f"CQE mode RX: {secret}\n"
+                    f"rx-usecs: {digits}\n"
+                    "rx-frames: 128\n"
+                    f"stats-block-usecs: {at_limit}\n"
+                )
+            }
+        )
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="sut",
+            interface="eth0",
+            expected={
+                "coalesce": {
+                    "adaptive_rx": "on",
+                    "cqe_mode_rx": "on",
+                    "rx_usecs": 8,
+                    "rx_frames": 128,
+                    "stats_block_usecs": at_limit,
+                }
+            },
+        )
+        coalesce = result["checks"]["coalesce"]
+        assert coalesce["actual"] == {
+            "adaptive_rx": "[unexpected-value]",
+            "cqe_mode_rx": "[unexpected-value]",
+            "rx_usecs": "[unexpected-value]",
+            "rx_frames": 128,
+            "stats_block_usecs": "[unexpected-value]",
+        }
+        assert coalesce["ok"] is False
+        assert {item["key"] for item in coalesce["mismatches"]} == {
+            "adaptive_rx",
+            "cqe_mode_rx",
+            "rx_usecs",
+        }
+        assert all(
+            item["actual"] == "[unexpected-value]" for item in coalesce["mismatches"]
+        )
+        # stats_block_usecs is displayed as a marker yet still matched: the
+        # verdict compared the raw 10**12 value, not the sanitized display.
+        assert "stats_block_usecs" not in {
+            item["key"] for item in coalesce["mismatches"]
+        }
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert digits not in rendered
+        assert len(json.dumps(coalesce)) < 4096
+
+    @pytest.mark.asyncio
+    async def test_flow_rule_raw_field_keys_are_collapsed(self, monkeypatch):
+        """Issue #1536 review F5: lowercased ``raw:*`` field keys must not
+        leak a mixed-case secret through the verification aggregate."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+        from tests.test_ethtool_flow_rules import _tcp4_table
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/flow-rule-key", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        table = _tcp4_table(extra_qualifier=f"{secret}: vendor mask: 0xff\n")
+        ssh = self._base({"ethtool -u": SSHResult(stdout=table)})
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"flow_steering_rules": []},
+        )
+        actual = result["checks"]["flow_steering_rules"]["actual"]
+        fields = actual["rules"][0]["fields"]
+        assert "[unexpected-field]" in fields
+        assert not any(key.startswith("raw:") for key in fields)
+        rendered = json.dumps(result)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert len(json.dumps(actual)) < 8192
+
+    @pytest.mark.asyncio
+    async def test_qdisc_kind_uses_finite_diagnostic_domain(self, monkeypatch):
+        """Issue #1536 review F6: a casefolded secret qdisc kind is replaced by
+        a bounded marker while the raw kind still drives the verdict."""
+        from agents.provisioning import server as provisioning_server
+        from providers.redaction import Redactor
+
+        secret = "AbCdEfGhIjKlMnOp"
+        redactor = Redactor()
+        redactor.register("unscoped", "tests/qdisc-kind", secret)
+        monkeypatch.setattr(
+            provisioning_server, "get_shared_redactor", lambda: redactor
+        )
+        ssh = self._base({"tc qdisc show": SSHResult(stdout=f"qdisc {secret} 1: root")})
+        result = await make_handlers(ssh)["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno1",
+            expected={"qdisc": "fq"},
+        )
+        check = result["checks"]["qdisc"]
+        assert check["root"] == "[unexpected-qdisc]"
+        assert check["actual"] == "[unexpected-qdisc]"
+        assert check["ok"] is False
+        rendered = json.dumps(check)
+        assert secret not in rendered
+        assert secret.lower() not in rendered
+        assert len(rendered) < 4096
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("inventory,ok", [("tx-0", True), ("tx-0 tx-1", False)])
@@ -4605,8 +4859,9 @@ class TestVerifyExtended:
         assert digits not in rendered
         assert len(rendered) < 8192
 
-    def test_verification_diagnostic_lists_every_failing_check(self):
-        """Issue #1536 I1: all failing names survive the verbose cap."""
+    def test_verification_diagnostic_caps_failure_header_and_total(self):
+        """Issue #1536 I1/F7: the failure header is capped by name count and
+        the whole diagnostic stays under the aggregate budget."""
         checks: dict[str, dict] = {}
         for index in range(12):
             checks[f"fail_{index:02d}"] = {"ok": False, "error": "boom"}
@@ -4614,10 +4869,11 @@ class TestVerifyExtended:
             checks[f"pass_{index:02d}"] = {"ok": True}
         rendered = _verification_diagnostic(checks)
         assert rendered.startswith("failed: [")
-        for index in range(12):
+        for index in range(8):
             name = f"fail_{index:02d}"
             assert f'"{name}"' in rendered
-            assert f'"{name}": "boom"' in rendered
+        assert "...[4 more failing checks]" in rendered
+        assert len(rendered) <= _VERIFICATION_AGGREGATE_LIMIT
 
     def test_verification_diagnostic_keeps_late_failure_with_large_evidence(self):
         """Issue #1536 I1: verbose truncation cannot hide a later failure."""
@@ -4638,7 +4894,7 @@ class TestVerifyExtended:
             "evidence": ["z" * 240 for _ in range(8)],
         }
         rendered = _verification_diagnostic(checks)
-        assert len(rendered) > 2000
+        assert len(rendered) <= _VERIFICATION_AGGREGATE_LIMIT
         assert '"xps"' in rendered
         assert '"address"' in rendered
         assert '"queue 3 missing from xps readback"' in rendered
