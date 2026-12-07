@@ -19,6 +19,7 @@ from agents.server_utils import (
     ticket_state_headers,
     tool_progress,
 )
+from providers.directives import ticket_directives
 from providers.execution import AuditedAsyncHTTPClient
 from providers.foreman import ForemanClient, ForemanError
 from providers.foreman_config import foreman_credentials, resolve_foreman_config
@@ -590,7 +591,7 @@ async def provision_foreman(
 ) -> dict[str, Any]:
     """Run or safely resume one explicitly requested Foreman reinstall."""
     cf = ticket.get("custom_fields", {})
-    request = cf.get("directives", {}).get("platform_reinstall")
+    request = ticket_directives(cf).get("platform_reinstall")
     if not isinstance(request, dict) or request.get("provider") != "foreman":
         raise ForemanError("configuration", "Invalid Foreman reinstall request")
     os_name = request.get("os")

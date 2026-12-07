@@ -9,6 +9,7 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.prompt_context import bounded_prompt_value
 from agents.skill_context import skill_context_prompt
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
 from providers.skills.repo_cache import RepoCache
@@ -552,7 +553,7 @@ class ReviewAgent(AgentBase):
                             f"to see all files\n"
                         )
 
-        harness = cf.get("harness_name") or cf.get("directives", {}).get(
+        harness = cf.get("harness_name") or ticket_directives(cf).get(
             "harness", "crucible"
         )
         content += f"**Harness:** {harness}\n"

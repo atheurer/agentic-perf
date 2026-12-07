@@ -113,3 +113,101 @@ async def test_plugin_execute_rechecks_key_policy_before_podman(monkeypatch):
     assert result["status"] == "rejected"
     assert result["reason_code"] == "ssh_key_management_restricted"
     assert ssh.calls == []
+
+
+@pytest.mark.asyncio
+async def test_plugin_schema_rejects_no_changes_before_any_ssh(monkeypatch):
+    """get_plugin_schema must not query the remote image under no_changes."""
+    import agents.benchmark.arcaflow_plugin_server as plugin
+    from tests.conftest import MockSSHExecutor
+
+    restricted = {
+        "custom_fields": {
+            "directives": {
+                "harness": "arcaflow-plugins",
+                "ssh_key_management": "no_changes",
+            },
+            "assigned_hardware_ips": {"controller": "10.0.0.10"},
+        }
+    }
+    ssh = MockSSHExecutor()
+
+    async def ticket(*_args, **_kwargs):
+        return restricted
+
+    monkeypatch.setenv("TICKET_ID", "PERF-PLUGIN-SCHEMA")
+    monkeypatch.setattr(plugin, "_initialized", True)
+    monkeypatch.setattr(plugin, "_ssh", ssh)
+    monkeypatch.setattr(plugin, "_ticket", restricted)
+    monkeypatch.setattr(plugin, "fetch_ticket", ticket)
+
+    result = json.loads(
+        await plugin.get_plugin_schema(
+            "quay.io/arcalot/arcaflow-plugin-fio:latest",
+            host="10.0.0.10",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert ssh.calls == []
+
+
+@pytest.mark.asyncio
+async def test_plugin_execute_rechecks_key_policy_after_which_podman(monkeypatch):
+    """A no_changes PATCH during `which podman` must stop before input/launch."""
+    import agents.benchmark.arcaflow_plugin_server as plugin
+    import agents.server_utils as server_utils
+    from tests.conftest import MockSSHExecutor, SSHResult
+
+    allow = {
+        "custom_fields": {
+            "directives": {"harness": "arcaflow-plugins"},
+            "assigned_hardware_ips": {"controller": "10.0.0.10"},
+        }
+    }
+    restricted = {
+        "custom_fields": {
+            "directives": {
+                "harness": "arcaflow-plugins",
+                "ssh_key_management": "no_changes",
+            },
+            "assigned_hardware_ips": {"controller": "10.0.0.10"},
+        }
+    }
+    state = {"restricted": False}
+
+    async def refreshed_ticket(_ticket_id: str | None = None):
+        return restricted if state["restricted"] else allow
+
+    class FlipOnWhichSSH(MockSSHExecutor):
+        async def run(
+            self, host, command, timeout=300, mutating=None, **_kwargs
+        ) -> SSHResult:
+            result = await super().run(
+                host, command, timeout=timeout, mutating=mutating
+            )
+            if command == "which podman":
+                state["restricted"] = True
+            return result
+
+    ssh = FlipOnWhichSSH()
+    monkeypatch.setenv("TICKET_ID", "PERF-PLUGIN-EXEC-RACE")
+    monkeypatch.setattr(plugin, "_initialized", True)
+    monkeypatch.setattr(plugin, "_ssh", ssh)
+    monkeypatch.setattr(plugin, "_ticket", allow)
+    monkeypatch.setattr(plugin, "fetch_ticket", refreshed_ticket)
+    monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+
+    result = json.loads(
+        await plugin.execute_arcaflow_plugin(
+            "quay.io/arcalot/arcaflow-plugin-fio:latest",
+            "run",
+            {},
+            host="10.0.0.10",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert [call["command"] for call in ssh.calls] == ["which podman"]

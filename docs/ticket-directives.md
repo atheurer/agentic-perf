@@ -117,10 +117,16 @@ corrections require a user token with ticket write access and the source
 `authorized_user_correction`. Agent tools expose only the application-defined
 registration workflows and cannot select either correction source.
 
-Before a validated Crucible start, state store atomically fences the exact
-registry fingerprint. Authorized corrections wait until the start request
-resolves. If the benchmark process exits while the outcome is ambiguous, the
-fence remains and corrections stay blocked. A trusted service reconciles the
+Before a validated Crucible start, and for every non-Crucible harness launch,
+state store atomically fences the exact registry fingerprint together with a
+fingerprint of the ticket's SSH key policy. Authorized corrections wait until
+the start request resolves. While any launch owns the fence, a PATCH that
+narrows `ssh_key_management` — including clearing `directives` to drop the
+restriction — is refused with `409 Conflict`/`ValueError`, so the policy cannot
+change under a running launch. Per-side-effect rechecks are additional defense
+in depth, not the primary guarantee. If the benchmark process exits while the
+outcome is ambiguous, the fence remains and corrections stay blocked. A trusted
+service reconciles the
 external operation, then calls
 `POST /api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}/reconcile-release`
 with `resolution` set to `launch_confirmed` or `launch_not_started` and a
@@ -302,9 +308,11 @@ To target a specific board instance:
 Triage extracts `ssh_key_management: no_changes` from prohibitions on generating,
 replacing, copying, or authorizing SSH keys. Unknown values enforce the restriction.
 Plan steps and ticket updates must retain this restriction. Relaxing it requires
-a new ticket with the intended policy. Launch and key-copy paths re-read the
-ticket immediately before their side effect, so a `no_changes` update that
-lands after an earlier preflight still stops execution.
+a new ticket with the intended policy. While a launch owns the launch fence the
+state store refuses a narrowing PATCH, so the policy cannot change under a
+running launch. As defense in depth, launch and key-copy paths also re-read the
+ticket immediately before each final key or privileged side effect; a
+`no_changes` update observed after an earlier preflight still stops execution.
 With this directive, execution requires the selected harness to prove it will
 not create, copy, or authorize keys. For Crucible, the live `crucible_info`
 response must advertise `"ssh_key_management_modes": ["no_changes"]`. This opts
@@ -313,11 +321,14 @@ the controller into a contract to enforce `ssh_key_management: "no_changes"` on
 controllers that generate run keys cannot pass this check. An endpoint SSH
 profile does not establish this capability.
 
-Only a harness whose remote command is a fixed script — no runfile-derived
-text ever reaches the controller shell — is permitted under `no_changes`.
-Today that is `boot-time` alone: its SSH probe is a fixed `echo ALIVE` and its
-helper scripts receive an argv list, so a hostile runfile cannot influence the
-command. Every other harness interpolates runfile-controlled values into a
+Only a harness whose remote launch command is fixed — no runfile-derived text
+reaches the controller shell — is permitted under `no_changes`. Today that is
+`boot-time` alone: its only directly-issued SSH probe is a fixed `echo ALIVE`,
+and its helper scripts receive an argv list, so a hostile runfile cannot inject
+text into that command. That is a statement about command construction, not a
+proof that the boot-time helper scripts (external, trusted repository content)
+never touch SSH keys; this repository does not audit them for key changes.
+Every other harness interpolates runfile-controlled values into a
 remote shell command: `benchmark-runner` (container image, kubeconfig and
 artifacts paths), `clusterbuster` (kubeconfig), `forge` (presets and
 `cli_args`), `k8s-netperf` and `kube-burner` (config/templates), `vstorm`
@@ -336,8 +347,10 @@ benchmark launch. Provisioning-time key setup (for example provisioning's
 For a Crucible launch the ticket comment and execution result report observed
 run key files and the run-specific controller authorization entry. Cleanup is
 confirmed when an observed entry disappears. If the comment fails, the execution
-result includes `key_evidence_comment: failed` alongside the observations. Log markers
-describe attempts. Missing run identity or inaccessible evidence yields an unknown outcome.
+result includes `key_evidence_comment: failed` alongside the observations. Log
+markers describe attempts. Missing run identity, inaccessible evidence, or a
+change to Crucible's log-marker format degrades the outcome to `unknown` rather
+than reporting a false clean result.
 Agentic-perf leaves retained run files and recovery decisions to the operator.
 
 `ssh_host_key_policy` applies only to non-Crucible harnesses.

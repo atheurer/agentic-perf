@@ -160,6 +160,9 @@ async def get_plugin_schema(
             if not specified.
     """
     await _require_tool_owner(_ARCAFLOW_PLUGIN_OWNER)
+    ticket = await fetch_ticket() if os.environ.get("TICKET_ID") else _ticket
+    if restricts_ssh_keys((ticket or {}).get("custom_fields", {})):
+        return json.dumps(ssh_key_rejection(_ARCAFLOW_PLUGIN_OWNER))
     if _ssh is None:
         return json.dumps({"error": "SSH not initialized"})
 
@@ -176,6 +179,20 @@ async def get_plugin_schema(
     # inputs, outputs) as YAML without needing a step selector.
     # --json-schema requires both -s <step> and input|output args
     # which we don't know yet at discovery time.
+    # The initial check ran before host validation. Re-read immediately
+    # before the schema container starts so a no_changes PATCH that landed
+    # since stops the launch with no further SSH.
+    if refusal := await ssh_key_policy_refresh_rejection(
+        _ARCAFLOW_PLUGIN_OWNER,
+        ticket_id=os.environ.get("TICKET_ID") or None,
+        fallback_ticket=_ticket,
+        behavior=(
+            "The ticket now prohibits SSH key changes, so the plugin schema "
+            "was not queried and no container was started."
+        ),
+    ):
+        return json.dumps(refusal)
+
     cmd = shlex.join(["podman", "run", "--rm", plugin_image, "--schema"])
     result = await _ssh.run(target, cmd, timeout=120)
 
@@ -365,11 +382,50 @@ async def execute_arcaflow_plugin(
                 }
             )
 
+        # Re-read after the podman probe so a no_changes PATCH that landed
+        # during discovery stops here, before the input transfer or launch.
+        if refusal := await ssh_key_policy_refresh_rejection(
+            _ARCAFLOW_PLUGIN_OWNER,
+            ticket_id=os.environ.get("TICKET_ID") or None,
+            fallback_ticket=_ticket,
+            behavior=(
+                "The ticket now prohibits SSH key changes, so the plugin was not "
+                "executed and no container was started."
+            ),
+        ):
+            return json.dumps(refusal)
+
+        # Feed the serialized input through stdin instead of a shell heredoc
+        # so plugin-controlled text cannot terminate the remote shell block.
         input_path = f"/tmp/arcaflow-input-{run_uuid}.yaml"
-        await _ssh.run(
+        written = await _ssh.run(
             target,
-            f"cat > {input_path} << 'ARCAEOF'\n{input_content}\nARCAEOF",
+            f"cat > {input_path}",
+            stdin_data=input_content.encode(),
         )
+        if written.exit_code != 0:
+            return json.dumps(
+                {
+                    "status": "failed",
+                    "exit_code": -1,
+                    "run_id": f"arcaflow-{run_uuid}",
+                    "error": "failed to stage plugin input on target host",
+                }
+            )
+
+        # Re-read once more after the input transfer, immediately before the
+        # podman launch, so the checked policy is as fresh as possible.
+        if refusal := await ssh_key_policy_refresh_rejection(
+            _ARCAFLOW_PLUGIN_OWNER,
+            ticket_id=os.environ.get("TICKET_ID") or None,
+            fallback_ticket=_ticket,
+            behavior=(
+                "The ticket now prohibits SSH key changes, so the plugin was not "
+                "executed and no container was started."
+            ),
+        ):
+            await _ssh.run(target, f"rm -f {shlex.quote(input_path)}", timeout=10)
+            return json.dumps(refusal)
 
         podman_args = [
             "podman",

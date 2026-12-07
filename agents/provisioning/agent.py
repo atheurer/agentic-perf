@@ -13,6 +13,7 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
 from providers import package_policy
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.host_identity import parse_host_ref_argument, resolve_app_host_reference
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
@@ -2255,7 +2256,7 @@ class ProvisioningAgent(AgentBase):
         agent to do. Set provisioning_complete and advance.
         """
         hosts = cf.get("hosts_provisioned", [])
-        harness = cf.get("directives", {}).get("harness", "unknown")
+        harness = ticket_directives(cf).get("harness", "unknown")
         fields = {
             "provisioning_complete": True,
             "harness_name": harness,
@@ -2370,7 +2371,7 @@ class ProvisioningAgent(AgentBase):
             ):
 
                 def system_config_for(fields: dict[str, Any]) -> list:
-                    config = fields.get("directives", {}).get("system_config")
+                    config = ticket_directives(fields).get("system_config")
                     # Triage may store a description in directives and the
                     # structured operations in the top-level field.
                     if isinstance(config, list) and config:

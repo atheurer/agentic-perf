@@ -418,3 +418,56 @@ def test_legacy_null_directives_do_not_break_kernel_policy_reads() -> None:
     legacy.custom_fields["directives"] = None
 
     assert _kernel_reboot_policy(legacy) == "always"
+
+
+def test_non_crucible_launch_fence_refuses_narrowing_patch(
+    store: TicketStore,
+) -> None:
+    """A held non-Crucible launch fence blocks a narrowing ssh_key PATCH."""
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+
+    initial = {
+        "harness": "ioscale",
+        "ssh_key_management": "allow",
+    }
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="non-crucible fence",
+            description="test",
+            custom_fields={"directives": initial},
+        )
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id, bindings, {}, source="ticket_allocation", actor="service"
+    )
+    store.claim_host_bindings_launch_fence(
+        ticket.id,
+        launch_id="launch-ioscale",
+        validation_id="ioscale-run",
+        expected_fingerprint=host_bindings_fingerprint(bindings),
+        expected_directives_fingerprint=ssh_key_policy_fingerprint(
+            {"directives": initial}
+        ),
+    )
+
+    with pytest.raises(ValueError, match="cannot be narrowed"):
+        store.update_fields(
+            ticket.id,
+            {
+                "directives": {
+                    "harness": "ioscale",
+                    "ssh_key_management": "no_changes",
+                }
+            },
+        )
+    fenced = store.get_ticket(ticket.id)
+    assert fenced.custom_fields["directives"] == initial
+    assert (
+        fenced.custom_fields["host_bindings_launch_fence"]["launch_id"]
+        == "launch-ioscale"
+    )
+
+    store.release_host_bindings_launch_fence(ticket.id, launch_id="launch-ioscale")

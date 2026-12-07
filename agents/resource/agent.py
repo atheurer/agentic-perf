@@ -16,6 +16,7 @@ from agents.server_utils import (
     resolve_ssh_key,
 )
 from paths import get_default_ssh_key
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.llm.base import LLMProvider, LLMResponse, ToolDefinition
 from providers.resource.base import has_reservation_metadata, reservation_failed
@@ -2034,8 +2035,8 @@ class ResourceAgent(AgentBase):
 
         ticket_context = await self._get_ticket(ticket_id)
         ticket_cf = ticket_context.get("custom_fields", {})
-        ticket_directives = ticket_cf.get("directives", {})
-        directed_provider = ticket_directives.get("resource_provider")
+        directives = ticket_directives(ticket_cf)
+        directed_provider = directives.get("resource_provider")
         rp = (
             directed_provider
             or ticket_cf.get("resource_provider")

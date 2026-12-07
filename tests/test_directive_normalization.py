@@ -421,3 +421,40 @@ async def test_malformed_persisted_directives_park_ticket_for_guidance(
     assert args[1] == "PERF-1"
     assert "custom_fields.directives" in args[2]
     assert "JSON object" in args[2]
+
+
+@pytest.mark.parametrize(
+    "directives",
+    [
+        {"ssh_key_management": True},
+        {"ssh_key_management": "Allow"},
+        {"ssh_key_management": "No_Changes"},
+        {"ssh_key_management": 0},
+        {"ssh_key_management": 1},
+        {"ssh_key_management": 3.5},
+        {"ssh-key-management": True},
+        {"ssh-key-management": "Allow"},
+        {"ssh-key-management": "no_changes"},
+        {"ssh_key_management": "allow", "ssh-key-management": "no_changes"},
+        {"ssh_key_management": "no_changes", "ssh-key-management": "allow"},
+    ],
+)
+def test_restricts_ssh_keys_fails_closed_for_unknown_values(directives) -> None:
+    """Only the exact string "allow" may lift the restriction.
+
+    Mutation guard: rewriting ``!= "allow"`` to ``== "no_changes"`` would let
+    unknown, alias, or numeric values through and must fail here.
+    """
+    assert restricts_ssh_keys({"directives": directives})
+
+
+@pytest.mark.parametrize(
+    "directives",
+    [
+        {"ssh_key_management": "allow"},
+        {"ssh-key-management": "allow"},
+        {"ssh_key_management": "allow", "ssh-key-management": "allow"},
+    ],
+)
+def test_restricts_ssh_keys_exact_allow_only(directives) -> None:
+    assert not restricts_ssh_keys({"directives": directives})

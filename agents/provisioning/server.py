@@ -118,6 +118,7 @@ from agents.skill_gateway import (
 from agents.tool_ownership import selected_harness_from_ticket
 from providers import package_policy
 from providers.crucible_identity import crucible_identity_probe_command
+from providers.directives import ticket_directives
 from providers.llm.base import ToolDefinition
 from providers.redaction import get_shared_redactor
 from providers.rhel_kernel import KernelSpec
@@ -9269,7 +9270,7 @@ async def reboot_hosts_and_verify(
     transition = read_transition(cf, step_id)
     from providers.rhel_kernel import host_reboot_pending
 
-    policy = cf.get("directives", {}).get("kernel_reboot_policy", "always")
+    policy = ticket_directives(cf).get("kernel_reboot_policy", "always")
     if policy not in ("always", "if_needed"):
         return json.dumps(
             {"status": "rejected", "reason_code": "invalid_reboot_policy"}
@@ -9636,7 +9637,7 @@ async def verify_kernel_state(
         )
     from providers.rhel_kernel import host_reboot_pending
 
-    policy = cf.get("directives", {}).get("kernel_reboot_policy", "always")
+    policy = ticket_directives(cf).get("kernel_reboot_policy", "always")
     if policy not in ("always", "if_needed"):
         return json.dumps(
             {"status": "rejected", "reason_code": "invalid_reboot_policy"}

@@ -2555,3 +2555,152 @@ async def test_validate_refuses_legacy_key_lifecycle_before_controller_validatio
     )
     assert result["reason_code"] == "ssh_key_management_restricted"
     assert not result["valid"] and not benchmark_mcp.calls
+
+
+class _FlipOnCommandSSH(MockSSHExecutor):
+    """Mock SSH executor that flips the ticket policy on a chosen command."""
+
+    def __init__(self, flip_substring: str, flip) -> None:
+        super().__init__()
+        self._flip_substring = flip_substring
+        self._flip = flip
+
+    async def run(self, host, command, timeout=300, mutating=None, **kwargs):  # type: ignore[no-untyped-def]
+        result = await super().run(
+            host, command, timeout=timeout, mutating=mutating, **kwargs
+        )
+        if self._flip_substring in command:
+            self._flip()
+        return result
+
+
+def _non_crucible_ticket(ticket_id: str, harness: str) -> dict:
+    return {
+        "id": ticket_id,
+        "status": "executing_benchmark",
+        "custom_fields": {"directives": {"harness": harness}},
+    }
+
+
+def _pin_non_crucible_fence(monkeypatch, server) -> tuple[AsyncMock, AsyncMock]:
+    claim = AsyncMock(return_value=None)
+    release = AsyncMock(return_value=None)
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim)
+    monkeypatch.setattr(server, "_release_host_bindings_launch_fence", release)
+    return claim, release
+
+
+@pytest.mark.asyncio
+async def test_ioscale_rechecks_key_policy_after_mkdir(monkeypatch) -> None:
+    """A no_changes PATCH during the ioscale mkdir stops before ssh-keygen."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = _non_crucible_ticket("PERF-IOSCALE-MKDIR", "ioscale")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    claim, release = _pin_non_crucible_fence(monkeypatch, server)
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+
+    def flip() -> None:
+        ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+
+    ssh = _FlipOnCommandSSH("mkdir -p /tmp/ioscale-", flip)
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="ioscale",
+        run_file={"vm_config": {"storage_class": "ocs-storagecluster-ceph-rbd"}},
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    run_calls = [call for call in ssh.calls if call["method"] == "run"]
+    assert len(run_calls) == 1
+    assert "mkdir -p /tmp/ioscale-" in run_calls[0]["command"]
+    assert all("ssh-keygen" not in call["command"] for call in ssh.calls)
+    claim.assert_awaited_once()
+    release.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_benchmark_runner_rechecks_key_policy_before_privileged_podman(
+    monkeypatch,
+) -> None:
+    """A no_changes PATCH during benchmark-runner prep stops the podman launch."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = _non_crucible_ticket("PERF-BR-PREP", "benchmark-runner")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    _pin_non_crucible_fence(monkeypatch, server)
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+
+    def flip() -> None:
+        ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+
+    artifacts_dir = "/tmp/br-fence-test"
+    ssh = _FlipOnCommandSSH(f"mkdir -p {artifacts_dir}", flip)
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="benchmark-runner",
+        run_file={
+            "container_image": "quay.io/benchmark-runner/benchmark-runner:latest",
+            "artifacts_dir": artifacts_dir,
+            "kubeconfig_path": "/root/.kube/config",
+        },
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert all("podman run" not in call["command"] for call in ssh.calls)
+    assert all(call["method"] != "run_with_progress" for call in ssh.calls)
+
+
+@pytest.mark.asyncio
+async def test_vstorm_rechecks_key_policy_before_final_command(monkeypatch) -> None:
+    """A restriction observed after the fence claim still stops the final run."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = _non_crucible_ticket("PERF-VSTORM-RECHECK", "vstorm")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+
+    async def claim(*_args, **_kwargs):
+        ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+        return None
+
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim)
+    monkeypatch.setattr(
+        server, "_release_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+    ssh = MockSSHExecutor()
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="vstorm",
+        run_file={"cli_args": ["--vms=1"]},
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert ssh.calls == []
