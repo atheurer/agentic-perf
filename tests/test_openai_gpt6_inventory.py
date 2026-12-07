@@ -132,22 +132,39 @@ def test_gpt6_context_guard_uses_the_native_window(model: str):
 
 
 @pytest.mark.parametrize("model", sorted(GPT6_PLUS_MODELS))
-def test_gpt6_cost_estimate_uses_short_and_long_rates(model: str):
-    expected = GPT6_PLUS_MODELS[model]
-    short_input, short_output, _, _ = expected["short"]
-    long_input, long_output, _, _ = expected["long"]
+@pytest.mark.parametrize(
+    ("input_tokens", "tier"), [(272_000, "short"), (272_001, "long")]
+)
+def test_gpt6_cost_estimate_uses_short_and_long_rates(
+    model: str, input_tokens: int, tier: str
+) -> None:
+    input_rate, output_rate, read_rate, write_rate = GPT6_PLUS_MODELS[model][tier]
+    cache_read = 20_000
+    cache_write = 5_000
+    uncached = input_tokens - cache_read - cache_write
+    expected = (
+        uncached * input_rate
+        + 500 * output_rate
+        + cache_read * read_rate
+        + cache_write * write_rate
+    ) / 1_000_000
 
-    assert estimate_cost(model, 1_000, 500) == pytest.approx(
-        short_input * 1_000 / 1_000_000 + short_output * 500 / 1_000_000
-    )
-    assert estimate_cost(model, 272_001, 500) == pytest.approx(
-        long_input * 272_001 / 1_000_000 + long_output * 500 / 1_000_000
-    )
+    assert estimate_cost(
+        model,
+        input_tokens,
+        500,
+        cache_read_input_tokens=cache_read,
+        cache_creation_input_tokens=cache_write,
+    ) == pytest.approx(expected)
 
 
 @pytest.mark.parametrize(("variant", "base"), sorted(ACCESS_GATED_VARIANTS.items()))
-def test_access_gated_gpt6_variants_inherit_base_metadata(variant: str, base: str):
+@pytest.mark.parametrize("input_tokens", [1_000, 272_001])
+def test_access_gated_gpt6_variants_inherit_base_metadata(
+    variant: str, base: str, input_tokens: int
+) -> None:
     assert get_context_window(variant) == get_context_window(base)
-    assert estimate_cost(variant, 1_000, 500) == pytest.approx(
-        estimate_cost(base, 1_000, 500)
+    cache_usage = {"cache_read_input_tokens": 400, "cache_creation_input_tokens": 100}
+    assert estimate_cost(variant, input_tokens, 500, **cache_usage) == pytest.approx(
+        estimate_cost(base, input_tokens, 500, **cache_usage)
     )

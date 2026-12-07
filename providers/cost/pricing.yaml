@@ -237,6 +237,10 @@ models:
         cache_write_per_token: 0.0000025  # $2.50 / 1M tokens
         output_per_token: 0.0000075       # $7.50 / 1M tokens
 
+  # The catalog lists no 30-minute cache write price for gpt-6-astra-law,
+  # gpt-6-astra-healthcare, or gpt-6.1-sol-healthcare. Prefix matching uses
+  # the base model's cache_write rate in each tier, so the estimate would
+  # overstate cost if these variants reported cache_creation_input_tokens.
   gpt-6-astra:
     input_per_token: 0.00001          # $10.00 / 1M tokens
     cache_read_per_token: 0.000001    # $1.00 / 1M tokens
