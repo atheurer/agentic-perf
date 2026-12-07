@@ -195,7 +195,7 @@ def get_recognized_directives() -> set[str]:
 
 def restricts_ssh_keys(fields: dict[str, Any]) -> bool:
     directives = fields.get("directives", {})
-    return isinstance(directives, dict) and any(
+    return not isinstance(directives, dict) or any(
         key in directives and directives[key] != "allow"
         for key in ("ssh_key_management", "ssh-key-management")
     )
@@ -209,7 +209,7 @@ def ssh_key_rejection(harness: str, behavior: str = "") -> dict[str, str]:
         "status": "rejected",
         "reason_code": "ssh_key_management_restricted",
         "harness": harness,
-        "message": f"{behavior} Ask the ticket owner to select or upgrade to a harness with an enforced no-key mode, or explicitly relax ssh_key_management to allow.",
+        "message": f"{behavior} Ask the ticket owner to select or upgrade to a harness with an enforced no-key mode, or create a new ticket with ssh_key_management set to allow.",
     }
 
 
@@ -347,6 +347,8 @@ def normalize_directives(
     Returns:
         (normalized_directives, normalizations_applied, unrecognized_keys)
     """
+    if not isinstance(directives, dict):
+        raise ValueError("directives must be an object")
     recognized = get_recognized_directives()
     normalized: dict[str, Any] = {}
     applied: list[str] = []

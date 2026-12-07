@@ -1269,3 +1269,64 @@ class TestAbortGating:
 
         r = c_bob.post(f"/api/v1/tickets/{tid}/abort")
         assert r.status_code == 403
+
+
+@pytest.mark.parametrize("malformed", [None, [], "allow"])
+def test_create_rejects_malformed_directives(
+    admin_client: TestClient, malformed: object
+) -> None:
+    response = admin_client.post(
+        "/api/v1/tickets",
+        json={
+            "summary": "policy",
+            "description": "test",
+            "custom_fields": {"directives": malformed},
+        },
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "directives must be an object"
+
+
+async def test_chat_and_api_preserve_key_restriction(
+    admin_client: TestClient, app
+) -> None:
+    import httpx
+
+    from agents.chat.tools import _update_ticket_fields
+
+    ticket_id = _create_ticket(admin_client)
+    url = f"/api/v1/tickets/{ticket_id}/fields"
+    restricted = {"ssh_key_management": "no_changes"}
+    admin_client.patch(
+        url, json={"fields": {"directives": restricted}}
+    ).raise_for_status()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        for replacement in ({"ssh_key_management": "allow"}, {}, None, [], "allow"):
+            assert (
+                admin_client.patch(
+                    url, json={"fields": {"directives": replacement}}
+                ).status_code
+                == 422
+            )
+        for replacement in ({"ssh_key_management": "allow"}, {}):
+            with pytest.raises(httpx.HTTPStatusError) as exc:
+                await _update_ticket_fields(
+                    client,
+                    "http://testserver",
+                    dict(admin_client.headers),
+                    {
+                        "ticket_id": ticket_id,
+                        "fields": {"directives": replacement, "release": "fixture"},
+                    },
+                )
+            assert exc.value.response.status_code == 422
+        await _update_ticket_fields(
+            client,
+            "http://testserver",
+            dict(admin_client.headers),
+            {"ticket_id": ticket_id, "fields": {"release": "fixture"}},
+        )
+    fields = admin_client.get(f"/api/v1/tickets/{ticket_id}").json()["custom_fields"]
+    assert fields["directives"] == {**restricted, "release": "fixture"}

@@ -32,6 +32,7 @@ from providers.benchmark_identity import (
     comparison_step_requested,
     validation_approvals,
 )
+from providers.directives import restricts_ssh_keys
 from providers.events import EventBus
 from providers.execution import (
     AmbiguousHTTPReplayError,
@@ -965,6 +966,8 @@ def _prepare_step_overrides(next_step: dict, cf: dict) -> dict:
                     # Carry malformed restrictions into the fail-closed tool boundary.
                     existing["package_mutation"] = requested
             existing.update(overrides)
+            if restricts_ssh_keys(cf):
+                existing["ssh_key_management"] = "no_changes"
             override_fields["directives"] = existing
 
     # When a benchmark step follows an inconclusive analysis,
@@ -4691,7 +4694,7 @@ async def _poll_loop_after_lease(
                     if status == "triage_pending":
                         cf = ticket.get("custom_fields", {})
                         raw_directives = cf.get("directives", {})
-                        if raw_directives or tid in normalization_delivery_states:
+                        if "directives" in cf or tid in normalization_delivery_states:
                             try:
                                 (
                                     triage_directives,

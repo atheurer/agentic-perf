@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -2571,9 +2572,10 @@ async def test_expired_plan_observes_new_key_restriction_before_reprepare(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("comment_failed", [False, True])
 async def test_allowed_launch_records_key_files_and_confirmed_cleanup(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, comment_failed: bool
+) -> None:
     _crucible_fixture(
         tmp_path,
         monkeypatch,
@@ -2590,7 +2592,7 @@ async def test_allowed_launch_records_key_files_and_confirmed_cleanup(
         "observe_crucible_run_keys",
         AsyncMock(side_effect=[("present", "present"), ("present", "absent")]),
     )
-    note = AsyncMock()
+    note = AsyncMock(side_effect=ConnectionError() if comment_failed else None)
     monkeypatch.setattr(benchmark_server, "_add_execution_note", note)
     result = await _execute()
     assert result["status"] == "failed"
@@ -2602,6 +2604,8 @@ async def test_allowed_launch_records_key_files_and_confirmed_cleanup(
         "authorization_added": "observed",
         "authorization_cleanup": "removed",
     }
+    if comment_failed:
+        assert result["key_evidence_comment"] == "failed"
     assert json.dumps(evidence) in note.await_args.args[1]
     assert (await _execute())["harness_ssh_key_lifecycle"] == evidence
     note.assert_awaited_once()
@@ -2653,3 +2657,78 @@ async def test_no_key_rejection_has_one_terminal_audit_event(tmp_path, monkeypat
         LifecycleState.REQUEST_RECEIVED,
         LifecycleState.RESPONSE_SENT,
     ]
+
+
+@pytest.mark.parametrize("agent_type", ["resource", "provision"])
+async def test_step_override_preserves_key_restriction_at_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_type: str
+) -> None:
+    from orchestrator.main import _prepare_step_overrides
+
+    _crucible_fixture(tmp_path, monkeypatch)
+    fields = benchmark_server._ticket["custom_fields"]
+    fields["directives"] = {"ssh_key_management": "no_changes"}
+    step = {
+        "agent_type": agent_type,
+        "params": {"directives": {"ssh_key_management": "allow", "release": "fixture"}},
+    }
+    fields.update(_prepare_step_overrides(step, fields))
+    assert fields["directives"] == {
+        "ssh_key_management": "no_changes",
+        "release": "fixture",
+    }
+    assert (await _execute())["reason_code"] == "ssh_key_management_restricted"
+    assert benchmark_server._crucible_mcp.calls == []
+
+
+@pytest.mark.parametrize("after", ["identity", "acquire", "consume"])
+async def test_launch_rechecks_new_restriction_before_each_side_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: str
+) -> None:
+    import providers.execution
+
+    _crucible_fixture(tmp_path, monkeypatch)
+    approval_client = providers.execution.AuditedAsyncHTTPClient
+    persisted_ticket = deepcopy(benchmark_server._ticket)
+    monkeypatch.setattr(
+        server_utils,
+        "assert_ticket_active",
+        AsyncMock(side_effect=lambda **kwargs: deepcopy(persisted_ticket)),
+    )
+    observed = []
+
+    def reached(stage: str) -> None:
+        observed.append(stage)
+        if stage == after:
+            persisted_ticket["custom_fields"]["directives"] = {
+                "ssh_key_management": "no_changes"
+            }
+
+    async def identity(controller: str) -> None:
+        reached("identity")
+
+    original_acquire = _BenchmarkOperation.acquire
+
+    async def acquire(operation: _BenchmarkOperation) -> tuple[dict, str]:
+        result = await original_acquire(operation)
+        reached("acquire")
+        return result
+
+    original_post = approval_client.post
+
+    async def post(client, url, **kwargs):
+        result = await original_post(client, url, **kwargs)
+        if url.endswith("/consume"):
+            reached("consume")
+        return result
+
+    monkeypatch.setattr(benchmark_server, "_crucible_identity_preflight", identity)
+    monkeypatch.setattr(_BenchmarkOperation, "acquire", acquire)
+    monkeypatch.setattr(approval_client, "post", post)
+    service = AsyncMock(return_value=None)
+    monkeypatch.setattr(benchmark_server, "_ensure_crucible_mcp_available", service)
+    assert (await _execute())["reason_code"] == "ssh_key_management_restricted"
+    stages = ["identity", "acquire", "consume"]
+    assert observed == stages[: stages.index(after) + 1]
+    service.assert_not_awaited()
+    assert benchmark_server._crucible_mcp.calls == []

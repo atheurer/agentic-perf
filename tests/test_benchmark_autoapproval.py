@@ -1073,14 +1073,17 @@ async def test_default_directive_keeps_the_hard_gate(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_null_directives_keep_the_hard_gate(tmp_path, monkeypatch):
-    _, calls, api = _wire(monkeypatch, tmp_path, directives=None)
+@pytest.mark.parametrize("directives", [None, ["bad"], "bad"])
+async def test_malformed_directives_block_automatic_launch(
+    tmp_path, monkeypatch, directives: object
+) -> None:
+    _, calls, api = _wire(monkeypatch, tmp_path, directives=directives)
 
     result = json.loads(
         await benchmark_server.execute_benchmark("controller", validation_id="val-788")
     )
     assert result["status"] == "rejected"
-    assert result["reason_code"] == "approval_required"
+    assert result["reason_code"] == "ssh_key_management_restricted"
     assert api.calls == []
     assert not [call for call in calls if call[0] == "launch"]
 

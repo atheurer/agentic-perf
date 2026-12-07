@@ -258,3 +258,29 @@ def test_harness_installs_api_service_only_and_records(tmp_path):
         ]["harness"]
         == "uperf"
     )
+
+
+def test_generic_directive_replacement_cannot_relax_key_policy(
+    store: TicketStore,
+) -> None:
+    from state_store.models import CreateTicketRequest
+
+    restricted = {"ssh_key_management": "no_changes"}
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="key policy",
+            description="test",
+            custom_fields={"directives": restricted},
+        )
+    )
+    for replacement in ({"ssh_key_management": "allow"}, {}, None, [], "allow"):
+        with pytest.raises(ValueError):
+            store.update_fields(ticket.id, {"directives": replacement})
+        assert store.get_ticket(ticket.id).custom_fields["directives"] == restricted
+    retained = {**restricted, "release": "fixture"}
+    assert (
+        store.update_fields(ticket.id, {"directives": retained}).custom_fields[
+            "directives"
+        ]
+        == retained
+    )

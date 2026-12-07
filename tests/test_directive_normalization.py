@@ -13,6 +13,7 @@ from providers.directives import (
     format_normalization_report,
     normalize_directives,
     normalize_key,
+    restricts_ssh_keys,
 )
 
 
@@ -339,3 +340,11 @@ def test_ssh_key_alias_cannot_shadow_restriction():
         assert normalize_directives(directives)[0] == {
             "ssh_key_management": "no_changes"
         }
+
+
+@pytest.mark.parametrize("directives", [None, ["unexpected"], "unexpected"])
+def test_malformed_directives_container_fails_closed(directives: object) -> None:
+    assert not restricts_ssh_keys({})
+    assert restricts_ssh_keys({"directives": directives})
+    with pytest.raises(ValueError, match="directives must be an object"):
+        normalize_directives(directives)

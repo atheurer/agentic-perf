@@ -20,6 +20,7 @@ from providers.benchmark_identity import (
     approval_creation_time,
     needs_automatic_approval_upgrade,
 )
+from providers.directives import restricts_ssh_keys
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -1759,6 +1760,14 @@ class TicketStore:
                 ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
             if "directives" in fields:
+                if not isinstance(fields["directives"], dict):
+                    raise ValueError("directives must be an object")
+                if restricts_ssh_keys(ticket.custom_fields) and not restricts_ssh_keys(
+                    fields
+                ):
+                    raise ValueError(
+                        "To relax ssh_key_management, create a new ticket with the intended policy."
+                    )
                 # Generic field writers may narrow permissions but cannot
                 # grant new installation rights or discard a kernel restriction.
                 for role, kernel in (

@@ -1635,16 +1635,18 @@ async def _update_ticket_fields(
 
     update = dict(fields)
     if directives_update:
-        # Merge with existing directives
-        r = await client.get(
-            f"{store_url}/api/v1/tickets/{ticket_id}",
-            headers=headers,
-        )
-        r.raise_for_status()
-        ticket = r.json()
-        existing = ticket.get("custom_fields", {}).get("directives", {})
-        existing.update(directives_update)
-        update["directives"] = existing
+        if "directives" in fields:
+            existing = fields["directives"]
+        else:
+            r = await client.get(
+                f"{store_url}/api/v1/tickets/{ticket_id}",
+                headers=headers,
+            )
+            r.raise_for_status()
+            existing = r.json().get("custom_fields", {}).get("directives", {})
+        if not isinstance(existing, dict):
+            return json.dumps({"error": "directives must be an object"})
+        update["directives"] = {**existing, **directives_update}
 
     r = await client.patch(
         f"{store_url}/api/v1/tickets/{ticket_id}/fields",

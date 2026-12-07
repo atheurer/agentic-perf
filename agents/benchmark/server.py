@@ -4765,7 +4765,11 @@ async def execute_benchmark(
         approvals = validation_approvals(fields, validation_id)
     except MalformedApprovalEnvelopeError:
         return json.dumps({"status": "rejected", "reason_code": "malformed_approval"})
-    automatic = (fields.get("directives") or {}).get("user_pre_run_approval") is False
+    directives = fields.get("directives", {})
+    automatic = (
+        isinstance(directives, dict)
+        and directives.get("user_pre_run_approval") is False
+    )
     automatic_attempt_no = 1
     if approval_request_id:
         approval = approvals.get(approval_request_id, {})
@@ -5190,14 +5194,55 @@ async def execute_benchmark(
     operation_record: dict[str, Any] | None = None
     operation_owned = False
     approval_already_consumed = False
+
+    async def refresh_launch_policy() -> tuple[dict | None, dict | None]:
+        nonlocal require_no_keys
+        fallback = (
+            active_check
+            if isinstance(active_check.get("custom_fields"), dict)
+            else (_ticket or {})
+        )
+        if harness_name == "crucible":
+            rejection, ticket = await _current_registry_rejection(record, fallback)
+        else:
+            ticket, rejection = await _refresh_ticket_for_validation(
+                fallback, expected_status="executing_benchmark"
+            )
+        if not rejection and ticket is not None:
+            require_no_keys |= restricts_ssh_keys(ticket.get("custom_fields", {}))
+            if require_no_keys:
+                rejection = await _ssh_key_preflight(require_no_keys, harness_name)
+        return rejection, ticket
+
+    async def prelaunch_policy_rejection() -> str | None:
+        try:
+            rejection, _ = await refresh_launch_policy()
+        except Exception:
+            logger.exception("Could not refresh the ticket before benchmark launch")
+            rejection = {
+                "status": "rejected",
+                "reason_code": "ticket_context_unavailable",
+            }
+        except asyncio.CancelledError:
+            if operation_owned:
+                await asyncio.shield(operation_guard.close())
+            raise
+        if rejection is None:
+            return None
+        if operation_owned:
+            try:
+                await operation_guard.release(operation_record)
+            except Exception:
+                logger.exception("Could not release the prepared benchmark operation")
+            finally:
+                await operation_guard.close()
+        return json.dumps(rejection)
+
     autoapproval_eligible = (
         harness_name == "crucible"
         and bool(active_check.get("id") or os.environ.get("TICKET_ID"))
         and not approval_request_id
-        and ((active_check.get("custom_fields") or {}).get("directives") or {}).get(
-            "user_pre_run_approval"
-        )
-        is False
+        and automatic
     )
     if autoapproval_eligible and validation_id and needs_mint:
         minted = await _autoconsume_runfile_approval(
@@ -5259,6 +5304,8 @@ async def execute_benchmark(
             harness_name,
             run_command or "crucible run",
         )
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         operation_guard = _validation_operation(
             intent_key, intent_hash, validation_id, record
         )
@@ -5592,6 +5639,8 @@ async def execute_benchmark(
                 if persisted_approval_id:
                     approval_already_consumed = await read_consumed(client)
                 if not approval_already_consumed:
+                    if rejection_payload := await prelaunch_policy_rejection():
+                        return rejection_payload
                     try:
                         consumed = await client.post(
                             f"{store_url}/api/v1/tickets/{ticket_id}/approvals/"
@@ -5652,6 +5701,8 @@ async def execute_benchmark(
     # a service that cannot be started fails with the remediation named,
     # instead of an unactionable failure deep in the launch.
     if harness_name == "crucible" and _crucible_mcp is not None:
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         health_error = await _ensure_crucible_mcp_available(
             allow_start=not require_no_keys
         )
@@ -6781,6 +6832,8 @@ async def execute_benchmark(
             harness_name,
             run_command or "crucible run",
         )
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         operation_guard = _validation_operation(
             intent_key, intent_hash, validation_id, record
         )
@@ -6898,8 +6951,9 @@ async def execute_benchmark(
         elif entry == "absent" and key_evidence["authorization_cleanup"] == "attempted":
             key_evidence["authorization_cleanup"] = "removal_attempted_entry_absent"
 
-    async def record_key_evidence() -> None:
+    async def record_key_evidence() -> dict[str, Any]:
         await observe_keys()
+        result = {"harness_ssh_key_lifecycle": key_evidence}
         if ticket_id:
             try:
                 await _add_execution_note(
@@ -6909,6 +6963,8 @@ async def execute_benchmark(
                 )
             except Exception:
                 logger.warning("Could not append Crucible SSH key lifecycle comment")
+                result["key_evidence_comment"] = "failed"
+        return result
 
     async def release_launch_fence() -> bool:
         nonlocal launch_fence_id, fence_release_unconfirmed
@@ -6928,20 +6984,6 @@ async def execute_benchmark(
         launch_fence_id = None
         fence_release_unconfirmed = False
         return True
-
-    async def refresh_launch_policy() -> tuple[dict | None, dict | None]:
-        nonlocal require_no_keys
-        rejection, ticket = await _current_registry_rejection(
-            record,
-            active_check
-            if isinstance(active_check.get("custom_fields"), dict)
-            else (_ticket or {}),
-        )
-        if not rejection and ticket is not None:
-            require_no_keys |= restricts_ssh_keys(ticket.get("custom_fields", {}))
-            if require_no_keys:
-                rejection = await _ssh_key_preflight(require_no_keys, harness_name)
-        return rejection, ticket
 
     async def start_crucible_run(plan_handle_value: str) -> str:
         nonlocal launch_attempted, start_response_received
@@ -6983,8 +7025,7 @@ async def execute_benchmark(
         reconcile: bool = False,
     ) -> str:
         if launch_attempted or start_response_received:
-            await record_key_evidence()
-            response["harness_ssh_key_lifecycle"] = key_evidence
+            response.update(await record_key_evidence())
         if approval_request_id:
             response["approval_request_id"] = approval_request_id
             response["execution_intent_id"] = execution.get("execution_intent_id")
@@ -7369,9 +7410,9 @@ async def execute_benchmark(
                 await pause_for_reconciliation(
                     "MCP job identity could not be persisted"
                 )
-                await record_key_evidence()
                 return json.dumps(
                     {
+                        **await record_key_evidence(),
                         "status": "indeterminate",
                         "operation_id": intent_key,
                         "crucible_mcp_job_id": mcp_job_id,
@@ -7515,8 +7556,7 @@ async def execute_benchmark(
             if first_path:
                 observed_run_path = status["run_directory"]
             if not await persist_status_identifiers(status):
-                await record_key_evidence()
-                response["harness_ssh_key_lifecycle"] = key_evidence
+                response.update(await record_key_evidence())
                 return json.dumps(response)
 
             if state in {

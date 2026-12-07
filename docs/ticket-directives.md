@@ -296,6 +296,8 @@ To target a specific board instance:
 
 Triage extracts `ssh_key_management: no_changes` from prohibitions on generating,
 replacing, copying, or authorizing SSH keys. Unknown values enforce the restriction.
+Plan steps and ticket updates must retain this restriction. Relaxing it requires
+a new ticket with the intended policy.
 With this directive, execution requires the connected harness to enforce a
 key-free launch. For Crucible, the live `crucible_info` response must advertise
 `"ssh_key_management_modes": ["no_changes"]`. This opts the controller into a
@@ -306,8 +308,9 @@ this capability. Other benchmark adapters currently lack this contract.
 
 For a Crucible launch the ticket comment and execution result report observed
 run key files and the run-specific controller authorization entry. Cleanup is
-confirmed when an observed entry disappears. Log markers describe attempts.
-Missing run identity or inaccessible evidence yields an unknown outcome.
+confirmed when an observed entry disappears. If the comment fails, the execution
+result includes `key_evidence_comment: failed` alongside the observations. Log markers
+describe attempts. Missing run identity or inaccessible evidence yields an unknown outcome.
 Agentic-perf leaves retained run files and recovery decisions to the operator.
 
 `ssh_host_key_policy` applies only to non-Crucible harnesses.

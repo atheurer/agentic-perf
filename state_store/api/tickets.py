@@ -203,8 +203,8 @@ def create_ticket(body: CreateTicketRequest, request: Request):
             )
             body.custom_fields["directives"] = normalized
             normalization_report = format_normalization_report(applied, unrecognized)
-        except Exception:
-            pass
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     try:
         ticket = store.create_ticket(
@@ -423,8 +423,8 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
             fields = dict(fields)
             fields["directives"] = normalized
             normalization_report = format_normalization_report(applied, unrecognized)
-        except Exception:
-            pass
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     try:
         session_id, epoch, claim_id, leader_only = mutation_fence(request)
