@@ -65,6 +65,13 @@ async def release_lease_for_ticket(
         )
 
 
+# Leases whose unknown-ticket skip has already been reported. A
+# foreign deployment's lease persists across sweep cycles, so logging
+# every cycle would be spam; one WARNING per lease keeps the skip
+# observable without noise.
+_reported_unknown_skips: set[str] = set()
+
+
 async def sweep_orphaned_leases(
     store_url: str,
     auth_headers: dict[str, str] | None = None,
@@ -148,7 +155,17 @@ async def sweep_orphaned_leases(
                         # ticket stores) and sweep on the same host.
                         # A lease whose ticket is unknown to this store
                         # belongs to the other deployment; it must not be
-                        # deleted as an orphan here.
+                        # deleted as an orphan here. Report the skip once
+                        # per lease so an unintended leak stays observable.
+                        if lease_name not in _reported_unknown_skips:
+                            _reported_unknown_skips.add(lease_name)
+                            logger.warning(
+                                "[lease-sweep] Skipping %s: ticket %s is "
+                                "unknown to this store (another "
+                                "deployment's lease); not releasing",
+                                lease_name,
+                                ticket_id,
+                            )
                         continue
                     elif r.status_code == 200:
                         status = r.json().get("status", "")

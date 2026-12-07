@@ -1051,17 +1051,19 @@ class JumpstarterResourceProvider(ResourceProvider):
         assert self._service is not None
 
         try:
-            # Deleting a lease ends the board allocation and cannot be undone.
-            # Log it at WARNING with the calling frames so a release that no
-            # agent reports intent for can be traced back to its caller.
+            await self._service.DeleteLease(name=reservation_id)
+            self._active_leases.pop(reservation_id, None)
+            # Deleting a lease ends the board allocation and cannot be
+            # undone. The audit line is an outcome record with the calling
+            # frames, so a release that no agent reports intent for can be
+            # traced back to its caller. Outcome level (not attempt level)
+            # keeps the audit self-contained: deleted, already-released, or
+            # failed — each visible at the package's WARNING root.
             logger.warning(
-                "[lease-audit] delete lease=%s caller=%s",
+                "[lease-audit] deleted lease=%s caller=%s",
                 reservation_id,
                 _call_site(),
             )
-            await self._service.DeleteLease(name=reservation_id)
-            self._active_leases.pop(reservation_id, None)
-            logger.info(f"[jumpstarter] Lease deleted: {reservation_id}")
             return {
                 "provider": "jumpstarter",
                 "lease_id": reservation_id,
@@ -1074,10 +1076,17 @@ class JumpstarterResourceProvider(ResourceProvider):
             # structured flag instead of making callers parse provider text.
             already_released = _lease_already_released(e)
             if already_released:
-                logger.info(f"[jumpstarter] Lease already released: {reservation_id}")
+                logger.warning(
+                    "[lease-audit] already released lease=%s caller=%s",
+                    reservation_id,
+                    _call_site(),
+                )
             else:
-                logger.exception(
-                    f"[jumpstarter] Failed to delete lease {reservation_id}"
+                logger.warning(
+                    "[lease-audit] delete failed lease=%s caller=%s error=%s",
+                    reservation_id,
+                    _call_site(),
+                    err[:200],
                 )
             return {
                 "provider": "jumpstarter",
