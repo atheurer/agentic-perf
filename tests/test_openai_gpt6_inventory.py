@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -92,8 +93,12 @@ def _assert_rates(entry: dict, field: str, expected_usd_per_million: float) -> N
     )
 
 
-def test_every_gpt6_pricing_entry_is_in_the_inventory():
-    configured = {name for name in _pricing() if name.startswith("gpt-6")}
+def test_every_gpt6_plus_pricing_entry_is_in_the_inventory() -> None:
+    configured = {
+        name
+        for name in _pricing()
+        if re.match(r"^gpt-(?:[6-9]|[1-9][0-9]+)(?:[.-]|$)", name)
+    }
     assert configured == set(GPT6_PLUS_MODELS)
 
 
@@ -112,18 +117,15 @@ def test_gpt6_inventory_has_current_rates_and_native_context(model: str):
     ):
         _assert_rates(entry, field, value)
 
-    tiers = entry.get("context_tiers") or []
-    if expected["long"] is None:
-        assert tiers == []
-    else:
-        assert len(tiers) == 1
-        assert tiers[0]["input_tokens_gt"] == 272_000
-        for field, value in zip(
-            ("input", "output", "cache_read", "cache_write"),
-            expected["long"],
-            strict=True,
-        ):
-            _assert_rates(tiers[0], field, value)
+    tiers = entry["context_tiers"]
+    assert len(tiers) == 1
+    assert tiers[0]["input_tokens_gt"] == 272_000
+    for field, value in zip(
+        ("input", "output", "cache_read", "cache_write"),
+        expected["long"],
+        strict=True,
+    ):
+        _assert_rates(tiers[0], field, value)
 
 
 @pytest.mark.parametrize("model", sorted(GPT6_PLUS_MODELS))
