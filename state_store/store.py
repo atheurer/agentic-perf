@@ -2901,15 +2901,20 @@ class TicketStore:
         if not events:
             return
         for kind, event in events.items():
-            attributes = event.attributes or {}
+            attributes = event.attributes
             if kind == "audit":
-                audit = attributes.get("legacy_audit")
-                attributes = audit.get("data") if isinstance(audit, dict) else None
-            if (
-                event.ticket_id != ticket.id
-                or not isinstance(attributes, dict)
-                or attributes.get("approval_request_id") != approval_id
-            ):
+                legacy = (
+                    attributes.get("legacy_audit")
+                    if isinstance(attributes, dict)
+                    else None
+                )
+                attributes = legacy.get("data") if isinstance(legacy, dict) else None
+            if not isinstance(attributes, dict):
+                raise MalformedApprovalEnvelopeError()
+            bound_approval_id = attributes.get("approval_request_id")
+            if not isinstance(bound_approval_id, str):
+                raise MalformedApprovalEnvelopeError()
+            if event.ticket_id != ticket.id or bound_approval_id != approval_id:
                 raise ApprovalEnvelopeBindingError(
                     f"Cannot repair approval {approval_id} on {ticket.id}: pending {kind} envelope identity mismatch"
                 )

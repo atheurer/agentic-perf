@@ -96,14 +96,22 @@ and records the blocker on the ticket.
 The ticket commit records a pending approval audit. The store clears the
 marker after emission. If an event write fails, the next ticket lookup
 (including a mint retry or approval list) repairs missing evidence under the
-ticket lock before returning the approval. Repair validates the ticket and approval
-IDs on both envelopes before writing either. An identity mismatch leaves the
-marker in place and reports which envelope needs repair.
+ticket lock before returning the approval. Repair validates the ticket and
+approval IDs on both envelopes before writing either. An identity mismatch
+(a valid, present ticket or approval ID differing from the ticket) leaves the
+marker in place and, from any route that reads the ticket
+(`GET /tickets/{id}`, the approval and comment routes, `PATCH /fields`,
+`POST /transition`, ...), returns HTTP 409 with one static structured detail:
+`{"reason": "approval_envelope_binding_mismatch", "message": "..."}`. The
+message names the ticket/approval identity mismatch (not the individual
+envelope) so callers can reconcile without parsing prose.
 
-A ticket with a malformed pending audit envelope remains readable with the
-marker intact. Resolving, consuming, expiring, or cancelling the approval
-preserves any pending marker until repair succeeds. Execution and comparison
-validate the stored envelopes and approval entries before looking up any
-operation. A malformed envelope or
+A ticket with a structurally malformed pending audit envelope (non-object
+`legacy_audit` or `data`, or a missing or mistyped `approval_request_id`)
+remains readable with the marker intact; structural defects classify as
+`malformed_approval` rather than an identity mismatch. Resolving, consuming,
+expiring, or cancelling the approval preserves any pending marker until
+repair succeeds. Execution and comparison validate the stored envelopes and
+approval entries before looking up any operation. A malformed envelope or
 non-object approval entry rejects execution with `malformed_approval` and
 pauses comparison for customer guidance.

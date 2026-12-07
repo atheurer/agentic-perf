@@ -16,7 +16,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from orchestrator.config import ConfigFileError, _load_config_file
@@ -26,6 +26,7 @@ from paths import (
     get_instance_name,
     persistence_root_fingerprint,
 )
+from providers.benchmark_identity import ApprovalEnvelopeBindingError
 from providers.events import EventBus
 from providers.tracing import TraceContext, bind_trace_context, reset_trace_context
 
@@ -64,6 +65,18 @@ STATIC_DIR = Path(__file__).parent / "static"
 _EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 
 logger = logging.getLogger(__name__)
+
+# Static structured 409 detail for a persisted approval audit envelope that
+# is bound to another ticket/approval. Every ticket-reading route maps the
+# underlying ApprovalEnvelopeBindingError to this exact body.
+APPROVAL_ENVELOPE_BINDING_CONFLICT: dict[str, str] = {
+    "reason": "approval_envelope_binding_mismatch",
+    "message": (
+        "persisted approval audit envelope is bound to a different ticket "
+        "or approval; the approval marker was preserved — "
+        "investigate/recreate the approval request"
+    ),
+}
 # Ensure startup logs are visible even when uvicorn uses
 # --log-level warning (which only affects uvicorn's loggers).
 if not logger.handlers and not logging.root.handlers:
@@ -646,6 +659,16 @@ def create_app(*, initialize_immediately: bool = False) -> FastAPI:
         if request.url.path.startswith("/api/v1/traces/events"):
             app.state.trace_health["schema_rejections"] += 1
         return await request_validation_exception_handler(request, exc)
+
+    @app.exception_handler(ApprovalEnvelopeBindingError)
+    async def approval_envelope_binding_conflict(
+        request: Request, exc: ApprovalEnvelopeBindingError
+    ) -> JSONResponse:
+        logger.warning("Approval audit envelope binding conflict: %s", exc)
+        return JSONResponse(
+            status_code=409,
+            content={"detail": dict(APPROVAL_ENVELOPE_BINDING_CONFLICT)},
+        )
 
     app.add_middleware(TraceIngestBodyLimitMiddleware)
     app.add_middleware(

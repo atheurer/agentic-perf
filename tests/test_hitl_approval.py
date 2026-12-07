@@ -335,7 +335,8 @@ def test_approval_repair_rejects_misbound_envelopes(
         }
         store._persist_ticket(ticket)
         with pytest.raises(
-            RuntimeError, match=f"pending {kind} envelope identity mismatch"
+            ApprovalEnvelopeBindingError,
+            match=f"pending {kind} envelope identity mismatch",
         ):
             store._record_approval_requested(ticket, approval_id)
         persisted = json.loads((tmp_path / "tickets" / f"{ticket.id}.json").read_text())
@@ -351,6 +352,82 @@ def test_approval_repair_rejects_misbound_envelopes(
                 and e.action.phase != "approval_requested"
                 for e in traces.list_events(candidate)
             )
+
+
+@pytest.mark.parametrize(
+    ("kind", "fault"),
+    [
+        ("audit", "legacy_audit"),
+        ("audit", "data"),
+        ("audit", "missing_approval_request_id"),
+        ("audit", "mistyped_approval_request_id"),
+        ("trace", "attributes"),
+        ("trace", "missing_approval_request_id"),
+        ("trace", "mistyped_approval_request_id"),
+    ],
+)
+def test_approval_repair_classifies_structural_defects_as_malformed(
+    tmp_path, monkeypatch, kind, fault
+) -> None:
+    from providers.tracing import new_trace_context
+    from state_store.audit import AuditLog
+    from state_store.trace_store import TraceStore
+
+    with TraceStore(tmp_path / "trace.db") as traces:
+        audit = AuditLog(path=tmp_path / "audit.jsonl", trace_store=traces)
+        store = TicketStore(
+            persist_dir=tmp_path / "tickets", audit_log=audit, trace_store=traces
+        )
+        ticket = store.create_ticket(
+            CreateTicketRequest(summary="repair", description="")
+        )
+        context = new_trace_context(ticket_id=ticket.id)
+        monkeypatch.setattr("state_store.store.current_trace_context", lambda: context)
+        approval_id = "apr-test"
+        data = {"approval_request_id": approval_id}
+        pending = {
+            "audit": audit.prepare_event(
+                "approval_requested", ticket.id, data
+            ).model_dump(mode="json"),
+            "trace": store._mutation_event(
+                ticket.id, "approval_requested", attributes=data
+            ).model_dump(mode="json"),
+        }
+        envelope = pending[kind]
+        if fault == "legacy_audit":
+            envelope["attributes"]["legacy_audit"] = "broken"
+        elif fault == "data":
+            envelope["attributes"]["legacy_audit"]["data"] = "broken"
+        elif fault == "attributes":
+            envelope["attributes"] = None
+        elif fault == "missing_approval_request_id":
+            if kind == "audit":
+                del envelope["attributes"]["legacy_audit"]["data"][
+                    "approval_request_id"
+                ]
+            else:
+                del envelope["attributes"]["approval_request_id"]
+        elif fault == "mistyped_approval_request_id":
+            if kind == "audit":
+                envelope["attributes"]["legacy_audit"]["data"][
+                    "approval_request_id"
+                ] = 7
+            else:
+                envelope["attributes"]["approval_request_id"] = 7
+        ticket.custom_fields["approval_requests"] = {
+            approval_id: {"audit_pending": pending}
+        }
+        store._persist_ticket(ticket)
+        with pytest.raises(MalformedApprovalEnvelopeError):
+            store._record_approval_requested(ticket, approval_id)
+        # A structurally malformed marker stays readable and is never emitted.
+        fields = store.get_ticket(ticket.id).custom_fields
+        assert fields["approval_requests"][approval_id]["audit_pending"] == pending
+        assert all(
+            e.action.target != "approval_requested"
+            and e.action.phase != "approval_requested"
+            for e in traces.list_events(ticket.id)
+        )
 
 
 def test_get_ticket_preserves_marker_bound_to_another_ticket(

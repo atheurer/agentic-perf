@@ -282,6 +282,38 @@ class TestAuditReload:
         log2.close()
 
 
+def _create_misbound_ticket(client) -> str:
+    """Persist a valid audit envelope whose ticket identity is another ticket."""
+    response = client.post(
+        "/api/v1/tickets",
+        json={"summary": "misbound approval", "description": "desc"},
+    )
+    ticket_id = response.json()["id"]
+    approval_id = "apr-" + "a" * 32
+    audit = client.app.state.audit_log
+    event = audit.prepare_event(
+        "approval_requested",
+        "other-ticket",
+        {"approval_request_id": approval_id},
+    )
+    store = client.app.state.store
+    ticket = store._tickets[ticket_id]
+    ticket.custom_fields["approval_requests"] = {
+        approval_id: {"audit_pending": {"audit": event.model_dump(mode="json")}}
+    }
+    store._persist_ticket(ticket)
+    return ticket_id
+
+
+def _assert_binding_conflict(response) -> None:
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["reason"] == "approval_envelope_binding_mismatch"
+    assert "different ticket or approval" in detail["message"]
+    assert "preserved" in detail["message"]
+    assert "investigate/recreate" in detail["message"]
+
+
 class TestAuditEndpoint:
     @pytest.fixture
     def app_with_audit(self, tmp_path):
@@ -313,33 +345,40 @@ class TestAuditEndpoint:
         assert data["latest_seq"] >= 1
 
     def test_misbound_approval_marker_returns_structured_conflict(self, client):
-        response = client.post(
-            "/api/v1/tickets",
-            json={"summary": "misbound approval", "description": "desc"},
-        )
-        ticket_id = response.json()["id"]
-        approval_id = "apr-" + "a" * 32
-        audit = client.app.state.audit_log
-        event = audit.prepare_event(
-            "approval_requested",
-            "other-ticket",
-            {"approval_request_id": approval_id},
-        )
-        store = client.app.state.store
-        ticket = store._tickets[ticket_id]
-        ticket.custom_fields["approval_requests"] = {
-            approval_id: {"audit_pending": {"audit": event.model_dump(mode="json")}}
-        }
-        store._persist_ticket(ticket)
+        ticket_id = _create_misbound_ticket(client)
 
-        response = client.get(f"/api/v1/tickets/{ticket_id}")
+        _assert_binding_conflict(client.get(f"/api/v1/tickets/{ticket_id}"))
 
-        assert response.status_code == 409
-        detail = response.json()["detail"]
-        assert detail["reason"] == "approval_envelope_binding_mismatch"
-        assert "different ticket" in detail["message"]
-        assert "preserved" in detail["message"]
-        assert "investigate/recreate" in detail["message"]
+    @pytest.mark.parametrize(
+        ("method", "suffix", "body"),
+        [
+            ("get", "/approvals", None),
+            ("get", "/comments", None),
+            (
+                "post",
+                "/approvals",
+                {
+                    "validation_id": "val-1",
+                    "presented_run_file_digest": "a" * 64,
+                    "execution_intent_digest": "b" * 64,
+                },
+            ),
+            ("post", "/comments", {"author": "alice", "body": "hi"}),
+            ("patch", "/fields", {"fields": {}}),
+            ("post", "/transition", {"status": "executing_benchmark"}),
+        ],
+    )
+    def test_misbound_approval_marker_is_structured_conflict_for_ticket_routes(
+        self, client, method, suffix, body
+    ):
+        ticket_id = _create_misbound_ticket(client)
+        kwargs = {} if body is None else {"json": body}
+
+        response = getattr(client, method)(
+            f"/api/v1/tickets/{ticket_id}{suffix}", **kwargs
+        )
+
+        _assert_binding_conflict(response)
 
     def test_audit_filter_by_ticket(self, client):
         r1 = client.post(

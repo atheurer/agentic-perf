@@ -1118,6 +1118,13 @@ async def test_comparison_internal_error_is_not_mislabeled_malformed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cf, _, operation = _example()
+    identity = orchestrator._comparison_operation_identity(
+        "PERF-TEST", cf["execution_plan"]["steps"][0], cf
+    )
+    assert identity is not None
+    monkeypatch.setattr(
+        orchestrator, "_comparison_attempts", lambda *_a, **_k: iter([identity])
+    )
 
     def fail_fingerprint(_record):
         raise ValueError("arbitrary comparison fingerprint failure")
