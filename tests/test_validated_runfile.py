@@ -82,7 +82,13 @@ class TestComputeParamsFingerprint:
         cf = {
             "execution_plan": {
                 "current_step": 0,
-                "steps": [{"params": {"label": "baseline"}}],
+                "steps": [
+                    {
+                        "id": 0,
+                        "agent_type": "benchmark",
+                        "params": {"label": "baseline"},
+                    }
+                ],
             }
         }
         assert _compute_params_fingerprint(cf) == "no-mv-params"
@@ -92,7 +98,9 @@ class TestComputeParamsFingerprint:
         cf = {
             "execution_plan": {
                 "current_step": 0,
-                "steps": [{"params": {"mv_params": mv}}],
+                "steps": [
+                    {"id": 0, "agent_type": "benchmark", "params": {"mv_params": mv}}
+                ],
             }
         }
         expected = hashlib.sha256(json.dumps(mv, sort_keys=True).encode()).hexdigest()
@@ -102,13 +110,25 @@ class TestComputeParamsFingerprint:
         cf_a = {
             "execution_plan": {
                 "current_step": 0,
-                "steps": [{"params": {"mv_params": {"b": 2, "a": 1}}}],
+                "steps": [
+                    {
+                        "id": 0,
+                        "agent_type": "benchmark",
+                        "params": {"mv_params": {"b": 2, "a": 1}},
+                    }
+                ],
             }
         }
         cf_b = {
             "execution_plan": {
                 "current_step": 0,
-                "steps": [{"params": {"mv_params": {"a": 1, "b": 2}}}],
+                "steps": [
+                    {
+                        "id": 0,
+                        "agent_type": "benchmark",
+                        "params": {"mv_params": {"a": 1, "b": 2}},
+                    }
+                ],
             }
         }
         assert _compute_params_fingerprint(cf_a) == _compute_params_fingerprint(cf_b)
@@ -117,10 +137,10 @@ class TestComputeParamsFingerprint:
         cf = {
             "execution_plan": {
                 "current_step": 5,
-                "steps": [{"params": {}}],
+                "steps": [{"id": 0, "agent_type": "benchmark", "params": {}}],
             }
         }
-        assert _compute_params_fingerprint(cf) == "no-plan"
+        assert _compute_params_fingerprint(cf) == "malformed-plan"
 
 
 # ── Validation rejection tests ────────────────────────────
@@ -276,7 +296,13 @@ class TestBuildMessagesInjection:
             },
             execution_plan={
                 "current_step": 0,
-                "steps": [{"params": {"mv_params": mv_params}}],
+                "steps": [
+                    {
+                        "id": 0,
+                        "agent_type": "benchmark",
+                        "params": {"mv_params": mv_params},
+                    }
+                ],
             },
         )
         content = _build_messages_from_ticket(ticket)
@@ -293,7 +319,13 @@ class TestBuildMessagesInjection:
             },
             execution_plan={
                 "current_step": 0,
-                "steps": [{"params": {"mv_params": {"test_type": "stream"}}}],
+                "steps": [
+                    {
+                        "id": 0,
+                        "agent_type": "benchmark",
+                        "params": {"mv_params": {"test_type": "stream"}},
+                    }
+                ],
             },
         )
         content = _build_messages_from_ticket(ticket)

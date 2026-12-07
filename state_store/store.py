@@ -761,7 +761,7 @@ class TicketStore:
                 from providers.kernel_plan import preceding_kernel_step
 
                 plan = ticket.custom_fields.get("execution_plan") or {}
-                step = preceding_kernel_step(plan, plan.get("current_step", 0))
+                step = preceding_kernel_step(plan)
                 if (
                     ticket.status.value != "executing_benchmark"
                     or not step
@@ -1349,17 +1349,11 @@ class TicketStore:
                             timezone.utc,
                         ).isoformat(),
                     }
-                    plan = ticket.custom_fields.get("execution_plan")
-                    if isinstance(plan, dict):
-                        steps = plan.get("steps", [])
-                        idx = plan.get("current_step", 0)
-                        if (
-                            isinstance(steps, list)
-                            and isinstance(idx, int)
-                            and 0 <= idx < len(steps)
-                            and isinstance(steps[idx], dict)
-                        ):
-                            steps[idx]["status"] = "aborted"
+                    view = normalize_comparison_steps(
+                        ticket.custom_fields.get("execution_plan")
+                    )
+                    if view.current_step is not None:
+                        view.current_step["status"] = "aborted"
                 elif ticket.custom_fields.get("imported_fixture"):
                     if not request.reviewed_resume:
                         self._trace_mutation(
@@ -1499,8 +1493,7 @@ class TicketStore:
                 from providers.kernel_plan import preceding_kernel_step
 
                 plan = ticket.custom_fields.get("execution_plan") or {}
-                cursor = plan.get("current_step", 0)
-                step = preceding_kernel_step(plan, cursor)
+                step = preceding_kernel_step(plan)
                 transition = (
                     (ticket.custom_fields.get("kernel_transitions") or {}).get(
                         str(step["id"]), {}
@@ -1517,8 +1510,9 @@ class TicketStore:
                     dispatch_blocked
                     or blocking(gate_for_ticket(ticket.custom_fields, step["id"]))
                 ):
-                    plan["steps"][cursor]["status"] = "pending"
-                    plan["current_step"] = step["id"]
+                    view = normalize_comparison_steps(plan, lookup_id=True)
+                    view.steps[view.current_index]["status"] = "pending"
+                    plan["current_step"] = view.steps.index(step)
                     step["status"] = "in_progress"
                     ticket.custom_fields["provisioning_complete"] = False
 
@@ -2467,19 +2461,12 @@ class TicketStore:
             ).hexdigest()
             if record.get("runfile_fingerprint") != runfile_digest:
                 raise ValueError("runfile fingerprint does not match")
-            plan = ticket.custom_fields.get("execution_plan") or {}
-            steps = normalize_comparison_steps(plan)
-            if steps is None:
-                raise ValueError("execution plan steps must be a list of objects")
-            index = plan.get("current_step", 0) if isinstance(plan, dict) else 0
-            params = (
-                steps[index].get("params", {})
-                if isinstance(index, int) and index < len(steps)
-                else {}
+            view = normalize_comparison_steps(
+                ticket.custom_fields.get("execution_plan")
             )
-            plan_digest = hashlib.sha256(
-                json.dumps(params, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
+            if view.error:
+                raise ValueError(view.error)
+            plan_digest = view.params_fingerprint()
             if record.get("execution_plan_fingerprint") != plan_digest:
                 raise ValueError("execution plan fingerprint does not match")
             intent = {

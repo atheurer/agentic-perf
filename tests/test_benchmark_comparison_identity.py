@@ -5,7 +5,10 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -18,6 +21,7 @@ import agents.server_utils as server_utils
 import orchestrator.main as orchestrator
 from providers.benchmark_identity import benchmark_intent_identity, comparison_requested
 from state_store.api.router import api_router
+from state_store.audit import AuditLog
 from state_store.auth import make_auth_dependency
 from state_store.models import AcquireOrchestratorLeaseRequest, CreateTicketRequest
 from state_store.store import (
@@ -1163,11 +1167,19 @@ async def test_comparison_internal_error_is_not_mislabeled_malformed(
 
 
 @pytest.mark.parametrize(
-    "steps", [{"0": "broken"}, "broken", None, [{"id": 0}, "broken"], [{"id": 0}]]
+    "steps",
+    [
+        {"0": "broken"},
+        "broken",
+        None,
+        [{"id": 0}, "broken"],
+        [{"id": 0}],
+        [{"id": 0, "agent_type": "review"}],
+    ],
 )
 def test_step_container_fails_closed(steps: object) -> None:
     ticket = {"custom_fields": {"execution_plan": {"current_step": 0, "steps": steps}}}
-    malformed = steps != [{"id": 0}]
+    malformed = steps != [{"id": 0, "agent_type": "review"}]
     assert comparison_requested(ticket) is malformed
     assert benchmark_server.comparison_step_requested(ticket) is malformed
     assert (
@@ -1229,3 +1241,215 @@ async def test_malformed_steps_block_benchmark_handoff_and_validation(
     stored.custom_fields["execution_plan"] = cf["execution_plan"]
     with pytest.raises(ValueError, match="steps"):
         store.create_validation(stored.id, record, 0)
+
+
+_PROVISION_STEP = {"id": "setup", "agent_type": "provision", "status": "in_progress"}
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        *[
+            {"current_step": cursor, "steps": [_PROVISION_STEP]}
+            for cursor in (-1, 999, None, "x", "+0", False, "9" * 5000)
+        ],
+        *[
+            {"current_step": 0, "steps": [{**_PROVISION_STEP, "params": params}]}
+            for params in ("broken", [])
+        ],
+        *[
+            {"current_step": 0, "steps": [_PROVISION_STEP, step]}
+            for step in (
+                {"agent_type": "review"},
+                {"id": True, "agent_type": "review"},
+                {"id": None, "agent_type": "review"},
+                {"id": " ", "agent_type": "review"},
+                {"id": "", "agent_type": "review"},
+                {"id": [], "agent_type": "review"},
+                {"id": "setup", "agent_type": "review"},
+                {"id": 2},
+                {"id": 2, "agent_type": 5},
+                {"id": 2, "agent_type": " "},
+                "broken",
+            )
+        ],
+        *[{"current_step": 0, "steps": steps} for steps in ([], {}, "broken", None)],
+        {
+            "current_step": 0,
+            "steps": [{**_PROVISION_STEP, "id": 0}, {**_PROVISION_STEP, "id": "0"}],
+        },
+    ],
+)
+async def test_invalid_descriptor_pauses_and_rejects_before_execution(
+    plan: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents.benchmark.agent import BenchmarkAgent
+    from providers.kernel_plan import kernel_steps, preceding_kernel_step
+    from state_store.models import TicketStatus, TransitionRequest
+
+    with closing(AuditLog(path=tmp_path / "audit.jsonl")) as audit:
+        store = TicketStore(persist_dir=tmp_path / "tickets", audit_log=audit)
+        ticket = store.create_ticket(
+            CreateTicketRequest(summary="plan", description="")
+        )
+        stored = store._tickets[ticket.id]
+        stored.status = TicketStatus.AWAITING_PROVISION
+        stored.custom_fields.update(
+            execution_plan=copy.deepcopy(plan), provisioning_complete=True
+        )
+        app = FastAPI()
+        app.state.store = store
+        app.include_router(
+            api_router, dependencies=[Depends(make_auth_dependency("service"))]
+        )
+        monkeypatch.setenv("AGENTIC_PERF_API_TOKEN", "service")
+        monkeypatch.setattr(
+            orchestrator,
+            "AuditedAsyncHTTPClient",
+            lambda **kwargs: httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), **kwargs
+            ),
+        )
+        await orchestrator._advance_plan(
+            "http://store", ticket.id, "awaiting_provision"
+        )
+        assert stored.custom_fields["execution_plan"] == plan
+        assert stored.status == TicketStatus.AWAITING_CUSTOMER_GUIDANCE
+        events = [e for e in audit.read() if e["mutation"] != "create_ticket"]
+        assert [e["mutation"] for e in events] == ["transition_ticket"]
+        assert events[0]["data"]["new_status"] == "awaiting_customer_guidance"
+        store.transition_ticket(
+            ticket.id, TransitionRequest(status="awaiting_teardown")
+        )
+        assert stored.custom_fields["execution_plan"] == plan
+
+    snapshot = stored.model_dump(mode="json")
+    monkeypatch.setenv("TICKET_ID", stored.id)
+    monkeypatch.setattr(benchmark_server, "_ticket", snapshot)
+    monkeypatch.setattr(benchmark_server, "_ensure_init", AsyncMock())
+    monkeypatch.setattr(
+        benchmark_server, "_skill_provider", SimpleNamespace(default_harness="crucible")
+    )
+    monkeypatch.setattr(
+        benchmark_server,
+        "_resolve_controller_reference",
+        lambda *_: ("controller", None),
+    )
+    monkeypatch.setattr(
+        server_utils, "assert_ticket_active", AsyncMock(return_value=snapshot)
+    )
+    result = json.loads(await benchmark_server.execute_benchmark("controller"))
+    assert (result["status"], result["reason_code"]) == (
+        "rejected",
+        "workload_group_step_missing",
+    )
+    record, error = benchmark_server._get_validated_runfile(
+        "val", "controller", "crucible", snapshot
+    )
+    assert record is None
+    assert error == "Repair the execution plan steps before benchmarking."
+    refreshed, rejection = await benchmark_server._refresh_ticket_for_validation(
+        snapshot
+    )
+    assert refreshed is None
+    assert rejection["reason_code"] == "workload_group_step_missing"
+    agent = BenchmarkAgent.__new__(BenchmarkAgent)
+    agent._repo_cache = None
+    monkeypatch.setattr(agent, "_get_ticket", AsyncMock(return_value=snapshot))
+    assert await agent._plan_controls_next_transition(stored.id)
+    snapshot["custom_fields"]["validated_run_file"] = {
+        "params_fingerprint": "malformed-plan"
+    }
+    prompt = agent._build_messages(snapshot)[0]["content"]
+    assert "Execution Plan — Step" not in prompt
+    assert "Previously Validated Run-File" not in prompt
+    assert (
+        benchmark_server._compute_params_fingerprint(stored.custom_fields)
+        == "malformed-plan"
+    )
+    assert not kernel_steps(plan)
+    assert preceding_kernel_step(plan) is None
+
+
+@pytest.mark.parametrize("cursor", [1, "1", "01", 0, "0"])
+@pytest.mark.parametrize(
+    "overrides", [{}, {"params": None}, {"params": {"label": "leg"}}]
+)
+def test_valid_descriptors_select_position_and_preserve_ids(
+    cursor: int | str, overrides: dict
+) -> None:
+    from agents.benchmark.agent import BenchmarkAgent
+    from providers.kernel_plan import kernel_steps, preceding_kernel_step
+
+    kernel = {**_PROVISION_STEP, "params": {"kernel": {"release": "base"}}}
+    bench = {"id": "measure", "agent_type": "benchmark", **overrides}
+    plan = {"current_step": cursor, "steps": [kernel, bench]}
+    before = copy.deepcopy(plan)
+    ticket = {
+        "id": "T",
+        "summary": "",
+        "description": "",
+        "custom_fields": {"execution_plan": plan},
+    }
+    agent = BenchmarkAgent.__new__(BenchmarkAgent)
+    agent._repo_cache = None
+    assert (
+        f"Execution Plan — Step {int(cursor)}"
+        in agent._build_messages(ticket)[0]["content"]
+    )
+    assert (
+        benchmark_server._resolve_current_step_id(ticket)
+        == plan["steps"][int(cursor)]["id"]
+    )
+    assert kernel_steps(plan) == [kernel]
+    assert preceding_kernel_step(plan) == (kernel if int(cursor) else None)
+    assert plan == before
+
+
+async def test_digit_cursor_advances_with_nullable_step_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cf, _, operation = _example()
+    plan = cf["execution_plan"]
+    plan["current_step"] = "0"
+    plan["steps"][0]["params"] = None
+    plan["steps"][1]["params"] = None
+    client = await _advance(monkeypatch, cf, operation)
+    assert plan["current_step"] == 1
+    assert plan["steps"][1]["status"] == "in_progress"
+    assert any(
+        url.endswith("/transition") and kwargs["json"]["status"] == "awaiting_review"
+        for url, kwargs in client.posts
+    )
+
+
+async def test_malformed_plan_on_validation_refetch_blocks_capability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import providers.execution
+
+    snapshot = {
+        "custom_fields": {
+            "execution_plan": {"current_step": -1, "steps": [_PROVISION_STEP]}
+        }
+    }
+    client = _Client(snapshot)
+    monkeypatch.setenv("TICKET_ID", "PERF-TEST")
+    monkeypatch.setattr(
+        providers.execution, "AuditedAsyncHTTPClient", lambda **_: client
+    )
+    monkeypatch.setattr(benchmark_server, "_validation_records", {})
+    validation_id = await benchmark_server._persist_validated_runfile(
+        {},
+        "crucible",
+        "controller",
+        "params",
+        "plan",
+        "crucible run",
+        "validate",
+        "ok",
+        "v3",
+    )
+    assert validation_id is None
+    assert not client.posts
+    assert not benchmark_server._validation_records

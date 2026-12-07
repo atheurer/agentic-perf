@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -12,7 +13,7 @@ from pydantic import ValidationError
 from providers.tracing import TraceEventV1
 
 
-def _digest(value: dict[str, Any]) -> str:
+def _digest(value: dict[str, Any] | None) -> str:
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -277,26 +278,102 @@ def comparison_fingerprint(record: dict[str, Any]) -> str:
     )
 
 
-def normalize_comparison_steps(plan: object) -> list[dict[str, Any]] | None:
-    """Return the original ordered steps, or None if their shape is malformed."""
-    if not isinstance(plan, dict):
-        return None
-    steps = plan.get("steps", [])
-    if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
-        return None
-    return steps
+@dataclass(frozen=True)
+class ComparisonSteps:
+    steps: list[dict[str, Any]]
+    current_index: int = 0
+    error: str = ""
+
+    @property
+    def current_step(self) -> dict[str, Any] | None:
+        return self.steps[self.current_index] if self.steps else None
+
+    def params_fingerprint(self) -> str:
+        """Digest all current step parameters for the execution intent."""
+        if self.error:
+            return "malformed-plan"
+        params = self.current_step.get("params", {}) if self.current_step else {}
+        return _digest(params)
+
+
+def normalize_comparison_steps(
+    plan: object, *, lookup_id: bool = False
+) -> ComparisonSteps:
+    """Validate the full plan before exposing any of its mutable step objects."""
+    if plan is None:
+        return ComparisonSteps([])
+    steps = plan.get("steps") if isinstance(plan, dict) else None
+    if not isinstance(steps, list) or not steps:
+        return ComparisonSteps(
+            [], error="execution plan steps must be a list of objects"
+        )
+    cursor = plan.get("current_step")
+    if isinstance(cursor, str) and cursor.isdecimal():
+        try:
+            cursor = int(cursor)
+        except ValueError:
+            cursor = None
+    if type(cursor) is not int or cursor < 0:
+        return ComparisonSteps(
+            [],
+            error=(
+                "the executing plan step could not be determined from the "
+                "ticket's execution_plan.current_step; refusing to run a "
+                "workload-group benchmark without a verified step identity"
+            ),
+        )
+    # Receipts and kernel transitions persist step IDs as strings.
+    ids: set[str] = set()
+    index = cursor
+    for position, step in enumerate(steps):
+        if not isinstance(step, dict):
+            return ComparisonSteps(
+                [], error="execution plan steps must be a list of objects"
+            )
+        step_id = step.get("id")
+        if (
+            type(step_id) not in (str, int)
+            or not str(step_id).strip()
+            or str(step_id) in ids
+        ):
+            return ComparisonSteps(
+                [], error="execution plan steps require unique non-empty IDs"
+            )
+        ids.add(str(step_id))
+        if (
+            not isinstance(step.get("agent_type"), str)
+            or not step["agent_type"].strip()
+        ):
+            return ComparisonSteps(
+                [], error="execution plan steps require an agent_type"
+            )
+        if step.get("params") is not None and not isinstance(step["params"], dict):
+            return ComparisonSteps(
+                [], error=f"step {step_id} has malformed plan params"
+            )
+        # Legacy comparison and kernel readers identify sparse steps by ID.
+        if lookup_id and step_id == cursor:
+            index = position
+    if index >= len(steps):
+        return ComparisonSteps(
+            [],
+            error=(
+                f"execution_plan.current_step {cursor} does not match any "
+                "plan step; refusing to run a workload-group benchmark "
+                "without a verified step identity"
+            ),
+        )
+    return ComparisonSteps(steps, index)
 
 
 def plan_mv_params_fingerprint(fields: dict[str, Any]) -> str:
     """Fingerprint the current step's mv_params for validation and agent prompts."""
-    plan = fields.get("execution_plan") or {}
-    steps = normalize_comparison_steps(plan)
-    if steps is None:
+    view = normalize_comparison_steps(fields.get("execution_plan"))
+    if view.error:
         return "malformed-plan"
-    index = plan.get("current_step", 0)
-    if index >= len(steps):
+    if view.current_step is None:
         return "no-plan"
-    mv_params = steps[index].get("params", {}).get("mv_params")
+    mv_params = (view.current_step.get("params") or {}).get("mv_params")
     if not mv_params:
         return "no-mv-params"
     return hashlib.sha256(json.dumps(mv_params, sort_keys=True).encode()).hexdigest()
@@ -308,18 +385,10 @@ def comparison_requested(ticket: dict[str, Any]) -> bool:
     directives = fields.get("directives") or {}
     if isinstance(directives, dict) and "kernel_comparison" in directives:
         return True
-    plan = fields.get("execution_plan") or {}
-    steps = normalize_comparison_steps(plan)
-    if steps is None:
-        return True
-    for step in steps:
-        params = step.get("params", {})
-        if isinstance(params, dict):
-            if params.get("workload_group"):
-                return True
-        elif params is not None and step.get("agent_type") == "benchmark":
-            return True
-    return False
+    view = normalize_comparison_steps(fields.get("execution_plan"), lookup_id=True)
+    return bool(view.error) or any(
+        (step.get("params") or {}).get("workload_group") for step in view.steps
+    )
 
 
 def comparison_step_requested(
@@ -327,19 +396,11 @@ def comparison_step_requested(
 ) -> bool:
     """Identify a comparison benchmark without gating unrelated plan steps."""
     fields = ticket.get("custom_fields") or {}
-    plan = fields.get("execution_plan") or {}
-    steps = normalize_comparison_steps(plan)
-    if steps is None:
+    view = normalize_comparison_steps(fields.get("execution_plan"), lookup_id=True)
+    if view.error:
         return True
     if step is None:
-        current = plan.get("current_step")
-        if isinstance(current, int) and not isinstance(current, bool):
-            step = next(
-                (candidate for candidate in steps if candidate.get("id") == current),
-                None,
-            )
-            if step is None and 0 <= current < len(steps):
-                step = steps[current]
+        step = view.current_step
     if step is None and comparison_requested(ticket):
         return True
     step = step or {}
@@ -359,7 +420,7 @@ def comparison_step_requested(
         candidate.get("agent_type") == "benchmark"
         and isinstance(params := candidate.get("params"), dict)
         and (params.get("workload_group") or params.get("kernel_role"))
-        for candidate in steps
+        for candidate in view.steps
     )
     # If a directive is present but the plan lost every comparison marker,
     # keep failing closed instead of treating the malformed plan as ordinary.

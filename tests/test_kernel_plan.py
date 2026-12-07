@@ -1038,8 +1038,9 @@ class TestTopologySafety:
         """Steps before the single benchmark are head content — the
         transform keeps them (no silent loss, no pause needed)."""
         plan = default_plan()
-        plan["steps"].insert(2, {"id": 2, "agent_type": "provision", "params": {}})
-        plan["steps"][3]["id"] = 3
+        plan["steps"].insert(
+            2, {"id": "config", "agent_type": "provision", "params": {}}
+        )
         new_plan, err = build_kernel_comparison_plan(plan, dict(GOOD))
         assert err == ""
         agent_types = [s["agent_type"] for s in new_plan["steps"]]
@@ -1589,7 +1590,7 @@ class TestTriageEmittedKernelSteps:
         plan["steps"].insert(
             2,
             {
-                "id": 2,
+                "id": "install-kernel",
                 "agent_type": "provision",
                 "params": {
                     "label": "install-rt-kernel",
@@ -1623,7 +1624,7 @@ class TestTriageEmittedKernelSteps:
         plan["steps"].insert(
             2,
             {
-                "id": 2,
+                "id": "install-kernel",
                 "agent_type": "provision",
                 "params": {
                     "label": "kernel",

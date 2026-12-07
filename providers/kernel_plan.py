@@ -177,7 +177,8 @@ def build_kernel_comparison_plan(
     if normalized is None:
         return None, err
 
-    steps = normalize_comparison_steps(plan)
+    view = normalize_comparison_steps(plan)
+    steps = view.steps
     if not steps:
         return None, "execution plan has no benchmark step to build the comparison from"
     bench_indexes = [
@@ -185,7 +186,7 @@ def build_kernel_comparison_plan(
     ]
     if not bench_indexes:
         return None, "execution plan has no benchmark step to build the comparison from"
-    current = plan.get("current_step") or 0
+    current = view.current_index
     if current >= bench_indexes[0]:
         return None, (
             "execution plan already progressed past the first benchmark step; "
@@ -286,7 +287,7 @@ def build_kernel_comparison_plan(
             kernel["package"] = expected
 
     return {
-        "current_step": plan.get("current_step", 0),
+        "current_step": current,
         "run_ids": list(plan.get("run_ids") or []),
         "steps": new_steps,
     }, ""
@@ -296,14 +297,14 @@ def kernel_steps(plan: dict[str, Any]) -> list[dict[str, Any]]:
     """Return all provision steps that have a kernel param."""
     return [
         step
-        for step in normalize_comparison_steps(plan) or []
-        if step.get("params", {}).get("kernel")
+        for step in normalize_comparison_steps(plan, lookup_id=True).steps
+        if (step.get("params") or {}).get("kernel")
     ]
 
 
 def preceding_kernel_step(
     plan: dict[str, Any],
-    benchmark_step_id: int,
+    benchmark_step_id: int | str | None = None,
 ) -> dict[str, Any] | None:
     """Find the most recent kernel provision step before a benchmark step.
 
@@ -311,11 +312,18 @@ def preceding_kernel_step(
     benchmark may run (orchestrator/handoff.py::
     _check_executing_benchmark).
     """
-    steps = normalize_comparison_steps(plan)
-    result = None
-    for step in steps or []:
-        if step["id"] >= benchmark_step_id:
-            break
-        if step.get("params", {}).get("kernel"):
-            result = step
-    return result
+    view = normalize_comparison_steps(plan, lookup_id=True)
+    index = view.current_index
+    if benchmark_step_id is not None:
+        index = next(
+            (i for i, step in enumerate(view.steps) if step["id"] == benchmark_step_id),
+            0,
+        )
+    return next(
+        (
+            step
+            for step in reversed(view.steps[:index])
+            if (step.get("params") or {}).get("kernel")
+        ),
+        None,
+    )

@@ -549,21 +549,34 @@ def _host_bindings_launch_fence_id(ticket_id: str, execution_id: str) -> str:
     return f"launch-{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
 
 
+def _comparison_plan_rejection(fields: dict[str, Any]) -> dict[str, str] | None:
+    if normalize_comparison_steps(fields.get("execution_plan"), lookup_id=True).error:
+        return {
+            "status": "rejected",
+            "reason_code": "workload_group_step_missing",
+            "message": "Repair the execution plan steps before benchmarking.",
+        }
+    return None
+
+
 async def _refresh_ticket_for_validation(
     ticket: dict[str, Any], *, expected_status: str | None = None
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Refresh the ticket snapshot when this tool runs under a ticket ID."""
     ticket_id = os.environ.get("TICKET_ID", "")
-    if not ticket_id:
-        return ticket, None
-    from agents.server_utils import assert_ticket_active
+    current = ticket
+    if ticket_id:
+        from agents.server_utils import assert_ticket_active
 
-    current = await assert_ticket_active(
-        ticket_id=ticket_id,
-        expected_status=expected_status,
-    )
-    if current.get("status") == "rejected":
-        return None, current
+        current = await assert_ticket_active(
+            ticket_id=ticket_id,
+            expected_status=expected_status,
+        )
+        if current.get("status") == "rejected":
+            return None, current
+    rejection = _comparison_plan_rejection(current.get("custom_fields") or {})
+    if rejection:
+        return None, rejection
     return current, None
 
 
@@ -745,19 +758,7 @@ async def _release_host_bindings_launch_fence(ticket_id: str, launch_id: str) ->
 
 def _execution_plan_fingerprint(cf: dict[str, Any]) -> str:
     """Digest every current-step parameter, not only mv_params."""
-    plan = cf.get("execution_plan") or {}
-    steps = normalize_comparison_steps(plan)
-    if steps is None:
-        return "malformed-plan"
-    index = plan.get("current_step", 0) if isinstance(plan, dict) else 0
-    params = (
-        steps[index].get("params", {})
-        if isinstance(index, int) and index < len(steps)
-        else {}
-    )
-    return hashlib.sha256(
-        json.dumps(params, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return normalize_comparison_steps(cf.get("execution_plan")).params_fingerprint()
 
 
 def _execution_intent_digest(
@@ -945,12 +946,13 @@ async def _persist_validated_runfile(
                 raise ValueError(
                     "ticket controller assignment changed while validation was being persisted"
                 )
-            plan = ticket_cf.get("execution_plan") or {}
-            if isinstance(plan.get("current_step"), int):
-                record["execution_plan_step_id"] = str(plan["current_step"])
-                _validation_records[validation_id]["execution_plan_step_id"] = str(
-                    plan["current_step"]
-                )
+            view = normalize_comparison_steps(ticket_cf.get("execution_plan"))
+            if view.error:
+                raise ValueError(view.error)
+            if view.current_step is not None:
+                step_id = str(view.current_step["id"])
+                record["execution_plan_step_id"] = step_id
+                _validation_records[validation_id]["execution_plan_step_id"] = step_id
             capability_response = await client.post(
                 f"{state_store_url}/api/v1/tickets/{ticket_id}/validations/capability",
                 headers={
@@ -2167,7 +2169,11 @@ def _get_validated_runfile(
     ticket: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Resolve the exact runfile previously validated for this ticket."""
-    manifest = ticket.get("custom_fields", {}).get("benchmark_validations", {})
+    fields = ticket.get("custom_fields") or {}
+    rejection = _comparison_plan_rejection(fields)
+    if rejection:
+        return None, rejection["message"]
+    manifest = fields.get("benchmark_validations", {})
     if isinstance(manifest, dict) and isinstance(manifest.get("records"), dict):
         records = manifest.get("records", {}) if isinstance(manifest, dict) else {}
         record = records.get(validation_id)
@@ -4225,12 +4231,9 @@ async def _autoconsume_runfile_approval(
 def plan_step_params(ticket: dict[str, Any]) -> dict[str, Any] | None:
     """Return the current plan step's params from the ticket's plan state."""
     cf = ticket.get("custom_fields") or {}
-    plan = cf.get("execution_plan") or {}
-    current_id = _resolve_current_step_id(ticket)
-    if current_id is None:
-        return None
-    steps = normalize_comparison_steps(plan) or []
-    step = next((s for s in steps if s.get("id") == current_id), None)
+    step = normalize_comparison_steps(
+        cf.get("execution_plan"), lookup_id=True
+    ).current_step
     params = (step or {}).get("params")
     return params if isinstance(params, dict) and params else None
 
@@ -4449,19 +4452,12 @@ def _check_plan_mv_params(
     return ""
 
 
-def _resolve_current_step_id(ticket: dict[str, Any]) -> int | None:
-    """Derive the executing step from the ticket's own plan state.
-
-    The authoritative source is ``execution_plan.current_step`` — in-band,
-    written by the orchestrator when the plan advances. Returns None only
-    when the ticket carries no plan at all (external/legacy runs).
-    """
+def _resolve_current_step_id(ticket: dict[str, Any]) -> str | int | None:
     cf = ticket.get("custom_fields") or {}
-    plan = cf.get("execution_plan") or {}
-    current = plan.get("current_step") if isinstance(plan, dict) else None
-    if isinstance(current, int) and not isinstance(current, bool):
-        return current
-    return None
+    step = normalize_comparison_steps(
+        cf.get("execution_plan"), lookup_id=True
+    ).current_step
+    return step["id"] if step else None
 
 
 def _check_workload_group_drift(
@@ -4481,30 +4477,14 @@ def _check_workload_group_drift(
     is a rejection, not a bypass.
     """
     cf = ticket.get("custom_fields") or {}
-    plan = cf.get("execution_plan") or {}
-    steps = normalize_comparison_steps(plan)
-    if steps is None:
-        return "execution plan steps must be a list of objects"
-    if not steps:
-        return ""  # no plan: external run, group enforcement does not apply
-    current_id = _resolve_current_step_id(ticket)
-    if current_id is None:
-        return (
-            "the executing plan step could not be determined from the "
-            "ticket's execution_plan.current_step; refusing to run a "
-            "workload-group benchmark without a verified step identity"
-        )
-    current = next((s for s in steps if s.get("id") == current_id), None)
-    if not isinstance(current, dict):
-        return (
-            f"execution_plan.current_step {current_id} does not match any "
-            "plan step; refusing to run a workload-group benchmark "
-            "without a verified step identity"
-        )
-    params = current.get("params")
-    if params is not None and not isinstance(params, dict):
-        return f"step {current_id} has malformed plan params"
-    group = (params or {}).get("workload_group")
+    view = normalize_comparison_steps(cf.get("execution_plan"), lookup_id=True)
+    if view.error:
+        return view.error
+    current = view.current_step
+    if current is None:
+        return ""
+    current_id = current["id"]
+    group = (current.get("params") or {}).get("workload_group")
     if not group:
         return ""
 
@@ -4516,12 +4496,8 @@ def _check_workload_group_drift(
     if not this_fingerprint:
         return "workload-group benchmark has no verified execution identity"
 
-    for step in steps:
-        if not isinstance(step, dict) or step.get("id", -1) >= current_id:
-            continue
+    for step in view.steps[: view.current_index]:
         params = step.get("params")
-        if params is not None and not isinstance(params, dict):
-            return f"step {step.get('id')} has malformed plan params"
         if (params or {}).get("workload_group") != group:
             continue
         results = step.get("results") or {}
@@ -4724,14 +4700,9 @@ async def execute_benchmark(
     fields = (
         active_check if "custom_fields" in active_check else snapshot or _ticket or {}
     ).get("custom_fields") or {}
-    if normalize_comparison_steps(fields.get("execution_plan") or {}) is None:
-        return json.dumps(
-            {
-                "status": "rejected",
-                "reason_code": "workload_group_step_missing",
-                "message": "Repair the execution plan steps before benchmarking.",
-            }
-        )
+    rejection = _comparison_plan_rejection(fields)
+    if rejection:
+        return json.dumps(rejection)
     validation = (
         (fields.get("benchmark_validations") or {})
         .get("records", {})

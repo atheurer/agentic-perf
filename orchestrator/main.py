@@ -877,10 +877,9 @@ def _capture_step_results(
             "ssh_hardware_ips": cf.get("ssh_hardware_ips", {}),
             "assigned_hardware_ips": cf.get("assigned_hardware_ips", {}),
         }
-        plan = cf.get("execution_plan", {})
-        current = plan.get("current_step")
-        if current is not None:
-            step_id = str(current)
+        current_step = normalize_comparison_steps(cf.get("execution_plan")).current_step
+        if current_step is not None:
+            step_id = str(current_step["id"])
             transitions = cf.get("kernel_transitions", {})
             if step_id in transitions:
                 t = transitions[step_id]
@@ -935,7 +934,7 @@ def _prepare_step_overrides(next_step: dict, cf: dict) -> dict:
     agent's section so stale multi-iteration text doesn't mislead.
     """
     agent_type = next_step.get("agent_type", "")
-    step_params = next_step.get("params", {})
+    step_params = next_step.get("params") or {}
     override_fields: dict = {}
 
     if agent_type == "teardown":
@@ -1064,13 +1063,11 @@ async def _confirm_benchmark_boots(
     from providers.kernel_plan import preceding_kernel_step
 
     cf = ticket.get("custom_fields") or {}
-    plan = cf.get("execution_plan") or {}
-    if normalize_comparison_steps(plan) is None:
-        return False, "execution plan steps must be a list of objects"
-    current = plan.get("current_step")
-    if current is None:
-        return True, ""
-    step = preceding_kernel_step(plan, current)
+    plan = cf.get("execution_plan")
+    view = normalize_comparison_steps(plan, lookup_id=True)
+    if view.error:
+        return False, view.error
+    step = preceding_kernel_step(plan)
     if not step:
         return True, ""
     decisions = gate_for_ticket(cf, step["id"])
@@ -1167,8 +1164,8 @@ async def _advance_plan(
             or ticket.get("status") == "awaiting_customer_guidance"
         ):
             return
-        steps = normalize_comparison_steps(plan)
-        if steps is None:
+        view = normalize_comparison_steps(plan)
+        if view.error:
             response = await client.post(
                 f"{store_url}/api/v1/tickets/{ticket_id}/transition",
                 json={
@@ -1179,14 +1176,8 @@ async def _advance_plan(
             response.raise_for_status()
             return
         expected_execution_plan = copy.deepcopy(plan)
-        current = plan.get("current_step", 0)
-
-        if current >= len(steps):
-            logger.debug(
-                f"[advance-plan] {ticket_id}: step index {current} past end of plan"
-            )
-            return
-
+        current = view.current_index
+        steps = view.steps
         step = steps[current]
         if step.get("status") != "in_progress":
             logger.debug(
@@ -1228,7 +1219,9 @@ async def _advance_plan(
 
             # Kernel steps verify the declared contract against the target boot below.
             missing = (
-                "" if step.get("params", {}).get("kernel") else _missing_host_tuning(cf)
+                ""
+                if (step.get("params") or {}).get("kernel")
+                else _missing_host_tuning(cf)
             )
             if missing:
                 logger.warning(
@@ -1255,7 +1248,7 @@ async def _advance_plan(
                 response.raise_for_status()
                 return
 
-        if step.get("agent_type") == "provision" and step.get("params", {}).get(
+        if step.get("agent_type") == "provision" and (step.get("params") or {}).get(
             "kernel"
         ):
             step_id = str(step.get("id", current))
@@ -1601,7 +1594,7 @@ async def _advance_plan(
                 if not await persist_plan_fields(fields):
                     return
 
-                label = next_step.get("params", {}).get(
+                label = (next_step.get("params") or {}).get(
                     "label",
                     next_step["agent_type"],
                 )
@@ -2111,7 +2104,7 @@ async def run_agent_task(
                     if r.status_code == 200:
                         cf = r.json().get("custom_fields", {})
                         plan = cf.get("execution_plan") or {}
-                        steps = normalize_comparison_steps(plan) or []
+                        steps = normalize_comparison_steps(plan).steps
                         changed = False
                         for s in steps:
                             if s.get("status") == "pending":

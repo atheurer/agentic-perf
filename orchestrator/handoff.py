@@ -334,17 +334,16 @@ def _check_executing_benchmark(ticket: dict[str, Any]) -> tuple[bool, str]:
             "Provisioning marked complete without successful verification details",
         )
 
-    plan = cf.get("execution_plan", {})
+    plan = cf.get("execution_plan")
     from providers.benchmark_identity import normalize_comparison_steps
 
-    steps = normalize_comparison_steps(plan)
-    if steps is None:
-        return False, "execution plan steps must be a list of objects"
-    current_step = plan.get("current_step")
-    if current_step is not None and steps:
+    view = normalize_comparison_steps(plan, lookup_id=True)
+    if view.error:
+        return False, view.error
+    if view.current_step is not None:
         from providers.kernel_plan import preceding_kernel_step
 
-        prev_kernel = preceding_kernel_step(plan, current_step)
+        prev_kernel = preceding_kernel_step(plan)
         if prev_kernel is not None:
             step_id = str(prev_kernel["id"])
             transitions = cf.get("kernel_transitions", {})
