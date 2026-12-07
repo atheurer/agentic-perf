@@ -445,6 +445,40 @@ class _DirectTuningConflict(RuntimeError):
     pass
 
 
+class _DirectWriteNotDispatched(_DirectTuningConflict):
+    def __init__(self, host: str, command: str, error: SSHNotDispatched) -> None:
+        super().__init__("SSH command could not be dispatched")
+        self.diagnostics = {
+            "host": _diagnostic_text(host),
+            "command_digest": SSHExecutor._digest(command),
+            "error": _diagnostic_text(str(error)),
+        }
+
+
+class _DirectWriteUnknown(_DirectTuningConflict):
+    def __init__(
+        self,
+        lease: tuple[str, str],
+        host: str,
+        command: str,
+        *,
+        exit_code: int | None,
+        stdout: str,
+        stderr: str,
+        capture_truncated: bool = False,
+    ) -> None:
+        super().__init__("SSH write outcome unknown")
+        self.lease = lease
+        self.diagnostics = {
+            "host": _diagnostic_text(host),
+            "command_digest": SSHExecutor._digest(command),
+            "exit_code": exit_code,
+            "stdout": _diagnostic_text(stdout),
+            "stderr": _diagnostic_text(stderr),
+            "capture_truncated": capture_truncated,
+        }
+
+
 _direct_lease: ContextVar[tuple[str, str] | None] = ContextVar(
     "direct_tuning_lease", default=None
 )
@@ -529,18 +563,23 @@ class _ProvisioningSSH:
                 finally:
                     if isinstance(exc.__cause__, asyncio.CancelledError):
                         raise exc.__cause__
-                raise _DirectTuningConflict(
-                    "SSH command could not be dispatched: " + _diagnostic_text(str(exc))
+                raise _DirectWriteNotDispatched(host, command, exc) from exc
+            except _DirectTuningConflict:
+                raise
+            except Exception as exc:
+                # Guarded SSH wraps all pre-gate failures in SSHNotDispatched.
+                raise _DirectWriteUnknown(
+                    lease, host, command, exit_code=None, stdout="", stderr=str(exc)
                 ) from exc
             if result.exit_code < 0 or result.exit_code == 255:
-                detail = (
-                    "SSH output truncated; "
-                    if getattr(result, "capture_truncated", False)
-                    else ""
-                )
-                raise _DirectTuningConflict(
-                    detail
-                    + "SSH outcome unknown; confirm the writer stopped before recovering its lease."
+                raise _DirectWriteUnknown(
+                    lease,
+                    host,
+                    command,
+                    exit_code=result.exit_code,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    capture_truncated=getattr(result, "capture_truncated", False),
                 )
             await _transition_direct_lease(lease, "end")
             return result
@@ -560,20 +599,13 @@ async def _direct_tuning_read(host: str, command: str) -> SSHResult:
     return result
 
 
-async def _direct_recovery_result(
-    result: str | ToolResult, lease: tuple[str, str], conflict: _DirectTuningConflict
-) -> str:
+async def _direct_recovery_result(outcome: _DirectWriteUnknown) -> str:
     from state_store.models import TUNING_LEASE
 
-    if not isinstance(result, str):
-        raise conflict
-    try:
-        detail = json.loads(result)
-    except ValueError:
-        raise conflict from None
-    if not isinstance(detail, dict) or detail.get("mutation_state") != "unknown":
-        raise conflict
-    ticket_id, lease_id = lease
+    ticket_id, lease_id = outcome.lease
+    conflict = _DirectTuningConflict(
+        "Direct tuning lease unavailable or changed; inspect direct_tuning_lease before retrying."
+    )
     try:
         ticket = await fetch_ticket(ticket_id)
         record = ticket["custom_fields"].get(TUNING_LEASE)
@@ -583,9 +615,17 @@ async def _direct_recovery_result(
         raise conflict
     return json.dumps(
         {
-            **detail,
+            "mutation_state": "unknown",
             "lease_id": lease_id,
-            "recovery": "Confirm the writer stopped before recovering direct_tuning_lease with this ID and a reason.",
+            "diagnostics": outcome.diagnostics,
+            "recovery": {
+                "steps": [
+                    "Confirm the writer stopped, including the worker and its remote command.",
+                    "While awaiting_provision, PATCH the ticket's /fields with service authentication and the active provisioning claim headers (session, epoch and claim ID).",
+                    "Set direct_tuning_lease.action to recover with this lease_id as id and a reason documenting how you confirmed the stop.",
+                    "Verify the affected settings before retrying.",
+                ],
+            },
         }
     )
 
@@ -628,6 +668,7 @@ def _resolve_host_references(tool: Any) -> Any:
         lease = (ticket_id, str(uuid4())) if direct and ticket_id else None
         lease_token = _direct_lease.set(lease)
         token = _call_ticket.set(snapshot if snapshot else None)
+        dispatch_error = False
         try:
             try:
                 if lease:
@@ -635,6 +676,26 @@ def _resolve_host_references(tool: Any) -> Any:
                         _transition_direct_lease(lease, "acquire")
                     )
                 result = await tool(*resolved_args, **resolved_kwargs)
+            except _DirectWriteUnknown as outcome:
+                dispatch_error = True
+                result = await _direct_recovery_result(outcome)
+            except _DirectWriteNotDispatched as outcome:
+                assert lease is not None
+                await _finish_before_cancelling(
+                    _transition_direct_lease(lease, "release")
+                )
+                dispatch_error = True
+                result = json.dumps(
+                    {
+                        "mutation_state": "not_dispatched",
+                        "diagnostics": outcome.diagnostics,
+                        "recovery": {
+                            "steps": [
+                                "SSH command could not be dispatched. Check any earlier settings, correct the dispatch failure and retry."
+                            ]
+                        },
+                    }
+                )
             except BaseException:
                 if lease:
                     try:
@@ -646,15 +707,11 @@ def _resolve_host_references(tool: Any) -> Any:
                             "Could not release direct tuning lease for %s", ticket_id
                         )
                 raise
-            recovery = False
-            if lease:
-                try:
+            else:
+                if lease:
                     await _finish_before_cancelling(
                         _transition_direct_lease(lease, "release")
                     )
-                except _DirectTuningConflict as conflict:
-                    result = await _direct_recovery_result(result, lease, conflict)
-                    recovery = True
         except _DirectTuningConflict as exc:
             return ToolResult(content=str(exc), is_error=True)
         finally:
@@ -671,7 +728,7 @@ def _resolve_host_references(tool: Any) -> Any:
         if direct:
             payload = _sanitize_host_result(payload)
         content = json.dumps(payload) if direct or resolved_to_ref else result
-        if recovery:
+        if dispatch_error:
             return ToolResult(content=content, is_error=True)
         if isinstance(payload, dict) and (
             payload.get("status") == "guidance_required"
@@ -3144,9 +3201,11 @@ async def _tune_nic_one(
                             f"ethtool -K {flag}={token} failed: {r4.stdout.strip()}"
                         )
                     )
+    except _DirectTuningConflict:
+        raise
     except Exception as exc:
         errors.append(_diagnostic_text(str(exc) or type(exc).__name__))
-        if mutation_attempted:
+        if mutation_attempted and _direct_lease.get() is None:
             failure = {
                 "mutation_state": "unknown",
                 "channels_after_failure": await _channel_failure_snapshot(
@@ -5352,11 +5411,16 @@ async def _apply_interface_qdisc(
                     expected_handle=handle,
                 )
                 _check_qdisc_hooks(result, before)
+    except _DirectTuningConflict:
+        raise
     except Exception as exc:
         result["error"] = _qdisc_diagnostic(
             f"{operation}: {str(exc) or type(exc).__name__}"
         )
-        if result["root_recreation_state"] != "not_attempted":
+        if (
+            _direct_lease.get() is None
+            and result["root_recreation_state"] != "not_attempted"
+        ):
             result["mutation_state"] = "unknown"
         if result["root_recreation_state"] == "unknown":
             # A transport failure can follow a successful remote mutation.
@@ -5385,6 +5449,8 @@ async def _apply_interface_qdisc(
             )
             if replaced.exit_code:
                 raise ValueError(_qdisc_command_error(replaced))
+        except _DirectTuningConflict:
+            raise
         except Exception as exc:
             errors.append(
                 f"tc qdisc replace {interface} {target}: {str(exc) or type(exc).__name__}"
@@ -5429,7 +5495,8 @@ async def _apply_interface_qdisc(
             f"tc qdisc readback {interface}: {str(exc) or type(exc).__name__}"
         )
     if errors:
-        result["mutation_state"] = "unknown"
+        if _direct_lease.get() is None:
+            result["mutation_state"] = "unknown"
         result["error"] = _qdisc_diagnostic("; ".join(errors))
     else:
         result["ok"] = True

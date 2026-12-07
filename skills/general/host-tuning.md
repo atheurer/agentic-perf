@@ -355,9 +355,14 @@ returns. A declaration revokes an idle lease in the same commit as the
 contract, so the old tool fails before its next write. If a write is in
 progress, retry the declaration after it finishes. Verification reads keep the
 lease idle. Cancellation before the SSH dispatch gate releases the lease after
-the local child stops. When a direct tool reports `mutation_state: unknown`
-and still owns the writing lease, its error includes the collected readback,
-`lease_id` and recovery instructions.
+the local child stops. Direct tools report the outcome of the individual
+failed SSH write. For `mutation_state: not_dispatched`, the lease has been
+released. Check any earlier writes in the same call, correct the failure
+and retry. For `mutation_state: unknown`, the error includes the writing
+lease's `lease_id` and operator instructions in `recovery.steps`.
+Both outcomes include the host, command digest and bounded, redacted
+diagnostics. An unknown outcome includes the exit code and output from
+each stream.
 
 SSH captures up to 1 MiB each of stdout and stderr. On overflow it marks
 the truncated stream and stops the local SSH client. A dispatched write

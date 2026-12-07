@@ -10104,45 +10104,181 @@ async def test_cancelled_direct_dispatch(qdisc_ticket, monkeypatch, phase: str) 
         assert (await handlers["nm_set_dhcp"](**pair))["status"] == "ok"
 
 
-@pytest.mark.parametrize("tool", ["tune_nic", "tune_tcp"])
-async def test_direct_ambiguous_result_keeps_evidence(qdisc_ticket, tool: str) -> None:
+@pytest.mark.parametrize("dispatched", [True, False], ids=["unknown", "not_dispatched"])
+@pytest.mark.parametrize(
+    "tool,options",
+    [
+        ("tune_tcp", {"congestion_control": "bbr"}),
+        ("tune_tcp", {"qdisc": "fq_codel"}),
+        ("tune_tcp", {"qdisc": "fq_codel", "preserve_multiqueue": False}),
+        ("tune_nic", {"channels": 4}),
+        ("configure_xps", {"mapping": []}),
+        ("pin_irq", {"irqs": [42], "cpus": [1], "irqbalance_mode": "disable"}),
+        ("reset_irq_pinning", {"irqs": [42]}),
+        ("configure_flow_steering", {"rules": [{"flow_type": "tcp4", "queue": 0}]}),
+        ("reset_flow_steering", {}),
+        ("nm_set_mtu", {"mtu": 1500}),
+        ("nm_set_ip", {"ip_cidr": "192.0.2.1/24"}),
+        ("nm_set_dhcp", {}),
+    ],
+)
+async def test_direct_dispatch_outcome(
+    qdisc_ticket, monkeypatch, tool: str, options: dict, dispatched: bool
+) -> None:
+    import hashlib
+
+    from agents.provisioning import server
+    from providers.redaction import Redactor
+    from providers.ssh import SSHNotDispatched
     from state_store.models import TUNING_LEASE
 
     handlers, ssh, pair, fields = qdisc_ticket
+    secret = "SecretInDispatchEvidence"
+    redactor = Redactor()
+    redactor.register("PERF-TEST", "tests/dispatch", secret)
+    monkeypatch.setattr(server, "get_shared_redactor", lambda: redactor)
     ssh._results.update(
         {
+            "queues/ 2>": SSHResult(stdout="tx-0 tx-1"),
+            "ethtool -u": SSHResult(stdout="Total 0 rules"),
             "ethtool -l": SSHResult(stdout=ETHTOOL_L_ONE_QUEUE),
-            "ethtool -L": SSHResult(exit_code=255),
-            "tc qdisc replace": SSHResult(exit_code=255),
         }
     )
-    options = {"channels": 4} if tool == "tune_nic" else {"qdisc": "fq_codel"}
+    if options == {"qdisc": "fq_codel"}:
+        ssh._results["tc qdisc show"] = SSHResult(
+            stdout=TC_MQ_FQ.replace("8001:", "0:")
+        )
+    writes = []
+    run = ssh.run
+    stream = secret + "x" * 3000
+
+    async def fail_write(host: str, command: str, **kwargs) -> SSHResult:
+        if kwargs.get("mutating") is False:
+            return await run(host, command, **kwargs)
+        writes.append(command)
+        assert fields[TUNING_LEASE]["state"] == "writing"
+        if dispatched:
+            return SSHResult(
+                exit_code=255, stdout="stdout " + stream, stderr="stderr " + stream
+            )
+        raise SSHNotDispatched("pre-dispatch " + stream)
+
+    monkeypatch.setattr(ssh, "run", fail_write)
     result = await handlers[tool](**pair, **options)
     assert result.is_error
+    assert len(writes) == 1
+    if "congestion_control" in options:
+        assert writes[0].startswith("sysctl -w")
+    if "qdisc" in options:
+        assert writes[0].startswith("tc qdisc replace")
+    content = result.content[0].text
+    assert secret not in content
+    detail = json.loads(content)
+    diagnostics = detail["diagnostics"]
+    assert diagnostics["host"] == pair["host"]
+    assert (
+        diagnostics["command_digest"] == hashlib.sha256(writes[0].encode()).hexdigest()
+    )
+    steps = " ".join(detail["recovery"]["steps"])
+    if dispatched:
+        assert detail["mutation_state"] == "unknown"
+        assert fields[TUNING_LEASE] == {"id": detail["lease_id"], "state": "writing"}
+        assert diagnostics["exit_code"] == 255
+        assert all(
+            word in steps
+            for word in (
+                "worker",
+                "remote command",
+                "claim",
+                "recover",
+                "reason",
+                "Verify",
+            )
+        )
+        prefixes = {"stdout": "stdout ", "stderr": "stderr "}
+    else:
+        assert detail["mutation_state"] == "not_dispatched"
+        assert fields[TUNING_LEASE] is None and "lease_id" not in detail
+        assert "retry" in steps
+        prefixes = {"error": "pre-dispatch "}
+    for key, prefix in prefixes.items():
+        value = diagnostics[key]
+        assert value.startswith(prefix + "[REDACTED:tests/dispatch]")
+        assert len(value) <= server._DIAGNOSTIC_LIMIT and "truncated" in value
+
+
+@pytest.mark.parametrize("failure", ["transport_exception", "negative_exit"])
+async def test_direct_write_lost_reply(qdisc_ticket, monkeypatch, failure: str) -> None:
+    from state_store.models import TUNING_LEASE
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    run = ssh.run
+
+    async def lost_reply(host: str, command: str, **kwargs) -> SSHResult:
+        if command.startswith("sysctl -w"):
+            if failure == "transport_exception":
+                raise ConnectionError("lost reply")
+            return SSHResult(exit_code=-9, stderr="lost reply")
+        return await run(host, command, **kwargs)
+
+    monkeypatch.setattr(ssh, "run", lost_reply)
+    result = await handlers["tune_tcp"](**pair, congestion_control="bbr")
     detail = json.loads(result.content[0].text)
-    assert detail["mutation_state"] == "unknown"
-    assert detail["lease_id"] == fields[TUNING_LEASE]["id"]
-    assert fields[TUNING_LEASE]["state"] == "writing"
-    assert "Confirm the writer stopped" in detail["recovery"]
-    assert detail["channels_after_failure" if tool == "tune_nic" else "tc_qdisc"]
+    assert result.is_error and detail["mutation_state"] == "unknown"
+    assert fields[TUNING_LEASE] == {"id": detail["lease_id"], "state": "writing"}
+    assert detail["diagnostics"]["exit_code"] == (
+        None if failure == "transport_exception" else -9
+    )
+    assert detail["diagnostics"]["stderr"] == "lost reply"
+
+
+@pytest.mark.parametrize("failure", ["nic_readback", "mq_root", "qdisc_leaf"])
+async def test_direct_confirmed_write_has_no_recovery(
+    qdisc_ticket, monkeypatch, failure: str
+) -> None:
+    from state_store.models import TUNING_LEASE
+
+    handlers, ssh, pair, fields = qdisc_ticket
+    run = ssh.run
+    writes = []
+
+    async def confirmed(host: str, command: str, **kwargs) -> SSHResult:
+        if kwargs.get("mutating") is False:
+            if failure == "nic_readback" and writes:
+                raise ConnectionError("readback interrupted")
+            return await run(host, command, **kwargs)
+        writes.append(command)
+        return SSHResult(exit_code=0 if failure == "nic_readback" else 2)
+
+    monkeypatch.setattr(ssh, "run", confirmed)
+    if failure == "nic_readback":
+        result = await handlers["tune_nic"](**pair, coalesce={"rx_usecs": 1})
+    else:
+        if failure == "mq_root":
+            ssh._results["tc qdisc show"] = SSHResult(
+                stdout=TC_MQ_FQ.replace("8001:", "0:")
+            )
+        result = await handlers["tune_tcp"](**pair, qdisc="fq_codel")
+        assert "mutation_state" not in result["tc_qdisc"]
+    assert len(writes) == 1 and fields[TUNING_LEASE] is None
+    assert result["status"] == "error" and "mutation_state" not in result
 
 
 async def test_ambiguous_result_requires_same_writing_lease(
     qdisc_ticket, monkeypatch
 ) -> None:
-    from agents.provisioning import server
     from state_store.models import TUNING_LEASE
 
     handlers, ssh, pair, fields = qdisc_ticket
-    ssh._results["tc qdisc replace"] = SSHResult(exit_code=255)
-    transition = server._transition_direct_lease
+    run = ssh.run
 
-    async def replace_owner(lease, action):
-        if action == "release":
+    async def replace_owner(host: str, command: str, **kwargs) -> SSHResult:
+        if command.startswith("tc qdisc replace"):
             fields[TUNING_LEASE] = {"id": "another-writer", "state": "writing"}
-        await transition(lease, action)
+            return SSHResult(exit_code=255)
+        return await run(host, command, **kwargs)
 
-    monkeypatch.setattr(server, "_transition_direct_lease", replace_owner)
+    monkeypatch.setattr(ssh, "run", replace_owner)
     result = await handlers["tune_tcp"](**pair, qdisc="fq_codel")
     assert result.is_error and result.content[0].text.startswith(
         "Direct tuning lease unavailable"
