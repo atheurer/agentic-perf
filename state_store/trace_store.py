@@ -294,7 +294,15 @@ class TraceStore:
     _PRUNE_BATCH_SIZE = 1000
 
     def _prune_connection_is_open(self, connection: sqlite3.Connection) -> bool:
-        """Return whether *connection* is still owned by this store."""
+        """Return whether *connection* is still owned by this store.
+
+        Accepts either the active or the history connection because both
+        prune paths share this check and this helper's batch loop. The
+        identity (``is``) comparison is deliberate: ``close()`` clears the
+        store's connection attributes, so a captured connection that no
+        longer matches is by definition closed or superseded. Do not
+        tighten this to a single attribute — the history path relies on it.
+        """
         return connection is self._connection or connection is self._history_connection
 
     def _prune_trace_events_batched(
@@ -406,6 +414,10 @@ class TraceStore:
         total_deleted += self._prune_operation_history_batched(connection, cutoff_iso)
 
         # --- prune history DB ---
+        # Reads the captured local, not self._history_connection, so this is
+        # safe outside the lock; close() clearing the attribute does not
+        # affect the connection object we hold here (the identity check
+        # inside the prune loop stops it if it is no longer owned).
         if history_conn is not None:
             total_deleted += self._prune_trace_events_batched(history_conn, cutoff_iso)
 
