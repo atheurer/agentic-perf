@@ -49,3 +49,30 @@ If validation rejects a required role, profiler, or endpoint combination,
 inspect the returned schema and current controller guidance. Do not invent
 engine IDs or endpoints to work around the validator. Ask for clarification if
 the supported configuration cannot be established.
+
+## Endpoint and controller address representation
+
+Use bare IP addresses for run-file endpoints. Lab DNS as seen from inside
+Crucible controller containers (which run with `--net=host` but their own
+resolver) can return stale or extra A records for lab FQDNs, and connecting
+to a stale address hangs until the TCP timeout (observed: a 220-second
+connect on an FQDN whose current address was a different subnet). This is
+why the platform resolves FQDNs to IPs for run-file endpoints as a
+guardrail. Converting a validated run-file's IP endpoints back to FQDNs is
+not an improvement — it reintroduces the flaky resolver.
+
+Keep one representation per ticket. The controller reference passed to
+validation and execution tools must match the ticket-assigned controller
+representation (IP or FQDN) already recorded on the ticket, and the run
+file must be built identically across workload-group steps: re-validating
+a differently-built run file is rejected as `workload_drift`. When a prior
+step's validation used a different run file than intended, re-validate
+using the exact run file that step used (for a completed Crucible run, the
+executed run file is preserved under the run directory's `config/` tree,
+e.g. `/var/lib/crucible/run/<run-dir>/config/run-file.json`).
+
+Never work around a DNS or connectivity failure by substituting a
+different host. If the assigned controller or endpoint cannot be reached at
+its recorded address, report the failure and the resolved address mismatch;
+swapping in an out-of-scope host (even one that appears to serve the same
+role) is a host-identity violation.
