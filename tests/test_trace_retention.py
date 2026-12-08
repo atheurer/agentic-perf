@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -127,7 +128,7 @@ class TestPruneOldTraces:
         assert deleted >= 1
         # The history row must survive: the post-close prune stage stops at the
         # ownership check instead of executing on the closed connection.
-        with sqlite3.connect(history_db) as history:
+        with contextlib.closing(sqlite3.connect(history_db)) as history:
             row = history.execute(
                 "SELECT COUNT(*) FROM trace_events WHERE ticket_id = ?",
                 ("old-history",),
