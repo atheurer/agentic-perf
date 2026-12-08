@@ -78,6 +78,7 @@ from providers.benchmark_identity import (
     comparison_fingerprint,
     comparison_step_requested,
     legacy_automatic_approval,
+    legacy_comparison_fingerprint,
     valid_attempt_approval,
     validation_approvals,
 )
@@ -4471,7 +4472,9 @@ def _resolve_current_step_id(ticket: dict[str, Any]) -> int | None:
 
 
 def _check_workload_group_drift(
-    ticket: dict[str, Any], runfile_fingerprint: str | None
+    ticket: dict[str, Any],
+    runfile_fingerprint: str | None,
+    record: dict[str, Any] | None = None,
 ) -> str:
     """Return a drift reason when this execution would break group identity.
 
@@ -4479,7 +4482,12 @@ def _check_workload_group_drift(
     an identical runfile: earlier completed steps in the group record the
     runfile fingerprint their execution used (written by the orchestrator's
     step-results capture), and this execution's validated runfile must
-    match. Returns "" when the check passes or does not apply.
+    match. Prior fingerprints are recomputed through the ticket's current
+    host registry when the earlier step's validation record is available,
+    so a controller representation correction (FQDN to an IP alias of the
+    same binding) does not falsely break group identity, while a binding
+    re-bound to a different host does. Returns "" when the check passes
+    or does not apply.
 
     Fail-closed (review round 2): the current step comes from the ticket's
     own ``execution_plan.current_step``, never an environment variable.
@@ -4517,13 +4525,31 @@ def _check_workload_group_drift(
     if not this_fingerprint:
         return "workload-group benchmark has no verified execution identity"
 
+    # Prior fingerprints are recomputed through the ticket's *current* host
+    # registry when the earlier step's validation record is retrievable:
+    # a representation correction (FQDN rewritten to an IP alias on the
+    # same binding) then compares equal, while a binding re-bound to a
+    # different host compares unequal (the historical address no longer
+    # maps to the ref). Steps that predate validation-id capture fall back
+    # to their recorded digest.
+    validations = cf.get("benchmark_validations") or {}
+    records = validations.get("records", {}) if isinstance(validations, dict) else {}
     for step in steps:
         if not isinstance(step, dict) or step.get("id", -1) >= current_id:
             continue
         if (step.get("params") or {}).get("workload_group") != group:
             continue
         results = step.get("results") or {}
-        prior = results.get("runfile_fingerprint")
+        prior_record_id = results.get("validation_id")
+        prior_record = (
+            records.get(prior_record_id)
+            if isinstance(prior_record_id, str) and prior_record_id
+            else None
+        )
+        if isinstance(prior_record, dict) and prior_record.get("runfile_fingerprint"):
+            prior = comparison_fingerprint(prior_record, ticket)
+        else:
+            prior = results.get("runfile_fingerprint")
         if not prior:
             # A feature-created plan must establish identity on every
             # group step: a missing fingerprint means the earlier run's
@@ -4536,6 +4562,13 @@ def _check_workload_group_drift(
                 "configuration is recorded before executing this step."
             )
         if prior != this_fingerprint:
+            if record is not None and prior == legacy_comparison_fingerprint(record):
+                # Deployment-boundary bridge: the earlier step recorded its
+                # fingerprint before controller identity became
+                # representation-stable. Accept the executing record's legacy
+                # digest so in-flight comparison tickets are not falsely
+                # rejected; new recordings always use the current digest.
+                continue
             return (
                 f"step {current_id} runfile fingerprint {this_fingerprint[:12]}... "
                 f"differs from step {step.get('id')} in workload group "
@@ -5326,9 +5359,15 @@ async def execute_benchmark(
             else None
         )
     effective_fingerprint = (
-        comparison_fingerprint(record) if in_workload_group else current_fingerprint
+        comparison_fingerprint(record, active_check)
+        if in_workload_group
+        else current_fingerprint
     )
-    drift = _check_workload_group_drift(active_check, effective_fingerprint)
+    drift = _check_workload_group_drift(
+        active_check,
+        effective_fingerprint,
+        record=record if in_workload_group else None,
+    )
     if drift:
         rejection = {
             "status": "rejected",
