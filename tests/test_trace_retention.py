@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 from providers.tracing import (
     ActionDescriptor,
@@ -79,3 +84,37 @@ class TestPruneOldTraces:
         store = TraceStore(tmp_path / "trace.db")
         assert store._retention_days == 14
         store.close()
+
+    def test_prune_stops_cleanly_when_store_closes_before_history_prune(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A closed store must not prune its active or history database."""
+        store = TraceStore(
+            tmp_path / "trace.db",
+            history_db_path=tmp_path / "trace-history.db",
+            trace_retention_days=0,
+        )
+        old = datetime.now(timezone.utc) - timedelta(days=30)
+        store.insert_event(_make_event(occurred_at=old))
+
+        first_stage_done = threading.Event()
+        release_second_stage = threading.Event()
+        original = store._prune_trace_events_batched
+
+        def controlled_prune(connection: sqlite3.Connection, cutoff_iso: str) -> int:
+            deleted = original(connection, cutoff_iso)
+            first_stage_done.set()
+            assert release_second_stage.wait(5)
+            return deleted
+
+        monkeypatch.setattr(store, "_prune_trace_events_batched", controlled_prune)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(store.prune_old_traces, 14)
+            assert first_stage_done.wait(5)
+            store.close()
+            release_second_stage.set()
+            deleted = future.result(timeout=5)
+
+        assert deleted >= 1
