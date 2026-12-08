@@ -241,6 +241,23 @@ def test_bounded_log_command_missing_source(tmp_path) -> None:
     assert "No such file or directory" in result.stderr
 
 
+def test_bounded_log_command_reports_failed_temporary_file_creation() -> None:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        env = {**os.environ, "TMPDIR": os.path.join(temp_dir, "missing")}
+        result = subprocess.run(
+            ["bash", "-c", service._bounded_log_command("printf should-not-run")],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=5,
+        )
+
+        assert result.returncode == 125
+        assert result.stdout == ""
+        assert "failed to create temporary stderr file" in result.stderr
+        assert os.listdir(temp_dir) == []
+
+
 def test_bounded_log_command_truncates_oversized_output_and_handles_sigpipe() -> None:
     result = _run_bounded_log_command("yes")
 

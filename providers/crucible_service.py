@@ -38,7 +38,9 @@ _CONTAINER_STATE_FIELDS = (
 
 def _bounded_log_command(command: str) -> str:
     script = (
-        'err="${TMPDIR:-/tmp}/crucible-log-$$.err"; '
+        'err=$(mktemp "${TMPDIR:-/tmp}/crucible-log.XXXXXX") || { '
+        'printf "crucible log: failed to create temporary stderr file\\n" >&2; '
+        "exit 125; }; "
         "trap 'rm -f \"$err\"' EXIT; "
         "set +e; "
         f'{command} 2>"$err" | head -c {_MAX_LOG_BYTES}; '
