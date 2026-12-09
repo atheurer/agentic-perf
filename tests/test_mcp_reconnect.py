@@ -754,16 +754,17 @@ async def test_reconnect_reserves_tool_route_until_atomic_replacement(monkeypatc
         assert client._servers[old_conn.name] is old_conn
         assert client._tool_routing["shared_tool"] == old_conn.name
 
-        with pytest.raises(ValueError, match="conflicts"):
-            await client.connect_command(
-                command="server-b-command",
-                args=["server.py"],
-                name="server-b",
-                env={},
-            )
+        # A colliding tool from a second server is skipped rather than
+        # rejecting that server; the in-flight reconnect keeps its reservation.
+        await client.connect_command(
+            command="server-b-command",
+            args=["server.py"],
+            name="server-b",
+            env={},
+        )
 
         assert client._servers[old_conn.name] is old_conn
-        assert "server-b" not in client._servers
+        assert "server-b" in client._servers
         assert client._tool_routing["shared_tool"] == old_conn.name
 
         finish_reconnect_list_tools.set()

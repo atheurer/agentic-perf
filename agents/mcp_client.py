@@ -1109,19 +1109,36 @@ class AgentMCPClient:
                     outcome=OperationOutcome.SUCCESS,
                 )
                 seen_tools: set[str] = set()
+                accepted_tools: list = []
+                skipped_tools: list[tuple[str, str]] = []
                 for tool in result.tools:
                     if tool.name in seen_tools:
-                        conflicting_tool = tool.name
-                        conflicting_server = name
-                        break
+                        skipped_tools.append((tool.name, name))
+                        continue
                     seen_tools.add(tool.name)
                     existing_server = self._tool_routing.get(tool.name)
                     if existing_server is not None and not (
                         existing_server == name and tool.name in previous_routes
                     ):
-                        conflicting_tool = tool.name
-                        conflicting_server = existing_server
-                        break
+                        skipped_tools.append((tool.name, existing_server))
+                        continue
+                    accepted_tools.append(tool)
+                if skipped_tools:
+                    # Two MCP servers may legitimately expose the same helper
+                    # (for example the Crucible service probe or a remote file
+                    # reader). Keep the first registration and skip the
+                    # duplicates instead of refusing the whole server, which
+                    # used to abort the agent at startup.
+                    logger.warning(
+                        "MCP server %s exposes tool names already provided by "
+                        "another server; keeping the existing registration and "
+                        "skipping duplicates: %s",
+                        name,
+                        ", ".join(
+                            f"{tool_name} (kept {server})"
+                            for tool_name, server in skipped_tools
+                        ),
+                    )
                 if conflicting_tool is None:
                     if previous is not None:
                         if previous.connected:
@@ -1146,7 +1163,7 @@ class AgentMCPClient:
                         for tool_name, owner in self._tool_owners.items()
                         if self._tool_routing.get(tool_name) is not None
                     }
-                    for tool in result.tools:
+                    for tool in accepted_tools:
                         self._tool_routing[tool.name] = name
                         owner = self._tool_owner(name, tool)
                         if owner is not None:
@@ -1245,7 +1262,7 @@ class AgentMCPClient:
         logger.info(
             "MCP client connected to %s (%d tools)",
             name,
-            len(result.tools),
+            len(accepted_tools),
         )
 
     async def list_tools(
