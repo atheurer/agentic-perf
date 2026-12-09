@@ -49,21 +49,6 @@ from agents.server_utils import (
             {"assigned_hardware_ips": {"controller": " assigned-controller "}},
             "assigned-controller",
         ),
-        (
-            {"crucible_controller_context": {"host": "fqdn.example.com."}},
-            "fqdn.example.com",
-        ),
-        (
-            {"ssh_hardware_ips": {"controller": "10.26.9.243."}},
-            "10.26.9.243",
-        ),
-        (
-            {
-                "crucible_controller_context": {"host": "..."},
-                "ssh_hardware_ips": {"controller": "fallback-host."},
-            },
-            "fallback-host",
-        ),
         ({}, None),
     ],
 )

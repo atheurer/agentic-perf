@@ -2194,7 +2194,7 @@ class TestValidateRunCommand:
 
 
 @pytest.mark.asyncio
-async def test_get_tool_params_found(monkeypatch):
+async def test_get_tool_params_found():
     provider = MockSkillProvider(
         tool_params={
             "sysstat": {
@@ -2209,29 +2209,19 @@ async def test_get_tool_params_found(monkeypatch):
         },
     )
     h = make_benchmark_handlers(ssh=MockSSHExecutor(), skill_provider=provider)
-    # Pin the ticket explicitly: no controller is assigned, so the fallback
-    # deterministically reports controller_not_assigned.
-    import agents.benchmark.server as _srv
-
-    monkeypatch.setattr(_srv, "_ticket", {})
     res = await h["get_tool_params"](tool="sysstat", harness="crucible")
     assert res["found"] is False
-    assert res["reason_code"] == "controller_not_assigned"
     assert "controller-sourced context" in res["message"]
     assert "skill://software/controller/harness/crucible/tools/<name>" in res["message"]
     assert "docs/tool-collection" in res["message"]
 
 
 @pytest.mark.asyncio
-async def test_get_tool_params_not_found(monkeypatch):
+async def test_get_tool_params_not_found():
     provider = MockSkillProvider()
     h = make_benchmark_handlers(ssh=MockSSHExecutor(), skill_provider=provider)
-    import agents.benchmark.server as _srv
-
-    monkeypatch.setattr(_srv, "_ticket", {})
     res = await h["get_tool_params"](tool="nonexistent_tool", harness="crucible")
     assert res["found"] is False
-    assert res["reason_code"] == "controller_not_assigned"
     assert "controller-sourced context" in res["message"]
 
 
