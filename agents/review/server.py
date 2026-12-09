@@ -1291,9 +1291,10 @@ async def get_cdm_metric(
     Refine progressively instead of pulling everything at once: start with
     no breakout to establish the headline value, then breakout by
     ``hostname`` to isolate the bottleneck host (for a receive-side
-    bottleneck, the server), then by ``cpu`` — optionally with
-    ``filter='cpu=<n>'`` where the type supports it — to isolate the hot
-    CPU on that host. Each response lists ``remainingBreakouts``, the
+    bottleneck, the server), then by ``cpu`` to isolate the hot CPU on
+    that host. To pull one series, use the value-filtered breakout syntax
+    (``["hostname=<host>", "cpu=192"]``); the ``filter`` argument is not
+    a breakout filter. Each response lists ``remainingBreakouts``, the
     dimensions still available for disaggregation; use it to choose the
     next refinement instead of guessing. Keep source, type, aggregation,
     breakout, filter, and period identical across runs you compare —
@@ -1397,9 +1398,11 @@ async def compare_results(
     between unlike queries are meaningless. Refine breakouts the same way
     as ``get_cdm_metric``: establish whole-run values first, then breakout
     by ``hostname`` to scope to the bottleneck host (for a receive-side
-    bottleneck, the server), then by ``cpu`` to pin the hot CPU. When the
-    runs' period IDs differ, pass ``periods`` mapping each run ID to its
-    discovered period instead of ``period``.
+    bottleneck, the server), then by ``cpu`` to pin the hot CPU. Use
+    value-filtered breakouts (``["hostname=<host>", "cpu=192"]``) to
+    retrieve a single series. When the runs' period IDs differ, pass
+    ``periods`` mapping each run ID to its discovered period instead of
+    ``period``.
     """
     await _ensure_cdm_init()
     adapter, error = await _review_adapter(controller, run_ids=run_ids)

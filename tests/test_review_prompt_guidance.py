@@ -353,3 +353,25 @@ def test_analysis_result_branch_still_defaults_to_no_cdm_for_ticket_data_reviews
     assert prompt.index("unless the ticket's hypothesis") > prompt.index(
         "reviewing findings from a data analysis agent"
     )
+
+
+def test_crucible_review_teaches_value_filtered_breakouts_and_table_output():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    assert "value-filtered breakout syntax" in prompt
+    assert "cpu=192" in prompt
+    assert "`filter` argument is not a breakout filter" in prompt
+    assert "side-by-side table" in prompt
+    assert "Metric | Run A | Run B" in prompt
+    assert "turbostat (including IPC)" in prompt
+    assert "every perf-record metric type" in prompt
+
+
+def test_crucible_review_tool_docstrings_teach_value_filtered_breakouts():
+    from agents.review.server import compare_results, get_cdm_metric
+
+    metric_doc = " ".join((get_cdm_metric.__doc__ or "").split())
+    compare_doc = " ".join((compare_results.__doc__ or "").split())
+    assert "hostname=<host>" in metric_doc
+    assert "not a breakout filter" in metric_doc
+    assert "value-filtered breakouts" in compare_doc

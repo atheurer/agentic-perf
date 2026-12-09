@@ -159,8 +159,11 @@ result size.
    host, split the metric by `cpu`. A single-queue workload concentrates
    on one CPU — for example, every packet interrupt and the iperf3
    receiver pinned to CPU 192 — and the `cpu` breakout turns a
-   whole-host average into the real per-CPU picture. Use `filter`
-   (for example `cpu=192`) to pin the CPU when the type supports it.
+   whole-host average into the real per-CPU picture. To pull a single
+   series, use the value-filtered breakout syntax
+   (`["hostname=<server>", "cpu=192"]`) — CDM returns just the matching
+   series. The `filter` argument is not a breakout filter; do not rely
+   on it for this.
 4. **Drill into profiles by function.** For `perf-record`, break out
    `hostname`, `function`, and `cpu` and rank functions by value. The
    response may spill to the ticket workspace; use `jq_file_from_workspace`
@@ -180,6 +183,15 @@ source, type, aggregation, breakout, filter, and period scope — deltas
 between unlike queries are meaningless. Use `compare_results` with an
 explicit `periods` mapping for headline metrics. With one sample per
 run, report single values and say so; do not invent variance.
+
+**Comparison output must include a side-by-side table.** Whenever the
+review compares two or more runs, the `detailed_analysis` must contain a
+markdown table with one row per retrieved metric (Metric | Run A | Run B
+| Delta) before any prose. Every number in the table must come from an
+actual CDM tool call listed in the report. Include every source you
+queried — benchmark, NIC, interrupts, softirqs/polls, CPU modes,
+turbostat (including IPC), and every perf-record metric type the archive
+exposes — so the table is the complete picture, not a selection.
 
 When artifact listings return `next_offset`, pass that value as the next call's
 `listing_offset` until `complete` is true. Keep `offset` for paginating the
