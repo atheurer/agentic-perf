@@ -164,13 +164,35 @@ result size.
    (`["hostname=<server>", "cpu=192"]`) — CDM returns just the matching
    series. The `filter` argument is not a breakout filter; do not rely
    on it for this.
-4. **Drill into profiles by function.** For `perf-record`, break out
-   `hostname`, `function`, and `cpu` and rank functions by value. The
-   response may spill to the ticket workspace; use `jq_file_from_workspace`
-   with an array slice and value sort to take the top entries (for
-   example the top 30) and compute each function's share of the spilled
+4. **Drill into profiles by function.** For `perf-record`, pull one
+   series per function on the hot host with the value-filtered breakout
+   (`["hostname=<server>", "function", "cpu=192"]`) and rank client-side:
+   expect the response to spill to the ticket workspace; use
+   `jq_file_from_workspace` to sort `.values` entries by value descending,
+   take the top 30, and compute each function's share of the spilled
    total. Compare the top functions between runs — that is what separates
-   "the stack changed" from "the same stack at different load".
+   "the stack changed" from "the same stack at different load". Do the
+   same for every `perf-record` type the archive indexes (discover them
+   from the type-listing error).
+
+   **Known failure mode — the MCP redactor false positive.** The CDM
+   API returns the data, but the MCP `get_indexed_metric` response runs
+   through a credential redactor that flags any breakout label containing
+   a substring like `pass` (known trigger: the innocent kernel symbol
+   `bpf_fd_pass`). One flagged label redacts *every* value in the
+   response dict to `[redacted]`, and the agent cannot recover the data
+   through the tool. If you see `[redacted]` strings in tool output:
+   - do NOT report the profile as "missing" or "unavailable" — the
+     archive has it; the values were redacted in transit;
+   - quote the `[redacted]` values verbatim in your report;
+   - fall back to aggregate levels that do not include the offending
+     function breakout (`["hostname=<server>", "cpu=192"]` per type),
+     which are unredacted;
+   - say explicitly that function-level data was redacted in transit and
+     name the likely trigger (a `*_pass`-shaped symbol).
+   Note the archive may also contain unsymbolized `0x…` offsets beside
+   symbolized names; report offsets as offsets, not as functions, and
+   say which fraction of the top entries they are.
 5. **Read `remainingBreakouts`.** Every CDM response lists the
    dimensions not yet applied. Use it to pick the next refinement
    instead of guessing which breakout the metric supports.

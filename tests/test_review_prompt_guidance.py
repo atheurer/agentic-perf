@@ -375,3 +375,13 @@ def test_crucible_review_tool_docstrings_teach_value_filtered_breakouts():
     assert "hostname=<host>" in metric_doc
     assert "not a breakout filter" in metric_doc
     assert "value-filtered breakouts" in compare_doc
+
+
+def test_crucible_review_teaches_perf_record_value_filtered_queries_and_redactor_trap():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    assert '["hostname=<server>", "function", "cpu=192"]' in prompt
+    assert "bpf_fd_pass" in prompt
+    assert "do NOT report the profile as" in prompt
+    assert "[redacted]" in prompt
+    assert "0x…" in prompt
