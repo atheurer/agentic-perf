@@ -609,41 +609,25 @@ def _emit_context_audit_event(
     )
 
 
-def _normalize_controller_host(value: str) -> str:
-    """Trim whitespace and an FQDN trailing dot from a controller host."""
-    return value.strip().rstrip(".").strip()
-
-
 def ticket_controller_host(ticket: dict[str, Any]) -> str | None:
-    """Return the explicitly assigned Crucible controller from ticket data.
-
-    Whitespace and a trailing dot on an FQDN are stripped so the result is
-    usable as an SSH destination and comparable regardless of the ticket's
-    spelling.
-    """
+    """Return the explicitly assigned Crucible controller from ticket data."""
     fields = ticket.get("custom_fields", {}) if isinstance(ticket, dict) else {}
     context = fields.get("crucible_controller_context")
     if isinstance(context, dict):
         for key in ("host", "controller"):
             value = context.get(key)
             if isinstance(value, str) and value.strip():
-                normalized = _normalize_controller_host(value)
-                if normalized:
-                    return normalized
+                return value.strip()
     ssh_addresses = fields.get("ssh_hardware_ips")
     if isinstance(ssh_addresses, dict):
         value = ssh_addresses.get("controller")
         if isinstance(value, str) and value.strip():
-            normalized = _normalize_controller_host(value)
-            if normalized:
-                return normalized
+            return value.strip()
     assigned = fields.get("assigned_hardware_ips")
     if isinstance(assigned, dict):
         value = assigned.get("controller")
         if isinstance(value, str) and value.strip():
-            normalized = _normalize_controller_host(value)
-            if normalized:
-                return normalized
+            return value.strip()
     return None
 
 
@@ -1273,50 +1257,6 @@ async def _read_controller_document_ssh(
     )
     result = await ssh.run(
         host, _controller_ssh_script(install_root, target, body), timeout=30
-    )
-    return SimpleNamespace(
-        stdout=result.stdout or "",
-        stderr=result.stderr or "",
-        exit_code=result.exit_code,
-    )
-
-
-async def read_controller_file_ssh(
-    ssh: Any,
-    host: str,
-    install_root: str,
-    relative: str,
-    max_bytes: int = 10000,
-) -> SimpleNamespace:
-    """Read at most ``max_bytes`` from one file under the installed tree.
-
-    Same confined-reader contract as ``_read_controller_document_ssh``
-    (realpath confinement, exclusions, structured exit codes) but bounded
-    with ``head -c`` so a large file cannot be streamed wholesale into
-    memory or a model-facing payload. Callers must already have validated
-    ``relative`` (see ``_controller_relative_path``).
-    """
-    target = (
-        f"{install_root.rstrip('/')}/{relative.lstrip('/')}"
-        if relative
-        else install_root
-    )
-    try:
-        limit = int(max_bytes)
-    except (TypeError, ValueError, OverflowError):
-        limit = 10000
-    limit = max(1, min(limit, (1 << 20) + 1))
-    body = (
-        '[ -d "$candidate" ] && exit 23\n'
-        '[ ! -f "$candidate" ] && exit 24\n'
-        '[ ! -r "$candidate" ] && exit 25\n'
-        f'head -c {limit} -- "$candidate" || exit 26'
-    )
-    result = await ssh.run(
-        host,
-        _controller_ssh_script(install_root, target, body),
-        timeout=30,
-        mutating=False,
     )
     return SimpleNamespace(
         stdout=result.stdout or "",

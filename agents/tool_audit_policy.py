@@ -118,8 +118,6 @@ TOOL_AUDIT_POLICY = (
         "agents/benchmark/server.py:get_benchmark_params",
         "agents/benchmark/server.py:get_tool_params",
         "agents/benchmark/server.py:get_example_runfile",
-        "agents/benchmark/server.py:read_remote_file",
-        "agents/benchmark/server.py:crucible_service_probe",
         "agents/benchmark/server.py:read_artifact_file",
         "agents/platform/server.py:read_artifact_file",
         "agents/benchmark/server.py:get_run_logs",
