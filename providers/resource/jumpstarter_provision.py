@@ -55,6 +55,13 @@ _INFRASTRUCTURE_ERROR_PATTERNS = (
 # recoverable by reconnecting: the lease survives, only the local gRPC
 # channel and its unix socket are gone. Retrying on the same client can
 # never succeed, because the client holds the dead channel.
+# Empirically collected from observed gRPC/tunnel failures on the
+# Jumpstarter controller (Dec 2026 incidents: SETTINGS-frame timeouts,
+# UNAVAILABLE transports). Note the concatenated "exporterunreachable"
+# form appears in wrapped AioRpcError details. Known limitation: board
+# logs echoed as tool *data* can contain "transport is closing" and
+# match; classification only affects retry/infra-flag decisions, and
+# mixed groups are never reduced to a single leaf.
 _TUNNEL_DEAD_PATTERNS = (
     "connection attempt timed out before receiving settings frame",
     "recvmsg:connection reset by peer",
@@ -131,14 +138,19 @@ def is_tunnel_dead(exc: BaseException) -> bool:
     )
 
 
-# The lease name usually sits between "lease" and the verb, e.g.
-# "lease perf-9c1e9de5 released", so match with patterns rather than
-# fixed substrings.
+# Anchored to the controller's observed error phrasings rather than a
+# loose word-proximity window: an 80-char span containing both words
+# matched unrelated quoted payloads and log pastes, downgrading real
+# failures to infrastructure. Observed shapes:
+#   "lease perf-9c1e9de5 released"            (SDK LeaseError)
+#   'lease "ns/.../perf-x" has already been released'  (FAILED_PRECONDITION)
+#   "no such lease" / "lease not found"
 _LEASE_RELEASED_PATTERNS = (
-    re.compile(r"\blease\b[^\n]{0,80}\breleased\b"),
-    re.compile(r"\blease\b[^\n]{0,80}\bexpired\b"),
-    re.compile(r"no such lease"),
-    re.compile(r"lease not found"),
+    re.compile(r"\blease\s+\S{1,200}\s+released\b"),
+    re.compile(r"\blease\s+(?:\S{1,200}\s+)?has already been released\b"),
+    re.compile(r"\blease\s+\S{1,200}\s+expired\b"),
+    re.compile(r"\bno such lease\b"),
+    re.compile(r"\blease not found\b"),
 )
 
 
@@ -233,6 +245,15 @@ class ProvisionResult:
 
 
 def lease_release_on_exit(lease_name: str) -> bool:
+    env_lease = os.environ.get("JMP_LEASE", "")
+    if env_lease:
+        # A stale inherited JMP_LEASE silently flips the audit
+        # classification; make its presence visible at debug level.
+        logger.debug(
+            "[lease-audit] JMP_LEASE=%r is set in the environment and "
+            "affects the release-on-exit classification",
+            env_lease,
+        )
     """Whether the SDK will delete the lease when its context exits.
 
     Mirrors ``ClientConfigV1Alpha1.lease_async``: the SDK sets
@@ -666,15 +687,16 @@ def _finish_lease_ended(
     artifact_dir: str,
 ) -> ProvisionResult:
     """Record a lease-ended failure and stop: no reconnect can succeed."""
+    safe_exc = _redact_flash_detail(ticket_id, _format_exception_chain(exc))
     logger.error(
         "[platform] Lease ended during provisioning for %s (%s) on attempt %d/%d: %s",
         board_name,
         ticket_id,
         attempt,
         attempts,
-        exc,
+        safe_exc,
     )
-    diag.append(f"Lease ended during provisioning: {exc}")
+    diag.append(f"Lease ended during provisioning: {safe_exc}")
     result.infrastructure_error = True
     diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
     _write_flash_diagnostics(artifact_dir, ticket_id, diag)

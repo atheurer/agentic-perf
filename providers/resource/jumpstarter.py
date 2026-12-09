@@ -1197,6 +1197,7 @@ class JumpstarterResourceProvider(ResourceProvider):
                     reservation_id,
                     _call_site(),
                     err[:200],
+                    exc_info=True,
                 )
             return {
                 "provider": "jumpstarter",
