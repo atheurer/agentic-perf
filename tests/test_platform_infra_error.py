@@ -1540,3 +1540,176 @@ class TestStageTunnelCoverage:
 
         assert client.storage.flash.call_count == 2
         assert any("tunnel lost" in line.lower() for line in diag)
+
+
+class TestMixedGroupPropagation:
+    """A group must classify uniformly before it is reduced to one leaf."""
+
+    @pytest.mark.asyncio
+    async def test_mixed_tunnel_group_is_not_treated_as_tunnel_dead(self) -> None:
+        """A tunnel error bundled with an image failure is not 'a tunnel
+        error': it must not be converted to TunnelDeadError (which would
+        reconnect and fully reflash, silently discarding the image
+        failure). It takes the ordinary flash-failure path: one in-place
+        retry, both leaves preserved in diagnostics, infra flag set."""
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        client.storage.flash = MagicMock(
+            side_effect=ExceptionGroup(
+                "task group",
+                [
+                    RuntimeError(
+                        "gRPC UNAVAILABLE: connection attempt timed out "
+                        "before receiving SETTINGS frame"
+                    ),
+                    RuntimeError("image corrupt: pexpect EOF on U-Boot prompt"),
+                ],
+            )
+        )
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        with patch(
+            "providers.resource.jumpstarter_provision._probe_board_after_flash_failure",
+            new_callable=AsyncMock,
+        ):
+            out = await _run_provision_steps(
+                client,
+                "https://example.test/i.simg.xz",
+                "ssh-rsa AAAA",
+                result,
+                diag,
+            )
+
+        # Standard in-place flash retry (not a tunnel reconnect).
+        assert client.storage.flash.call_count == 2
+        assert out.success is False
+        # The full group, both leaves, is preserved in diagnostics.
+        joined = "\n".join(diag)
+        assert "SETTINGS frame" in joined
+        assert "image corrupt" in joined
+        # A group is infrastructure by classification, so variant retry
+        # is blocked and the failure is reported as environmental.
+        assert out.infrastructure_error is True
+
+    @pytest.mark.asyncio
+    async def test_keyboard_interrupt_in_group_propagates(self) -> None:
+        """An interrupt bundled with a tunnel error must never be retried."""
+        from unittest.mock import MagicMock
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            _run_provision_steps,
+        )
+
+        client = MagicMock()
+        client.storage.flash = MagicMock(
+            side_effect=BaseExceptionGroup(
+                "task group",
+                [
+                    KeyboardInterrupt(),
+                    RuntimeError(
+                        "UNAVAILABLE: connection attempt timed out before "
+                        "receiving SETTINGS frame"
+                    ),
+                ],
+            )
+        )
+        result = ProvisionResult(board_name="board")
+        diag: list[str] = []
+
+        with pytest.raises(BaseExceptionGroup):
+            await _run_provision_steps(
+                client,
+                "https://example.test/i.simg.xz",
+                "ssh-rsa AAAA",
+                result,
+                diag,
+            )
+
+        assert client.storage.flash.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_uniform_tunnel_group_still_reconnects(self) -> None:
+        """All-tunnel groups keep the reconnect behavior (regression)."""
+        import sys
+        from types import ModuleType
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            TunnelDeadError,
+            _provision_async,
+        )
+
+        succeed = ProvisionResult(success=True, board_name="board-1")
+
+        def steps_side_effect(*args, **kwargs):
+            if steps_side_effect.calls == 0:
+                steps_side_effect.calls += 1
+                raise ExceptionGroup(
+                    "tg",
+                    [
+                        TunnelDeadError("SETTINGS frame timeout"),
+                        TunnelDeadError("failed to connect to all addresses"),
+                    ],
+                )
+            steps_side_effect.calls += 1
+            return succeed
+
+        steps_side_effect.calls = 0
+
+        class AsyncContext:
+            def __init__(self, value):
+                self.value = value
+
+            async def __aenter__(self):
+                return self.value
+
+            async def __aexit__(self, *a):
+                return False
+
+        lease = MagicMock(name="lease-123", exporter_name="board-1")
+        lease.serve_unix_async.return_value = AsyncContext("/tmp/sock")
+        config = MagicMock()
+        config.lease_async.return_value = AsyncContext(lease)
+
+        client_module = ModuleType("jumpstarter.client.client")
+        client_module.client_from_path = MagicMock(return_value=AsyncContext(object()))
+        config_module = ModuleType("jumpstarter.config.client")
+        config_module.ClientConfigV1Alpha1 = MagicMock()
+        config_module.ClientConfigV1Alpha1.from_file.return_value = config
+
+        with (
+            patch("anyio.from_thread.BlockingPortal", return_value=AsyncMock()),
+            patch.dict(
+                sys.modules,
+                {
+                    "jumpstarter": ModuleType("jumpstarter"),
+                    "jumpstarter.client": ModuleType("jumpstarter.client"),
+                    "jumpstarter.client.client": client_module,
+                    "jumpstarter.config": ModuleType("jumpstarter.config"),
+                    "jumpstarter.config.client": config_module,
+                },
+            ),
+            patch(
+                "providers.resource.jumpstarter_provision._run_provision_steps",
+                side_effect=steps_side_effect,
+            ),
+        ):
+            result = await _provision_async(
+                lease_name="lease-123",
+                flash_url="https://example.test/i.simg.xz",
+                ssh_public_key="ssh-rsa AAAA",
+                board_name="board-1",
+                client_config_path="/tmp/client.yaml",
+            )
+
+        assert result is succeed
+        assert config.lease_async.call_count == 2

@@ -86,16 +86,32 @@ def _iter_exception_leaves(exc: BaseException):
         yield exc
 
 
-def _contains_cancellation(exc: BaseException) -> bool:
-    """True when any leaf of *exc* is a CancelledError.
+def _is_control_flow(exc: BaseException) -> bool:
+    """True for exceptions that must never be retried or converted.
 
-    A task group can bundle a cancellation with the very tunnel error that
-    triggered the teardown. Retrying such a group would delay the
-    cancellation by up to a full flash, so it must propagate instead.
+    CancelledError, KeyboardInterrupt and SystemExit travel through task
+    groups alongside the error that triggered teardown; classifying such a
+    group by its other leaf would retry an interrupt.
     """
-    return any(
-        isinstance(leaf, asyncio.CancelledError) for leaf in _iter_exception_leaves(exc)
-    )
+    return isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit))
+
+
+def _contains_control_flow(exc: BaseException) -> bool:
+    """True when any leaf of *exc* is a control-flow exception."""
+    return any(_is_control_flow(leaf) for leaf in _iter_exception_leaves(exc))
+
+
+def _all_leaves(exc: BaseException, predicate) -> bool:  # noqa: ANN001
+    """True when *exc* has leaves and every leaf satisfies *predicate*.
+
+    A group must classify uniformly before it is reduced to one of its
+    leaves: a tunnel error bundled with an image failure (or any unrelated
+    error) is not "a tunnel error", and retrying it as one would silently
+    discard the other failure. Mixed groups propagate untouched; the full
+    group is already in the diagnostics.
+    """
+    leaves = list(_iter_exception_leaves(exc))
+    return bool(leaves) and all(predicate(leaf) for leaf in leaves)
 
 
 def _exception_texts(exc: BaseException) -> list[str]:
@@ -786,12 +802,16 @@ async def _provision_async(
                 # Cancellation bundled into a group must propagate, not be
                 # retried: retrying would delay teardown by up to a full
                 # flash.
-                if _contains_cancellation(caught):
+                if _contains_control_flow(caught):
                     raise
                 # The SDK's DriverClient runs nested task groups
                 # internally; a terminal error can arrive directly, wrapped
                 # one level deep, or nested several levels deep. Classify
-                # from the leaves so depth does not matter.
+                # from the leaves so depth does not matter — but only when
+                # the group classifies uniformly: a tunnel error bundled
+                # with an unrelated failure is not "a tunnel error", and a
+                # mixed group propagates untouched rather than being
+                # retried as its most recognizable leaf.
                 leaves = list(_iter_exception_leaves(caught))
                 released = next(
                     (
@@ -802,7 +822,12 @@ async def _provision_async(
                     ),
                     None,
                 )
-                if released is not None:
+                if released is not None and _all_leaves(
+                    caught,
+                    lambda leaf: (
+                        isinstance(leaf, LeaseReleasedError) or is_lease_released(leaf)
+                    ),
+                ):
                     return _finish_lease_ended(
                         result,
                         diag,
@@ -821,20 +846,29 @@ async def _provision_async(
                     ),
                     None,
                 )
-                if tunnel_dead is None:
+                if tunnel_dead is not None and _all_leaves(
+                    caught,
+                    lambda leaf: (
+                        isinstance(leaf, TunnelDeadError) or is_tunnel_dead(leaf)
+                    ),
+                ):
+                    outcome = _record_tunnel_lost(
+                        result,
+                        diag,
+                        board_name=board_name,
+                        ticket_id=ticket_id,
+                        attempt=attempt,
+                        attempts=attempts,
+                        exc=tunnel_dead,
+                        artifact_dir=artifact_dir,
+                    )
+                    if outcome is not None:
+                        return outcome
+                    # Outcome None: reconnect with a fresh tunnel on the
+                    # next attempt (the for-loop continues).
+                else:
+                    # Mixed or unrecognized group: propagate untouched.
                     raise
-                outcome = _record_tunnel_lost(
-                    result,
-                    diag,
-                    board_name=board_name,
-                    ticket_id=ticket_id,
-                    attempt=attempt,
-                    attempts=attempts,
-                    exc=tunnel_dead,
-                    artifact_dir=artifact_dir,
-                )
-                if outcome is not None:
-                    return outcome
             except Exception as exc:
                 # A raw SDK LeaseError("lease X released") or an unwrapped
                 # tunnel-death error raised while entering lease_async() or
@@ -896,13 +930,16 @@ async def _run_driver_call(fn: Any, *args: Any) -> Any:
     except BaseException as exc:
         if isinstance(exc, (TunnelDeadError, LeaseReleasedError)):
             raise
-        # A cancellation bundled with a tunnel error must not be converted
-        # into a retryable marker.
-        if _contains_cancellation(exc):
+        # Control flow (cancellation, interrupts) bundled with an error
+        # must not be converted into a retryable marker.
+        if _contains_control_flow(exc):
             raise
-        if is_lease_released(exc):
+        # Convert only when the exception classifies uniformly: a group
+        # mixing a tunnel error with an unrelated failure propagates
+        # untouched rather than being retried as its recognizable leaf.
+        if _all_leaves(exc, is_lease_released):
             raise LeaseReleasedError(str(exc)) from exc
-        if is_tunnel_dead(exc):
+        if _all_leaves(exc, is_tunnel_dead):
             raise TunnelDeadError(str(exc)) from exc
         raise
 
@@ -950,7 +987,7 @@ async def _run_provision_steps(
         # An ended lease cannot be recovered by reconnecting: the lease
         # object is gone from the controller. Report it as its own failure so
         # the ticket says what happened instead of retrying a vanished lease.
-        if is_lease_released(exc):
+        if _all_leaves(exc, is_lease_released):
             diag.append(
                 "Flash aborted: the lease ended during provisioning "
                 f"({_format_exception_chain(exc)[:200]})"
@@ -960,7 +997,7 @@ async def _run_provision_steps(
         # A dead tunnel cannot be retried on this client: it holds the dead
         # channel. Reconnect by unwinding to the caller, which owns the
         # lease/socket/client context and can retry with a fresh tunnel.
-        if is_tunnel_dead(exc):
+        if _all_leaves(exc, is_tunnel_dead):
             diag.append(
                 "Flash aborted: Jumpstarter tunnel lost after "
                 f"{result.flash_duration_s:.0f}s; reconnecting"
@@ -997,7 +1034,7 @@ async def _run_provision_steps(
                 retry_duration,
                 safe_exc2,
             )
-            if is_lease_released(exc2):
+            if _all_leaves(exc2, is_lease_released):
                 # The lease ended during the retry. No probe or further
                 # step can succeed against a vanished lease, and no image
                 # variant can fix it.
@@ -1010,7 +1047,7 @@ async def _run_provision_steps(
                 _write_flash_diagnostics(artifact_dir, ticket_id, diag)
                 result.diagnostics = diag
                 return result
-            if is_tunnel_dead(exc2):
+            if _all_leaves(exc2, is_tunnel_dead):
                 # The tunnel died on the retry. The client holds the dead
                 # channel, so unwinding to the reconnect loop (a fresh
                 # tunnel and a full re-flash) is the only recovery.

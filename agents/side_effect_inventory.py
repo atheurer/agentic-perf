@@ -1087,11 +1087,6 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/resource/jumpstarter.py", "lease_has_ended", "cloud_resource"),
     (
         "providers/resource/jumpstarter_provision.py",
-        "_contains_cancellation",
-        "cloud_resource",
-    ),
-    (
-        "providers/resource/jumpstarter_provision.py",
         "_exception_texts",
         "cloud_resource",
     ),
@@ -1113,6 +1108,24 @@ INVENTORIED_SIDE_EFFECTS = (
     (
         "providers/resource/jumpstarter_provision.py",
         "_record_tunnel_lost",
+        "cloud_resource",
+    ),
+    ("providers/resource/jumpstarter.py", "_normalized_selector", "cloud_resource"),
+    ("providers/resource/jumpstarter.py", "_remaining_lease_seconds", "cloud_resource"),
+    (
+        "providers/resource/jumpstarter_lifecycle.py",
+        "_lease_is_reclaimable",
+        "cloud_resource",
+    ),
+    ("providers/resource/jumpstarter_provision.py", "_all_leaves", "cloud_resource"),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "_contains_control_flow",
+        "cloud_resource",
+    ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "_is_control_flow",
         "cloud_resource",
     ),
 )
@@ -5803,16 +5816,6 @@ INVENTORY_DISPOSITIONS = {
     ),
     (
         "providers/resource/jumpstarter_provision.py",
-        "_contains_cancellation",
-        "cloud_resource",
-    ): (
-        "audited",
-        "observability-maintainers",
-        "providers/resource/jumpstarter_provision.py:_contains_cancellation",
-        "2027-12-31",
-    ),
-    (
-        "providers/resource/jumpstarter_provision.py",
         "_exception_texts",
         "cloud_resource",
     ): (
@@ -5859,6 +5862,58 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/resource/jumpstarter_provision.py:_record_tunnel_lost",
+        "2027-12-31",
+    ),
+    ("providers/resource/jumpstarter.py", "_normalized_selector", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/jumpstarter.py:_normalized_selector",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter.py",
+        "_remaining_lease_seconds",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/jumpstarter.py:_remaining_lease_seconds",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter_lifecycle.py",
+        "_lease_is_reclaimable",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/jumpstarter_lifecycle.py:_lease_is_reclaimable",
+        "2027-12-31",
+    ),
+    ("providers/resource/jumpstarter_provision.py", "_all_leaves", "cloud_resource"): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/jumpstarter_provision.py:_all_leaves",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "_contains_control_flow",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/jumpstarter_provision.py:_contains_control_flow",
+        "2027-12-31",
+    ),
+    (
+        "providers/resource/jumpstarter_provision.py",
+        "_is_control_flow",
+        "cloud_resource",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "providers/resource/jumpstarter_provision.py:_is_control_flow",
         "2027-12-31",
     ),
 }
