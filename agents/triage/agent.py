@@ -1699,11 +1699,22 @@ class TriageAgent(AgentBase):
                 "hardware.\n"
             )
         else:
-            content += (
-                "External data tools are NOT available. Do NOT "
-                "include an `analyze` step — use the standard "
-                "benchmark-first plan.\n"
-            )
+            if ref_tickets:
+                content += (
+                    "External data tools are NOT available, but this "
+                    "ticket is a cross-ticket comparison with archived "
+                    "evidence. Emit the data-only plan (analyze + "
+                    "review, no hardware steps): the analysis step "
+                    "assesses ticket records, and the review step "
+                    "queries the archived CDM data. Do not add resource, "
+                    "provision, platform, or benchmark steps.\n"
+                )
+            else:
+                content += (
+                    "External data tools are NOT available. Do NOT "
+                    "include an `analyze` step — use the standard "
+                    "benchmark-first plan.\n"
+                )
         if has_anomaly:
             content += (
                 "\nThis ticket has anomaly_context (alert-triggered). "

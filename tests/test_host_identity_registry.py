@@ -1354,3 +1354,113 @@ async def test_controller_endpoint_ssh_policy_does_not_apply_to_kube_burner(
 
     assert fake_ssh.calls
     assert "controller_endpoint_ssh_owned_by_crucible" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_review_adapter_falls_back_to_unique_registry_controller(monkeypatch):
+    """Data-only tickets: no allocation, but one app-registered controller."""
+    import agents.review.server as review_server
+
+    adapter = object()
+    ticket = {
+        "id": "PERF-1490-REGISTRY",
+        "custom_fields": {
+            "host_bindings": {
+                "H1": {
+                    "host": "10.26.9.243",
+                    "roles": ["controller"],
+                    "provenance": {"source": "authorized_operator_correction"},
+                },
+            },
+        },
+    }
+    monkeypatch.setattr(review_server, "_ticket", ticket)
+    monkeypatch.setattr(review_server, "_crucible_mcp", adapter)
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return ticket
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return Response()
+
+    monkeypatch.setattr(
+        review_server, "AuditedAsyncHTTPClient", lambda **_kwargs: Client()
+    )
+
+    assert await review_server._review_adapter("H1") == (adapter, None)
+
+
+@pytest.mark.asyncio
+async def test_registry_controller_fallback_fails_closed_on_ambiguous_bindings(
+    monkeypatch,
+):
+    """Two controller bindings cannot select a controller: fail closed."""
+    import agents.review.server as review_server
+
+    ticket = {
+        "id": "PERF-1490-AMBIGUOUS",
+        "custom_fields": {
+            "host_bindings": {
+                "H1": {"host": "controller-a.example.test", "roles": ["controller"]},
+                "H2": {"host": "controller-b.example.test", "roles": ["controller"]},
+            },
+        },
+    }
+    monkeypatch.setattr(review_server, "_ticket", ticket)
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return ticket
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, _url):
+            return Response()
+
+    monkeypatch.setattr(
+        review_server, "AuditedAsyncHTTPClient", lambda **_kwargs: Client()
+    )
+
+    assert review_server._registry_controller(ticket) is None
+
+    adapter, error = await review_server._review_adapter("H1")
+    assert adapter is None
+    assert "controller_mismatch" in error
+
+
+@pytest.mark.asyncio
+async def test_registry_controller_fallback_fails_closed_without_controller_role(
+    monkeypatch,
+):
+    import agents.review.server as review_server
+
+    ticket = {
+        "id": "PERF-1490-NO-CONTROLLER",
+        "custom_fields": {
+            "host_bindings": {
+                "H2": {"host": "server.example.test", "roles": ["server"]},
+            },
+        },
+    }
+    monkeypatch.setattr(review_server, "_ticket", ticket)
+
+    assert review_server._registry_controller(ticket) is None

@@ -289,3 +289,67 @@ def test_review_bounds_analysis_finding_and_root_cause_context():
     assert finding.endswith("...[truncated]")
     assert len(root_line.removeprefix("**Root cause:** ")) <= 1000
     assert root_line.endswith("...[truncated]")
+
+
+def test_crucible_review_teaches_progressive_breakout_refinement():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    assert "Refining CDM queries with breakouts" in prompt
+    assert "Start coarse" in prompt
+    assert "Break out by `hostname` to find the bottleneck host" in prompt
+    assert "Break out by `cpu` to isolate the hot CPU" in prompt
+    assert "`remainingBreakouts`" in prompt
+    assert "`perf-record`" in prompt
+    assert "scope every subsequent CDM query to that host" in prompt
+    assert "compute each function's share of the spilled" in prompt
+    assert "compare_results` with an explicit `periods` mapping" in prompt
+    assert "deltas between unlike queries are meaningless" in prompt
+
+
+def test_crucible_review_tool_descriptions_teach_breakout_drilldown():
+    from agents.review.server import (
+        compare_results,
+        get_cdm_metric,
+        get_run_metric_by_period,
+    )
+
+    for tool in (get_cdm_metric, compare_results, get_run_metric_by_period):
+        doc = tool.__doc__ or ""
+        assert "hostname" in doc
+        assert "cpu" in doc
+
+    metric_doc = get_cdm_metric.__doc__ or ""
+    assert "remainingBreakouts" in metric_doc
+    assert "bottleneck host" in metric_doc
+
+    compare_doc = compare_results.__doc__ or ""
+    assert "periods" in compare_doc
+    assert "bottleneck host" in compare_doc
+
+    period_doc = get_run_metric_by_period.__doc__ or ""
+    assert "['hostname']" in period_doc
+    assert "bottleneck host" in period_doc
+
+
+def test_analysis_result_branch_permits_ticket_demanded_cdm_retrieval():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    assert (
+        "Do NOT look for benchmark run IDs, harness output, or CDM data — none exists — "
+        "unless the ticket's hypothesis or directives explicitly require archived"
+        in prompt
+    )
+    assert "the CDM data DOES exist" in prompt
+    assert "call `list_cdm_periods` for each specified run" in prompt
+    assert "not as a substitute for those measurements" in prompt
+
+
+def test_analysis_result_branch_still_defaults_to_no_cdm_for_ticket_data_reviews():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    # The exception is scoped: absent an explicit archived-CDM requirement,
+    # the analysis-review branch still forbids CDM retrieval.
+    assert "reviewing findings from a data analysis agent" in prompt
+    assert prompt.index("unless the ticket's hypothesis") > prompt.index(
+        "reviewing findings from a data analysis agent"
+    )

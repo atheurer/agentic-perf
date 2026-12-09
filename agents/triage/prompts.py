@@ -392,8 +392,11 @@ Use these guidelines to decide whether to include an analyze step:
 - **Webhook-triggered anomaly** (ticket has anomaly_context) → the gathering_context
   agent handles dedup, then routes to analyze automatically. Triage should still
   generate a hybrid plan with analyze first.
-- **No external data tools available** → benchmark-first plan. Cannot analyze
-  without data sources.
+- **No external data tools available** → benchmark-first plan, UNLESS this is
+  a cross-ticket comparison with archived evidence ("Compare results from
+  PERF-X and PERF-Y"): then emit the data-only plan (analyze + review, no
+  hardware steps). The analysis step assesses ticket records; the review
+  step queries the archived CDM data.
 
 ### Data-only investigation (no hardware)
 

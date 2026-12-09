@@ -64,7 +64,18 @@ custom_fields:
 
 - If `analysis_result` is present: you are reviewing findings from a data analysis
   agent. Base your review on the analysis findings, evidence, and root cause.
-  Do NOT look for benchmark run IDs, harness output, or CDM data — none exists.
+  Do NOT look for benchmark run IDs, harness output, or CDM data — none exists —
+  unless the ticket's hypothesis or directives explicitly require archived
+  Crucible CDM evidence (for example, comparing metrics between two stored runs
+  or periods). In that case the CDM data DOES exist and the default does not
+  apply: call `list_cdm_periods` for each specified run, verify the period IDs
+  against the ticket, then retrieve the metrics the ticket names — refining
+  breakouts per "Refining CDM queries with breakouts" in Step 3 — and use
+  `compare_results` with an explicit `periods` mapping for the headline
+  metrics. Treat the analysis findings as context for interpretation, not as a
+  substitute for those measurements. If a CDM retrieval fails, quote the tool,
+  arguments and error verbatim and continue with what can be retrieved; do not
+  declare the evidence missing without calling the tools.
 - If `analysis_result` is absent: you are reviewing benchmark results. Follow
   the standard harness-specific review procedure below.
 
@@ -128,6 +139,47 @@ For `get_run_metric_by_period`, a top-level `status: "ok"` can still contain
 failed periods. Inspect every `period_results` entry for `error`, `reason`, and
 `mcp_error`, use `failed_periods` to report partial retrieval, and do not treat
 an aggregate over only successful periods as complete evidence.
+
+### Refining CDM queries with breakouts
+
+Treat breakouts as drill-down layers, not optional extras. Establish the
+coarse answer first, then use each breakout to cut the data down to the
+part that actually matters — refining narrows both the noise and the
+result size.
+
+1. **Start coarse.** Query the metric for the whole run with no breakout
+   (or a minimal one) to establish the headline value before decomposing
+   anything.
+2. **Break out by `hostname` to find the bottleneck host.** Split the
+   metric by `hostname` and identify which host carries the load. For a
+   receive-side bottleneck this is the server: once the data names it,
+   scope every subsequent CDM query to that host instead of collecting
+   whole-fleet series.
+3. **Break out by `cpu` to isolate the hot CPU.** On the bottleneck
+   host, split the metric by `cpu`. A single-queue workload concentrates
+   on one CPU — for example, every packet interrupt and the iperf3
+   receiver pinned to CPU 192 — and the `cpu` breakout turns a
+   whole-host average into the real per-CPU picture. Use `filter`
+   (for example `cpu=192`) to pin the CPU when the type supports it.
+4. **Drill into profiles by function.** For `perf-record`, break out
+   `hostname`, `function`, and `cpu` and rank functions by value. The
+   response may spill to the ticket workspace; use `jq_file_from_workspace`
+   with an array slice and value sort to take the top entries (for
+   example the top 30) and compute each function's share of the spilled
+   total. Compare the top functions between runs — that is what separates
+   "the stack changed" from "the same stack at different load".
+5. **Read `remainingBreakouts`.** Every CDM response lists the
+   dimensions not yet applied. Use it to pick the next refinement
+   instead of guessing which breakout the metric supports.
+6. **Treat error responses as the catalogue.** When a query names an
+   unsupported type or breakout, the error reports the supported names
+   and dimensions for that run — record and use them.
+
+Refine one layer at a time, and keep every compared query identical in
+source, type, aggregation, breakout, filter, and period scope — deltas
+between unlike queries are meaningless. Use `compare_results` with an
+explicit `periods` mapping for headline metrics. With one sample per
+run, report single values and say so; do not invent variance.
 
 When artifact listings return `next_offset`, pass that value as the next call's
 `listing_offset` until `complete` is true. Keep `offset` for paginating the
