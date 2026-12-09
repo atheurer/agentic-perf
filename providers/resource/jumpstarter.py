@@ -294,7 +294,15 @@ def _remaining_lease_seconds(lease: Any, now: datetime) -> float | None:
         return None
     if begin_dt.tzinfo is None:
         begin_dt = begin_dt.replace(tzinfo=timezone.utc)
-    return float(duration) - (now - begin_dt).total_seconds()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    try:
+        d = float(duration)
+    except (TypeError, ValueError):
+        return None
+    if d != d or d == float("inf") or d == float("-inf") or d <= 0:
+        return None
+    return d - (now - begin_dt).total_seconds()
 
 
 def existing_lease_is_reusable(
@@ -323,23 +331,21 @@ def existing_lease_is_reusable(
     bound = assigned or requested_name
     if target_exporter and bound and bound != target_exporter:
         return False
-    # Pending lease (no assignment): the request it was created for must
-    # still name the same exporter, otherwise the controller may bind it to
-    # a board this request did not ask for.
-    if (
-        target_exporter
-        and not assigned
-        and requested_name
-        and requested_name != target_exporter
-    ):
-        return False
+    # Pending lease (no assignment): it must have been requested for
+    # this exporter, otherwise the controller may bind it to a different
+    # board than the one the caller asked for. An empty requested_name
+    # (selector-only collision) is unverifiable — treat it as not reusable.
+    if target_exporter and not assigned:
+        if not requested_name or requested_name != target_exporter:
+            return False
     # Label-selector request (no pinned exporter): the lease must have been
-    # created for the same selector, otherwise it may hold a different pool.
+    # created for the same selector, otherwise it may hold a different pool
+    # or board type. An empty lease selector is unverifiable.
     if not target_exporter and selector:
         lease_selector = getattr(existing, "selector", None) or ""
-        if lease_selector and _normalized_selector(
-            lease_selector
-        ) != _normalized_selector(selector):
+        if not lease_selector:
+            return False
+        if _normalized_selector(lease_selector) != _normalized_selector(selector):
             return False
     # Remaining lifetime: a lease that expires mid-work is knowingly picking
     # a failure. Require the lease to retain essentially all of the newly

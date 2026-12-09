@@ -98,9 +98,20 @@ def _lease_is_reclaimable(lease: dict[str, Any], now: datetime) -> bool:
     try:
         begin_dt = datetime.fromisoformat(str(begin).replace("Z", "+00:00"))
         age = (now - begin_dt).total_seconds()
-    except ValueError:
+    except (ValueError, TypeError, OverflowError):
         return False
-    return age > float(duration) + _SWEEP_AGE_MARGIN_SECONDS
+    # Treat offsetless timestamps as UTC (the controller writes Z/aware,
+    # but a future SDK or JSON-serialized value could be naive) and reject
+    # duration strings/NaN/inf.
+    try:
+        d = float(duration)
+    except (TypeError, ValueError):
+        return False
+    if d != d or d == float("inf") or d == float("-inf") or d <= 0:
+        return False
+    # now and begin_dt are both aware UTC (now is, begin_dt normalized in
+    # the try above); subtract directly — no naive/aware TypeError.
+    return age > d + _SWEEP_AGE_MARGIN_SECONDS
 
 
 async def sweep_orphaned_leases(
@@ -170,6 +181,11 @@ async def sweep_orphaned_leases(
             to_release.append((name, ticket_id))
 
         if not to_release:
+            # Even an empty inventory prunes: recycled names after an empty
+            # cycle would otherwise stay suppressed.
+            _reported_unknown_skips.intersection_update(
+                {(store_url, name) for name, _ in to_release}
+            )
             return
 
         # Foreign leases come and go; prune the skip-report set so it

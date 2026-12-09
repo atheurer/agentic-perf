@@ -65,7 +65,9 @@ def test_live_lease_bound_to_the_requested_exporter_is_reused() -> None:
 
 
 def test_live_lease_still_pending_an_exporter_is_reused() -> None:
-    assert existing_lease_is_reusable(_lease(), "board-1") is True
+    assert (
+        existing_lease_is_reusable(_lease(exporter_name="board-1"), "board-1") is True
+    )
 
 
 def test_unended_lease_is_reused_when_no_exporter_was_requested() -> None:
@@ -122,8 +124,8 @@ def test_missing_lease_is_not_reused() -> None:
     [
         # Live and bound to the requested exporter.
         ("board-1", "board-1", None, "Ready", "board-1", True),
-        # Live, still pending an assignment.
-        ("", "", None, "Ready", "board-1", True),
+        # Live pending for a different request: not reusable.
+        ("", "", None, "Ready", "board-1", False),
         # Ended via effective_end_time.
         ("board-1", "board-1", "set", "Ready", "board-1", False),
         # Ended via the Released condition.

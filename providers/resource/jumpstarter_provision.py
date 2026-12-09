@@ -245,15 +245,6 @@ class ProvisionResult:
 
 
 def lease_release_on_exit(lease_name: str) -> bool:
-    env_lease = os.environ.get("JMP_LEASE", "")
-    if env_lease:
-        # A stale inherited JMP_LEASE silently flips the audit
-        # classification; make its presence visible at debug level.
-        logger.debug(
-            "[lease-audit] JMP_LEASE=%r is set in the environment and "
-            "affects the release-on-exit classification",
-            env_lease,
-        )
     """Whether the SDK will delete the lease when its context exits.
 
     Mirrors ``ClientConfigV1Alpha1.lease_async``: the SDK sets
@@ -264,6 +255,15 @@ def lease_release_on_exit(lease_name: str) -> bool:
     process was even able to release the lease, instead of inferring it from
     the absence of other log lines.
     """
+    env_lease = os.environ.get("JMP_LEASE", "")
+    if env_lease:
+        # A stale inherited JMP_LEASE silently flips the audit
+        # classification; make its presence visible at debug level.
+        logger.debug(
+            "[lease-audit] JMP_LEASE=%r is set in the environment and "
+            "affects the release-on-exit classification",
+            env_lease,
+        )
     return not (lease_name or os.environ.get("JMP_LEASE", ""))
 
 
@@ -654,16 +654,17 @@ def _record_tunnel_lost(
     Returns a terminal result when no attempts remain, or None when the
     caller should reconnect with a fresh tunnel on its next attempt.
     """
+    safe_exc = _redact_flash_detail(ticket_id, _format_exception_chain(exc))
     logger.warning(
         "[platform] Jumpstarter tunnel lost for %s (%s) on attempt %d/%d: %s",
         board_name,
         ticket_id,
         attempt,
         attempts,
-        exc,
+        safe_exc,
     )
     if attempt == attempts:
-        diag.append(f"Tunnel lost on both attempts: {exc}")
+        diag.append(f"Tunnel lost on all {attempts} attempts: {safe_exc}")
         # A dead tunnel is infrastructure by definition: the
         # test environment's gRPC channel failed, not the image.
         result.infrastructure_error = True
@@ -722,6 +723,11 @@ async def _provision_async(
 
     diag: list[str] = []
     result = ProvisionResult(board_name=board_name)
+    # Per-attempt success/ip must not leak through teardown: the inner
+    # _run_provision_steps can set success=True before its async contexts
+    # exit, and a failure during exit could otherwise return the already-
+    # published success. Track the boundary and restore on failure.
+    _attempt_saved: dict[str, object] | None = None
 
     # Load client config
     if not client_config_path:
