@@ -3644,19 +3644,77 @@ def _redact_payload_strings(value):
     return value
 
 
+def _flatten_multiplex_parameters(payload: dict) -> dict[str, dict[str, object]]:
+    """Invert multiplex's validator->args map into an arg->validator table.
+
+    The installed multiplex.json groups arguments by validator
+    (``validations[<name>].args``), so an agent has to invert the mapping
+    before it can answer "is this arg allowed, and what may its value be?".
+    Doing that here keeps the answer unambiguous and small.
+    """
+    parameters: dict[str, dict[str, object]] = {}
+    validations = payload.get("validations")
+    if not isinstance(validations, dict):
+        return parameters
+    for validator, spec in validations.items():
+        if not isinstance(spec, dict):
+            continue
+        args = spec.get("args")
+        if isinstance(args, str):
+            args = [args]
+        if not isinstance(args, list):
+            continue
+        for arg in args:
+            if not isinstance(arg, str) or not arg:
+                continue
+            entry = parameters.setdefault(arg, {})
+            entry.setdefault("validator", validator)
+            if "vals" in spec:
+                entry.setdefault("vals", spec["vals"])
+            if spec.get("description"):
+                entry.setdefault("description", spec["description"])
+    return dict(sorted(parameters.items()))
+
+
+def _flatten_multiplex_presets(payload: dict) -> dict[str, dict[str, object]]:
+    """Turn multiplex's preset entry lists into name->{arg: default} maps."""
+    presets: dict[str, dict[str, object]] = {}
+    raw = payload.get("presets")
+    if not isinstance(raw, dict):
+        return presets
+    for preset, entries in raw.items():
+        args: dict[str, object] = {}
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("arg"), str):
+                    args[entry["arg"]] = entry.get("vals")
+        elif isinstance(entries, dict):
+            args = dict(entries)
+        presets[preset] = args
+    return presets
+
+
 def _multiplex_found_response(key: str, name: str, payload: dict) -> str:
     payload = _redact_payload_strings(payload)
+    parameters = _flatten_multiplex_parameters(payload)
     return json.dumps(
         {
             "found": True,
             key: name,
             "harness": "crucible",
             "source": "controller_multiplex",
+            "parameter_count": len(parameters),
+            "parameters": parameters,
+            "presets": _flatten_multiplex_presets(payload),
             "multiplex": payload,
             "message": (
                 "Parameter validations read from the controller's installed "
-                "multiplex.json. Only emit params whose arg appears under "
-                "'validations' and whose val matches its 'vals' regex."
+                "multiplex.json and inverted into 'parameters': each entry maps "
+                "an allowed arg to its validator, 'vals' regex, and description. "
+                "Emit only args present in 'parameters', with values matching "
+                "their 'vals' regex; an arg that is absent is not a valid "
+                "parameter. Omitting an arg keeps that preset's default from "
+                "'presets'."
             ),
         }
     )
@@ -3672,11 +3730,12 @@ async def read_remote_file(
 
     Confined to the controller's installed Crucible root (``CRUCIBLE_HOME``,
     default ``/opt/crucible``); paths outside it — absolute or via ``..`` —
-    are rejected, as are credential and VCS internals. Use this to read the
-    controller's installed metadata the MCP service does not expose, e.g.
-    ``subprojects/benchmarks/<benchmark>/multiplex.json`` or
-    ``subprojects/tools/<tool>/multiplex.json``, when bootstrap has no
-    matching selector. Content is truncated to ``max_bytes`` (default 10000,
+    are rejected, as are credential and VCS internals. Any installed file is
+    readable: benchmark and tool ``multiplex.json``/``rickshaw.json``/
+    ``workshop.json``, README and markdown documentation, controller and
+    benchmark config files, and the benchmark/tool scripts and source code
+    themselves. Prefer this over guessing when the MCP catalogue does not
+    expose what you need. Content is truncated to ``max_bytes`` (default 10000,
     max 1 MiB); ``truncated`` is true when the file is strictly longer than
     ``max_bytes`` (one extra byte is read to detect this) and ``size_bytes``
     is the size of the returned content — after truncation and redaction —

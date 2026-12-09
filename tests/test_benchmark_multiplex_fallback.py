@@ -251,6 +251,41 @@ async def test_get_benchmark_params_returns_controller_multiplex(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_get_benchmark_params_flattens_validations(monkeypatch):
+    """#1591: validators are inverted into an arg -> {validator, vals} table."""
+    multiplex = {
+        "presets": {"basic": [{"arg": "time", "vals": ["60"]}]},
+        "validations": {
+            "offload": {
+                "description": "GSO/GRO",
+                "args": ["gso", "gro"],
+                "vals": "^(true|false)$",
+            },
+            "fanout": {"args": ["fanout-affinity"], "vals": "^[0-9,-]+$"},
+        },
+    }
+    ssh = _ssh_for(
+        {
+            "subprojects/benchmarks/iperf/multiplex.json": SSHResult(
+                exit_code=0, stdout=json.dumps(multiplex), stderr=""
+            )
+        }
+    )
+    _wire(monkeypatch, ssh)
+    result = json.loads(
+        await srv.get_benchmark_params(benchmark="iperf", harness="crucible")
+    )
+    params = result["parameters"]
+    assert params["gso"]["validator"] == "offload"
+    assert params["gro"]["vals"] == "^(true|false)$"
+    assert params["fanout-affinity"]["validator"] == "fanout"
+    assert result["parameter_count"] == 3
+    assert result["presets"]["basic"] == {"time": ["60"]}
+    # Invented args are still absent from the derived table.
+    assert "udp-fanout-affinity" not in params
+
+
+@pytest.mark.asyncio
 async def test_get_benchmark_params_rejects_traversal_name(monkeypatch):
     ssh = _ssh_for({})
     _wire(monkeypatch, ssh)
