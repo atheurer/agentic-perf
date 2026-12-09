@@ -9,6 +9,7 @@ The safe fallback is to allocate under a suffixed lease name.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,9 @@ def _sdk_lease(
     exporter: str = "",
     effective_end_time: object = None,
     released: bool = False,
+    selector: str = "name=nxp-s32g-vnp-rdb3-10",
+    begin_seconds_ago: float = 5.0,
+    duration: float = 7200.0,
 ) -> SimpleNamespace:
     """Shaped like jumpstarter.client.grpc.Lease from ClientService.GetLease."""
     conditions = [
@@ -39,6 +43,10 @@ def _sdk_lease(
         name="perf-collide1",
         exporter=exporter,
         exporter_name=exporter,
+        selector=selector,
+        duration=duration,
+        effective_begin_time=datetime.now(timezone.utc)
+        - timedelta(seconds=begin_seconds_ago),
         effective_end_time=effective_end_time,
         conditions=conditions,
     )
@@ -95,6 +103,7 @@ async def _reserve(provider: JumpstarterResourceProvider) -> dict:
         {
             "jumpstarter_selector": "name=nxp-s32g-vnp-rdb3-10",
             "count": 1,
+            "lease_duration_seconds": 7200,
         },
         ticket_id="PERF-COLLIDE1",
     )
@@ -163,7 +172,13 @@ async def test_live_lease_bound_to_requested_exporter_is_reused() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_lease_bound_elsewhere_is_replaced() -> None:
+async def test_live_lease_bound_elsewhere_gets_a_suffixed_name() -> None:
+    """A live lease on another exporter may be an in-flight allocation.
+
+    It must not be deleted (that would cancel live work); the new request
+    proceeds under a suffixed name and the old lease is reclaimed by its
+    duration, the pre-dispatch cleanup, or the sweep.
+    """
     service = _RecordingService(
         get_lease_result=_sdk_lease(exporter="some-other-board")
     )
@@ -171,8 +186,9 @@ async def test_live_lease_bound_elsewhere_is_replaced() -> None:
 
     result = await _reserve(provider)
 
-    assert service.deleted == ["perf-collide1"]
-    assert result.get("lease_id") == "perf-collide1"
+    assert service.deleted == []
+    assert result.get("lease_id") == "perf-collide1-2"
+    assert service.created == ["perf-collide1-2"]
 
 
 class TestCollisionLoopBound:
