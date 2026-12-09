@@ -320,3 +320,279 @@ class TestSweepSkipObservability:
         finally:
             jumpstarter_lifecycle._reported_unknown_skips.clear()
             jumpstarter_lifecycle._reported_unknown_skips.update(saved)
+
+
+class TestSweepUnknownTicketReclaim:
+    """Unknown-ticket leases are skipped only while they may be in use."""
+
+    @staticmethod
+    def _sweep_once(leases_json: str, mock_client):
+        from providers.resource.jumpstarter_lifecycle import (
+            sweep_orphaned_leases as _sweep_orphaned_leases,
+        )
+
+        def _mock_run(cmd, **kwargs):
+            result = MagicMock()
+            if "get" in cmd:
+                result.returncode = 0
+                result.stdout = leases_json.encode()
+            else:
+                result.returncode = 0
+            return result
+
+        runner = MagicMock()
+        runner.run = AsyncMock(side_effect=_mock_run)
+
+        with (
+            patch(
+                "providers.resource.jumpstarter_lifecycle.AuditedSubprocessRunner",
+                return_value=runner,
+            ),
+            patch("httpx.AsyncClient") as MockClient,
+        ):
+            MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+            MockClient.return_value.__aexit__ = AsyncMock()
+            import asyncio
+
+            asyncio.run(_sweep_orphaned_leases("http://localhost:8090"))
+        return runner
+
+    @pytest.mark.asyncio
+    async def test_ended_unknown_ticket_lease_is_reclaimed(self) -> None:
+        """An ended lease holds no board: pure CR clutter, safe to delete."""
+        import json as _json
+
+        from providers.resource import jumpstarter_lifecycle
+        from providers.resource.jumpstarter_lifecycle import (
+            sweep_orphaned_leases as _sweep,
+        )
+
+        saved = set(jumpstarter_lifecycle._reported_unknown_skips)
+        jumpstarter_lifecycle._reported_unknown_skips.clear()
+        try:
+            leases = _json.dumps(
+                {
+                    "leases": [
+                        {
+                            "name": "perf-deadbeef",
+                            "effective_end_time": "2026-12-08T10:00:00Z",
+                            "effective_begin_time": "2026-12-08T08:00:00Z",
+                            "duration": 7200.0,
+                        }
+                    ]
+                }
+            )
+
+            def _mock_run(cmd, **kwargs):
+                result = MagicMock()
+                if "get" in cmd:
+                    result.returncode = 0
+                    result.stdout = leases.encode()
+                else:
+                    result.returncode = 0
+                return result
+
+            mock_resp = MagicMock()
+            mock_resp.status_code = 404
+            mock_client = AsyncMock()
+            mock_client.get.return_value = mock_resp
+            runner = MagicMock()
+            runner.run = AsyncMock(side_effect=_mock_run)
+
+            with (
+                patch(
+                    "providers.resource.jumpstarter_lifecycle.AuditedSubprocessRunner",
+                    return_value=runner,
+                ),
+                patch("httpx.AsyncClient") as MockClient,
+            ):
+                MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+                MockClient.return_value.__aexit__ = AsyncMock()
+                await _sweep("http://localhost:8090")
+
+            delete_cmds = [
+                c.args[0] for c in runner.run.call_args_list if "delete" in c.args[0]
+            ]
+            assert len(delete_cmds) == 1
+            assert "perf-deadbeef" in delete_cmds[0]
+        finally:
+            jumpstarter_lifecycle._reported_unknown_skips.clear()
+            jumpstarter_lifecycle._reported_unknown_skips.update(saved)
+
+    @pytest.mark.asyncio
+    async def test_live_aged_out_unknown_ticket_lease_is_reclaimed(self) -> None:
+        """A live lease cannot outlive its duration; past duration+margin
+        it is reclaimable even though its ticket 404s (archived locally)."""
+        import json as _json
+        from datetime import datetime, timedelta, timezone
+
+        from providers.resource import jumpstarter_lifecycle
+        from providers.resource.jumpstarter_lifecycle import (
+            sweep_orphaned_leases as _sweep,
+        )
+
+        saved = set(jumpstarter_lifecycle._reported_unknown_skips)
+        jumpstarter_lifecycle._reported_unknown_skips.clear()
+        try:
+            # Began 4h ago with a 2h duration: 2h past expiry + margin.
+            begin = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()
+            leases = _json.dumps(
+                {
+                    "leases": [
+                        {
+                            "name": "perf-aaaabbbb",
+                            "effective_begin_time": begin,
+                            "duration": 7200.0,
+                        }
+                    ]
+                }
+            )
+
+            def _mock_run(cmd, **kwargs):
+                result = MagicMock()
+                if "get" in cmd:
+                    result.returncode = 0
+                    result.stdout = leases.encode()
+                else:
+                    result.returncode = 0
+                return result
+
+            mock_resp = MagicMock()
+            mock_resp.status_code = 404
+            mock_client = AsyncMock()
+            mock_client.get.return_value = mock_resp
+            runner = MagicMock()
+            runner.run = AsyncMock(side_effect=_mock_run)
+
+            with (
+                patch(
+                    "providers.resource.jumpstarter_lifecycle.AuditedSubprocessRunner",
+                    return_value=runner,
+                ),
+                patch("httpx.AsyncClient") as MockClient,
+            ):
+                MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+                MockClient.return_value.__aexit__ = AsyncMock()
+                await _sweep("http://localhost:8090")
+
+            delete_cmds = [
+                c.args[0] for c in runner.run.call_args_list if "delete" in c.args[0]
+            ]
+            assert len(delete_cmds) == 1
+            assert "perf-aaaabbbb" in delete_cmds[0]
+        finally:
+            jumpstarter_lifecycle._reported_unknown_skips.clear()
+            jumpstarter_lifecycle._reported_unknown_skips.update(saved)
+
+    @pytest.mark.asyncio
+    async def test_live_recent_unknown_ticket_lease_is_still_skipped(self) -> None:
+        """Within its lifetime, an unknown-ticket lease may be another
+        deployment's: skipped (the existing behavior)."""
+        import json as _json
+        from datetime import datetime, timedelta, timezone
+
+        from providers.resource import jumpstarter_lifecycle
+        from providers.resource.jumpstarter_lifecycle import (
+            sweep_orphaned_leases as _sweep,
+        )
+
+        saved = set(jumpstarter_lifecycle._reported_unknown_skips)
+        jumpstarter_lifecycle._reported_unknown_skips.clear()
+        try:
+            begin = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+            leases = _json.dumps(
+                {
+                    "leases": [
+                        {
+                            "name": "perf-bbbbcccc",
+                            "effective_begin_time": begin,
+                            "duration": 7200.0,
+                        }
+                    ]
+                }
+            )
+
+            def _mock_run(cmd, **kwargs):
+                result = MagicMock()
+                if "get" in cmd:
+                    result.returncode = 0
+                    result.stdout = leases.encode()
+                else:
+                    result.returncode = 0
+                return result
+
+            mock_resp = MagicMock()
+            mock_resp.status_code = 404
+            mock_client = AsyncMock()
+            mock_client.get.return_value = mock_resp
+            runner = MagicMock()
+            runner.run = AsyncMock(side_effect=_mock_run)
+
+            with (
+                patch(
+                    "providers.resource.jumpstarter_lifecycle.AuditedSubprocessRunner",
+                    return_value=runner,
+                ),
+                patch("httpx.AsyncClient") as MockClient,
+            ):
+                MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+                MockClient.return_value.__aexit__ = AsyncMock()
+                await _sweep("http://localhost:8090")
+
+            delete_cmds = [
+                c.args[0] for c in runner.run.call_args_list if "delete" in c.args[0]
+            ]
+            assert delete_cmds == []
+        finally:
+            jumpstarter_lifecycle._reported_unknown_skips.clear()
+            jumpstarter_lifecycle._reported_unknown_skips.update(saved)
+
+    @pytest.mark.asyncio
+    async def test_unparseable_timestamps_are_not_reclaimed(self) -> None:
+        """Missing/unparseable timestamps: not provably safe, skip."""
+        import json as _json
+
+        from providers.resource import jumpstarter_lifecycle
+        from providers.resource.jumpstarter_lifecycle import (
+            sweep_orphaned_leases as _sweep,
+        )
+
+        saved = set(jumpstarter_lifecycle._reported_unknown_skips)
+        jumpstarter_lifecycle._reported_unknown_skips.clear()
+        try:
+            leases = _json.dumps({"leases": [{"name": "perf-ccccdddd"}]})
+
+            def _mock_run(cmd, **kwargs):
+                result = MagicMock()
+                if "get" in cmd:
+                    result.returncode = 0
+                    result.stdout = leases.encode()
+                else:
+                    result.returncode = 0
+                return result
+
+            mock_resp = MagicMock()
+            mock_resp.status_code = 404
+            mock_client = AsyncMock()
+            mock_client.get.return_value = mock_resp
+            runner = MagicMock()
+            runner.run = AsyncMock(side_effect=_mock_run)
+
+            with (
+                patch(
+                    "providers.resource.jumpstarter_lifecycle.AuditedSubprocessRunner",
+                    return_value=runner,
+                ),
+                patch("httpx.AsyncClient") as MockClient,
+            ):
+                MockClient.return_value.__aenter__ = AsyncMock(return_value=mock_client)
+                MockClient.return_value.__aexit__ = AsyncMock()
+                await _sweep("http://localhost:8090")
+
+            delete_cmds = [
+                c.args[0] for c in runner.run.call_args_list if "delete" in c.args[0]
+            ]
+            assert delete_cmds == []
+        finally:
+            jumpstarter_lifecycle._reported_unknown_skips.clear()
+            jumpstarter_lifecycle._reported_unknown_skips.update(saved)
