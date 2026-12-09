@@ -710,16 +710,18 @@ async def _provision_async(
             return result
         client_config_path = str(configs[0])
 
-    config = ClientConfigV1Alpha1.from_file(client_config_path)
-
-    async with BlockingPortal() as portal:
-        # Two tunnel attempts. A dead tunnel is recoverable: the lease is a
-        # cluster resource that outlives this process's gRPC channel, so
-        # re-entering lease_async reattaches and serve_unix_async opens a
-        # fresh local socket. Retrying on the same client cannot work, since
-        # it still holds the dead channel.
-        attempts = 2
-        for attempt in range(1, attempts + 1):
+    # Two tunnel attempts. A dead tunnel is recoverable: the lease is a
+    # cluster resource that outlives this process's gRPC channel, so
+    # re-entering lease_async reattaches and serve_unix_async opens a
+    # fresh local socket. Retrying on the same client cannot work, since
+    # it still holds the dead channel. The config and portal are rebuilt
+    # per attempt so the retry cannot inherit a dead channel through
+    # either object; the diag list is intentionally cumulative across
+    # attempts so the artifact shows the full history of the run.
+    attempts = 2
+    for attempt in range(1, attempts + 1):
+        config = ClientConfigV1Alpha1.from_file(client_config_path)
+        async with BlockingPortal() as portal:
             try:
                 # When lease_name is set, the resource agent already
                 # created the lease. Don't pass selector — it causes

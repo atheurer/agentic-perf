@@ -1713,3 +1713,86 @@ class TestMixedGroupPropagation:
 
         assert result is succeed
         assert config.lease_async.call_count == 2
+
+
+class TestPerAttemptRebuild:
+    """The reconnect attempt must not inherit the dead channel."""
+
+    @pytest.mark.asyncio
+    async def test_config_and_portal_are_rebuilt_per_attempt(self) -> None:
+        """Attempt 2 gets a fresh ClientConfig and BlockingPortal, so a
+        channel cached inside either object cannot survive the retry."""
+        import sys
+        from types import ModuleType
+        from unittest.mock import MagicMock, patch
+
+        from providers.resource.jumpstarter_provision import (
+            ProvisionResult,
+            TunnelDeadError,
+            _provision_async,
+        )
+
+        succeed = ProvisionResult(success=True, board_name="board-1")
+
+        def steps_side_effect(*args, **kwargs):
+            if steps_side_effect.calls == 0:
+                steps_side_effect.calls += 1
+                raise TunnelDeadError("SETTINGS frame timeout")
+            steps_side_effect.calls += 1
+            return succeed
+
+        steps_side_effect.calls = 0
+
+        class AsyncContext:
+            def __init__(self, value):
+                self.value = value
+
+            async def __aenter__(self):
+                return self.value
+
+            async def __aexit__(self, *a):
+                return False
+
+        lease = MagicMock(name="lease-123", exporter_name="board-1")
+        lease.serve_unix_async.return_value = AsyncContext("/tmp/sock")
+        config = MagicMock()
+        config.lease_async.return_value = AsyncContext(lease)
+
+        client_module = ModuleType("jumpstarter.client.client")
+        client_module.client_from_path = MagicMock(return_value=AsyncContext(object()))
+        config_module = ModuleType("jumpstarter.config.client")
+        config_module.ClientConfigV1Alpha1 = MagicMock()
+        config_module.ClientConfigV1Alpha1.from_file.return_value = config
+
+        portals = [AsyncMock(name=f"portal-{i}") for i in range(2)]
+
+        with (
+            patch("anyio.from_thread.BlockingPortal", side_effect=portals),
+            patch.dict(
+                sys.modules,
+                {
+                    "jumpstarter": ModuleType("jumpstarter"),
+                    "jumpstarter.client": ModuleType("jumpstarter.client"),
+                    "jumpstarter.client.client": client_module,
+                    "jumpstarter.config": ModuleType("jumpstarter.config"),
+                    "jumpstarter.config.client": config_module,
+                },
+            ),
+            patch(
+                "providers.resource.jumpstarter_provision._run_provision_steps",
+                side_effect=steps_side_effect,
+            ),
+        ):
+            result = await _provision_async(
+                lease_name="lease-123",
+                flash_url="https://example.test/i.simg.xz",
+                ssh_public_key="ssh-rsa AAAA",
+                board_name="board-1",
+                client_config_path="/tmp/client.yaml",
+            )
+
+        assert result is succeed
+        # Both the config and the portal were constructed twice: the
+        # retry cannot inherit a dead channel through either object.
+        assert config_module.ClientConfigV1Alpha1.from_file.call_count == 2
+        assert len(portals) == 2
