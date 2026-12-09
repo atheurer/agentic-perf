@@ -385,3 +385,13 @@ def test_crucible_review_teaches_perf_record_value_filtered_queries_and_redactor
     assert "do NOT report the profile as" in prompt
     assert "[redacted]" in prompt
     assert "0x…" in prompt
+
+
+def test_crucible_review_teaches_exact_name_redactor_bypass_and_normalization():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    assert "function=<exact-name>" in prompt
+    assert "result_query_failed" in prompt
+    assert ".values | keys" in prompt
+    assert "Normalize rate-like second-order metrics" in prompt
+    assert "per-packet" in prompt

@@ -190,6 +190,35 @@ result size.
      which are unredacted;
    - say explicitly that function-level data was redacted in transit and
      name the likely trigger (a `*_pass`-shaped symbol).
+
+   **Exact-name bypass — try this before falling back to aggregates.**
+   The label *keys* in the spilled multi-label response are still
+   readable: `jq_file_from_workspace` with `.values | keys` enumerates
+   every function series that was indexed (including Run A's). Re-query
+   the function breakout one exact name per call
+   (`["hostname=<server>", "function=<exact-name>", "cpu=192"]`, or
+   through `compare_results` with the same exact-name breakout). A
+   single-label (or few-label) response contains no redactor trigger,
+   so Run A's per-function values come back numeric — this is a read of
+   the same archive data, not fabricated data. Do NOT use regex
+   breakouts (`function=r/…/`): CDM rejects them with
+   `result_query_failed`. If an exact-name call returns `[redacted]`,
+   quote it and move on. Function names in the two runs may differ
+   (renamed/inlined symbols); match like-for-like and report names that
+   exist in only one run rather than assuming absence from a zero.
+
+   **Normalize rate-like second-order metrics before judging them.**
+   Absolute counts of instructions, cycles, branch misses, and cache
+   misses scale with traffic. When the two runs moved different packet
+   rates, first compare the *per-second* rates, then divide per-packet
+   (or per Gbps of the primary metric) using the primary metric's
+   packet rate or byte rate — for example cache-misses per received
+   packet, or branch-misses per 1k branch instructions. A metric that
+   looks 92% worse absolutely can be far smaller (or zero) per packet;
+   say which scope each number is in. The receive-side primary metric
+   for throughput comparisons is the benchmark's received packets/s
+   (or rx-pps), and per-packet arithmetic keeps unlike traffic loads
+   comparable.
    Note the archive may also contain unsymbolized `0x…` offsets beside
    symbolized names; report offsets as offsets, not as functions, and
    say which fraction of the top entries they are.
