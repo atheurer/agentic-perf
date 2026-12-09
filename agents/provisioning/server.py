@@ -998,6 +998,46 @@ async def cleanup_harness(
     }
 
 
+_INSTALL_FLAG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def _render_install_flags(flags: object) -> str:
+    """Render install_flags into a shell-safe argument string.
+
+    The runtime configuration contract accepts a dict (`{name: value-or-None}`
+    -> `--name value` / bare `--name`), a list of pre-rendered arguments,
+    or a shell-style string. Flag names are validated and every rendered
+    token is shell-quoted: the result is interpolated into a root remote
+    shell command, so an unquoted value containing shell metacharacters
+    would be executed by the remote shell, not passed to the installer.
+    """
+    if not flags:
+        return ""
+    tokens: list[str] = []
+    if isinstance(flags, dict):
+        for name, value in flags.items():
+            if not isinstance(name, str) or not _INSTALL_FLAG_NAME.fullmatch(name):
+                raise ValueError(
+                    f"install flag names must be alphanumeric/dash, got {name!r}"
+                )
+            if value is None:
+                tokens.append(f"--{name}")
+            elif isinstance(value, str):
+                tokens.append(f"--{name}")
+                tokens.append(value)
+            else:
+                raise ValueError(f"install flag {name!r} must map to a string or null")
+    elif isinstance(flags, list):
+        if any(not isinstance(item, str) for item in flags):
+            raise ValueError("install_flags list entries must be strings")
+        tokens = list(flags)
+    elif isinstance(flags, str):
+        tokens = shlex.split(flags)
+    else:
+        raise ValueError("install_flags must be a dict, list, or string")
+    return " ".join(shlex.quote(token) for token in tokens)
+
+
 async def _validate_and_deploy_contract(host: str, private_config: dict) -> dict:
     """Validate install contract secrets and deploy them to the host."""
     contract = private_config.get("install_contract")
@@ -1172,18 +1212,11 @@ async def _install_harness_one(
                 "message": f"Failed to download installer: {dl_result.stderr}",
             }
 
-        flags = provisioning.get("install_flags", {})
-        flag_parts = []
-        for flag, value in flags.items():
-            if value is None:
-                flag_parts.append(f"--{flag}")
-            else:
-                flag_parts.append(f"--{flag} {value}")
+        flags_str = _render_install_flags(provisioning.get("install_flags"))
         if branch and branch.lower() not in ("latest", "default"):
-            flag_parts.append(f"--release {branch}")
-        flags_str = " ".join(flag_parts)
+            flags_str = (flags_str + f" --release {shlex.quote(branch)}").strip()
 
-        cmd = f"{installer_path} {flags_str}"
+        cmd = f"{installer_path} {flags_str}".rstrip()
         logger.info(f"[provision] Running installer on {host}: {cmd}")
         result = await _ssh.run(host, cmd, timeout=1800)
 
@@ -1258,7 +1291,13 @@ async def _install_harness_one(
         if not install_cmd:
             install_script = provisioning.get("install_script", "install.sh")
             install_cmd = f"./{install_script}"
-        cmd = f"cd {target_path} && {install_cmd}"
+        # git_clone must honor install_flags too: the crucible installer
+        # requires --engine-registry/--engine-auth-file, and dropping the
+        # contract flags made every git-clone crucible install fail at the
+        # installer's auth-file check (exit 6) even though the install
+        # contract had already deployed the auth file.
+        flags_str = _render_install_flags(provisioning.get("install_flags"))
+        cmd = (f"cd {target_path} && {install_cmd} {flags_str}").rstrip()
         logger.info(f"[provision] Running install on {host}: {cmd}")
         result = await _ssh.run(host, cmd, timeout=900)
 
