@@ -233,7 +233,7 @@ async def test_acquire_409_then_200_retries_successfully(
             if attempt_count == 1:
                 return httpx.Response(
                     409,
-                    json={"detail": "held"},
+                    json={"detail": {"reason": "lease_held"}},
                     request=httpx.Request("POST", url),
                 )
             return httpx.Response(
@@ -272,7 +272,7 @@ async def test_acquire_409_exhaustion_raises_runtime_error(
             attempt_count += 1
             return httpx.Response(
                 409,
-                json={"detail": "held"},
+                json={"detail": {"error": "lease_held"}},
                 request=httpx.Request("POST", url),
             )
 
@@ -450,7 +450,7 @@ async def test_acquire_cancellation_during_backoff(
             attempt_count += 1
             return httpx.Response(
                 409,
-                json={"detail": "held"},
+                json={"detail": {"reason": "lease_held"}},
                 request=httpx.Request("POST", url),
             )
 

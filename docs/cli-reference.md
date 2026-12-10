@@ -384,8 +384,12 @@ the ticket. This is legacy/manual command-approval behavior, distinct from
 the normal benchmark run-file HITL flow handled by `reply`.
 
 `stop` requests a graceful stop, or an immediate stop with `--hard`.
-`stop-all` applies the same choice to every active ticket and asks for
-confirmation unless `--yes` (or `-y`) is supplied.
+`stop-all` asks for confirmation unless you supply `--yes` (or `-y`). The
+confirmation shows the total number of tickets in the store, including closed
+tickets. The result counts dispatchable nonterminal tickets that received a
+stop request. The CLI lists paused tickets as `non_dispatchable_status`. For a
+ticket with an approval conflict (including a paused ticket), it shows the
+conflict reason and the `approval_request_id`.
 
 ### `archive`
 

@@ -3299,14 +3299,15 @@ class AgentBase(ABC):
         """
         ticket = await self._get_ticket(ticket_id)
         cf = ticket.get("custom_fields", {})
-        plan = cf.get("execution_plan")
-        if not plan:
+        from providers.benchmark_identity import normalize_comparison_steps
+
+        view = normalize_comparison_steps(cf.get("execution_plan"))
+        if view.error:
+            # Let _advance_plan record the guidance transition.
+            return True
+        if view.current_index + 1 >= len(view.steps):
             return False
-        steps = plan.get("steps", [])
-        current_idx = plan.get("current_step", 0)
-        if current_idx >= len(steps) or current_idx + 1 >= len(steps):
-            return False
-        step = steps[current_idx]
+        step = view.steps[view.current_index]
         if step.get("status") != "in_progress":
             return False
         expected_status = self._PLAN_AGENT_STATUS.get(

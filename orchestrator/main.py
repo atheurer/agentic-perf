@@ -25,11 +25,13 @@ from agents.base import AgentAbortedError, HITLDriftError
 from agents.server_utils import build_skill_provider_async
 from paths import AGENTIC_PERF_HOME, LOCK_FILE, TRACE_SPOOL_DIR, resolve_state_store
 from providers.benchmark_identity import (
+    ApprovalEnvelopeBindingError,
     MalformedApprovalEnvelopeError,
     attempt_record,
     benchmark_intent_identity,
     comparison_fingerprint,
     comparison_step_requested,
+    normalize_comparison_steps,
     validation_approvals,
 )
 from providers.events import EventBus
@@ -748,7 +750,9 @@ def _comparison_attempts(
 ) -> Iterator[tuple[str, str, dict]]:
     """Check consumed approvals newest first, including pre-upgrade executions."""
     _, _, record = legacy_identity
-    approvals = validation_approvals(fields, record["validation_id"]).values()
+    approvals = validation_approvals(
+        fields, record["validation_id"], ticket_id
+    ).values()
     seen = set()
     for approval in sorted(
         (item for item in approvals if item.get("consumed_at")),
@@ -873,10 +877,9 @@ def _capture_step_results(
             "ssh_hardware_ips": cf.get("ssh_hardware_ips", {}),
             "assigned_hardware_ips": cf.get("assigned_hardware_ips", {}),
         }
-        plan = cf.get("execution_plan", {})
-        current = plan.get("current_step")
-        if current is not None:
-            step_id = str(current)
+        current_step = normalize_comparison_steps(cf.get("execution_plan")).current_step
+        if current_step is not None:
+            step_id = str(current_step["id"])
             transitions = cf.get("kernel_transitions", {})
             if step_id in transitions:
                 t = transitions[step_id]
@@ -931,7 +934,7 @@ def _prepare_step_overrides(next_step: dict, cf: dict) -> dict:
     agent's section so stale multi-iteration text doesn't mislead.
     """
     agent_type = next_step.get("agent_type", "")
-    step_params = next_step.get("params", {})
+    step_params = next_step.get("params") or {}
     override_fields: dict = {}
 
     if agent_type == "teardown":
@@ -1060,11 +1063,11 @@ async def _confirm_benchmark_boots(
     from providers.kernel_plan import preceding_kernel_step
 
     cf = ticket.get("custom_fields") or {}
-    plan = cf.get("execution_plan") or {}
-    current = plan.get("current_step")
-    if current is None:
-        return True, ""
-    step = preceding_kernel_step(plan, current)
+    plan = cf.get("execution_plan")
+    view = normalize_comparison_steps(plan)
+    if view.error:
+        return False, view.error
+    step = preceding_kernel_step(plan)
     if not step:
         return True, ""
     decisions = gate_for_ticket(cf, step["id"])
@@ -1155,19 +1158,26 @@ async def _advance_plan(
         ticket = r.json()
         cf = ticket.get("custom_fields", {})
         plan = cf.get("execution_plan")
-        if not plan:
+        if (
+            plan is None
+            or cf.get("abort_requested")
+            or ticket.get("status") == "awaiting_customer_guidance"
+        ):
+            return
+        view = normalize_comparison_steps(plan)
+        if view.error:
+            response = await client.post(
+                f"{store_url}/api/v1/tickets/{ticket_id}/transition",
+                json={
+                    "status": "awaiting_customer_guidance",
+                    "comment": f"Repair the execution plan ({view.error}), then resume the ticket. The cursor selects a step ID first and otherwise uses its zero-based position.",
+                },
+            )
+            response.raise_for_status()
             return
         expected_execution_plan = copy.deepcopy(plan)
-
-        steps = plan.get("steps", [])
-        current = plan.get("current_step", 0)
-
-        if current >= len(steps):
-            logger.debug(
-                f"[advance-plan] {ticket_id}: step index {current} past end of plan"
-            )
-            return
-
+        current = view.current_index
+        steps = view.steps
         step = steps[current]
         if step.get("status") != "in_progress":
             logger.debug(
@@ -1189,14 +1199,6 @@ async def _advance_plan(
         agent_routed = completed_status in AGENT_ROUTED_PLAN_STATUSES
         if agent_routed and ticket_status == completed_status:
             return
-        if ticket_status == "awaiting_customer_guidance":
-            logger.debug(
-                f"[advance-plan] {ticket_id}: ticket is at guidance, deferring"
-            )
-            return
-        if cf.get("abort_requested"):
-            return
-
         if step.get("agent_type") == "provision":
             if not cf.get("provisioning_complete", False):
                 hosts = cf.get("hosts_provisioned", [])
@@ -1217,7 +1219,9 @@ async def _advance_plan(
 
             # Kernel steps verify the declared contract against the target boot below.
             missing = (
-                "" if step.get("params", {}).get("kernel") else _missing_host_tuning(cf)
+                ""
+                if (step.get("params") or {}).get("kernel")
+                else _missing_host_tuning(cf)
             )
             if missing:
                 logger.warning(
@@ -1244,7 +1248,7 @@ async def _advance_plan(
                 response.raise_for_status()
                 return
 
-        if step.get("agent_type") == "provision" and step.get("params", {}).get(
+        if step.get("agent_type") == "provision" and (step.get("params") or {}).get(
             "kernel"
         ):
             step_id = str(step.get("id", current))
@@ -1305,7 +1309,10 @@ async def _advance_plan(
                 return
 
         comparison_receipt = None
-        workload_group = (step.get("params") or {}).get("workload_group")
+        params = step.get("params")
+        workload_group = (
+            params.get("workload_group") if isinstance(params, dict) else None
+        )
         if step.get("agent_type") == "benchmark" and (
             workload_group or comparison_step_requested(ticket, step)
         ):
@@ -1347,8 +1354,11 @@ async def _advance_plan(
                     blocker = (
                         f"Benchmark operation lookup failed ({type(exc).__name__})."
                     )
-                except MalformedApprovalEnvelopeError:
-                    blocker = "Invalid benchmark attempt evidence (malformed_approval)."
+                except (
+                    MalformedApprovalEnvelopeError,
+                    ApprovalEnvelopeBindingError,
+                ) as exc:
+                    blocker = f"Invalid benchmark attempt evidence ({exc.reason_code})."
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     blocker = "Invalid benchmark operation response."
             if comparison_receipt is None:
@@ -1515,10 +1525,14 @@ async def _advance_plan(
             and next_idx < len(steps)
             and steps[next_idx]["agent_type"] != "provision"
         ):
+            positional_ids = all(step["id"] == i for i, step in enumerate(steps))
+            provision_id = (
+                next_idx if positional_ids else view.cursor_for_index(len(steps))
+            )
             steps.insert(
                 next_idx,
                 {
-                    "id": next_idx,
+                    "id": provision_id,
                     "agent_type": "provision",
                     "status": "pending",
                     "params": {},
@@ -1526,8 +1540,9 @@ async def _advance_plan(
                 },
             )
             # Re-index subsequent steps
-            for i in range(next_idx + 1, len(steps)):
-                steps[i]["id"] = i
+            if positional_ids:
+                for i in range(next_idx + 1, len(steps)):
+                    steps[i]["id"] = i
 
         # Conclusive analysis: skip hardware/benchmark steps.
         # Triggers after analyze completes (skip to review) and
@@ -1553,7 +1568,7 @@ async def _advance_plan(
                     break
                 skip_step["status"] = "skipped"
 
-        plan["current_step"] = next_idx
+        plan["current_step"] = view.cursor_for_index(next_idx)
 
         if next_idx < len(steps):
             next_step = steps[next_idx]
@@ -1584,7 +1599,7 @@ async def _advance_plan(
                 if not await persist_plan_fields(fields):
                     return
 
-                label = next_step.get("params", {}).get(
+                label = (next_step.get("params") or {}).get(
                     "label",
                     next_step["agent_type"],
                 )
@@ -2094,7 +2109,7 @@ async def run_agent_task(
                     if r.status_code == 200:
                         cf = r.json().get("custom_fields", {})
                         plan = cf.get("execution_plan") or {}
-                        steps = plan.get("steps") or []
+                        steps = normalize_comparison_steps(plan).steps
                         changed = False
                         for s in steps:
                             if s.get("status") == "pending":

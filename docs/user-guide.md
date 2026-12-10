@@ -269,10 +269,13 @@ Use this only when an agent is **truly stuck or broken**:
 - You can resume by replying, but manual cleanup may be needed
 
 ### 🚨 Emergency Stop (Red Panic Button in Header)
-Use this to **stop all active tickets at once** (e.g., infrastructure emergency):
-- All active agents are paused
-- All tickets transition to `awaiting_customer_guidance`
-- Manual inspection recommended
+Use the emergency stop to request a stop for all dispatchable nonterminal
+tickets at once. Closed tickets are excluded.
+
+Check the skipped ticket IDs in the result. Paused tickets are listed as
+`non_dispatchable_status`. Approval conflicts are reported separately, even
+for paused tickets. The stop-all API includes the `approval_request_id` for
+each conflict. Inspect those tickets individually.
 
 ---
 

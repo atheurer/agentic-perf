@@ -250,10 +250,12 @@ class TestPlanControlsAlignment:
                             "current_step": 0,
                             "steps": [
                                 {
+                                    "id": 0,
                                     "agent_type": "review",
                                     "status": "pending",
                                 },
                                 {
+                                    "id": 1,
                                     "agent_type": "teardown",
                                     "status": "pending",
                                 },
@@ -290,10 +292,12 @@ class TestPlanControlsAlignment:
                             "current_step": 0,
                             "steps": [
                                 {
+                                    "id": 0,
                                     "agent_type": "review",
                                     "status": "in_progress",
                                 },
                                 {
+                                    "id": 1,
                                     "agent_type": "teardown",
                                     "status": "pending",
                                 },
@@ -330,10 +334,12 @@ class TestPlanControlsAlignment:
                             "current_step": 0,
                             "steps": [
                                 {
+                                    "id": 0,
                                     "agent_type": "review",
                                     "status": "completed",
                                 },
                                 {
+                                    "id": 1,
                                     "agent_type": "teardown",
                                     "status": "pending",
                                 },
@@ -407,10 +413,12 @@ class TestAdvancePlanLogging:
                     "current_step": 0,
                     "steps": [
                         {
+                            "id": 0,
                             "agent_type": "review",
                             "status": "pending",
                         },
                         {
+                            "id": 1,
                             "agent_type": "teardown",
                             "status": "pending",
                         },
@@ -477,10 +485,12 @@ class TestMarkerClearedOnAdvance:
                     "current_step": 0,
                     "steps": [
                         {
+                            "id": 0,
                             "agent_type": "review",
                             "status": "in_progress",
                         },
                         {
+                            "id": 1,
                             "agent_type": "teardown",
                             "status": "pending",
                         },
@@ -533,6 +543,7 @@ class TestMarkerClearedOnAdvance:
                     "current_step": 0,
                     "steps": [
                         {
+                            "id": 0,
                             "agent_type": "review",
                             "status": "in_progress",
                         },

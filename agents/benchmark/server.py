@@ -73,16 +73,21 @@ from agents.tool_ownership import (
 )
 from providers.benchmark_identity import (
     AUTOMATIC_APPROVAL_SUMMARY,
+    ApprovalEnvelopeBindingError,
     MalformedApprovalEnvelopeError,
     attempt_record,
     comparison_fingerprint,
     comparison_step_requested,
     legacy_automatic_approval,
-    valid_attempt_approval,
+    normalize_comparison_steps,
+    validate_attempt_approval,
     validation_approvals,
 )
 from providers.benchmark_identity import (
     benchmark_intent_identity as _benchmark_intent_identity,
+)
+from providers.benchmark_identity import (
+    plan_mv_params_fingerprint as _compute_params_fingerprint,
 )
 from providers.crucible_identity import crucible_identity_probe_command
 from providers.crucible_runs import (
@@ -271,21 +276,6 @@ def _write_ticket_staging_file(
         filesystem = AuditedFilesystem.system(Path(tempfile.gettempdir()))
     name = f"agentic-perf-{ticket_id}-{uuid.uuid4().hex}.json"
     return filesystem, name, str(filesystem.write(name, content))
-
-
-def _compute_params_fingerprint(cf: dict[str, Any]) -> str:
-    """SHA-256 fingerprint of the current execution plan step's mv_params."""
-    plan = cf.get("execution_plan")
-    if not plan:
-        return "no-plan"
-    steps = plan.get("steps", [])
-    idx = plan.get("current_step", 0)
-    if idx >= len(steps):
-        return "no-plan"
-    mv_params = steps[idx].get("params", {}).get("mv_params")
-    if not mv_params:
-        return "no-mv-params"
-    return hashlib.sha256(json.dumps(mv_params, sort_keys=True).encode()).hexdigest()
 
 
 def _apply_runfile_safety_directives(run_file: dict[str, Any]) -> dict[str, Any]:
@@ -559,21 +549,34 @@ def _host_bindings_launch_fence_id(ticket_id: str, execution_id: str) -> str:
     return f"launch-{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
 
 
+def _comparison_plan_rejection(fields: dict[str, Any]) -> dict[str, str] | None:
+    if normalize_comparison_steps(fields.get("execution_plan")).error:
+        return {
+            "status": "rejected",
+            "reason_code": "workload_group_step_missing",
+            "message": "Repair the execution plan steps before benchmarking.",
+        }
+    return None
+
+
 async def _refresh_ticket_for_validation(
     ticket: dict[str, Any], *, expected_status: str | None = None
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Refresh the ticket snapshot when this tool runs under a ticket ID."""
     ticket_id = os.environ.get("TICKET_ID", "")
-    if not ticket_id:
-        return ticket, None
-    from agents.server_utils import assert_ticket_active
+    current = ticket
+    if ticket_id:
+        from agents.server_utils import assert_ticket_active
 
-    current = await assert_ticket_active(
-        ticket_id=ticket_id,
-        expected_status=expected_status,
-    )
-    if current.get("status") == "rejected":
-        return None, current
+        current = await assert_ticket_active(
+            ticket_id=ticket_id,
+            expected_status=expected_status,
+        )
+        if current.get("status") == "rejected":
+            return None, current
+    rejection = _comparison_plan_rejection(current.get("custom_fields") or {})
+    if rejection:
+        return None, rejection
     return current, None
 
 
@@ -755,17 +758,7 @@ async def _release_host_bindings_launch_fence(ticket_id: str, launch_id: str) ->
 
 def _execution_plan_fingerprint(cf: dict[str, Any]) -> str:
     """Digest every current-step parameter, not only mv_params."""
-    plan = cf.get("execution_plan", {})
-    steps = plan.get("steps", []) if isinstance(plan, dict) else []
-    index = plan.get("current_step", 0) if isinstance(plan, dict) else 0
-    params = (
-        steps[index].get("params", {})
-        if isinstance(index, int) and index < len(steps)
-        else {}
-    )
-    return hashlib.sha256(
-        json.dumps(params, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    return normalize_comparison_steps(cf.get("execution_plan")).params_fingerprint()
 
 
 def _execution_intent_digest(
@@ -953,12 +946,13 @@ async def _persist_validated_runfile(
                 raise ValueError(
                     "ticket controller assignment changed while validation was being persisted"
                 )
-            plan = ticket_cf.get("execution_plan") or {}
-            if isinstance(plan.get("current_step"), int):
-                record["execution_plan_step_id"] = str(plan["current_step"])
-                _validation_records[validation_id]["execution_plan_step_id"] = str(
-                    plan["current_step"]
-                )
+            view = normalize_comparison_steps(ticket_cf.get("execution_plan"))
+            if view.error:
+                raise ValueError(view.error)
+            if view.current_step is not None:
+                step_id = str(view.current_step["id"])
+                record["execution_plan_step_id"] = step_id
+                _validation_records[validation_id]["execution_plan_step_id"] = step_id
             capability_response = await client.post(
                 f"{state_store_url}/api/v1/tickets/{ticket_id}/validations/capability",
                 headers={
@@ -1760,8 +1754,11 @@ async def _lookup_attempt_operation(
     owner = os.environ.get("AGENTIC_PERF_INSTANCE_NAME", socket.gethostname())
     if approval is None:
         approval = {}  # Legacy validation-only replay.
-    elif not valid_attempt_approval(approval):
-        return reject("", "malformed_approval")
+    else:
+        try:
+            validate_attempt_approval(approval, os.environ.get("TICKET_ID", ""))
+        except (MalformedApprovalEnvelopeError, ApprovalEnvelopeBindingError) as exc:
+            return reject("", exc.reason_code)
     key, digest = identity(attempt_record(validation, approval))
     guard = _BenchmarkOperation(key, digest, owner)
     legacy = approval.get("legacy_execution_intent_id")
@@ -2172,7 +2169,11 @@ def _get_validated_runfile(
     ticket: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Resolve the exact runfile previously validated for this ticket."""
-    manifest = ticket.get("custom_fields", {}).get("benchmark_validations", {})
+    fields = ticket.get("custom_fields") or {}
+    rejection = _comparison_plan_rejection(fields)
+    if rejection:
+        return None, rejection["message"]
+    manifest = fields.get("benchmark_validations", {})
     if isinstance(manifest, dict) and isinstance(manifest.get("records"), dict):
         records = manifest.get("records", {}) if isinstance(manifest, dict) else {}
         record = records.get(validation_id)
@@ -4230,15 +4231,9 @@ async def _autoconsume_runfile_approval(
 def plan_step_params(ticket: dict[str, Any]) -> dict[str, Any] | None:
     """Return the current plan step's params from the ticket's plan state."""
     cf = ticket.get("custom_fields") or {}
-    plan = cf.get("execution_plan") or {}
-    current_id = _resolve_current_step_id(ticket)
-    if current_id is None:
-        return None
-    steps = plan.get("steps") or []
-    step = next(
-        (s for s in steps if isinstance(s, dict) and s.get("id") == current_id), None
-    )
-    return (step or {}).get("params") or None
+    step = normalize_comparison_steps(cf.get("execution_plan")).current_step
+    params = (step or {}).get("params")
+    return params if isinstance(params, dict) and params else None
 
 
 def _normalize_plan_mv_params(plan_mv_params):
@@ -4455,19 +4450,10 @@ def _check_plan_mv_params(
     return ""
 
 
-def _resolve_current_step_id(ticket: dict[str, Any]) -> int | None:
-    """Derive the executing step from the ticket's own plan state.
-
-    The authoritative source is ``execution_plan.current_step`` — in-band,
-    written by the orchestrator when the plan advances. Returns None only
-    when the ticket carries no plan at all (external/legacy runs).
-    """
+def _resolve_current_step_id(ticket: dict[str, Any]) -> str | int | None:
     cf = ticket.get("custom_fields") or {}
-    plan = cf.get("execution_plan") or {}
-    current = plan.get("current_step")
-    if isinstance(current, int) and not isinstance(current, bool):
-        return current
-    return None
+    step = normalize_comparison_steps(cf.get("execution_plan")).current_step
+    return step["id"] if step else None
 
 
 def _check_workload_group_drift(
@@ -4487,24 +4473,13 @@ def _check_workload_group_drift(
     is a rejection, not a bypass.
     """
     cf = ticket.get("custom_fields") or {}
-    plan = cf.get("execution_plan") or {}
-    if not plan.get("steps"):
-        return ""  # no plan: external run, group enforcement does not apply
-    current_id = _resolve_current_step_id(ticket)
-    if current_id is None:
-        return (
-            "the executing plan step could not be determined from the "
-            "ticket's execution_plan.current_step; refusing to run a "
-            "workload-group benchmark without a verified step identity"
-        )
-    steps = plan.get("steps") or []
-    current = next((s for s in steps if s.get("id") == current_id), None)
-    if not isinstance(current, dict):
-        return (
-            f"execution_plan.current_step {current_id} does not match any "
-            "plan step; refusing to run a workload-group benchmark "
-            "without a verified step identity"
-        )
+    view = normalize_comparison_steps(cf.get("execution_plan"))
+    if view.error:
+        return view.error
+    current = view.current_step
+    if current is None:
+        return ""
+    current_id = current["id"]
     group = (current.get("params") or {}).get("workload_group")
     if not group:
         return ""
@@ -4517,10 +4492,9 @@ def _check_workload_group_drift(
     if not this_fingerprint:
         return "workload-group benchmark has no verified execution identity"
 
-    for step in steps:
-        if not isinstance(step, dict) or step.get("id", -1) >= current_id:
-            continue
-        if (step.get("params") or {}).get("workload_group") != group:
+    for step in view.steps[: view.current_index]:
+        params = step.get("params")
+        if (params or {}).get("workload_group") != group:
             continue
         results = step.get("results") or {}
         prior = results.get("runfile_fingerprint")
@@ -4722,6 +4696,9 @@ async def execute_benchmark(
     fields = (
         active_check if "custom_fields" in active_check else snapshot or _ticket or {}
     ).get("custom_fields") or {}
+    rejection = _comparison_plan_rejection(fields)
+    if rejection:
+        return json.dumps(rejection)
     validation = (
         (fields.get("benchmark_validations") or {})
         .get("records", {})
@@ -4730,9 +4707,11 @@ async def execute_benchmark(
     if not validation and validation_id and not os.environ.get("TICKET_ID"):
         validation = _validation_records.get(validation_id, {})
     try:
-        approvals = validation_approvals(fields, validation_id)
-    except MalformedApprovalEnvelopeError:
-        return json.dumps({"status": "rejected", "reason_code": "malformed_approval"})
+        approvals = validation_approvals(
+            fields, validation_id, os.environ.get("TICKET_ID", "")
+        )
+    except (MalformedApprovalEnvelopeError, ApprovalEnvelopeBindingError) as exc:
+        return json.dumps({"status": "rejected", "reason_code": exc.reason_code})
     automatic = (fields.get("directives") or {}).get("user_pre_run_approval") is False
     automatic_attempt_no = 1
     if approval_request_id:
@@ -5163,10 +5142,10 @@ async def execute_benchmark(
                 }
             )
         approval = minted["approval"]
-        if not valid_attempt_approval(approval):
-            return json.dumps(
-                {"status": "rejected", "reason_code": "malformed_approval"}
-            )
+        try:
+            validate_attempt_approval(approval, os.environ.get("TICKET_ID", ""))
+        except (MalformedApprovalEnvelopeError, ApprovalEnvelopeBindingError) as exc:
+            return json.dumps({"status": "rejected", "reason_code": exc.reason_code})
         execution = attempt_record(record, approval)
     predecessor_id = approval.get("previous_execution_intent_id")
     if predecessor_id:

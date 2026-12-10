@@ -71,7 +71,10 @@ execution, review, or teardown.
 - `agentic-perf reply TICKET MESSAGE` adds guidance and resumes a paused ticket;
   `--remember` restores the previous conversation context.
 - `agentic-perf stop TICKET` requests a graceful stop; `--hard` cancels the
-  task immediately. `stop-all` applies the same choice to active tickets.
+  task immediately. `stop-all` applies the same choice to dispatchable
+  nonterminal tickets and excludes closed tickets. It reports paused tickets
+  as `non_dispatchable_status`. An approval conflict takes precedence and is
+  reported with its reason and `approval_request_id`.
 - `agentic-perf abort TICKET [REASON]` records an abort and routes cleanup.
   `force-close` is the administrative escape hatch and may bypass normal
   teardown; verify resources independently afterward.

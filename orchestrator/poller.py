@@ -15,10 +15,7 @@ def _auth_headers() -> dict[str, str]:
 
 async def fetch_all_tickets(store_url: str) -> list[dict[str, Any]]:
     async with httpx.AsyncClient(timeout=10.0, headers=_auth_headers()) as client:
-        r = await client.get(
-            f"{store_url}/api/v1/tickets",
-            params={"exclude_status": "closed"},
-        )
+        r = await client.get(f"{store_url}/api/v1/tickets/active")
         r.raise_for_status()
         return r.json()
 
