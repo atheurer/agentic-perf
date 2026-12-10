@@ -179,8 +179,11 @@ comes from the harness, never from the agent's memory or from an example: a
 session can switch models between turns, so a remembered value can be wrong
 by the next commit.
 
-**Agents:** run `scripts/ai-attribution mark` before every commit, then
-commit normally. If the script cannot determine the model, ask the developer
+**Agents:** attribution is enforced at commit time: when the hooks can
+resolve the active model from the harness, an unattributed commit is
+stamped automatically, so a forgotten `mark` cannot slip through. Explicitly
+run `scripts/ai-attribution mark` only when you want the marker pinned before
+staging; if the script cannot determine the model, ask the developer
 which model produced the change and run
 `AGENTIC_PERF_AI_MODEL=<model-id> scripts/ai-attribution mark`. Do not guess,
 reuse an earlier value, or copy an example.
@@ -189,7 +192,7 @@ reuse an earlier value, or copy an example.
 
 | Step | Mechanism |
 |---|---|
-| Resolve | `scripts/ai-attribution mark` writes a marker to the git directory (per worktree, untracked) |
+| Resolve | `scripts/ai-attribution mark` writes a marker to the git directory (per worktree, untracked); the commit hook also resolves directly when no marker exists, so an agent that forgot `mark` is still attributed for that one commit |
 | Add trailers | `.githooks/commit-msg` adds a fresh marker's models to the final message |
 | Validate | `.githooks/commit-msg` checks every `AI-assisted-by` trailer and rejects values that are not a real identity |
 | Consume | `.githooks/post-commit` removes the marker, so it applies to one commit |
@@ -200,8 +203,13 @@ added during a merge, cherry-pick, revert, or rebase, or to an abandoned
 one line of at most 256 characters with no control characters, and not a
 placeholder (`<...>`, "placeholder").
 
-A commit without a marker is never treated as AI-assisted, so human commits
-need nothing. The tooling needs git 2.31 or newer and `python3`. It avoids bash
+A commit without a marker is attributed only when a resolver can prove a live
+harness session at commit time (`AGENTIC_PERF_AI_MODEL`, or a live-session
+adapter; durable recorded state does not qualify), so human commits outside
+any session need nothing. False attribution is still possible for a human who
+commits from a shell that a harness session still occupies; that boundary is
+unavoidable, and the commit stamping only records the session's models. The
+tooling needs git 2.31 or newer and `python3`. It avoids bash
 4-only features, but has not been run on macOS's bash 3.2. A marker older than
 `AGENTIC_PERF_AI_MARKER_TTL` seconds (default 3600) is ignored. Values are
 recorded verbatim, never normalized. A non-numeric value for any of the numeric
@@ -224,7 +232,10 @@ settings here falls back to its default.
      `scripts/ai-attribution record-model`, which those harnesses' hooks call
      with a JSON payload on stdin. It reads `to_model`, `model`, or `model.id`,
      or the comma-separated dotted paths in `AGENTIC_PERF_AI_PAYLOAD_FIELDS`.
-     It always exits 0 and prints nothing. A recorded model older than
+     It always exits 0 and prints nothing, and it declines when
+     `AGENTIC_PERF_AI_AUTO_ONLY` is set: recorded state has no session
+     lifecycle, so it is evidence for an explicit `mark` but never for the
+     markerless auto-attribution. A recorded model older than
      `AGENTIC_PERF_AI_RECORDED_TTL` seconds (default 43200) is ignored, so a
      model from an earlier session is never attributed to today's work; the
      script then asks the developer.
@@ -273,7 +284,9 @@ the shipped commands against the documented payload fields, but they have not
 been run inside those harnesses. The Pi integration was checked against a live
 session.
 
-**Limits.** A hook cannot tell an AI commit that skipped `mark` from a human
-commit, and `--no-verify` skips every hook. Pull requests need no marker:
+**Limits.** A hook cannot prove authorship: it attributes a commit from marker
+or live-session evidence, so a human committing from inside an active harness
+session is stamped with the session's models, and `--no-verify` skips every
+hook. Pull requests need no marker:
 `scripts/ai-attribution pr [BASE]` lists the distinct trailers in `BASE..HEAD`
 (default `origin/main`) for the description.
