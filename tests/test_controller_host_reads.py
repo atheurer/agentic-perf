@@ -486,6 +486,107 @@ async def test_skill_gateway_serves_crucible_documents_from_host(
     assert "controller guide" in content
 
 
+@pytest.mark.asyncio
+async def test_skill_gateway_reads_bare_controller_path(
+    controller_tree, tmp_path, monkeypatch
+):
+    """#1591: a controller path is a first-class read origin, no ref needed."""
+    monkeypatch.setenv("CRUCIBLE_HOME", str(controller_tree))
+
+    from providers.skills.gateway import OrganizationSkillResolver
+
+    class Provider:
+        organization_resolver = OrganizationSkillResolver.from_instance_config({})
+
+    from agents.skill_gateway import skill_context_gateway
+
+    result = json.loads(
+        await skill_context_gateway(
+            Provider(),
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            ticket_id="PERF-1591R",
+            agent_name="benchmark",
+            phase="benchmark",
+            subject="harness/crucible",
+            operation="read",
+            path="docs/run.md",
+        )
+    )
+    assert result["found"] is True
+    assert result["document"]["status"] == "ok"
+    assert "# run" in result["document"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_skill_gateway_lists_bare_controller_directory(
+    controller_tree, tmp_path, monkeypatch
+):
+    """#1591: a controller directory path is a first-class list origin."""
+    monkeypatch.setenv("CRUCIBLE_HOME", str(controller_tree))
+
+    from providers.skills.gateway import OrganizationSkillResolver
+
+    class Provider:
+        organization_resolver = OrganizationSkillResolver.from_instance_config({})
+
+    from agents.skill_gateway import skill_context_gateway
+
+    result = json.loads(
+        await skill_context_gateway(
+            Provider(),
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            ticket_id="PERF-1591L",
+            agent_name="benchmark",
+            phase="benchmark",
+            subject="harness/crucible",
+            operation="list",
+            path="docs",
+        )
+    )
+    assert result["found"] is True
+    controller = [s for s in result["sources"] if s.get("source") == "controller"]
+    assert controller and controller[0]["results"]
+
+
+@pytest.mark.asyncio
+async def test_skill_gateway_searches_bare_controller_directory(
+    controller_tree, tmp_path, monkeypatch
+):
+    """#1591: search runs over the controller tree, not only MCP resources."""
+    monkeypatch.setenv("CRUCIBLE_HOME", str(controller_tree))
+
+    from providers.skills.gateway import OrganizationSkillResolver
+
+    class Provider:
+        organization_resolver = OrganizationSkillResolver.from_instance_config({})
+
+    from agents.skill_gateway import skill_context_gateway
+
+    result = json.loads(
+        await skill_context_gateway(
+            Provider(),
+            ssh=_ssh(controller_tree, tmp_path),
+            controller_host="controller",
+            ticket_id="PERF-1591S",
+            agent_name="benchmark",
+            phase="benchmark",
+            subject="harness/crucible",
+            operation="search",
+            query="run",
+            path="docs",
+        )
+    )
+    assert result["found"] is True
+    controller = [s for s in result["sources"] if s.get("source") == "controller"]
+    assert controller and controller[0]["results"]
+    assert any(
+        (item.get("path") or item.get("ref") or "").endswith("docs/run.md")
+        for item in controller[0]["results"]
+    )
+
+
 class InstalledMetadataMCP:
     """Controller MCP stand-in with the structured installed benchmark tools."""
 
