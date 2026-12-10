@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal
 
 from providers.comment_authors import is_machine_comment_author
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.execution import AuditedAsyncHTTPClient
 from providers.iteration_budget import (
@@ -3482,7 +3483,7 @@ class AgentBase(ABC):
         )
 
         logger.info(f"[{self.agent_name}] Waiting for human input on {ticket_id}")
-        directives = ticket.get("custom_fields", {}).get("directives", {})
+        directives = ticket_directives(ticket.get("custom_fields", {}))
         timeout = (
             float("inf")
             if directives.get("disable_hitl_timeout")

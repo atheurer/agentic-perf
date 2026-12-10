@@ -16,6 +16,7 @@ from typing import Any
 import anyio
 import httpx
 
+from providers.directives import ticket_directives
 from providers.llm.base import ToolDefinition
 from providers.skills.base import HARNESS_ALIASES
 from providers.tracing import (
@@ -1060,7 +1061,7 @@ async def _get_ticket(
     comments = ticket.get("comments", [])
     last_comments = comments[-10:] if comments else []
 
-    directives = cf.get("directives", {})
+    directives = ticket_directives(cf)
     result = {
         "id": ticket["id"],
         "summary": ticket.get("summary", ""),
@@ -1576,7 +1577,7 @@ async def _list_field_options(
             values = set()
             for t in tickets:
                 cf = t.get("custom_fields", {})
-                v = cf.get(field) or cf.get("directives", {}).get(field)
+                v = cf.get(field) or ticket_directives(cf).get(field)
                 if v and isinstance(v, str):
                     values.add(v)
             options["values"] = sorted(values)
@@ -1635,16 +1636,20 @@ async def _update_ticket_fields(
 
     update = dict(fields)
     if directives_update:
-        # Merge with existing directives
-        r = await client.get(
-            f"{store_url}/api/v1/tickets/{ticket_id}",
-            headers=headers,
-        )
-        r.raise_for_status()
-        ticket = r.json()
-        existing = ticket.get("custom_fields", {}).get("directives", {})
-        existing.update(directives_update)
-        update["directives"] = existing
+        if "directives" in fields:
+            existing = fields["directives"]
+        else:
+            r = await client.get(
+                f"{store_url}/api/v1/tickets/{ticket_id}",
+                headers=headers,
+            )
+            r.raise_for_status()
+            existing = r.json().get("custom_fields", {}).get("directives", {})
+        if existing is None:
+            existing = {}
+        if not isinstance(existing, dict):
+            return json.dumps({"error": "directives must be an object"})
+        update["directives"] = {**existing, **directives_update}
 
     r = await client.patch(
         f"{store_url}/api/v1/tickets/{ticket_id}/fields",

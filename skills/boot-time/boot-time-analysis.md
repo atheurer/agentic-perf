@@ -10,6 +10,8 @@ document suitable for trend analysis.
 
 ## Tool
 
+Boot-time requires the effective `ssh_key_management: allow` policy because its external helpers have no verified no-key mode. For a `no_changes` ticket, report the restriction to the ticket owner.
+
 Use the `execute_boot_time_test` tool. It handles:
 
 1. Installing `boot-time-analysis-tools` on the SUT (idempotent)

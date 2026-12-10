@@ -5,6 +5,25 @@ Secrets (API keys, SSH credentials, tokens) are resolved through a
 The first layer to contain a requested secret wins; later layers are
 skipped (with shadow-detection logging when a duplicate exists).
 
+## State-store and fence reconciler tokens
+
+Run the launcher as the owner of `AGENTIC_PERF_HOME`. Use an absolute home path whose ancestors are real directories owned by
+the launcher or root, with group and other write permissions disabled. The launcher
+creates the instance home with mode 0700 and keeps umask 077 for its children.
+The launcher warns when it repairs permissions on existing owned directories
+(0700) and launcher files (0600). Before start, stop or status, it checks the
+logs, state, secrets and artifacts directories and the config, locks, PID files,
+status, store ID, launcher logs and local token files. If validation names an
+unsafe entry, inspect it and restore a real launcher-owned entry before retrying.
+Rotate credentials
+that may have been exposed.
+
+File-based `api-token` and `fence-reconciler-token` credentials must be nonempty
+regular files owned by the launcher account with mode 0600. Symlinks are
+rejected. Missing tokens are generated on first start. Setting
+`AGENTIC_PERF_API_TOKEN` or `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` supplies the
+corresponding credential directly. The two values must differ.
+
 ## LLM API keys
 
 LLM credentials can be stored with the same provider and referenced from

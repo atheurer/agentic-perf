@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+umask 077
 # Start, stop, and inspect the agentic-perf background services.
 #
 # The state-store persistence lock and orchestrator lock are authoritative.
@@ -24,20 +25,24 @@ cd "$REPO_DIR"
 
 AP_HOME="${AGENTIC_PERF_HOME:-$HOME/.agentic-perf}"
 export AGENTIC_PERF_HOME="$AP_HOME"
-CONFIG="$AP_HOME/config.json"
-LOG_DIR="$AP_HOME/logs"
-STORE_LOCK="$AP_HOME/state-store.lock"
+# Keep the operator credential out of orchestrator and agent environments.
+env_reconciler_token="${AGENTIC_PERF_FENCE_RECONCILER_TOKEN:-}"
+store_reconciler_token=""
+unset AGENTIC_PERF_FENCE_RECONCILER_TOKEN
+CONFIG="config.json"
+LOG_DIR="logs"
+STORE_LOCK="state-store.lock"
 STORE_PID_FILE="$LOG_DIR/state-store.pid"
 STORE_LOG="$LOG_DIR/state-store.log"
-ORCH_LOCK="$AP_HOME/orchestrator.pid"
+ORCH_LOCK="orchestrator.pid"
 ORCH_LOG="$LOG_DIR/orchestrator.log"
-ORCH_SUPERVISOR_LOCK="$AP_HOME/orchestrator-supervisor.lock"
+ORCH_SUPERVISOR_LOCK="orchestrator-supervisor.lock"
 ORCH_SUPERVISOR_PID_FILE="$LOG_DIR/orchestrator-supervisor.pid"
 ORCH_SUPERVISOR_LOG="$LOG_DIR/orchestrator-supervisor.log"
-ORCH_SUPERVISOR_STATUS_FILE="$AP_HOME/orchestrator-supervisor.status"
-LAUNCH_LOCK="$AP_HOME/state-store-launch.lock"
-STORE_STATUS_FILE="$AP_HOME/state-store.status"
-ORCH_STATUS_FILE="$AP_HOME/orchestrator.status"
+ORCH_SUPERVISOR_STATUS_FILE="orchestrator-supervisor.status"
+LAUNCH_LOCK="state-store-launch.lock"
+STORE_STATUS_FILE="state-store.status"
+ORCH_STATUS_FILE="orchestrator.status"
 STORE_START_TIMEOUT="${START_BG_STORE_TIMEOUT:-20}"
 ORCH_START_TIMEOUT="${START_BG_ORCH_TIMEOUT:-45}"
 STOP_TIMEOUT="${START_BG_STOP_TIMEOUT:-10}"
@@ -50,7 +55,77 @@ RESTART_BACKOFF_MAX="${START_BG_RESTART_BACKOFF_MAX:-60}"
 RESTART_STABLE_SECONDS="${START_BG_RESTART_STABLE_SECONDS:-60}"
 CRASH_LOOP_THRESHOLD="${START_BG_CRASH_LOOP_THRESHOLD:-3}"
 
-mkdir -p "$LOG_DIR"
+# Import application code from this checkout, including after pinning the home cwd.
+export PYTHONSAFEPATH=1
+export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"
+credential_file() {
+    python3 - "$AP_HOME" "$@" <<'PYTHON'
+import os
+import stat
+import sys
+from pathlib import Path
+from providers.execution.filesystem import private_directory, system_token
+
+home = Path(sys.argv[1])
+try:
+    if sys.argv[2] == "home":
+        if not home.is_absolute() or ".." in home.parts or len(home.parts) == 1:
+            sys.exit("ERROR: AGENTIC_PERF_HOME must be an absolute instance directory without '..'")
+        for parent in reversed(home.parents):
+            info = parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}
+                    or info.st_mode & 0o022):
+                sys.exit(f"ERROR: choose a trusted AGENTIC_PERF_HOME parent: {parent} must be owned by root or the launcher, non-symlink, and not group- or other-writable")
+        with private_directory(home, create=True) as fd:
+            info = os.fstat(fd)
+            print(f"{info.st_dev}:{info.st_ino}")
+    else:
+        path = Path(sys.argv[3])
+        if path.is_relative_to(home):
+            path = path.relative_to(home)
+        sys.stdout.write(system_token(path, Path("."), create=sys.argv[2] == "create"))
+except (OSError, ValueError) as exc:
+    sys.exit(f"ERROR: {exc}")
+PYTHON
+}
+
+home_identity="$(credential_file home)" || exit 1
+cd -P -- "$AP_HOME" || exit 1
+if [[ "$(stat -Lc '%d:%i' .)" != "$home_identity" ]]; then
+    echo "ERROR: instance home changed during launcher validation" >&2
+    exit 1
+fi
+# Repair parent directories before inspecting their children. Once private,
+# other users cannot replace entries between validation and shell operations.
+python3 - "$CONFIG" "$LAUNCH_LOCK" "$STORE_LOCK" "$ORCH_LOCK" "$ORCH_SUPERVISOR_LOCK" \
+    "$STORE_STATUS_FILE" "$ORCH_STATUS_FILE" "$ORCH_SUPERVISOR_STATUS_FILE" \
+    "$ORCH_SUPERVISOR_STATUS_FILE.tmp.*" state-store.id \
+    "$STORE_PID_FILE" "$STORE_PID_FILE.tmp.*" "$ORCH_SUPERVISOR_PID_FILE" "$ORCH_SUPERVISOR_PID_FILE.tmp.*" \
+    "$STORE_LOG" "$STORE_LOG.[0-9]*" "$ORCH_LOG" "$ORCH_LOG.[0-9]*" \
+    "$ORCH_SUPERVISOR_LOG" "$ORCH_SUPERVISOR_LOG.[0-9]*" secrets/api-token secrets/fence-reconciler-token <<'PY' || exit 1
+import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file, private_directory
+
+try:
+    for directory in ("state", "secrets", "artifacts", "logs"):
+        try:
+            with private_directory(Path(directory), create=directory == "logs"):
+                pass
+        except FileNotFoundError:
+            continue
+    for pattern in sys.argv[1:]:
+        paths = Path(".").glob(pattern) if "*" in pattern else (Path(pattern),)
+        for path in paths:
+            try:
+                with launcher_file(path):
+                    pass
+            except FileNotFoundError:
+                # Another launcher can atomically publish or rotate metadata.
+                continue
+except OSError as exc:
+    sys.exit(f"ERROR: inspect the launcher entry before retrying: {exc}")
+PY
 
 validate_launch_settings() {
     [[ "$LOG_MAX_BYTES" =~ ^[1-9][0-9]*$ ]] || {
@@ -171,12 +246,15 @@ PY
 read_port() {
     python3 - "$CONFIG" <<'PY'
 import json
+import os
 import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file
 
 try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
+    with launcher_file(Path(sys.argv[1])) as fd, os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
         print(json.load(handle).get("state_store", {}).get("port", 8090))
-except (OSError, json.JSONDecodeError, TypeError):
+except (FileNotFoundError, json.JSONDecodeError, TypeError):
     print(8090)
 PY
 }
@@ -187,11 +265,13 @@ import json
 import math
 import os
 import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file
 
 try:
-    with open(sys.argv[1], encoding="utf-8") as handle:
+    with launcher_file(Path(sys.argv[1])) as fd, os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
         config = json.load(handle)
-except (OSError, json.JSONDecodeError, TypeError):
+except (FileNotFoundError, json.JSONDecodeError, TypeError):
     config = {}
 lease = config.get("orchestrator_lease", {}) if isinstance(config, dict) else {}
 if not isinstance(lease, dict):
@@ -239,19 +319,23 @@ initialize_launch_settings() {
 }
 
 validate_application_config() {
-    python3 <<'PY'
+    AGENTIC_PERF_HOME=. python3 <<'PY'
+import os
 import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file
 
 from orchestrator.config import ConfigFileError, OrchestratorConfig, _load_config_file
 from state_store.config import validate_runtime_config
 
 try:
-    config = _load_config_file(strict=True)
+    with launcher_file(Path("config.json")) as fd, os.fdopen(fd, encoding="utf-8", closefd=False) as handle:
+        config = _load_config_file(strict=True, stream=handle)
     validate_runtime_config(config)
     # Constructing the read-only config object applies the same lease and
     # state-store parsing that the orchestrator uses at startup.
     OrchestratorConfig(raw_config=config)
-except ConfigFileError as exc:
+except (OSError, ConfigFileError) as exc:
     print(f"ERROR: invalid application configuration: {exc}", file=sys.stderr)
     raise SystemExit(1)
 except Exception:
@@ -411,8 +495,13 @@ supervisor_owner_valid() {
     local pid="$1" cmd
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     process_alive "$pid" || return 1
-    [ "$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)" = "$REPO_DIR" ] || return 1
     cmd="$(process_cmdline "$pid")"
+    if [[ "/proc/$pid/cwd" -ef . ]]; then
+        [[ "$cmd" == *"$SCRIPT_DIR/start-bg.sh __supervise-orchestrator"* ]]
+        return
+    fi
+    # Supervisors started before home pinning ran from the checkout.
+    [[ "/proc/$pid/cwd" -ef "$REPO_DIR" ]] || return 1
     [[ "$cmd" == *"start-bg.sh __supervise-orchestrator"* ]]
 }
 
@@ -479,17 +568,39 @@ write_pid_file() {
 }
 
 read_api_token() {
-    local token="${AGENTIC_PERF_API_TOKEN:-}"
-    [ -f "$AP_HOME/secrets/api-token" ] && token="$(tr -d '\n' < "$AP_HOME/secrets/api-token")"
-    printf '%s' "$token"
+    token="${AGENTIC_PERF_API_TOKEN:-}"
+    if [ -z "$token" ]; then
+        local directory="${AGENTIC_PERF_SECRETS:-$AP_HOME/secrets}"
+        [[ "$directory" == /* ]] || directory="$REPO_DIR/$directory"
+        token="$(credential_file read "$directory/api-token")" || return 1
+    fi
+}
+
+prepare_reconciler_token() {
+    local path="secrets/fence-reconciler-token" token
+    store_reconciler_token="$env_reconciler_token"
+    if [ -z "$store_reconciler_token" ]; then
+        store_reconciler_token="$(credential_file create "$path")" || return 1
+    fi
+    read_api_token || return 1
+    if [ -z "$store_reconciler_token" ] || [ "$store_reconciler_token" = "$token" ]; then
+        error "set AGENTIC_PERF_FENCE_RECONCILER_TOKEN or $path to a nonempty secret distinct from the API token"
+        return 1
+    fi
+}
+
+store_get() {
+    local token
+    read_api_token || return 1
+    [[ "$token" != *$'\n'* && "$token" != *$'\r'* ]] || return 1
+    curl -fsS --max-time 1 -H @- "http://localhost:$STORE_PORT/api/v1/$1" \
+        <<< "Authorization: Bearer $token" 2>/dev/null
 }
 
 endpoint_identity() {
-    local response token local_id remote_id
-    token="$(read_api_token)"
-    response="$(curl -fsS --max-time 1 -H "Authorization: Bearer $token" \
-        "http://localhost:$STORE_PORT/api/v1/diagnostics" 2>/dev/null)" || return 1
-    local_id="$(tr -d '\n' < "$AP_HOME/state-store.id" 2>/dev/null || true)"
+    local response local_id remote_id
+    response="$(store_get diagnostics)" || return 1
+    local_id="$(tr -d '\n' < state-store.id 2>/dev/null || true)"
     remote_id="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("store_id", ""))' "$response" 2>/dev/null || true)"
     if [ -n "$remote_id" ] && [ "$remote_id" = "$local_id" ]; then
         printf '%s' this-store
@@ -612,14 +723,9 @@ orchestrator_process_start_id() {
 }
 
 orchestrator_lease_owner_valid() {
-    local pid="$1" token expected_start_id
+    local pid="$1" expected_start_id
     expected_start_id="$(orchestrator_process_start_id "$pid")" || return 1
-    token="$(read_api_token)"
-    [[ "$token" != *$'\n'* && "$token" != *$'\r'* ]] || return 1
-    token="$(printf '%s' "$token" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
-    printf 'header = "Authorization: Bearer %s"\n' "$token" \
-        | curl -fsS --max-time 1 --config - \
-            "http://localhost:$STORE_PORT/api/v1/control/orchestrator-lease" 2>/dev/null \
+    store_get control/orchestrator-lease \
         | python3 -c '
 import json
 import sys
@@ -850,6 +956,13 @@ stop_store() {
     rm -f "$STORE_PID_FILE"
 }
 
+# Redirect logs in the launcher before changing to the cwd used to identify services.
+launch_service() {
+    AGENTIC_PERF_HOME="$(pwd -P)" || exit 1
+    cd -- "$REPO_DIR" || exit 1
+    exec nohup "$@"
+}
+
 start_store() {
     local pid="" expected=""
     if lock_is_held "$STORE_LOCK"; then
@@ -891,7 +1004,7 @@ start_store() {
     echo "Starting state store on port $STORE_PORT..."
     rm -f "$STORE_STATUS_FILE"
     rotate_log "$STORE_LOG"
-    STORE_PORT="$STORE_PORT" nohup python3 -m uvicorn state_store.main:app \
+    AGENTIC_PERF_FENCE_RECONCILER_TOKEN="$store_reconciler_token" STORE_PORT="$STORE_PORT" launch_service python3 -m uvicorn state_store.main:app \
         --host 0.0.0.0 --port "$STORE_PORT" --log-level warning > "$STORE_LOG" 2>&1 &
     pid=$!
     write_pid_file "$STORE_PID_FILE" "$pid"
@@ -989,7 +1102,7 @@ start_orchestrator() {
         echo "Starting orchestrator..."
         rm -f "$ORCH_STATUS_FILE"
         rotate_log "$ORCH_LOG"
-        nohup python3 -m orchestrator.main > "$ORCH_LOG" 2>&1 &
+        launch_service python3 -m orchestrator.main > "$ORCH_LOG" 2>&1 &
         pid=$!
         for attempt in 1 2 3 4 5; do
             pid_start_identity="$(process_start_identity "$pid")"
@@ -1061,7 +1174,7 @@ start_orchestrator_supervisor() {
     START_BG_RESTART_BACKOFF_MAX="$RESTART_BACKOFF_MAX" \
     START_BG_RESTART_STABLE_SECONDS="$RESTART_STABLE_SECONDS" \
     START_BG_CRASH_LOOP_THRESHOLD="$CRASH_LOOP_THRESHOLD" \
-        nohup bash "$SCRIPT_DIR/start-bg.sh" __supervise-orchestrator \
+        AGENTIC_PERF_HOME="$(pwd -P)" nohup bash "$SCRIPT_DIR/start-bg.sh" __supervise-orchestrator \
         >> "$ORCH_SUPERVISOR_LOG" 2>&1 &
     local launched=$!
     pid=$launched
@@ -1200,7 +1313,7 @@ cmd_supervise_orchestrator() {
             "starting orchestrator (restart failure count: $failures)"
         # The child must not inherit the supervisor lock; otherwise a crashed
         # supervisor cannot be replaced while that child remains alive.
-        nohup python3 -m orchestrator.main > "$ORCH_LOG" 2>&1 {supervisor_fd}>&- &
+        launch_service python3 -m orchestrator.main > "$ORCH_LOG" 2>&1 {supervisor_fd}>&- &
         child=$!
         if [ "$stopping" -ne 0 ]; then
             kill -TERM "$child" 2>/dev/null || true
@@ -1251,17 +1364,32 @@ cmd_supervise_orchestrator() {
 }
 
 acquire_lifecycle_lock() {
-    exec {launch_fd}>"$LAUNCH_LOCK"
-    flock -n "$launch_fd" || {
-        exec {launch_fd}>&-
-        error "another start-bg.sh invocation is starting or stopping $AP_HOME"
-        return 1
-    }
+    # The coprocess owns the checked descriptor. Its stdin closes when the
+    # launcher exits, including on signals. Service processes do not inherit it.
+    coproc LIFECYCLE { exec python3 -c '
+import fcntl
+import sys
+from pathlib import Path
+from providers.execution.filesystem import launcher_file
+
+try:
+    with launcher_file(Path(sys.argv[1]), lock=True) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print("locked", flush=True)
+        sys.stdin.buffer.read(1)
+except BlockingIOError:
+    sys.exit(f"ERROR: another start-bg.sh invocation is starting or stopping {Path.cwd()}")
+except OSError as exc:
+    sys.exit(f"ERROR: {exc}")
+' "$LAUNCH_LOCK"; }
+    lock_pid=$LIFECYCLE_PID
+    local reply
+    read -r reply <&"${LIFECYCLE[0]}" && [[ "$reply" == locked ]]
 }
 
 release_lifecycle_lock() {
-    flock -u "$launch_fd" || true
-    exec {launch_fd}>&-
+    printf '\n' >&"${LIFECYCLE[1]}"
+    wait "$lock_pid"
 }
 
 prepare_start() {
@@ -1269,6 +1397,7 @@ prepare_start() {
     validate_launch_settings || return $?
     [ -f "$CONFIG" ] || { error "config file not found: $CONFIG"; return 1; }
     validate_application_config || return $?
+    prepare_reconciler_token || return $?
 }
 
 cmd_start_locked() {
@@ -1296,10 +1425,9 @@ cmd_start_locked() {
 }
 
 cmd_start() {
-    prepare_start || return $?
     acquire_lifecycle_lock || return 1
     local status=0
-    cmd_start_locked || status=$?
+    prepare_start && cmd_start_locked || status=$?
     release_lifecycle_lock
     return "$status"
 }

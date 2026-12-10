@@ -21,6 +21,7 @@ import logging
 from collections.abc import MutableMapping
 from typing import Any
 
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.execution import AuditedAsyncHTTPClient
 from providers.image_build.base import BuildResult, BuildSpec
@@ -146,7 +147,7 @@ class ImageBuilderAgent:
     async def _build(self, ticket_id: str) -> None:
         ticket = await self._get_ticket(ticket_id)
         cf = ticket.get("custom_fields", {})
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         image_build = cf.get("image_build", {})
 
         if not image_build:

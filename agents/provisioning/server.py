@@ -118,6 +118,7 @@ from agents.skill_gateway import (
 from agents.tool_ownership import selected_harness_from_ticket
 from providers import package_policy
 from providers.crucible_identity import crucible_identity_probe_command
+from providers.directives import ticket_directives
 from providers.llm.base import ToolDefinition
 from providers.redaction import get_shared_redactor
 from providers.rhel_kernel import KernelSpec
@@ -2187,12 +2188,8 @@ async def ensure_prerequisites(
     """
     await _ensure_init()
     custom_fields = _call_fields()
-    directives = custom_fields.get("directives", {})
-    endpoint_type = (
-        directives.get("endpoint_type", "remotehosts")
-        if isinstance(directives, dict)
-        else "remotehosts"
-    )
+    directives = ticket_directives(custom_fields)
+    endpoint_type = directives.get("endpoint_type", "remotehosts")
     if endpoint_type not in {"remotehosts", "kube"}:
         return json.dumps({"error": "endpoint_type must be 'remotehosts' or 'kube'."})
     extras = extra_packages or []
@@ -8729,10 +8726,9 @@ async def prepare_kernel_change(
         actions_list,
         inventories,
         addresses=ctx["addresses"],
-        reboot_policy=ctx["ticket"]
-        .get("custom_fields", {})
-        .get("directives", {})
-        .get("kernel_reboot_policy", "always"),
+        reboot_policy=ticket_directives(ctx["ticket"].get("custom_fields", {})).get(
+            "kernel_reboot_policy", "always"
+        ),
     )
     await write_intent(ctx["ticket_id"], intent)
 
@@ -9311,7 +9307,7 @@ async def reboot_hosts_and_verify(
     transition = read_transition(cf, step_id)
     from providers.rhel_kernel import host_reboot_pending
 
-    policy = cf.get("directives", {}).get("kernel_reboot_policy", "always")
+    policy = ticket_directives(cf).get("kernel_reboot_policy", "always")
     if policy not in ("always", "if_needed"):
         return json.dumps(
             {"status": "rejected", "reason_code": "invalid_reboot_policy"}
@@ -9678,7 +9674,7 @@ async def verify_kernel_state(
         )
     from providers.rhel_kernel import host_reboot_pending
 
-    policy = cf.get("directives", {}).get("kernel_reboot_policy", "always")
+    policy = ticket_directives(cf).get("kernel_reboot_policy", "always")
     if policy not in ("always", "if_needed"):
         return json.dumps(
             {"status": "rejected", "reason_code": "invalid_reboot_policy"}
@@ -9921,9 +9917,7 @@ async def _write_repo_cleanup_checkpoint(
             hosts,
             intent_id=None,
             approval_request_id=None,
-            reboot_policy=(cf.get("directives") or {}).get(
-                "kernel_reboot_policy", "always"
-            ),
+            reboot_policy=ticket_directives(cf).get("kernel_reboot_policy", "always"),
         )
         transition["addresses"] = dict(addresses)
         transition["requested_hosts"] = sorted(hosts)

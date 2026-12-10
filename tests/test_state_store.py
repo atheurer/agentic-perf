@@ -13,7 +13,11 @@ from state_store.store import TicketStore
 
 @pytest.fixture
 def store(tmp_path):
-    return TicketStore(persist_dir=tmp_path)
+    from state_store.audit import AuditLog
+
+    return TicketStore(
+        persist_dir=tmp_path, audit_log=AuditLog(tmp_path / "audit.jsonl")
+    )
 
 
 @pytest.fixture
@@ -334,4 +338,373 @@ def test_harness_installs_api_service_only_and_records(tmp_path):
             "10.0.0.1"
         ]["harness"]
         == "uperf"
+    )
+
+
+def test_launch_fence_binds_and_protects_key_policy(store: TicketStore) -> None:
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+    from state_store.store import HostBindingsChangedError
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="key fence",
+            description="test",
+            custom_fields={"directives": {"ssh_key_management": "allow"}},
+        )
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id,
+        bindings,
+        {},
+        source="ticket_allocation",
+        actor="service",
+    )
+    with pytest.raises(HostBindingsChangedError, match="SSH key policy"):
+        store.claim_host_bindings_launch_fence(
+            ticket.id,
+            launch_id="launch-key",
+            validation_id="val-key",
+            expected_fingerprint=host_bindings_fingerprint(bindings),
+            expected_directives_fingerprint=ssh_key_policy_fingerprint(
+                {"directives": {"ssh_key_management": "no_changes"}}
+            ),
+        )
+
+    current = store.get_ticket(ticket.id)
+    store.claim_host_bindings_launch_fence(
+        ticket.id,
+        launch_id="launch-key",
+        validation_id="val-key",
+        expected_fingerprint=host_bindings_fingerprint(bindings),
+        expected_directives_fingerprint=ssh_key_policy_fingerprint(
+            current.custom_fields
+        ),
+    )
+    with pytest.raises(ValueError, match="cannot be narrowed"):
+        store.update_fields(
+            ticket.id, {"directives": {"ssh_key_management": "no_changes"}}
+        )
+    assert store.get_ticket(ticket.id).custom_fields["directives"] == {
+        "ssh_key_management": "allow"
+    }
+
+
+def test_generic_directive_replacement_cannot_relax_key_policy(
+    store: TicketStore,
+) -> None:
+    from state_store.models import CreateTicketRequest
+
+    restricted = {"ssh_key_management": "no_changes"}
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="key policy",
+            description="test",
+            custom_fields={"directives": restricted},
+        )
+    )
+    for replacement in ({"ssh_key_management": "allow"}, {}, None, [], "allow"):
+        with pytest.raises(ValueError):
+            store.update_fields(ticket.id, {"directives": replacement})
+        assert store.get_ticket(ticket.id).custom_fields["directives"] == restricted
+    retained = {**restricted, "release": "fixture"}
+    assert (
+        store.update_fields(ticket.id, {"directives": retained}).custom_fields[
+            "directives"
+        ]
+        == retained
+    )
+
+
+@pytest.mark.parametrize("malformed", [[], "allow", 7])
+def test_create_ticket_rejects_malformed_directives(
+    store: TicketStore, malformed: object
+) -> None:
+    """The store boundary rejects non-object directives (webhook path)."""
+    from state_store.models import CreateTicketRequest
+
+    with pytest.raises(ValueError, match="directives must be a JSON object or null"):
+        store.create_ticket(
+            CreateTicketRequest(
+                summary="malformed directives",
+                description="test",
+                custom_fields={"directives": malformed},
+            )
+        )
+
+
+def test_create_ticket_stores_explicit_null_directives_as_absence(
+    store: TicketStore,
+) -> None:
+    from providers.directives import restricts_ssh_keys
+    from state_store.models import CreateTicketRequest
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="null directives",
+            description="test",
+            custom_fields={"directives": None},
+        )
+    )
+    assert "directives" not in ticket.custom_fields
+    assert not restricts_ssh_keys(ticket.custom_fields)
+
+
+def test_launch_fence_claim_requires_directives_fingerprint(
+    store: TicketStore,
+) -> None:
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(summary="fingerprint required", description="test")
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id, bindings, {}, source="ticket_allocation", actor="service"
+    )
+    with pytest.raises(ValueError, match="SSH key policy fingerprint"):
+        store.claim_host_bindings_launch_fence(
+            ticket.id,
+            launch_id="launch-no-fingerprint",
+            validation_id="val-no-fingerprint",
+            expected_fingerprint=host_bindings_fingerprint(bindings),
+        )
+    assert "host_bindings_launch_fence" not in store.get_ticket(ticket.id).custom_fields
+
+
+def test_null_directives_cannot_drop_package_restriction(store: TicketStore) -> None:
+    from state_store.models import CreateTicketRequest
+
+    restricted = {"package_mutation": {"controller": "read_only"}}
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="package policy",
+            description="test",
+            custom_fields={"directives": restricted},
+        )
+    )
+    with pytest.raises(ValueError, match="package_mutation"):
+        store.update_fields(ticket.id, {"directives": None})
+    assert store.get_ticket(ticket.id).custom_fields["directives"] == restricted
+
+
+def test_legacy_null_directives_do_not_break_kernel_policy_reads() -> None:
+    from state_store.models import Ticket
+    from state_store.store import _kernel_reboot_policy
+
+    legacy = Ticket(id="PERF-LEGACY", summary="legacy", description="test")
+    legacy.custom_fields["directives"] = None
+
+    assert _kernel_reboot_policy(legacy) == "always"
+
+
+def test_non_crucible_launch_fence_refuses_narrowing_patch(
+    store: TicketStore,
+) -> None:
+    """A held non-Crucible launch fence blocks a narrowing ssh_key PATCH."""
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+
+    initial = {
+        "harness": "ioscale",
+        "ssh_key_management": "allow",
+    }
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="non-crucible fence",
+            description="test",
+            custom_fields={"directives": initial},
+        )
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id, bindings, {}, source="ticket_allocation", actor="service"
+    )
+    store.claim_host_bindings_launch_fence(
+        ticket.id,
+        launch_id="launch-ioscale",
+        claim_token="owner",
+        validation_id="ioscale-run",
+        expected_fingerprint=host_bindings_fingerprint(bindings),
+        expected_directives_fingerprint=ssh_key_policy_fingerprint(
+            {"directives": initial}
+        ),
+    )
+
+    with pytest.raises(ValueError, match="cannot be narrowed"):
+        store.update_fields(
+            ticket.id,
+            {
+                "directives": {
+                    "harness": "ioscale",
+                    "ssh_key_management": "no_changes",
+                }
+            },
+        )
+    fenced = store.get_ticket(ticket.id)
+    assert fenced.custom_fields["directives"] == initial
+    assert (
+        fenced.custom_fields["host_bindings_launch_fence"]["launch_id"]
+        == "launch-ioscale"
+    )
+
+    store.release_host_bindings_launch_fence(
+        ticket.id, launch_id="launch-ioscale", claim_token="owner"
+    )
+
+
+def test_fenced_narrowing_patch_returns_409(tmp_path):
+    """A narrowing PATCH under a held fence is a conflict, not a schema error."""
+    from fastapi.testclient import TestClient
+
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.auth import make_auth_dependency
+    from state_store.identity import UserStore
+    from state_store.main import create_app, mount_routers
+    from state_store.models import CreateTicketRequest
+    from state_store.store import TicketStore
+
+    application = create_app(initialize_immediately=True)
+    application.state.store = TicketStore(persist_dir=tmp_path)
+    token = application.state.api_token
+    users = UserStore(persist_path=tmp_path / "users.json")
+    application.state.multi_user = True
+    application.state.user_store = users
+    auth = make_auth_dependency(
+        token, multi_user=True, user_store=users, token_ttl_days=0
+    )
+    application.state.auth_dependency = auth
+    application.router.routes.clear()
+    mount_routers(application, auth)
+
+    client = TestClient(application)
+    store = application.state.store
+    initial = {"harness": "ioscale", "ssh_key_management": "allow"}
+    ticket = store.create_ticket(
+        CreateTicketRequest(
+            summary="fenced narrowing",
+            description="test",
+            custom_fields={"directives": initial},
+        )
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id, bindings, {}, source="ticket_allocation", actor="service"
+    )
+    store.claim_host_bindings_launch_fence(
+        ticket.id,
+        launch_id="launch-narrow",
+        validation_id="run-narrow",
+        expected_fingerprint=host_bindings_fingerprint(bindings),
+        expected_directives_fingerprint=ssh_key_policy_fingerprint(
+            {"directives": initial}
+        ),
+    )
+
+    response = client.patch(
+        f"/api/v1/tickets/{ticket.id}/fields",
+        json={
+            "fields": {
+                "directives": {
+                    "harness": "ioscale",
+                    "ssh_key_management": "no_changes",
+                }
+            }
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert "cannot be narrowed" in response.json()["detail"]
+
+
+def test_active_fence_rejects_concurrent_claims_and_allows_attempt_retry(
+    store: TicketStore,
+) -> None:
+    """Only the owning claim sequence may confirm; a concurrent one is 409."""
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+    from state_store.store import HostBindingsChangedError
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(summary="concurrent fence", description="test")
+    )
+    bindings = {"H1": {"host": "controller.example", "roles": ["controller"]}}
+    store.update_host_bindings(
+        ticket.id, bindings, {}, source="ticket_allocation", actor="service"
+    )
+    fingerprint = host_bindings_fingerprint(bindings)
+    directives_fingerprint = ssh_key_policy_fingerprint(
+        store.get_ticket(ticket.id).custom_fields
+    )
+
+    def claim(token: str | None):
+        return store.claim_host_bindings_launch_fence(
+            ticket.id,
+            launch_id="launch-identical",
+            validation_id="val-identical",
+            claim_token=token,
+            expected_fingerprint=fingerprint,
+            expected_directives_fingerprint=directives_fingerprint,
+        )
+
+    import hashlib
+
+    claim("attempt-a")
+    # The same claim sequence may confirm its committed claim after a lost
+    # response; anything else must fail closed while the fence is active.
+    claim("attempt-a")
+    with pytest.raises(HostBindingsChangedError, match="currently fences"):
+        claim("attempt-b")
+    with pytest.raises(HostBindingsChangedError, match="reconcile"):
+        claim(None)
+    assert (
+        store.get_ticket(ticket.id).custom_fields["host_bindings_launch_fence"][
+            "claim_token_digest"
+        ]
+        == hashlib.sha256(b"attempt-a").hexdigest()
+    )
+
+    # Release while a second launch is active, then a new attempt may claim.
+    store.release_host_bindings_launch_fence(
+        ticket.id, launch_id="launch-identical", claim_token="attempt-a"
+    )
+    claim("attempt-c")
+    with pytest.raises(HostBindingsChangedError):
+        claim("attempt-d")
+
+
+def test_owner_release_requires_audit(store, monkeypatch):
+    from providers.directives import ssh_key_policy_fingerprint
+    from providers.host_identity import host_bindings_fingerprint
+    from state_store.models import CreateTicketRequest
+    from state_store.trace_store import TraceStoreWriteError
+
+    ticket = store.create_ticket(
+        CreateTicketRequest(summary="owner release", description="audit unavailable")
+    )
+    store.claim_host_bindings_launch_fence(
+        ticket.id,
+        launch_id="launch",
+        validation_id="val",
+        claim_token="owner",
+        expected_fingerprint=host_bindings_fingerprint({}),
+        expected_directives_fingerprint=ssh_key_policy_fingerprint({}),
+    )
+    monkeypatch.setattr(store, "_audit", None)
+    with pytest.raises(TraceStoreWriteError):
+        store.release_host_bindings_launch_fence(
+            ticket.id, launch_id="launch", claim_token="owner"
+        )
+    assert (
+        store.get_ticket(ticket.id).custom_fields["host_bindings_launch_fence"][
+            "launch_id"
+        ]
+        == "launch"
     )

@@ -35,7 +35,11 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from agents.benchmark.harnesses.boot_time import BootTimeContext, run_boot_time_test
-from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
+from agents.crucible_mcp import (
+    CrucibleMCPAdapter,
+    CrucibleMCPError,
+    supports_no_key_launch,
+)
 from agents.mcp_audit import create_ticket_mcp
 from agents.mcp_client import (
     MCPToolCallError,
@@ -45,6 +49,10 @@ from agents.mcp_client import (
 from agents.requirement_catalog import REQUIREMENT_CLASSES, capability_catalog
 from agents.server_utils import (
     FORBIDDEN_REBOOT_HOSTS,
+    HostBindingsLaunchFenceClaimRejected,
+    HostBindingsLaunchFenceClaimUncertain,
+    HostBindingsLaunchFenceReleaseRejected,
+    HostBindingsLaunchFenceReleaseUncertain,
     _emit_context_audit_event,
     _public_context_result,
     build_crucible_context_gateway,
@@ -56,9 +64,24 @@ from agents.server_utils import (
     crucible_controller_root,
     fetch_ticket,
     is_self_host,
+    launch_fence_claim_uncertain_message,
+    launch_fence_release_guidance,
+    launch_fence_retained_note,
+    launch_operation_identity,
     read_skill_documents,
+    ssh_key_policy_refresh_rejection,
     ticket_controller_host,
+    ticket_launch_fence,
     tool_progress,
+)
+from agents.server_utils import (
+    claim_host_bindings_launch_fence as _shared_claim_host_bindings_launch_fence,
+)
+from agents.server_utils import (
+    host_bindings_launch_fence_id as _shared_host_bindings_launch_fence_id,
+)
+from agents.server_utils import (
+    release_host_bindings_launch_fence as _shared_release_host_bindings_launch_fence,
 )
 from agents.skill_gateway import (
     SKILL_GATEWAY_TOOL_DESCRIPTION,
@@ -88,11 +111,18 @@ from providers.crucible_identity import crucible_identity_probe_command
 from providers.crucible_runs import (
     find_local_crucible_run,
     get_local_crucible_run_summary,
+    observe_crucible_run_keys,
     page_runfile_text,
     read_crucible_runfile,
     validate_crucible_run_path,
 )
 from providers.crucible_service import CrucibleServiceProbe
+from providers.directives import (
+    restricts_ssh_keys,
+    ssh_key_capability_unverified,
+    ssh_key_rejection,
+    ticket_directives,
+)
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
@@ -106,6 +136,7 @@ from providers.skills.crucible import (
     extract_crucible_endpoint_identities,
 )
 from providers.skills.multi import DEFAULT_HARNESS
+from providers.ssh import SSHRemoteOutcomeUncertain, SSHResult
 
 logger = logging.getLogger(__name__)
 
@@ -296,7 +327,7 @@ def _apply_runfile_safety_directives(run_file: dict[str, Any]) -> dict[str, Any]
     forbids host mounts, violates the request just as a populated value would.
     Remove the key rather than relying on the model to infer that distinction.
     """
-    directives = _ticket.get("custom_fields", {}).get("directives", {})
+    directives = ticket_directives(_ticket.get("custom_fields", {}))
     if not isinstance(directives, dict) or not directives.get("no_host_mounts"):
         return run_file
 
@@ -537,28 +568,6 @@ def _ticket_controller_assignment_fingerprint(ticket: dict[str, Any]) -> str:
     return controller_assignment_fingerprint(ticket)
 
 
-class HostBindingsLaunchFenceClaimUncertain(RuntimeError):
-    """The fence claim could not be confirmed after an idempotent retry."""
-
-    def __init__(self, launch_id: str, detail: str):
-        super().__init__(detail)
-        self.launch_id = launch_id
-
-
-class HostBindingsLaunchFenceReleaseUncertain(RuntimeError):
-    """The fence release may have committed, but its response is unconfirmed."""
-
-    def __init__(self, launch_id: str, detail: str):
-        super().__init__(detail)
-        self.launch_id = launch_id
-
-
-def _host_bindings_launch_fence_id(ticket_id: str, execution_id: str) -> str:
-    """Stable launch fence identity so a retry adopts a persisted claim."""
-    name = f"agentic-perf-host-bindings-launch:{ticket_id}:{execution_id}"
-    return f"launch-{uuid.uuid5(uuid.NAMESPACE_URL, name).hex}"
-
-
 async def _refresh_ticket_for_validation(
     ticket: dict[str, Any], *, expected_status: str | None = None
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -665,92 +674,69 @@ async def _current_registry_rejection(
     return None, current
 
 
+def _host_bindings_launch_fence_id(ticket_id: str, execution_id: str) -> str:
+    """Stable launch fence identity for one launch attempt."""
+    return _shared_host_bindings_launch_fence_id(ticket_id, execution_id)
+
+
+def _crucible_launch_operation_id(
+    *,
+    ticket_id: str,
+    record: dict[str, Any],
+    validation_id: str,
+    scoped_intent: str | None = None,
+) -> str:
+    """Derive the Crucible fence identity from the validated launch intent.
+
+    The validated record immutably binds the controller, run command, and
+    runfile; the operation-type discriminator keeps a Crucible launch from
+    ever sharing a fence ID with another kind of launch.
+    """
+    return launch_operation_identity(
+        ticket_id=ticket_id,
+        harness="crucible",
+        operation_type="benchmark-launch",
+        validation_id=validation_id,
+        scoped_intent=scoped_intent,
+        controller=str(record.get("controller") or ""),
+        run_command=str(record.get("run_command") or "crucible run"),
+        run_file=record.get("run_file"),
+        extra={
+            "runfile_fingerprint": str(record.get("runfile_fingerprint") or ""),
+            "params_fingerprint": str(record.get("params_fingerprint") or ""),
+            "execution_plan_fingerprint": str(
+                record.get("execution_plan_fingerprint") or ""
+            ),
+        },
+    )
+
+
 async def _claim_host_bindings_launch_fence(
     ticket_id: str,
     validation_id: str,
     ticket: dict[str, Any],
     launch_id: str,
+    *,
+    claim_token: str | None = None,
 ) -> str | None:
-    """Atomically fence the checked registry snapshot before Crucible start."""
-    from agents.server_utils import ticket_state_headers
-    from providers.execution import AuditedAsyncHTTPClient
-
-    try:
-        fingerprint = _ticket_host_bindings_fingerprint(ticket)
-        assignment_fingerprint = _ticket_controller_assignment_fingerprint(ticket)
-    except ValueError as exc:
-        return str(exc)
-    url = (
-        f"{os.environ.get('STATE_STORE_URL', 'http://localhost:8090')}"
-        f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence"
-    )
-    payload = {
-        "launch_id": launch_id,
-        "validation_id": validation_id,
-        "host_bindings_fingerprint": fingerprint,
-        "controller_assignment_fingerprint": assignment_fingerprint,
-    }
-    last_error: Exception | None = None
-    try:
-        async with AuditedAsyncHTTPClient(
-            timeout=10.0, headers=ticket_state_headers()
-        ) as client:
-            for _attempt in range(2):
-                try:
-                    response = await client.post(url, json=payload)
-                    if response.status_code == 409:
-                        return "Ticket host bindings or controller assignment changed, or another launch owns the fence; revalidate or reconcile before execution."
-                    response.raise_for_status()
-                    return None
-                except Exception as exc:
-                    last_error = exc
-                    logger.warning(
-                        "Launch fence claim attempt failed for %s; retrying the same ID",
-                        launch_id,
-                        exc_info=True,
-                    )
-    except Exception as exc:
-        last_error = exc
-    if last_error is not None and last_error.__traceback__ is not None:
-        logger.error(
-            "Could not confirm Crucible launch fence claim %s",
-            launch_id,
-            exc_info=(type(last_error), last_error, last_error.__traceback__),
-        )
-    else:
-        logger.error("Could not confirm Crucible launch fence claim %s", launch_id)
-    raise HostBindingsLaunchFenceClaimUncertain(
-        launch_id,
-        f"Could not confirm launch fence {launch_id} after retry "
-        f"({type(last_error).__name__ if last_error else 'unknown error'}).",
+    """Claim the shared host-bindings/SSH-policy fence."""
+    return await _shared_claim_host_bindings_launch_fence(
+        ticket_id, validation_id, ticket, launch_id, claim_token=claim_token
     )
 
 
-async def _release_host_bindings_launch_fence(ticket_id: str, launch_id: str) -> None:
+async def _release_host_bindings_launch_fence(
+    ticket_id: str, launch_id: str, *, claim_token: str
+) -> None:
     """Release the exact fence, retrying the same idempotent DELETE once."""
-    from agents.server_utils import ticket_state_headers
-    from providers.execution import AuditedAsyncHTTPClient
+    return await _shared_release_host_bindings_launch_fence(
+        ticket_id, launch_id, claim_token=claim_token
+    )
 
-    url = (
-        f"{os.environ.get('STATE_STORE_URL', 'http://localhost:8090')}"
-        f"/api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}"
-    )
-    last_error: Exception | None = None
-    async with AuditedAsyncHTTPClient(
-        timeout=10.0, headers=ticket_state_headers()
-    ) as client:
-        for _attempt in range(2):
-            try:
-                response = await client.delete(url)
-                response.raise_for_status()
-                return
-            except Exception as exc:
-                last_error = exc
-    raise HostBindingsLaunchFenceReleaseUncertain(
-        launch_id,
-        f"Could not confirm release of launch fence {launch_id} "
-        f"({type(last_error).__name__ if last_error else 'unknown error'}).",
-    )
+
+def _fence_release_guidance(outcome: str, ticket_id: str, launch_id: str) -> str:
+    """Attach reconcile guidance to a result whose fence release is unknown."""
+    return launch_fence_release_guidance(outcome, ticket_id, launch_id)
 
 
 def _execution_plan_fingerprint(cf: dict[str, Any]) -> str:
@@ -1024,18 +1010,27 @@ async def _persist_validated_runfile(
 
 
 _HARNESS_ALLOWED_BINARIES: dict[str, frozenset[str]] = {
-    "crucible": frozenset({"crucible"}),
-    "zathras": frozenset({"burden"}),
+    "crucible": frozenset(
+        {
+            "crucible",
+            "/usr/local/bin/crucible",
+            "/usr/bin/crucible",
+            "/opt/crucible/bin/crucible",
+        }
+    ),
+    "zathras": frozenset({"burden", "/opt/zathras/bin/burden"}),
     "kube-burner": frozenset({"kube-burner"}),
-    "vstorm": frozenset({"vstorm"}),
-    "forge": frozenset({"run_cli"}),
-    "clusterbuster": frozenset({"clusterbuster"}),
-    "k8s-netperf": frozenset({"k8s-netperf"}),
+    "vstorm": frozenset({"vstorm", "/opt/vstorm/vstorm"}),
+    "forge": frozenset({"run_cli", "/opt/forge/bin/run_cli"}),
+    "clusterbuster": frozenset({"clusterbuster", "/opt/clusterbuster/clusterbuster"}),
+    "k8s-netperf": frozenset({"k8s-netperf", "/usr/local/bin/k8s-netperf"}),
 }
 
-_SHELL_INJECTION_RE = re.compile(
-    r";|&&|\|\||`|\$\(|\|",
-)
+# Reject every shell control/grouping/redirection metacharacter, including a
+# single ``&`` (backgrounds the first command and runs the rest) and newlines
+# (start a second command line). The first-token binary allowlist below still
+# applies on top of this check.
+_SHELL_INJECTION_RE = re.compile(r"[;&|<>()`\n\r]|\$\(")
 
 
 def _validate_run_command(
@@ -1053,15 +1048,9 @@ def _validate_run_command(
     try:
         tokens = shlex.split(run_command)
     except ValueError:
-        tokens = run_command.split()
+        return False, "run_command is malformed"
 
-    binary = ""
-    for token in tokens:
-        if "=" in token and not token.startswith("-"):
-            continue
-        binary = Path(token).name
-        break
-
+    binary = tokens[0] if tokens else ""
     if not binary:
         return False, "run_command is empty after parsing"
 
@@ -1072,6 +1061,60 @@ def _validate_run_command(
         )
 
     return True, "OK"
+
+
+async def _ssh_key_preflight(restricted: bool, harness: str) -> dict[str, str] | None:
+    if not restricted:
+        return None
+    if harness == "crucible":
+        if _crucible_mcp is None:
+            # Without an MCP adapter we cannot observe or enforce the
+            # controller's no-key contract for this validation. This is a
+            # controller capability gap, not a reason to relax the directive.
+            return ssh_key_capability_unverified(harness)
+        try:
+            await _crucible_mcp.health_check()
+        except Exception:
+            logger.warning(
+                "Could not verify Crucible SSH key management capability",
+                exc_info=True,
+            )
+            return ssh_key_capability_unverified(harness)
+        if supports_no_key_launch(_crucible_mcp.contract_info):
+            return None
+        return ssh_key_rejection(
+            harness,
+            "The controller has no verified no-key launch mode. Legacy Crucible generates a run key pair and temporarily appends the public key to controller authorized_keys.",
+        )
+    return ssh_key_rejection(harness)
+
+
+async def _crucible_no_key_capability_rejection() -> dict[str, Any] | None:
+    """Re-probe the live controller immediately before each ``start_run``.
+
+    The preflight result can be based on a cached contract snapshot. A
+    controller downgrade between planning and launch must fail closed rather
+    than allow a legacy key-generating run under ``no_changes``.
+    """
+    if _crucible_mcp is None:
+        return ssh_key_capability_unverified("crucible")
+    try:
+        await _crucible_mcp.health_check()
+    except Exception:
+        logger.warning(
+            "Could not re-verify Crucible SSH key management capability "
+            "immediately before start_run",
+            exc_info=True,
+        )
+        return ssh_key_capability_unverified("crucible")
+    if supports_no_key_launch(_crucible_mcp.contract_info):
+        return None
+    return ssh_key_rejection(
+        "crucible",
+        "The controller no longer advertises a verified no-key launch mode; "
+        "start_run was not called because it could generate or authorize an "
+        "SSH key.",
+    )
 
 
 async def _crucible_identity_preflight(controller: str) -> dict | None:
@@ -3701,7 +3744,7 @@ async def _ticket_snapshot_and_harness() -> tuple[dict[str, Any], str]:
     once initialized, the provider's configured default_harness is honored.
     """
     ticket = _ticket
-    if not ticket:
+    if os.environ.get("TICKET_ID") or not ticket:
         ticket = await fetch_ticket()
     default_harness = getattr(_skill_provider, "default_harness", DEFAULT_HARNESS)
     if not isinstance(default_harness, str) or not default_harness.strip():
@@ -3769,7 +3812,25 @@ async def setup_passwordless_ssh(
                 ),
             }
         )
+    if restricts_ssh_keys((ticket or {}).get("custom_fields", {})):
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "ssh_key_management_restricted",
+                "message": "The ticket prohibits copying or authorizing SSH keys.",
+            }
+        )
     await _ensure_init(prefetched_ticket=ticket)
+    key_restricted_behavior = (
+        "The ticket now prohibits copying or authorizing SSH keys; no target "
+        "authorized_keys file was changed."
+    )
+    if refusal := await ssh_key_policy_refresh_rejection(
+        harness,
+        fallback_ticket=ticket,
+        behavior=key_restricted_behavior,
+    ):
+        return json.dumps(refusal)
     user = ssh_user
     ssh_hosts = target_ssh_hosts or targets
     if len(ssh_hosts) != len(targets):
@@ -3837,37 +3898,146 @@ async def setup_passwordless_ssh(
             }
         )
 
-    inject_command = _authorized_keys_append_command(pubkey, user)
-    for target, ssh_host in inaccessible:
-        inject = await _ssh.run(ssh_host, inject_command)
-        if inject.exit_code != 0:
-            results[target] = {
-                "status": "failed",
-                "reason_code": "authorization_append_failed",
-                "message": inject.stderr,
-            }
-            continue
+    if refusal := await ssh_key_policy_refresh_rejection(
+        harness,
+        fallback_ticket=ticket,
+        behavior=key_restricted_behavior,
+    ):
+        return json.dumps(refusal)
 
-        verify = await _ssh.run(
-            source,
-            f"ssh -o ConnectTimeout=5 -o BatchMode=yes "
-            f"-o StrictHostKeyChecking=accept-new "
-            f"{shlex.quote(f'{user}@{target}')} hostname",
-        )
-        results[target] = {
-            "status": "configured" if verify.exit_code == 0 else "failed",
-            "hostname": verify.stdout.strip() if verify.exit_code == 0 else "",
-            "message": verify.stderr if verify.exit_code != 0 else "",
-        }
-
-    status = _aggregate_setup_status(results)
-    return json.dumps(
-        {
-            "status": status,
-            "results": results,
-            "message": _setup_status_message(status),
-        }
+    fence_ticket_id = str(
+        (ticket or {}).get("id") or os.environ.get("TICKET_ID", "") or ""
     )
+    inject_command = _authorized_keys_append_command(pubkey, user)
+    fence_operation_id = launch_operation_identity(
+        ticket_id=fence_ticket_id,
+        harness=harness,
+        operation_type="setup-passwordless",
+        controller=source,
+        run_command=inject_command,
+        source_key_digest=hashlib.sha256(pubkey.encode()).hexdigest(),
+        extra={
+            "source": source,
+            "targets": list(targets),
+            "ssh_hosts": list(ssh_hosts),
+            "user": user,
+        },
+    )
+    try:
+        async with ticket_launch_fence(
+            ticket,
+            operation_id=fence_operation_id,
+            harness=harness,
+            ticket_id=fence_ticket_id or None,
+            validation_id=fence_operation_id,
+            claim=_claim_host_bindings_launch_fence,
+            release=_release_host_bindings_launch_fence,
+            retain_on_error=SSHRemoteOutcomeUncertain.requires_reconciliation,
+        ) as fence:
+            for target, ssh_host in inaccessible:
+                if refusal := await ssh_key_policy_refresh_rejection(
+                    harness,
+                    fallback_ticket=ticket,
+                    behavior=key_restricted_behavior,
+                ):
+                    payload = dict(refusal)
+                    if results:
+                        payload["results"] = results
+                    return json.dumps(payload)
+                inject = await _ssh.run_with_progress(
+                    ssh_host,
+                    inject_command,
+                    poll_interval=1,
+                    timeout=300,
+                    mutating=True,
+                )
+                if inject.exit_code != 0:
+                    results[target] = {
+                        "status": "failed",
+                        "reason_code": "authorization_append_failed",
+                        "message": inject.stderr or inject.stdout,
+                    }
+                    continue
+
+                verify = await _ssh.run(
+                    source,
+                    f"ssh -o ConnectTimeout=5 -o BatchMode=yes "
+                    f"-o StrictHostKeyChecking=accept-new "
+                    f"{shlex.quote(f'{user}@{target}')} hostname",
+                )
+                results[target] = {
+                    "status": "configured" if verify.exit_code == 0 else "failed",
+                    "hostname": verify.stdout.strip() if verify.exit_code == 0 else "",
+                    "message": verify.stderr if verify.exit_code != 0 else "",
+                }
+
+            status = _aggregate_setup_status(results)
+            return json.dumps(
+                {
+                    "status": status,
+                    "results": results,
+                    "message": _setup_status_message(status),
+                }
+            )
+    except SSHRemoteOutcomeUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "results": results,
+                "pending_target": target,
+                "pending_ssh_host": ssh_host,
+                "remote_pid": exc.pid,
+                "remote_run_dir": exc.run_dir,
+                "launch_fence_id": fence.launch_id,
+                "message": launch_fence_retained_note(
+                    fence.ticket_id, fence.launch_id, "SSH"
+                )
+                if fence.launch_id
+                else str(exc),
+            }
+        )
+    except HostBindingsLaunchFenceClaimRejected as exc:
+        payload: dict[str, Any] = {
+            "status": "rejected",
+            "reason_code": "host_bindings_launch_fence_failed",
+            "message": str(exc),
+        }
+        if exc.launch_id:
+            payload["launch_fence_id"] = exc.launch_id
+        return json.dumps(payload)
+    except HostBindingsLaunchFenceClaimUncertain as exc:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                "launch_fence_id": exc.launch_id,
+                "message": launch_fence_claim_uncertain_message(
+                    fence_ticket_id, exc.launch_id
+                ),
+            }
+        )
+    except HostBindingsLaunchFenceReleaseRejected as exc:
+        return json.dumps(
+            {"status": "indeterminate", "results": results, **exc.details()}
+        )
+    except HostBindingsLaunchFenceReleaseUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "reason_code": "host_bindings_launch_fence_release_uncertain",
+                "launch_fence_id": exc.launch_id,
+                "launch_fence_cleanup": "unconfirmed",
+                "results": results,
+                "message": (
+                    "SSH key authorization may have completed, but launch fence "
+                    f"{exc.launch_id} could not be confirmed released. Verify no "
+                    "other launch is running, then POST "
+                    f"/api/v1/tickets/{fence_ticket_id}/host-bindings/"
+                    f"launch-fence/{exc.launch_id}/reconcile-release with a "
+                    "resolution and reference."
+                ),
+            }
+        )
 
 
 async def _autoconsume_runfile_approval(
@@ -3899,7 +4069,7 @@ async def _autoconsume_runfile_approval(
     ticket_id = ticket.get("id") or os.environ.get("TICKET_ID", "")
     if not ticket_id:
         return {"status": "not_eligible"}
-    directives = (ticket.get("custom_fields") or {}).get("directives") or {}
+    directives = ticket_directives(ticket.get("custom_fields"))
     if directives.get("user_pre_run_approval") is not False:
         return {"status": "not_eligible"}
 
@@ -4733,7 +4903,10 @@ async def execute_benchmark(
         approvals = validation_approvals(fields, validation_id)
     except MalformedApprovalEnvelopeError:
         return json.dumps({"status": "rejected", "reason_code": "malformed_approval"})
-    automatic = (fields.get("directives") or {}).get("user_pre_run_approval") is False
+    directives = fields.get("directives")
+    automatic = isinstance(directives, dict) and (
+        directives.get("user_pre_run_approval") is False
+    )
     automatic_attempt_no = 1
     if approval_request_id:
         approval = approvals.get(approval_request_id, {})
@@ -4860,6 +5033,26 @@ async def execute_benchmark(
         if replay_payload is not None:
             return replay_payload
 
+    require_no_keys = restricts_ssh_keys(fields)
+    if (
+        require_no_keys
+        and harness_name == "crucible"
+        and isinstance(_crucible_mcp, CrucibleMCPAdapter)
+    ):
+        binding_error = await _rebind_crucible_adapter(
+            controller, str(active_check.get("id") or os.environ.get("TICKET_ID", ""))
+        )
+        if binding_error:
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "controller_mcp_binding_failed",
+                    "message": binding_error,
+                }
+            )
+    key_rejection = await _ssh_key_preflight(require_no_keys, harness_name)
+    if key_rejection:
+        return json.dumps(key_rejection)
     run_uuid = uuid.uuid4().hex[:8]
     step_params = plan_step_params(active_check) or {}
     in_workload_group = bool(step_params.get("workload_group"))
@@ -5138,16 +5331,62 @@ async def execute_benchmark(
     operation_record: dict[str, Any] | None = None
     operation_owned = False
     approval_already_consumed = False
+
+    async def refresh_launch_policy() -> tuple[dict | None, dict | None]:
+        nonlocal require_no_keys
+        fallback = (
+            active_check
+            if isinstance(active_check.get("custom_fields"), dict)
+            else (_ticket or {})
+        )
+        if harness_name == "crucible":
+            rejection, ticket = await _current_registry_rejection(record, fallback)
+        else:
+            ticket, rejection = await _refresh_ticket_for_validation(
+                fallback, expected_status="executing_benchmark"
+            )
+        if not rejection and ticket is not None:
+            require_no_keys |= restricts_ssh_keys(ticket.get("custom_fields", {}))
+            if require_no_keys:
+                rejection = await _ssh_key_preflight(require_no_keys, harness_name)
+        return rejection, ticket
+
+    async def prelaunch_policy_rejection() -> str | None:
+        try:
+            rejection, _ = await refresh_launch_policy()
+        except Exception:
+            logger.exception("Could not refresh the ticket before benchmark launch")
+            rejection = {
+                "status": "rejected",
+                "reason_code": "ticket_context_unavailable",
+            }
+        except asyncio.CancelledError:
+            if operation_owned:
+                await asyncio.shield(operation_guard.close())
+            raise
+        if rejection is None:
+            return None
+        if operation_owned:
+            try:
+                await operation_guard.release(operation_record)
+            except Exception:
+                logger.exception("Could not release the prepared benchmark operation")
+            finally:
+                await operation_guard.close()
+        return json.dumps(rejection)
+
     autoapproval_eligible = (
         harness_name == "crucible"
         and bool(active_check.get("id") or os.environ.get("TICKET_ID"))
         and not approval_request_id
-        and ((active_check.get("custom_fields") or {}).get("directives") or {}).get(
-            "user_pre_run_approval"
-        )
-        is False
+        and automatic
     )
     if autoapproval_eligible and validation_id and needs_mint:
+        # Minting an automatic approval is an external side effect. Re-read the
+        # ticket and its key policy immediately before it, so a no_changes
+        # PATCH that landed after the initial preflight stops the launch here.
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         minted = await _autoconsume_runfile_approval(
             active_check,
             validation_id,
@@ -5207,6 +5446,8 @@ async def execute_benchmark(
             harness_name,
             run_command or "crucible run",
         )
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         operation_guard = _validation_operation(
             intent_key, intent_hash, validation_id, record
         )
@@ -5381,6 +5622,11 @@ async def execute_benchmark(
             if operation_record
             else None
         )
+        # Creating and resolving an automatic approval are external side
+        # effects. Re-read the ticket and key policy immediately before them;
+        # a rejection releases the prepared fence via the shared helper.
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         autoapproval = await _autoconsume_runfile_approval(
             active_check, validation_id, persisted_approval_id, automatic_attempt_no
         )
@@ -5540,6 +5786,8 @@ async def execute_benchmark(
                 if persisted_approval_id:
                     approval_already_consumed = await read_consumed(client)
                 if not approval_already_consumed:
+                    if rejection_payload := await prelaunch_policy_rejection():
+                        return rejection_payload
                     try:
                         consumed = await client.post(
                             f"{store_url}/api/v1/tickets/{ticket_id}/approvals/"
@@ -5600,7 +5848,11 @@ async def execute_benchmark(
     # a service that cannot be started fails with the remediation named,
     # instead of an unactionable failure deep in the launch.
     if harness_name == "crucible" and _crucible_mcp is not None:
-        health_error = await _ensure_crucible_mcp_available(allow_start=True)
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
+        health_error = await _ensure_crucible_mcp_available(
+            allow_start=not require_no_keys
+        )
         if health_error is not None:
             # Pre-side-effect rejection: release the prepared operation
             # (non-terminal) so a retry after the service is restored
@@ -5609,1105 +5861,1184 @@ async def execute_benchmark(
                 await operation_guard.close()
             return health_error
 
-    # The validated Crucible path below is the only path with a durable
-    # validation lifecycle and controller-side reconciliation identity.  The
-    # legacy harness branches still perform side effects directly; they are
-    # intentionally not advertised as idempotent until their own validation
-    # records and safe external identity queries exist.  MCP middleware still
-    # prevents duplicate delivery, but cannot safely replay a lost launch.
-    if harness_name == "kube-burner":
-        try:
-            import yaml
+    # Every non-Crucible branch below performs its side effects directly.
+    # The initial preflight ran before several awaits, so re-read the ticket
+    # once here: a no_changes PATCH that landed since must reject the launch
+    # before any branch can interpolate runfile text into a remote command.
+    if harness_name != _CRUCIBLE_TOOL_OWNER:
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
 
-            yaml_dump = yaml.dump
-        except ImportError:
-            yaml_dump = None
-
-        config = run_file.get("config", {})
-        templates = run_file.get("templates", {})
-
-        template_dir = f"/tmp/kb-{run_uuid}"
-        config_path = f"{template_dir}/config.yml"
-
-        await _ssh.run(controller, f"mkdir -p {template_dir}")
-
-        if yaml_dump:
-            config_content = yaml_dump(config, default_flow_style=False)
-        else:
-            config_content = json.dumps(config, indent=2)
-
-        await _ssh.run(
-            controller,
-            f"cat > {config_path} << 'KBEOF'\n{config_content}\nKBEOF",
+    async def kube_mutation(command: str, *, timeout: int = 60) -> SSHResult:
+        return await _ssh.run_with_progress(
+            controller, command, mutating=True, timeout=timeout, poll_interval=1
         )
 
-        for tpl_name, tpl_content in templates.items():
-            tpl_path = f"{template_dir}/{tpl_name}"
+    cleanup_pending: str | None = None
+
+    # Every non-Crucible branch performs its side effects directly and is not
+    # advertised as idempotent: it has no durable validation lifecycle or
+    # controller-side reconciliation identity, and MCP middleware prevents
+    # duplicate delivery but cannot safely replay a lost launch. Fence the
+    # checked host-bindings and SSH-key snapshot for the whole branch: the
+    # state store refuses a narrowing ssh_key_management PATCH while a launch
+    # fence is held, so the branch cannot race a policy change between the
+    # recheck above and its remote side effects. Claim before dispatch and
+    # release on every exit. The per-side-effect rechecks below are defense in
+    # depth for a reader that bypasses the store or observes a stale snapshot.
+    async def _run_non_crucible_branch() -> str:
+        nonlocal cleanup_pending
+        if harness_name == "kube-burner":
+            try:
+                import yaml
+
+                yaml_dump = yaml.dump
+            except ImportError:
+                yaml_dump = None
+
+            config = run_file.get("config", {})
+            templates = run_file.get("templates", {})
+
+            template_dir = f"/tmp/kb-{run_uuid}"
+            config_path = f"{template_dir}/config.yml"
+
+            await _ssh.run(controller, f"mkdir -p {template_dir}")
+
+            if yaml_dump:
+                config_content = yaml_dump(config, default_flow_style=False)
+            else:
+                config_content = json.dumps(config, indent=2)
+
             await _ssh.run(
                 controller,
-                f"cat > {tpl_path} << 'KBEOF'\n{tpl_content}\nKBEOF",
+                f"cat > {config_path} << 'KBEOF'\n{config_content}\nKBEOF",
             )
 
-        kb_cmd = run_command or "kube-burner init"
-        cmd = f"cd {template_dir} && {kb_cmd} -c {config_path} --uuid {run_uuid} 2>&1"
-        logger.info(f"[benchmark] Executing kube-burner: {cmd}")
-        result = await _ssh.run_with_progress(
-            controller,
-            cmd,
-            progress_callback=_benchmark_progress,
-        )
-
-        response = {
-            "status": "completed" if result.exit_code == 0 else "failed",
-            "exit_code": result.exit_code,
-            "run_id": f"kube-burner-{run_uuid}",
-            "harness": "kube-burner",
-            "message": (
-                "Benchmark completed"
-                if result.exit_code == 0
-                else f"Benchmark failed (exit {result.exit_code})"
-            ),
-        }
-        if result.exit_code == 0:
-            response["output"] = (result.stdout or "")[-6000:]
-            local_indexers = [
-                endpoint["indexer"]
-                for endpoint in config.get("metricsEndpoints", [])
-                if isinstance(endpoint, dict)
-                and isinstance(endpoint.get("indexer"), dict)
-                and endpoint["indexer"].get("type") == "local"
-            ]
-            result_directories: list[str] = []
-            for indexer in local_indexers:
-                metrics_directory = indexer.get("metricsDirectory")
-                if not metrics_directory:
-                    metrics_directory = "collected-metrics-{{.UUID}}"
-                metrics_directory = str(metrics_directory).replace(
-                    "{{.UUID}}", run_uuid
-                )
-                result_directory = os.path.normpath(
-                    os.path.join(template_dir, metrics_directory)
-                )
-                if os.path.commonpath([template_dir, result_directory]) == template_dir:
-                    result_directories.append(result_directory)
-
-            response["result_directories"] = result_directories
-            result_files: list[str] = []
-            for result_directory in result_directories:
-                listing = await _ssh.run(
+            for tpl_name, tpl_content in templates.items():
+                tpl_path = f"{template_dir}/{tpl_name}"
+                await _ssh.run(
                     controller,
-                    "find "
-                    f"{shlex.quote(result_directory)} "
-                    "-maxdepth 2 -type f -name '*.json' -printf '%P\\n' "
-                    "2>/dev/null | sort | head -20",
-                    timeout=30,
+                    f"cat > {tpl_path} << 'KBEOF'\n{tpl_content}\nKBEOF",
                 )
-                for relative_path in (listing.stdout or "").splitlines():
-                    if relative_path:
-                        result_files.append(
-                            os.path.join(result_directory, relative_path)
-                        )
-                    if len(result_files) >= 20:
-                        break
-                if len(result_files) >= 20:
-                    break
 
-            response["result_files"] = result_files
-            if result_files:
-                # Keep the model-facing payload bounded; the returned file
-                # list lets the agent retrieve individual artifacts if needed.
-                files_to_read = result_files[:20]
-                read_command = (
-                    "cat -- "
-                    + " ".join(shlex.quote(path) for path in files_to_read)
-                    + " 2>/dev/null | head -c 6000"
-                )
-                metrics_result = await _ssh.run(controller, read_command, timeout=30)
-                metrics_content = metrics_result.stdout or ""
-                if len(files_to_read) == 1 and len(metrics_content) < 6000:
-                    try:
-                        response["result_summary"] = json.loads(metrics_content)
-                    except json.JSONDecodeError:
-                        response["result_summary"] = {
-                            "files": files_to_read,
-                            "content": metrics_content,
-                            "truncated": False,
-                        }
-                else:
-                    response["result_summary"] = {
-                        "files": files_to_read,
-                        "content": metrics_content,
-                        "truncated": len(metrics_content) >= 6000,
-                    }
-            else:
-                response["result_collection"] = {
-                    "status": "empty",
-                    "message": (
-                        "kube-burner exited successfully but no local JSON result "
-                        "files were found in the configured metrics directory"
-                    ),
-                }
-        if result.exit_code != 0:
-            response.update(
-                _truncated_output_guidance(
-                    result.stdout or "",
-                    result.stderr or "",
-                    controller=controller,
-                )
+            kb_cmd = run_command or "kube-burner init"
+            cmd = (
+                f"cd {template_dir} && {kb_cmd} -c {config_path} --uuid {run_uuid} 2>&1"
             )
-        return json.dumps(response)
-
-    if harness_name == "benchmark-runner":
-        env_vars = dict(run_file.get("env_vars", {}))
-        container_image = run_file.get(
-            "container_image", "quay.io/benchmark-runner/benchmark-runner:latest"
-        )
-        artifacts_dir = run_file.get(
-            "artifacts_dir", "/tmp/benchmark-runner-run-artifacts"
-        )
-        kubeconfig_path = run_file.get("kubeconfig_path", "/root/.kube/config")
-
-        if "KUBEADMIN_PASSWORD" not in env_vars:
-            password_path = run_file.get("kubeadmin_password_path", "")
-            if password_path:
-                pw_result = await _ssh.run(
-                    controller, f"cat {password_path} 2>/dev/null"
-                )
-                if pw_result.exit_code == 0 and pw_result.stdout.strip():
-                    env_vars["KUBEADMIN_PASSWORD"] = pw_result.stdout.strip()
-
-        for k, v in env_vars.items():
-            if "\n" in k or "\r" in k or "\n" in v or "\r" in v:
-                return json.dumps(
-                    {
-                        "status": "rejected",
-                        "harness": "benchmark-runner",
-                        "message": (
-                            f"env var {k!r} contains newline/CR — "
-                            "rejected to prevent env-file injection"
-                        ),
-                    }
-                )
-
-        env_tmpdir_result = await _ssh.run(
-            controller,
-            "mktemp -d /tmp/.benchmark-env-XXXXXXXX",
-            timeout=10,
-        )
-        if env_tmpdir_result.exit_code != 0 or not env_tmpdir_result.stdout.strip():
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "harness": "benchmark-runner",
-                    "message": "Failed to create secure env temp dir on controller",
-                }
-            )
-        env_dir = env_tmpdir_result.stdout.strip()
-        env_file_path = f"{env_dir}/env"
-
-        env_file_content = "\n".join(f"{k}={v}" for k, v in env_vars.items())
-        write_result = await _ssh.run(
-            controller,
-            f"cat > {env_file_path} && chmod 600 {env_file_path}",
-            stdin_data=env_file_content.encode(),
-        )
-        if write_result.exit_code != 0:
-            await _ssh.run(controller, f"rm -rf {env_dir}")
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "harness": "benchmark-runner",
-                    "message": "Failed to write env file on controller",
-                }
-            )
-
-        await _ssh.run(controller, f"mkdir -p {artifacts_dir}")
-
-        cmd = (
-            f"podman run --rm --env-file {env_file_path} "
-            f"-v {kubeconfig_path}:/root/.kube/config "
-            f"-v {artifacts_dir}:{artifacts_dir} "
-            f"--privileged "
-            f"{container_image} 2>&1"
-        )
-        logger.info(
-            "[benchmark] Executing benchmark-runner: %s (env-file: %d vars)",
-            container_image,
-            len(env_vars),
-        )
-        try:
+            if refusal := await prelaunch_policy_rejection():
+                return refusal
+            logger.info(f"[benchmark] Executing kube-burner: {cmd}")
             result = await _ssh.run_with_progress(
                 controller,
                 cmd,
                 progress_callback=_benchmark_progress,
             )
-        finally:
-            await _ssh.run(controller, f"rm -rf {env_dir}")
 
-        artifacts_cmd = f"ls {artifacts_dir}/ 2>/dev/null | tail -1"
-        artifacts_result = await _ssh.run(controller, artifacts_cmd)
-        run_dir = (
-            artifacts_result.stdout.strip() if artifacts_result.exit_code == 0 else ""
-        )
-
-        response = {
-            "status": "completed" if result.exit_code == 0 else "failed",
-            "exit_code": result.exit_code,
-            "run_id": f"benchmark-runner-{run_uuid}",
-            "run_dir": f"{artifacts_dir}/{run_dir}" if run_dir else "",
-            "harness": "benchmark-runner",
-            "message": (
-                "Benchmark completed"
-                if result.exit_code == 0
-                else f"Benchmark failed (exit {result.exit_code})"
-            ),
-        }
-        if result.exit_code == 0 and run_dir:
-            full_dir = f"{artifacts_dir}/{run_dir}"
-            ls_result = await _ssh.run(
-                controller,
-                f"ls -la {full_dir}/ 2>/dev/null | head -30",
-                timeout=30,
-            )
-            if ls_result.exit_code == 0 and ls_result.stdout:
-                response["result_summary"] = ls_result.stdout.strip()
-        if result.exit_code != 0:
-            response.update(
-                _truncated_output_guidance(
-                    result.stdout or "",
-                    result.stderr or "",
-                    controller=controller,
-                )
-            )
-        return json.dumps(response)
-
-    if harness_name == "zathras":
-        scenario = run_file.get("scenario", {})
-        if not scenario and ("global" in run_file or "systems" in run_file):
-            scenario = {
-                k: v
-                for k, v in run_file.items()
-                if k not in ("harness", "local_config", "host_config_name", "tags")
+            response = {
+                "status": "completed" if result.exit_code == 0 else "failed",
+                "exit_code": result.exit_code,
+                "run_id": f"kube-burner-{run_uuid}",
+                "harness": "kube-burner",
+                "message": (
+                    "Benchmark completed"
+                    if result.exit_code == 0
+                    else f"Benchmark failed (exit {result.exit_code})"
+                ),
             }
-        local_config = run_file.get("local_config")
-        host_config_name = run_file.get("host_config_name", "")
-
-        if local_config and host_config_name:
-            config_content = "\n".join(f"{k}: {v}" for k, v in local_config.items())
-            await _ssh.run(
-                controller,
-                f"mkdir -p /opt/zathras/local_configs && cat > /opt/zathras/local_configs/{host_config_name}.config << 'ZEOF'\n{config_content}\nZEOF",
-            )
-
-        ZATHRAS_NO_ARG_FLAGS = {
-            "no_clean_up",
-            "no_packages",
-            "no_pip_packages",
-            "no_system_packages",
-            "no_spot_recover",
-            "persistent_log",
-            "preflight_check",
-            "run_chronicler",
-            "run_chronicler_strict",
-            "skip_test_version_check",
-            "ignore_repo_errors",
-            "create_only",
-            "force_upload",
-            "verbose",
-        }
-        for section in ("global", "systems"):
-            if section not in scenario:
-                continue
-            if section == "global":
-                items = scenario["global"]
-                for key in list(items.keys()):
-                    if key in ZATHRAS_NO_ARG_FLAGS and items[key] in (
-                        True,
-                        "true",
-                        "True",
-                        "yes",
-                    ):
-                        items[key] = ""
+            if result.exit_code == 0:
+                response["output"] = (result.stdout or "")[-6000:]
+                local_indexers = [
+                    endpoint["indexer"]
+                    for endpoint in config.get("metricsEndpoints", [])
+                    if isinstance(endpoint, dict)
+                    and isinstance(endpoint.get("indexer"), dict)
+                    and endpoint["indexer"].get("type") == "local"
+                ]
+                result_directories: list[str] = []
+                for indexer in local_indexers:
+                    metrics_directory = indexer.get("metricsDirectory")
+                    if not metrics_directory:
+                        metrics_directory = "collected-metrics-{{.UUID}}"
+                    metrics_directory = str(metrics_directory).replace(
+                        "{{.UUID}}", run_uuid
+                    )
+                    result_directory = os.path.normpath(
+                        os.path.join(template_dir, metrics_directory)
+                    )
                     if (
-                        key == "ssh_key_file"
-                        and isinstance(items[key], str)
-                        and items[key].startswith("~")
+                        os.path.commonpath([template_dir, result_directory])
+                        == template_dir
                     ):
-                        items[key] = "/root" + items[key][1:]
-            else:
-                for sys_name, sys_conf in scenario["systems"].items():
-                    if not isinstance(sys_conf, dict):
-                        continue
-                    if (
-                        "ssh_key_file" in sys_conf
-                        and isinstance(sys_conf["ssh_key_file"], str)
-                        and sys_conf["ssh_key_file"].startswith("~")
-                    ):
-                        sys_conf["ssh_key_file"] = (
-                            "/root" + sys_conf["ssh_key_file"][1:]
-                        )
+                        result_directories.append(result_directory)
 
-        try:
-            import yaml
+                response["result_directories"] = result_directories
+                result_files: list[str] = []
+                for result_directory in result_directories:
+                    listing = await _ssh.run(
+                        controller,
+                        "find "
+                        f"{shlex.quote(result_directory)} "
+                        "-maxdepth 2 -type f -name '*.json' -printf '%P\\n' "
+                        "2>/dev/null | sort | head -20",
+                        timeout=30,
+                    )
+                    for relative_path in (listing.stdout or "").splitlines():
+                        if relative_path:
+                            result_files.append(
+                                os.path.join(result_directory, relative_path)
+                            )
+                        if len(result_files) >= 20:
+                            break
+                    if len(result_files) >= 20:
+                        break
 
-            scenario_yaml = yaml.dump(scenario, default_flow_style=False)
-        except ImportError:
-            scenario_yaml = json.dumps(scenario, indent=2)
-
-        scenario_path = f"/tmp/scenario-{run_uuid}.yml"
-        await _ssh.run(
-            controller,
-            f"cat > {scenario_path} << 'ZEOF'\n{scenario_yaml}\nZEOF",
-        )
-
-        burden_cmd = run_command or "/opt/zathras/bin/burden"
-
-        preflight_cmd = f"cd /opt/zathras && {burden_cmd} --preflight_check --scenario {scenario_path}"
-        logger.info(f"[benchmark] Running zathras preflight: {preflight_cmd}")
-        preflight = await _ssh.run(controller, preflight_cmd, timeout=120)
-        if preflight.exit_code != 0:
-            return json.dumps(
-                {
-                    "status": "rejected",
-                    "harness": "zathras",
-                    "message": (
-                        "Scenario failed zathras preflight_check and was NOT executed. "
-                        "Fix the scenario and try again.\n"
-                        + (preflight.stdout or "")
-                        + (preflight.stderr or "")
-                    ),
-                }
-            )
-
-        cmd = f"cd /opt/zathras && {burden_cmd} --scenario {scenario_path}"
-        logger.info(f"[benchmark] Executing zathras: {cmd}")
-        result = await _ssh.run_with_progress(
-            controller,
-            cmd,
-            progress_callback=_benchmark_progress,
-        )
-
-        run_dir = ""
-        run_dir_re = re.compile(r"Results stored in:\s*(\S+)")
-        for line in result.stdout.split("\n"):
-            m = run_dir_re.search(line)
-            if m:
-                run_dir = m.group(1)
-                break
-
-        response = {
-            "status": "completed" if result.exit_code == 0 else "failed",
-            "exit_code": result.exit_code,
-            "run_dir": run_dir,
-            "run_id": run_dir.rstrip("/").split("/")[-1]
-            if run_dir
-            else f"zathras-{run_uuid}",
-            "harness": "zathras",
-            "message": "Benchmark completed"
-            if result.exit_code == 0
-            else f"Benchmark failed (exit {result.exit_code})",
-        }
-        if result.exit_code == 0 and run_dir:
-            ls_result = await _ssh.run(
-                controller,
-                f"ls -la {run_dir}/ 2>/dev/null | head -30",
-                timeout=30,
-            )
-            if ls_result.exit_code == 0 and ls_result.stdout:
-                response["result_summary"] = ls_result.stdout.strip()
-        if result.exit_code != 0:
-            response.update(
-                _truncated_output_guidance(
-                    result.stdout or "",
-                    result.stderr or "",
-                    controller=controller,
+                response["result_files"] = result_files
+                if result_files:
+                    # Keep the model-facing payload bounded; the returned file
+                    # list lets the agent retrieve individual artifacts if needed.
+                    files_to_read = result_files[:20]
+                    read_command = (
+                        "cat -- "
+                        + " ".join(shlex.quote(path) for path in files_to_read)
+                        + " 2>/dev/null | head -c 6000"
+                    )
+                    metrics_result = await _ssh.run(
+                        controller, read_command, timeout=30
+                    )
+                    metrics_content = metrics_result.stdout or ""
+                    if len(files_to_read) == 1 and len(metrics_content) < 6000:
+                        try:
+                            response["result_summary"] = json.loads(metrics_content)
+                        except json.JSONDecodeError:
+                            response["result_summary"] = {
+                                "files": files_to_read,
+                                "content": metrics_content,
+                                "truncated": False,
+                            }
+                    else:
+                        response["result_summary"] = {
+                            "files": files_to_read,
+                            "content": metrics_content,
+                            "truncated": len(metrics_content) >= 6000,
+                        }
+                else:
+                    response["result_collection"] = {
+                        "status": "empty",
+                        "message": (
+                            "kube-burner exited successfully but no local JSON result "
+                            "files were found in the configured metrics directory"
+                        ),
+                    }
+            if result.exit_code != 0:
+                response.update(
+                    _truncated_output_guidance(
+                        result.stdout or "",
+                        result.stderr or "",
+                        controller=controller,
+                    )
                 )
+            return json.dumps(response)
+
+        if harness_name == "benchmark-runner":
+            env_vars = dict(run_file.get("env_vars", {}))
+            container_image = run_file.get(
+                "container_image", "quay.io/benchmark-runner/benchmark-runner:latest"
             )
-        return json.dumps(response)
+            artifacts_dir = run_file.get(
+                "artifacts_dir", "/tmp/benchmark-runner-run-artifacts"
+            )
+            kubeconfig_path = run_file.get("kubeconfig_path", "/root/.kube/config")
 
-    if harness_name == "ioscale":
-        try:
-            import yaml
+            if "KUBEADMIN_PASSWORD" not in env_vars:
+                password_path = run_file.get("kubeadmin_password_path", "")
+                if password_path:
+                    pw_result = await _ssh.run(
+                        controller, f"cat {password_path} 2>/dev/null"
+                    )
+                    if pw_result.exit_code == 0 and pw_result.stdout.strip():
+                        env_vars["KUBEADMIN_PASSWORD"] = pw_result.stdout.strip()
 
-            yaml_dump = yaml.dump
-        except ImportError:
-            yaml_dump = None
+            for k, v in env_vars.items():
+                if "\n" in k or "\r" in k or "\n" in v or "\r" in v:
+                    return json.dumps(
+                        {
+                            "status": "rejected",
+                            "harness": "benchmark-runner",
+                            "message": (
+                                f"env var {k!r} contains newline/CR — "
+                                "rejected to prevent env-file injection"
+                            ),
+                        }
+                    )
 
-        test_type = run_file.get("test_type", "fio")
-        vm_config = run_file.get("vm_config", {})
-        test_config = run_file.get("test_config", {})
-        kubeconfig = run_file.get("kubeconfig", "/root/.kube/config")
-
-        template_dir = f"/tmp/ioscale-{run_uuid}"
-        await _ssh.run(controller, f"mkdir -p {template_dir}")
-
-        kc = f"KUBECONFIG={kubeconfig}"
-
-        storage_class = vm_config.get("storage_class", "")
-        if not storage_class:
-            sc_result = await _ssh.run(
+            env_tmpdir_result = await _ssh.run(
                 controller,
-                f"{kc} oc get sc -o jsonpath='{{.items[0].metadata.name}}'",
+                "mktemp -d /tmp/.benchmark-env-XXXXXXXX",
+                timeout=10,
             )
-            storage_class = sc_result.stdout.strip()
-            if not storage_class:
+            if env_tmpdir_result.exit_code != 0 or not env_tmpdir_result.stdout.strip():
                 return json.dumps(
                     {
                         "status": "failed",
-                        "harness": "ioscale",
-                        "message": "No StorageClass found on cluster",
+                        "harness": "benchmark-runner",
+                        "message": "Failed to create secure env temp dir on controller",
                     }
                 )
+            env_dir = env_tmpdir_result.stdout.strip()
+            env_file_path = f"{env_dir}/env"
 
-        vm_name = f"ioscale-vm-{run_uuid}"
-        ns = "default"
-        cores = vm_config.get("cores", 4)
-        memory = vm_config.get("memory", "8Gi")
-        storage_size = vm_config.get("storage_size", "100Gi")
-        vm_config.get(
-            "image_url",
-            "https://dl.fedoraproject.org/pub/fedora/linux/releases/43/"
-            "Cloud/x86_64/images/Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2",
-        )
-
-        await _ssh.run(
-            controller,
-            f"{kc} ssh-keygen -t rsa -f {template_dir}/vm-key -N '' -q 2>/dev/null;"
-            f" {kc} oc create secret generic vmkeyroot"
-            f" --from-file=key={template_dir}/vm-key.pub"
-            f" -n {ns} --dry-run=client -o yaml | {kc} oc apply -f -",
-        )
-
-        tpl_file = "geniotest.yml" if test_type == "fio" else "vmdbtest.yml"
-        data_dv = f"data-{run_uuid}"
-        vm_yaml_cmd = (
-            f"sed"
-            f" -e 's/ocs-storagecluster-ceph-rbd/{storage_class}/g'"
-            f" -e 's/vm-test-io/{vm_name}/g'"
-            f" -e 's/vm-test-db/{vm_name}/g'"
-            f" -e 's/dataiotest/{data_dv}/g'"
-            f" -e 's/datavolumedb/{data_dv}/g'"
-            f" -e 's/vm-testvm/{vm_name}/g'"
-            f" -e 's/vm-dataiotest/vm-{data_dv}/g'"
-            f" -e 's/vm-datavolumedb/vm-{data_dv}/g'"
-            f" -e 's/storage: 100Gi/storage: {storage_size}/g'"
-            f" -e 's/cores: 4/cores: {cores}/g'"
-            f" -e 's/sockets: 2/sockets: 1/g'"
-            f" -e 's/memory: 8Gi/memory: {memory}/g'"
-            f" /opt/ioscale/templates/{tpl_file}"
-            f" > {template_dir}/vm.yaml"
-        )
-        await _ssh.run(controller, vm_yaml_cmd)
-
-        logger.info(f"[benchmark] Creating ioscale VM: {vm_name}")
-        await _ssh.run(
-            controller,
-            f"{kc} oc apply -f {template_dir}/vm.yaml -n {ns}",
-        )
-
-        for i in range(60):
-            check = await _ssh.run(
+            env_file_content = "\n".join(f"{k}={v}" for k, v in env_vars.items())
+            write_result = await _ssh.run(
                 controller,
-                f"{kc} oc get vmi {vm_name} -n {ns}"
-                f" -o jsonpath='{{.status.phase}}' 2>/dev/null",
+                f"cat > {env_file_path} && chmod 600 {env_file_path}",
+                stdin_data=env_file_content.encode(),
             )
-            if check.stdout.strip() == "Running":
-                break
-            await _ssh.run(controller, "sleep 10")
-        else:
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "harness": "ioscale",
-                    "message": f"VM {vm_name} did not reach Running in 10 minutes",
-                }
-            )
-
-        vm_ip_result = await _ssh.run(
-            controller,
-            f"{kc} oc get vmi {vm_name} -n {ns}"
-            f" -o jsonpath='{{.status.interfaces[0].ipAddress}}'",
-        )
-        vm_ip = vm_ip_result.stdout.strip()
-
-        if test_type == "fio":
-            fio_cfg = test_config.get("fio", {})
-            config_dict = {
-                "vm": {"hosts": vm_name, "namespace": ns},
-                "storage": {
-                    "devices": {vm_name: "vdc"},
-                    "mount_point": "/root/tests/data",
-                    "filesystem": "xfs",
-                },
-                "fio": {
-                    "test_size": fio_cfg.get("test_size", "1G"),
-                    "runtime": fio_cfg.get("runtime", 300),
-                    "block_sizes": fio_cfg.get("block_sizes", "4k"),
-                    "io_patterns": fio_cfg.get("io_patterns", "randread"),
-                    "numjobs": fio_cfg.get("numjobs", 1),
-                    "iodepth": fio_cfg.get("iodepth", 16),
-                    "direct_io": fio_cfg.get("direct_io", 1),
-                },
-                "output": {
-                    "directory": f"/root/fio-results-{run_uuid}",
-                    "format": "json+",
-                },
-                "retry": {"interval": 30, "max_retries": 10},
-                "monitoring": {"task_monitor_interval": 60},
-                "migrate": {"workloads": "", "interval": 0},
-            }
-            config_path = f"{template_dir}/fio-config.yaml"
-            if yaml_dump:
-                content = yaml_dump(config_dict, default_flow_style=False)
-            else:
-                content = json.dumps(config_dict, indent=2)
-            await _ssh.run(
-                controller,
-                f"cat > {config_path} << 'IOEOF'\n{content}\nIOEOF",
-            )
-            cmd = (
-                f"cd /opt/ioscale/io-generic && "
-                f"{kc} python3 fio-tests.py -c {config_path} --yes-i-mean-it 2>&1"
-            )
-        else:
-            db_cfg = test_config.get("database", {})
-            config_dict = {
-                "description": f"ioscale {test_type} benchmark",
-                "storage": {
-                    "mount_point": "/perf1",
-                    "disk_list": "/dev/vdc",
-                    "persistent": False,
-                },
-                "database": {
-                    "hosts": vm_name,
-                    "namespace": ns,
-                    "warehouse_count": db_cfg.get("warehouse_count", 50),
-                    "test_duration": db_cfg.get("test_duration", 15),
-                },
-                "test": {
-                    "user_count": db_cfg.get("user_count", "1 5 10"),
-                    "log_level": "INFO",
-                },
-                "retry": {"interval": 30, "max_retries": 10},
-                "monitoring": {"task_monitor_interval": 60},
-                "migrate": {"user_counts": "", "interval": 0},
-            }
-            config_path = f"{template_dir}/{test_type}-config.yaml"
-            if yaml_dump:
-                content = yaml_dump(config_dict, default_flow_style=False)
-            else:
-                content = json.dumps(config_dict, indent=2)
-            await _ssh.run(
-                controller,
-                f"cat > {config_path} << 'IOEOF'\n{content}\nIOEOF",
-            )
-            cmd = (
-                f"cd /opt/ioscale/db/{test_type} && "
-                f"{kc} python3 {test_type}.py -c {config_path} 2>&1"
-            )
-
-        logger.info(f"[benchmark] Executing ioscale {test_type}: {cmd}")
-        result = await _ssh.run_with_progress(
-            controller,
-            cmd,
-            progress_callback=_benchmark_progress,
-        )
-
-        response = {
-            "status": "completed" if result.exit_code == 0 else "failed",
-            "exit_code": result.exit_code,
-            "run_id": f"ioscale-{run_uuid}",
-            "harness": "ioscale",
-            "vm_name": vm_name,
-            "vm_ip": vm_ip,
-            "message": (
-                "Benchmark completed"
-                if result.exit_code == 0
-                else f"Benchmark failed (exit {result.exit_code})"
-            ),
-        }
-        if result.exit_code == 0 and result.stdout:
-            try:
-                response["result_summary"] = json.loads(result.stdout)
-            except json.JSONDecodeError:
-                response["result_summary"] = result.stdout[:3000]
-        if result.exit_code != 0:
-            response.update(
-                _truncated_output_guidance(
-                    result.stdout or "",
-                    result.stderr or "",
-                    controller=controller,
-                )
-            )
-        return json.dumps(response)
-
-    if harness_name == "vstorm":
-        cli_args = run_file.get("cli_args", [])
-        kubeconfig = run_file.get("kubeconfig", "/root/.kube/config")
-
-        args_str = " ".join(cli_args)
-        vs_cmd = run_command or "/opt/vstorm/vstorm"
-        cmd = f"KUBECONFIG={kubeconfig} {vs_cmd} {args_str} 2>&1"
-        logger.info(f"[benchmark] Executing vstorm: {cmd}")
-        result = await _ssh.run_with_progress(
-            controller,
-            cmd,
-            progress_callback=_benchmark_progress,
-        )
-
-        batch_id = ""
-        for line in (result.stdout or "").split("\n"):
-            if "batch" in line.lower():
-                import re as _re
-
-                m = _re.search(r"[0-9a-f]{6}", line)
-                if m:
-                    batch_id = m.group(0)
-                    break
-
-        response = {
-            "status": "completed" if result.exit_code == 0 else "failed",
-            "exit_code": result.exit_code,
-            "run_id": f"vstorm-{batch_id or run_uuid}",
-            "harness": "vstorm",
-            "batch_id": batch_id,
-            "message": (
-                "Benchmark completed"
-                if result.exit_code == 0
-                else f"Benchmark failed (exit {result.exit_code})"
-            ),
-        }
-        if result.exit_code == 0 and result.stdout:
-            try:
-                response["result_summary"] = json.loads(result.stdout)
-            except json.JSONDecodeError:
-                response["result_summary"] = result.stdout[:3000]
-        if result.exit_code != 0:
-            response.update(
-                _truncated_output_guidance(
-                    result.stdout or "",
-                    result.stderr or "",
-                    controller=controller,
-                )
-            )
-        return json.dumps(response)
-
-    if harness_name == "forge":
-        project = run_file.get("project", "rhaiis")
-        presets = run_file.get("presets", [])
-        cli_args = run_file.get("cli_args", [])
-        run_file.get("config_overrides", {})
-        artifacts_dir = run_file.get(
-            "artifacts_dir", f"/tmp/forge-artifacts-{run_uuid}"
-        )
-        kubeconfig = run_file.get("kubeconfig", "/root/.kube/config")
-
-        forge_cmd = run_command or "/opt/forge/bin/run_cli"
-        preset_flags = " ".join(f"--preset {p}" for p in presets)
-        args_str = " ".join(cli_args)
-
-        env_prefix = f"KUBECONFIG={kubeconfig} ARTIFACT_DIR={artifacts_dir}"
-
-        await _ssh.run(controller, f"mkdir -p {artifacts_dir}")
-
-        prep_cmd = f"cd /opt/forge && {env_prefix} {forge_cmd} {project} {preset_flags} prepare 2>&1"
-        logger.info(f"[benchmark] Forge prepare: {prep_cmd}")
-        prep_result = await _ssh.run_with_progress(
-            controller,
-            prep_cmd,
-            progress_callback=_benchmark_progress,
-        )
-
-        if prep_result.exit_code != 0:
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "exit_code": prep_result.exit_code,
-                    "phase": "prepare",
-                    "run_id": f"forge-{run_uuid}",
-                    "harness": "forge",
-                    "project": project,
-                    "output": prep_result.stdout[-3000:] if prep_result.stdout else "",
-                    "error": prep_result.stderr[-1000:] if prep_result.stderr else "",
-                    "message": f"Forge prepare failed (exit {prep_result.exit_code})",
-                }
-            )
-
-        test_cmd = (
-            f"cd /opt/forge && {env_prefix} {forge_cmd} {project} {preset_flags} test"
-            f"{' ' + args_str if args_str else ''} 2>&1"
-        )
-        logger.info(f"[benchmark] Forge test: {test_cmd}")
-        result = await _ssh.run_with_progress(
-            controller,
-            test_cmd,
-            progress_callback=_benchmark_progress,
-        )
-
-        ai_eval = "{}"
-        eval_cmd = (
-            f"find {artifacts_dir} -name ai_eval_payload.json"
-            f" -exec cat {{}} \\; 2>/dev/null | head -1"
-        )
-        eval_result = await _ssh.run(controller, eval_cmd)
-        if eval_result.exit_code == 0 and eval_result.stdout.strip():
-            ai_eval = eval_result.stdout.strip()
-
-        response = {
-            "status": "completed" if result.exit_code == 0 else "failed",
-            "exit_code": result.exit_code,
-            "run_id": f"forge-{run_uuid}",
-            "harness": "forge",
-            "project": project,
-            "artifacts_dir": artifacts_dir,
-            "ai_eval_payload": ai_eval,
-            "message": (
-                "Benchmark completed"
-                if result.exit_code == 0
-                else f"Benchmark failed (exit {result.exit_code})"
-            ),
-        }
-        if result.exit_code != 0:
-            response.update(
-                _truncated_output_guidance(
-                    result.stdout or "",
-                    result.stderr or "",
-                    controller=controller,
-                )
-            )
-        return json.dumps(response)
-
-    if harness_name == "clusterbuster":
-        try:
-            import yaml
-
-            yaml_dump = yaml.dump
-        except ImportError:
-            yaml_dump = None
-
-        job_file = run_file.get("job_file", {})
-        template_dir = f"/tmp/clusterbuster-{run_uuid}"
-        job_path = f"{template_dir}/job.yaml"
-
-        await _ssh.run(controller, f"mkdir -p {template_dir}")
-
-        if yaml_dump:
-            job_content = yaml_dump(job_file, default_flow_style=False)
-        else:
-            job_content = json.dumps(job_file, indent=2)
-
-        await _ssh.run(
-            controller,
-            f"cat > {job_path} << 'CBEOF'\n{job_content}\nCBEOF",
-        )
-
-        kubeconfig = run_file.get("kubeconfig", "/root/.kube/config")
-        cb_cmd = run_command or "clusterbuster"
-        cmd = f"KUBECONFIG={kubeconfig} {cb_cmd} -f {job_path} 2>&1"
-        logger.info(f"[benchmark] Executing clusterbuster: {cmd}")
-        result = await _ssh.run_with_progress(
-            controller,
-            cmd,
-            progress_callback=_benchmark_progress,
-        )
-
-        response = {
-            "status": "completed" if result.exit_code == 0 else "failed",
-            "exit_code": result.exit_code,
-            "run_id": f"clusterbuster-{run_uuid}",
-            "harness": "clusterbuster",
-            "message": (
-                "Benchmark completed"
-                if result.exit_code == 0
-                else f"Benchmark failed (exit {result.exit_code})"
-            ),
-        }
-        if result.exit_code == 0 and result.stdout:
-            try:
-                response["result_summary"] = json.loads(result.stdout)
-            except json.JSONDecodeError:
-                response["result_summary"] = result.stdout[:3000]
-        if result.exit_code != 0:
-            response.update(
-                _truncated_output_guidance(
-                    result.stdout or "",
-                    result.stderr or "",
-                    controller=controller,
-                )
-            )
-        return json.dumps(response)
-
-    if harness_name == "k8s-netperf":
-        config = run_file.get("config", {})
-        cli_flags = run_file.get("cli_flags", [])
-
-        template_dir = f"/tmp/k8s-netperf-{run_uuid}"
-        config_path = f"{template_dir}/netperf.yml"
-
-        namespace_probe = await _ssh.run(
-            controller,
-            "kubectl get namespace netperf -o name",
-            timeout=30,
-        )
-        if namespace_probe.exit_code == 0:
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "exit_code": 1,
-                    "harness": "k8s-netperf",
-                    "message": (
-                        "Refusing to run because namespace netperf already exists; "
-                        "the harness uses this namespace and cleanup would affect "
-                        "resources owned by another user"
-                    ),
-                }
-            )
-        if "notfound" not in (namespace_probe.stderr or "").lower():
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "exit_code": namespace_probe.exit_code or 1,
-                    "harness": "k8s-netperf",
-                    "message": (
-                        "Could not verify that namespace netperf is absent; "
-                        "refusing to change the cluster"
-                    ),
-                    "error": (namespace_probe.stderr or "")[-1000:],
-                }
-            )
-
-        cluster_nodes = await _ssh.run(
-            controller,
-            "kubectl get nodes -o name",
-            timeout=60,
-        )
-        if cluster_nodes.exit_code != 0 or not (cluster_nodes.stdout or "").strip():
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "exit_code": cluster_nodes.exit_code or 1,
-                    "harness": "k8s-netperf",
-                    "message": "Could not verify that the cluster has any nodes",
-                    "error": (cluster_nodes.stderr or "")[-1000:],
-                }
-            )
-
-        unlabeled_nodes = await _ssh.run(
-            controller,
-            "kubectl get nodes -l '!node-role.kubernetes.io/worker' -o name",
-            timeout=60,
-        )
-        if unlabeled_nodes.exit_code != 0:
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "exit_code": unlabeled_nodes.exit_code,
-                    "harness": "k8s-netperf",
-                    "message": "Could not determine which nodes need the worker label",
-                    "error": (unlabeled_nodes.stderr or "")[-1000:],
-                }
-            )
-        nodes_to_restore = [
-            node.strip()
-            for node in (unlabeled_nodes.stdout or "").splitlines()
-            if node.strip()
-        ]
-
-        # v1 flat-dict YAML: k8s-netperf's Go yaml.v3 parser
-        # expects {testName: Config} not {tests: [{testName: Config}]}
-        tests = config.get("tests", config)
-        lines = ["---"]
-        if isinstance(tests, list):
-            for test in tests:
-                if isinstance(test, dict):
-                    for name, params in test.items():
-                        lines.append(f"{name}:")
-                        if isinstance(params, dict):
-                            for k, v in params.items():
-                                lines.append(f"  {k}: {json.dumps(v)}")
-        elif isinstance(tests, dict):
-            for name, params in tests.items():
-                lines.append(f"{name}:")
-                if isinstance(params, dict):
-                    for k, v in params.items():
-                        lines.append(f"  {k}: {json.dumps(v)}")
-        config_content = "\n".join(lines)
-
-        created_namespace = False
-        added_worker_labels: list[str] = []
-        cleanup_errors: list[dict[str, Any]] = []
-        response: dict[str, Any] | None = None
-        try:
-            namespace_create = await _ssh.run(
-                controller,
-                "kubectl create namespace netperf",
-                timeout=60,
-            )
-            if namespace_create.exit_code != 0:
-                response = {
-                    "status": "failed",
-                    "exit_code": namespace_create.exit_code,
-                    "harness": "k8s-netperf",
-                    "message": "Could not create the netperf namespace",
-                    "error": (namespace_create.stderr or "")[-1000:],
-                }
-            else:
-                created_namespace = True
-
-            if response is None:
-                service_account = await _ssh.run(
-                    controller,
-                    "kubectl create serviceaccount netperf -n netperf",
-                    timeout=60,
-                )
-                if service_account.exit_code != 0:
-                    response = {
+            if write_result.exit_code != 0:
+                await _ssh.run(controller, f"rm -rf {env_dir}")
+                return json.dumps(
+                    {
                         "status": "failed",
-                        "exit_code": service_account.exit_code,
-                        "harness": "k8s-netperf",
-                        "message": "Could not create the netperf service account",
-                        "error": (service_account.stderr or "")[-1000:],
+                        "harness": "benchmark-runner",
+                        "message": "Failed to write env file on controller",
                     }
-
-            if response is None:
-                for node in nodes_to_restore:
-                    label_cmd = shlex.join(
-                        [
-                            "kubectl",
-                            "label",
-                            node,
-                            "node-role.kubernetes.io/worker=",
-                            "--overwrite",
-                        ]
-                    )
-                    label_result = await _ssh.run(
-                        controller,
-                        label_cmd,
-                        timeout=60,
-                    )
-                    if label_result.exit_code != 0:
-                        response = {
-                            "status": "failed",
-                            "exit_code": label_result.exit_code,
-                            "harness": "k8s-netperf",
-                            "message": f"Could not add the worker label to {node}",
-                            "error": (label_result.stderr or "")[-1000:],
-                        }
-                        break
-                    added_worker_labels.append(node)
-
-            if response is None:
-                await _ssh.run(controller, f"mkdir -p {shlex.quote(template_dir)}")
-                await _ssh.run(
-                    controller,
-                    f"cat > {shlex.quote(config_path)} << 'NPEOF'\n"
-                    f"{config_content}\nNPEOF",
                 )
 
-                flags_str = shlex.join(cli_flags)
-                np_cmd = run_command or "k8s-netperf"
-                cmd = f"{np_cmd} --config {shlex.quote(config_path)} {flags_str} --json 2>&1"
-                logger.info(f"[benchmark] Executing k8s-netperf: {cmd}")
+            await _ssh.run(controller, f"mkdir -p {artifacts_dir}")
+
+            cmd = (
+                f"podman run --rm --env-file {env_file_path} "
+                f"-v {kubeconfig_path}:/root/.kube/config "
+                f"-v {artifacts_dir}:{artifacts_dir} "
+                f"--privileged "
+                f"{container_image} 2>&1"
+            )
+            logger.info(
+                "[benchmark] Executing benchmark-runner: %s (env-file: %d vars)",
+                container_image,
+                len(env_vars),
+            )
+            try:
+                if refusal := await prelaunch_policy_rejection():
+                    return refusal
                 result = await _ssh.run_with_progress(
                     controller,
                     cmd,
                     progress_callback=_benchmark_progress,
                 )
+            finally:
+                await _ssh.run(controller, f"rm -rf {env_dir}")
 
-                response = {
-                    "status": "completed" if result.exit_code == 0 else "failed",
-                    "exit_code": result.exit_code,
-                    "run_id": f"k8s-netperf-{run_uuid}",
-                    "harness": "k8s-netperf",
-                    "message": (
-                        "Benchmark completed"
-                        if result.exit_code == 0
-                        else f"Benchmark failed (exit {result.exit_code})"
-                    ),
-                }
-                if result.exit_code == 0 and result.stdout:
-                    try:
-                        response["result_summary"] = json.loads(result.stdout)
-                    except json.JSONDecodeError:
-                        response["result_summary"] = result.stdout[:3000]
-                if result.exit_code != 0:
-                    response.update(
-                        _truncated_output_guidance(
-                            result.stdout or "",
-                            result.stderr or "",
-                            controller=controller,
-                        )
-                    )
-        except Exception as exc:
-            logger.exception("[benchmark] k8s-netperf execution failed")
-            response = {
-                "status": "failed",
-                "exit_code": -1,
-                "harness": "k8s-netperf",
-                "message": "k8s-netperf execution raised an exception",
-                "error": str(exc)[:1000],
-            }
-        finally:
-            for node in added_worker_labels:
-                unlabel_cmd = shlex.join(
-                    ["kubectl", "label", node, "node-role.kubernetes.io/worker-"]
-                )
-                unlabel = await _ssh.run(controller, unlabel_cmd, timeout=60)
-                if unlabel.exit_code != 0:
-                    cleanup_errors.append(
-                        {
-                            "action": f"remove worker label from {node}",
-                            "exit_code": unlabel.exit_code,
-                            "error": (unlabel.stderr or "")[-500:],
-                        }
-                    )
-            if created_namespace:
-                delete_namespace = await _ssh.run(
-                    controller,
-                    "kubectl delete namespace netperf --wait=true --ignore-not-found",
-                    timeout=120,
-                )
-                if delete_namespace.exit_code != 0:
-                    cleanup_errors.append(
-                        {
-                            "action": "delete created namespace netperf",
-                            "exit_code": delete_namespace.exit_code,
-                            "error": (delete_namespace.stderr or "")[-500:],
-                        }
-                    )
-            remove_temp = await _ssh.run(
-                controller,
-                f"rm -rf {shlex.quote(template_dir)}",
-                timeout=30,
+            artifacts_cmd = f"ls {artifacts_dir}/ 2>/dev/null | tail -1"
+            artifacts_result = await _ssh.run(controller, artifacts_cmd)
+            run_dir = (
+                artifacts_result.stdout.strip()
+                if artifacts_result.exit_code == 0
+                else ""
             )
-            if remove_temp.exit_code != 0:
-                cleanup_errors.append(
+
+            response = {
+                "status": "completed" if result.exit_code == 0 else "failed",
+                "exit_code": result.exit_code,
+                "run_id": f"benchmark-runner-{run_uuid}",
+                "run_dir": f"{artifacts_dir}/{run_dir}" if run_dir else "",
+                "harness": "benchmark-runner",
+                "message": (
+                    "Benchmark completed"
+                    if result.exit_code == 0
+                    else f"Benchmark failed (exit {result.exit_code})"
+                ),
+            }
+            if result.exit_code == 0 and run_dir:
+                full_dir = f"{artifacts_dir}/{run_dir}"
+                ls_result = await _ssh.run(
+                    controller,
+                    f"ls -la {full_dir}/ 2>/dev/null | head -30",
+                    timeout=30,
+                )
+                if ls_result.exit_code == 0 and ls_result.stdout:
+                    response["result_summary"] = ls_result.stdout.strip()
+            if result.exit_code != 0:
+                response.update(
+                    _truncated_output_guidance(
+                        result.stdout or "",
+                        result.stderr or "",
+                        controller=controller,
+                    )
+                )
+            return json.dumps(response)
+
+        if harness_name == "zathras":
+            scenario = run_file.get("scenario", {})
+            if not scenario and ("global" in run_file or "systems" in run_file):
+                scenario = {
+                    k: v
+                    for k, v in run_file.items()
+                    if k not in ("harness", "local_config", "host_config_name", "tags")
+                }
+            local_config = run_file.get("local_config")
+            host_config_name = run_file.get("host_config_name", "")
+
+            if local_config and host_config_name:
+                config_content = "\n".join(f"{k}: {v}" for k, v in local_config.items())
+                await _ssh.run(
+                    controller,
+                    f"mkdir -p /opt/zathras/local_configs && cat > /opt/zathras/local_configs/{host_config_name}.config << 'ZEOF'\n{config_content}\nZEOF",
+                )
+
+            ZATHRAS_NO_ARG_FLAGS = {
+                "no_clean_up",
+                "no_packages",
+                "no_pip_packages",
+                "no_system_packages",
+                "no_spot_recover",
+                "persistent_log",
+                "preflight_check",
+                "run_chronicler",
+                "run_chronicler_strict",
+                "skip_test_version_check",
+                "ignore_repo_errors",
+                "create_only",
+                "force_upload",
+                "verbose",
+            }
+            for section in ("global", "systems"):
+                if section not in scenario:
+                    continue
+                if section == "global":
+                    items = scenario["global"]
+                    for key in list(items.keys()):
+                        if key in ZATHRAS_NO_ARG_FLAGS and items[key] in (
+                            True,
+                            "true",
+                            "True",
+                            "yes",
+                        ):
+                            items[key] = ""
+                        if (
+                            key == "ssh_key_file"
+                            and isinstance(items[key], str)
+                            and items[key].startswith("~")
+                        ):
+                            items[key] = "/root" + items[key][1:]
+                else:
+                    for sys_name, sys_conf in scenario["systems"].items():
+                        if not isinstance(sys_conf, dict):
+                            continue
+                        if (
+                            "ssh_key_file" in sys_conf
+                            and isinstance(sys_conf["ssh_key_file"], str)
+                            and sys_conf["ssh_key_file"].startswith("~")
+                        ):
+                            sys_conf["ssh_key_file"] = (
+                                "/root" + sys_conf["ssh_key_file"][1:]
+                            )
+
+            try:
+                import yaml
+
+                scenario_yaml = yaml.dump(scenario, default_flow_style=False)
+            except ImportError:
+                scenario_yaml = json.dumps(scenario, indent=2)
+
+            scenario_path = f"/tmp/scenario-{run_uuid}.yml"
+            await _ssh.run(
+                controller,
+                f"cat > {scenario_path} << 'ZEOF'\n{scenario_yaml}\nZEOF",
+            )
+
+            burden_cmd = run_command or "/opt/zathras/bin/burden"
+
+            preflight_cmd = f"cd /opt/zathras && {burden_cmd} --preflight_check --scenario {scenario_path}"
+            logger.info(f"[benchmark] Running zathras preflight: {preflight_cmd}")
+            preflight = await _ssh.run(controller, preflight_cmd, timeout=120)
+            if preflight.exit_code != 0:
+                return json.dumps(
                     {
-                        "action": "remove temporary k8s-netperf directory",
-                        "exit_code": remove_temp.exit_code,
-                        "error": (remove_temp.stderr or "")[-500:],
+                        "status": "rejected",
+                        "harness": "zathras",
+                        "message": (
+                            "Scenario failed zathras preflight_check and was NOT executed. "
+                            "Fix the scenario and try again.\n"
+                            + (preflight.stdout or "")
+                            + (preflight.stderr or "")
+                        ),
                     }
                 )
 
-        if response is None:
-            response = {
-                "status": "failed",
-                "exit_code": -1,
-                "harness": "k8s-netperf",
-                "message": "k8s-netperf did not produce a result",
-            }
-        if cleanup_errors:
-            response["cleanup_errors"] = cleanup_errors
-            if response.get("status") == "completed":
-                response["status"] = "failed"
-                response["message"] = (
-                    "Benchmark completed, but cluster cleanup was incomplete"
-                )
-        return json.dumps(response)
+            cmd = f"cd /opt/zathras && {burden_cmd} --scenario {scenario_path}"
+            if refusal := await prelaunch_policy_rejection():
+                return refusal
+            logger.info(f"[benchmark] Executing zathras: {cmd}")
+            result = await _ssh.run_with_progress(
+                controller,
+                cmd,
+                progress_callback=_benchmark_progress,
+            )
 
-    # Crucible is the only server-local default executor. All other harnesses
-    # must reach an explicit provider-owned branch above.
-    if harness_name != _CRUCIBLE_TOOL_OWNER:
+            run_dir = ""
+            run_dir_re = re.compile(r"Results stored in:\s*(\S+)")
+            for line in result.stdout.split("\n"):
+                m = run_dir_re.search(line)
+                if m:
+                    run_dir = m.group(1)
+                    break
+
+            response = {
+                "status": "completed" if result.exit_code == 0 else "failed",
+                "exit_code": result.exit_code,
+                "run_dir": run_dir,
+                "run_id": run_dir.rstrip("/").split("/")[-1]
+                if run_dir
+                else f"zathras-{run_uuid}",
+                "harness": "zathras",
+                "message": "Benchmark completed"
+                if result.exit_code == 0
+                else f"Benchmark failed (exit {result.exit_code})",
+            }
+            if result.exit_code == 0 and run_dir:
+                ls_result = await _ssh.run(
+                    controller,
+                    f"ls -la {run_dir}/ 2>/dev/null | head -30",
+                    timeout=30,
+                )
+                if ls_result.exit_code == 0 and ls_result.stdout:
+                    response["result_summary"] = ls_result.stdout.strip()
+            if result.exit_code != 0:
+                response.update(
+                    _truncated_output_guidance(
+                        result.stdout or "",
+                        result.stderr or "",
+                        controller=controller,
+                    )
+                )
+            return json.dumps(response)
+
+        if harness_name == "ioscale":
+            try:
+                import yaml
+
+                yaml_dump = yaml.dump
+            except ImportError:
+                yaml_dump = None
+
+            test_type = run_file.get("test_type", "fio")
+            vm_config = run_file.get("vm_config", {})
+            test_config = run_file.get("test_config", {})
+            kubeconfig = run_file.get("kubeconfig", "/root/.kube/config")
+
+            template_dir = f"/tmp/ioscale-{run_uuid}"
+            await _ssh.run(controller, f"mkdir -p {template_dir}")
+
+            kc = f"KUBECONFIG={kubeconfig}"
+
+            storage_class = vm_config.get("storage_class", "")
+            if not storage_class:
+                sc_result = await _ssh.run(
+                    controller,
+                    f"{kc} oc get sc -o jsonpath='{{.items[0].metadata.name}}'",
+                )
+                storage_class = sc_result.stdout.strip()
+                if not storage_class:
+                    return json.dumps(
+                        {
+                            "status": "failed",
+                            "harness": "ioscale",
+                            "message": "No StorageClass found on cluster",
+                        }
+                    )
+
+            vm_name = f"ioscale-vm-{run_uuid}"
+            ns = "default"
+            cores = vm_config.get("cores", 4)
+            memory = vm_config.get("memory", "8Gi")
+            storage_size = vm_config.get("storage_size", "100Gi")
+            vm_config.get(
+                "image_url",
+                "https://dl.fedoraproject.org/pub/fedora/linux/releases/43/"
+                "Cloud/x86_64/images/Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2",
+            )
+
+            if refusal := await prelaunch_policy_rejection():
+                return refusal
+            key_setup = await _ssh.run_with_progress(
+                controller,
+                f"{kc} ssh-keygen -t rsa -f {template_dir}/vm-key -N '' -q 2>/dev/null &&"
+                f" {kc} oc create secret generic vmkeyroot"
+                f" --from-file=key={template_dir}/vm-key.pub"
+                f" -n {ns} --dry-run=client -o yaml | {kc} oc apply -f -",
+                poll_interval=1,
+                timeout=300,
+                mutating=True,
+            )
+            if key_setup.exit_code:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "harness": "ioscale",
+                        "message": key_setup.stderr or key_setup.stdout,
+                    }
+                )
+
+            tpl_file = "geniotest.yml" if test_type == "fio" else "vmdbtest.yml"
+            data_dv = f"data-{run_uuid}"
+            vm_yaml_cmd = (
+                f"sed"
+                f" -e 's/ocs-storagecluster-ceph-rbd/{storage_class}/g'"
+                f" -e 's/vm-test-io/{vm_name}/g'"
+                f" -e 's/vm-test-db/{vm_name}/g'"
+                f" -e 's/dataiotest/{data_dv}/g'"
+                f" -e 's/datavolumedb/{data_dv}/g'"
+                f" -e 's/vm-testvm/{vm_name}/g'"
+                f" -e 's/vm-dataiotest/vm-{data_dv}/g'"
+                f" -e 's/vm-datavolumedb/vm-{data_dv}/g'"
+                f" -e 's/storage: 100Gi/storage: {storage_size}/g'"
+                f" -e 's/cores: 4/cores: {cores}/g'"
+                f" -e 's/sockets: 2/sockets: 1/g'"
+                f" -e 's/memory: 8Gi/memory: {memory}/g'"
+                f" /opt/ioscale/templates/{tpl_file}"
+                f" > {template_dir}/vm.yaml"
+            )
+            await _ssh.run(controller, vm_yaml_cmd)
+
+            logger.info(f"[benchmark] Creating ioscale VM: {vm_name}")
+            applied = await kube_mutation(
+                f"{kc} oc apply -f {template_dir}/vm.yaml -n {ns}", timeout=300
+            )
+            if applied.exit_code:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "harness": "ioscale",
+                        "exit_code": applied.exit_code,
+                        "message": applied.stderr or applied.stdout,
+                    }
+                )
+
+            for i in range(60):
+                check = await _ssh.run(
+                    controller,
+                    f"{kc} oc get vmi {vm_name} -n {ns}"
+                    f" -o jsonpath='{{.status.phase}}' 2>/dev/null",
+                )
+                if check.stdout.strip() == "Running":
+                    break
+                await _ssh.run(controller, "sleep 10")
+            else:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "harness": "ioscale",
+                        "message": f"VM {vm_name} did not reach Running in 10 minutes",
+                    }
+                )
+
+            vm_ip_result = await _ssh.run(
+                controller,
+                f"{kc} oc get vmi {vm_name} -n {ns}"
+                f" -o jsonpath='{{.status.interfaces[0].ipAddress}}'",
+            )
+            vm_ip = vm_ip_result.stdout.strip()
+
+            if test_type == "fio":
+                fio_cfg = test_config.get("fio", {})
+                config_dict = {
+                    "vm": {"hosts": vm_name, "namespace": ns},
+                    "storage": {
+                        "devices": {vm_name: "vdc"},
+                        "mount_point": "/root/tests/data",
+                        "filesystem": "xfs",
+                    },
+                    "fio": {
+                        "test_size": fio_cfg.get("test_size", "1G"),
+                        "runtime": fio_cfg.get("runtime", 300),
+                        "block_sizes": fio_cfg.get("block_sizes", "4k"),
+                        "io_patterns": fio_cfg.get("io_patterns", "randread"),
+                        "numjobs": fio_cfg.get("numjobs", 1),
+                        "iodepth": fio_cfg.get("iodepth", 16),
+                        "direct_io": fio_cfg.get("direct_io", 1),
+                    },
+                    "output": {
+                        "directory": f"/root/fio-results-{run_uuid}",
+                        "format": "json+",
+                    },
+                    "retry": {"interval": 30, "max_retries": 10},
+                    "monitoring": {"task_monitor_interval": 60},
+                    "migrate": {"workloads": "", "interval": 0},
+                }
+                config_path = f"{template_dir}/fio-config.yaml"
+                if yaml_dump:
+                    content = yaml_dump(config_dict, default_flow_style=False)
+                else:
+                    content = json.dumps(config_dict, indent=2)
+                await _ssh.run(
+                    controller,
+                    f"cat > {config_path} << 'IOEOF'\n{content}\nIOEOF",
+                )
+                cmd = (
+                    f"cd /opt/ioscale/io-generic && "
+                    f"{kc} python3 fio-tests.py -c {config_path} --yes-i-mean-it 2>&1"
+                )
+            else:
+                db_cfg = test_config.get("database", {})
+                config_dict = {
+                    "description": f"ioscale {test_type} benchmark",
+                    "storage": {
+                        "mount_point": "/perf1",
+                        "disk_list": "/dev/vdc",
+                        "persistent": False,
+                    },
+                    "database": {
+                        "hosts": vm_name,
+                        "namespace": ns,
+                        "warehouse_count": db_cfg.get("warehouse_count", 50),
+                        "test_duration": db_cfg.get("test_duration", 15),
+                    },
+                    "test": {
+                        "user_count": db_cfg.get("user_count", "1 5 10"),
+                        "log_level": "INFO",
+                    },
+                    "retry": {"interval": 30, "max_retries": 10},
+                    "monitoring": {"task_monitor_interval": 60},
+                    "migrate": {"user_counts": "", "interval": 0},
+                }
+                config_path = f"{template_dir}/{test_type}-config.yaml"
+                if yaml_dump:
+                    content = yaml_dump(config_dict, default_flow_style=False)
+                else:
+                    content = json.dumps(config_dict, indent=2)
+                await _ssh.run(
+                    controller,
+                    f"cat > {config_path} << 'IOEOF'\n{content}\nIOEOF",
+                )
+                cmd = (
+                    f"cd /opt/ioscale/db/{test_type} && "
+                    f"{kc} python3 {test_type}.py -c {config_path} 2>&1"
+                )
+
+            if refusal := await prelaunch_policy_rejection():
+                return refusal
+            logger.info(f"[benchmark] Executing ioscale {test_type}: {cmd}")
+            result = await _ssh.run_with_progress(
+                controller,
+                cmd,
+                progress_callback=_benchmark_progress,
+            )
+
+            response = {
+                "status": "completed" if result.exit_code == 0 else "failed",
+                "exit_code": result.exit_code,
+                "run_id": f"ioscale-{run_uuid}",
+                "harness": "ioscale",
+                "vm_name": vm_name,
+                "vm_ip": vm_ip,
+                "message": (
+                    "Benchmark completed"
+                    if result.exit_code == 0
+                    else f"Benchmark failed (exit {result.exit_code})"
+                ),
+            }
+            if result.exit_code == 0 and result.stdout:
+                try:
+                    response["result_summary"] = json.loads(result.stdout)
+                except json.JSONDecodeError:
+                    response["result_summary"] = result.stdout[:3000]
+            if result.exit_code != 0:
+                response.update(
+                    _truncated_output_guidance(
+                        result.stdout or "",
+                        result.stderr or "",
+                        controller=controller,
+                    )
+                )
+            return json.dumps(response)
+
+        if harness_name == "vstorm":
+            cli_args = run_file.get("cli_args", [])
+            kubeconfig = run_file.get("kubeconfig", "/root/.kube/config")
+
+            args_str = " ".join(cli_args)
+            vs_cmd = run_command or "/opt/vstorm/vstorm"
+            cmd = f"KUBECONFIG={kubeconfig} {vs_cmd} {args_str} 2>&1"
+            if refusal := await prelaunch_policy_rejection():
+                return refusal
+            logger.info(f"[benchmark] Executing vstorm: {cmd}")
+            result = await _ssh.run_with_progress(
+                controller,
+                cmd,
+                progress_callback=_benchmark_progress,
+            )
+
+            batch_id = ""
+            for line in (result.stdout or "").split("\n"):
+                if "batch" in line.lower():
+                    import re as _re
+
+                    m = _re.search(r"[0-9a-f]{6}", line)
+                    if m:
+                        batch_id = m.group(0)
+                        break
+
+            response = {
+                "status": "completed" if result.exit_code == 0 else "failed",
+                "exit_code": result.exit_code,
+                "run_id": f"vstorm-{batch_id or run_uuid}",
+                "harness": "vstorm",
+                "batch_id": batch_id,
+                "message": (
+                    "Benchmark completed"
+                    if result.exit_code == 0
+                    else f"Benchmark failed (exit {result.exit_code})"
+                ),
+            }
+            if result.exit_code == 0 and result.stdout:
+                try:
+                    response["result_summary"] = json.loads(result.stdout)
+                except json.JSONDecodeError:
+                    response["result_summary"] = result.stdout[:3000]
+            if result.exit_code != 0:
+                response.update(
+                    _truncated_output_guidance(
+                        result.stdout or "",
+                        result.stderr or "",
+                        controller=controller,
+                    )
+                )
+            return json.dumps(response)
+
+        if harness_name == "forge":
+            project = run_file.get("project", "rhaiis")
+            presets = run_file.get("presets", [])
+            cli_args = run_file.get("cli_args", [])
+            run_file.get("config_overrides", {})
+            artifacts_dir = run_file.get(
+                "artifacts_dir", f"/tmp/forge-artifacts-{run_uuid}"
+            )
+            kubeconfig = run_file.get("kubeconfig", "/root/.kube/config")
+
+            forge_cmd = run_command or "/opt/forge/bin/run_cli"
+            preset_flags = " ".join(f"--preset {p}" for p in presets)
+            args_str = " ".join(cli_args)
+
+            env_prefix = f"KUBECONFIG={kubeconfig} ARTIFACT_DIR={artifacts_dir}"
+
+            await _ssh.run(controller, f"mkdir -p {artifacts_dir}")
+
+            prep_cmd = f"cd /opt/forge && {env_prefix} {forge_cmd} {project} {preset_flags} prepare 2>&1"
+            if refusal := await prelaunch_policy_rejection():
+                return refusal
+            logger.info(f"[benchmark] Forge prepare: {prep_cmd}")
+            prep_result = await _ssh.run_with_progress(
+                controller,
+                prep_cmd,
+                progress_callback=_benchmark_progress,
+            )
+
+            if prep_result.exit_code != 0:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "exit_code": prep_result.exit_code,
+                        "phase": "prepare",
+                        "run_id": f"forge-{run_uuid}",
+                        "harness": "forge",
+                        "project": project,
+                        "output": prep_result.stdout[-3000:]
+                        if prep_result.stdout
+                        else "",
+                        "error": prep_result.stderr[-1000:]
+                        if prep_result.stderr
+                        else "",
+                        "message": f"Forge prepare failed (exit {prep_result.exit_code})",
+                    }
+                )
+
+            test_cmd = (
+                f"cd /opt/forge && {env_prefix} {forge_cmd} {project} {preset_flags} test"
+                f"{' ' + args_str if args_str else ''} 2>&1"
+            )
+            if refusal := await prelaunch_policy_rejection():
+                return refusal
+            logger.info(f"[benchmark] Forge test: {test_cmd}")
+            result = await _ssh.run_with_progress(
+                controller,
+                test_cmd,
+                progress_callback=_benchmark_progress,
+            )
+
+            ai_eval = "{}"
+            eval_cmd = (
+                f"find {artifacts_dir} -name ai_eval_payload.json"
+                f" -exec cat {{}} \\; 2>/dev/null | head -1"
+            )
+            eval_result = await _ssh.run(controller, eval_cmd)
+            if eval_result.exit_code == 0 and eval_result.stdout.strip():
+                ai_eval = eval_result.stdout.strip()
+
+            response = {
+                "status": "completed" if result.exit_code == 0 else "failed",
+                "exit_code": result.exit_code,
+                "run_id": f"forge-{run_uuid}",
+                "harness": "forge",
+                "project": project,
+                "artifacts_dir": artifacts_dir,
+                "ai_eval_payload": ai_eval,
+                "message": (
+                    "Benchmark completed"
+                    if result.exit_code == 0
+                    else f"Benchmark failed (exit {result.exit_code})"
+                ),
+            }
+            if result.exit_code != 0:
+                response.update(
+                    _truncated_output_guidance(
+                        result.stdout or "",
+                        result.stderr or "",
+                        controller=controller,
+                    )
+                )
+            return json.dumps(response)
+
+        if harness_name == "clusterbuster":
+            try:
+                import yaml
+
+                yaml_dump = yaml.dump
+            except ImportError:
+                yaml_dump = None
+
+            job_file = run_file.get("job_file", {})
+            template_dir = f"/tmp/clusterbuster-{run_uuid}"
+            job_path = f"{template_dir}/job.yaml"
+
+            await _ssh.run(controller, f"mkdir -p {template_dir}")
+
+            if yaml_dump:
+                job_content = yaml_dump(job_file, default_flow_style=False)
+            else:
+                job_content = json.dumps(job_file, indent=2)
+
+            await _ssh.run(
+                controller,
+                f"cat > {job_path} << 'CBEOF'\n{job_content}\nCBEOF",
+            )
+
+            kubeconfig = run_file.get("kubeconfig", "/root/.kube/config")
+            cb_cmd = run_command or "clusterbuster"
+            cmd = f"KUBECONFIG={kubeconfig} {cb_cmd} -f {job_path} 2>&1"
+            if refusal := await prelaunch_policy_rejection():
+                return refusal
+            logger.info(f"[benchmark] Executing clusterbuster: {cmd}")
+            result = await _ssh.run_with_progress(
+                controller,
+                cmd,
+                progress_callback=_benchmark_progress,
+            )
+
+            response = {
+                "status": "completed" if result.exit_code == 0 else "failed",
+                "exit_code": result.exit_code,
+                "run_id": f"clusterbuster-{run_uuid}",
+                "harness": "clusterbuster",
+                "message": (
+                    "Benchmark completed"
+                    if result.exit_code == 0
+                    else f"Benchmark failed (exit {result.exit_code})"
+                ),
+            }
+            if result.exit_code == 0 and result.stdout:
+                try:
+                    response["result_summary"] = json.loads(result.stdout)
+                except json.JSONDecodeError:
+                    response["result_summary"] = result.stdout[:3000]
+            if result.exit_code != 0:
+                response.update(
+                    _truncated_output_guidance(
+                        result.stdout or "",
+                        result.stderr or "",
+                        controller=controller,
+                    )
+                )
+            return json.dumps(response)
+
+        if harness_name == "k8s-netperf":
+            config = run_file.get("config", {})
+            cli_flags = run_file.get("cli_flags", [])
+
+            template_dir = f"/tmp/k8s-netperf-{run_uuid}"
+            config_path = f"{template_dir}/netperf.yml"
+
+            namespace_probe = await _ssh.run(
+                controller,
+                "kubectl get namespace netperf -o name",
+                timeout=30,
+            )
+            if namespace_probe.exit_code == 0:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "exit_code": 1,
+                        "harness": "k8s-netperf",
+                        "message": (
+                            "Refusing to run because namespace netperf already exists; "
+                            "the harness uses this namespace and cleanup would affect "
+                            "resources owned by another user"
+                        ),
+                    }
+                )
+            if "notfound" not in (namespace_probe.stderr or "").lower():
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "exit_code": namespace_probe.exit_code or 1,
+                        "harness": "k8s-netperf",
+                        "message": (
+                            "Could not verify that namespace netperf is absent; "
+                            "refusing to change the cluster"
+                        ),
+                        "error": (namespace_probe.stderr or "")[-1000:],
+                    }
+                )
+
+            cluster_nodes = await _ssh.run(
+                controller,
+                "kubectl get nodes -o name",
+                timeout=60,
+            )
+            if cluster_nodes.exit_code != 0 or not (cluster_nodes.stdout or "").strip():
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "exit_code": cluster_nodes.exit_code or 1,
+                        "harness": "k8s-netperf",
+                        "message": "Could not verify that the cluster has any nodes",
+                        "error": (cluster_nodes.stderr or "")[-1000:],
+                    }
+                )
+
+            unlabeled_nodes = await _ssh.run(
+                controller,
+                "kubectl get nodes -l '!node-role.kubernetes.io/worker' -o name",
+                timeout=60,
+            )
+            if unlabeled_nodes.exit_code != 0:
+                return json.dumps(
+                    {
+                        "status": "failed",
+                        "exit_code": unlabeled_nodes.exit_code,
+                        "harness": "k8s-netperf",
+                        "message": "Could not determine which nodes need the worker label",
+                        "error": (unlabeled_nodes.stderr or "")[-1000:],
+                    }
+                )
+            nodes_to_restore = [
+                node.strip()
+                for node in (unlabeled_nodes.stdout or "").splitlines()
+                if node.strip()
+            ]
+
+            # v1 flat-dict YAML: k8s-netperf's Go yaml.v3 parser
+            # expects {testName: Config} not {tests: [{testName: Config}]}
+            tests = config.get("tests", config)
+            lines = ["---"]
+            if isinstance(tests, list):
+                for test in tests:
+                    if isinstance(test, dict):
+                        for name, params in test.items():
+                            lines.append(f"{name}:")
+                            if isinstance(params, dict):
+                                for k, v in params.items():
+                                    lines.append(f"  {k}: {json.dumps(v)}")
+            elif isinstance(tests, dict):
+                for name, params in tests.items():
+                    lines.append(f"{name}:")
+                    if isinstance(params, dict):
+                        for k, v in params.items():
+                            lines.append(f"  {k}: {json.dumps(v)}")
+            config_content = "\n".join(lines)
+
+            created_namespace = False
+            added_worker_labels: list[str] = []
+            cleanup_errors: list[dict[str, Any]] = []
+            response: dict[str, Any] | None = None
+
+            cleanup_pending = (
+                f"Verify namespace netperf ownership and worker labels on {nodes_to_restore} "
+                f"before cleaning up cluster resources and {template_dir}."
+            )
+            defer_cleanup = False
+
+            async def cleanup_k8s_netperf() -> None:
+                for node in added_worker_labels:
+                    unlabel_cmd = shlex.join(
+                        ["kubectl", "label", node, "node-role.kubernetes.io/worker-"]
+                    )
+                    unlabel = await kube_mutation(unlabel_cmd)
+                    if unlabel.exit_code != 0:
+                        cleanup_errors.append(
+                            {
+                                "action": f"remove worker label from {node}",
+                                "exit_code": unlabel.exit_code,
+                                "error": (unlabel.stderr or "")[-500:],
+                            }
+                        )
+                if created_namespace:
+                    delete_namespace = await kube_mutation(
+                        "kubectl delete namespace netperf --wait=true --ignore-not-found",
+                        timeout=120,
+                    )
+                    if delete_namespace.exit_code != 0:
+                        cleanup_errors.append(
+                            {
+                                "action": "delete created namespace netperf",
+                                "exit_code": delete_namespace.exit_code,
+                                "error": (delete_namespace.stderr or "")[-500:],
+                            }
+                        )
+                remove_temp = await _ssh.run(
+                    controller,
+                    f"rm -rf {shlex.quote(template_dir)}",
+                    timeout=30,
+                )
+                if remove_temp.exit_code != 0:
+                    cleanup_errors.append(
+                        {
+                            "action": "remove temporary k8s-netperf directory",
+                            "exit_code": remove_temp.exit_code,
+                            "error": (remove_temp.stderr or "")[-500:],
+                        }
+                    )
+
+            try:
+                namespace_create = await kube_mutation(
+                    "kubectl create namespace netperf"
+                )
+                if namespace_create.exit_code != 0:
+                    response = {
+                        "status": "failed",
+                        "exit_code": namespace_create.exit_code,
+                        "harness": "k8s-netperf",
+                        "message": "Could not create the netperf namespace",
+                        "error": (namespace_create.stderr or "")[-1000:],
+                    }
+                else:
+                    created_namespace = True
+
+                if response is None:
+                    service_account = await kube_mutation(
+                        "kubectl create serviceaccount netperf -n netperf"
+                    )
+                    if service_account.exit_code != 0:
+                        response = {
+                            "status": "failed",
+                            "exit_code": service_account.exit_code,
+                            "harness": "k8s-netperf",
+                            "message": "Could not create the netperf service account",
+                            "error": (service_account.stderr or "")[-1000:],
+                        }
+
+                if response is None:
+                    for node in nodes_to_restore:
+                        label_cmd = shlex.join(
+                            [
+                                "kubectl",
+                                "label",
+                                node,
+                                "node-role.kubernetes.io/worker=",
+                                "--overwrite",
+                            ]
+                        )
+                        label_result = await kube_mutation(label_cmd)
+                        if label_result.exit_code != 0:
+                            response = {
+                                "status": "failed",
+                                "exit_code": label_result.exit_code,
+                                "harness": "k8s-netperf",
+                                "message": f"Could not add the worker label to {node}",
+                                "error": (label_result.stderr or "")[-1000:],
+                            }
+                            break
+                        added_worker_labels.append(node)
+
+                if response is None:
+                    await _ssh.run(controller, f"mkdir -p {shlex.quote(template_dir)}")
+                    await _ssh.run(
+                        controller,
+                        f"cat > {shlex.quote(config_path)} << 'NPEOF'\n"
+                        f"{config_content}\nNPEOF",
+                    )
+
+                    flags_str = shlex.join(cli_flags)
+                    np_cmd = run_command or "k8s-netperf"
+                    cmd = f"{np_cmd} --config {shlex.quote(config_path)} {flags_str} --json 2>&1"
+                    if refusal := await prelaunch_policy_rejection():
+                        return refusal
+                    logger.info(f"[benchmark] Executing k8s-netperf: {cmd}")
+                    result = await _ssh.run_with_progress(
+                        controller,
+                        cmd,
+                        progress_callback=_benchmark_progress,
+                    )
+
+                    response = {
+                        "status": "completed" if result.exit_code == 0 else "failed",
+                        "exit_code": result.exit_code,
+                        "run_id": f"k8s-netperf-{run_uuid}",
+                        "harness": "k8s-netperf",
+                        "message": (
+                            "Benchmark completed"
+                            if result.exit_code == 0
+                            else f"Benchmark failed (exit {result.exit_code})"
+                        ),
+                    }
+                    if result.exit_code == 0 and result.stdout:
+                        try:
+                            response["result_summary"] = json.loads(result.stdout)
+                        except json.JSONDecodeError:
+                            response["result_summary"] = result.stdout[:3000]
+                    if result.exit_code != 0:
+                        response.update(
+                            _truncated_output_guidance(
+                                result.stdout or "",
+                                result.stderr or "",
+                                controller=controller,
+                            )
+                        )
+            except (SSHRemoteOutcomeUncertain, asyncio.CancelledError) as exc:
+                if SSHRemoteOutcomeUncertain.requires_reconciliation(exc):
+                    defer_cleanup = True
+                    exc.add_note(cleanup_pending)
+                raise
+            except Exception as exc:
+                logger.exception("[benchmark] k8s-netperf execution failed")
+                response = {
+                    "status": "failed",
+                    "exit_code": -1,
+                    "harness": "k8s-netperf",
+                    "message": "k8s-netperf execution raised an exception",
+                    "error": str(exc)[:1000],
+                }
+            finally:
+                if not defer_cleanup:
+                    await cleanup_k8s_netperf()
+
+            if response is None:
+                response = {
+                    "status": "failed",
+                    "exit_code": -1,
+                    "harness": "k8s-netperf",
+                    "message": "k8s-netperf did not produce a result",
+                }
+            if cleanup_errors:
+                response["cleanup_errors"] = cleanup_errors
+                if response.get("status") == "completed":
+                    response["status"] = "failed"
+                    response["message"] = (
+                        "Benchmark completed, but cluster cleanup was incomplete"
+                    )
+            return json.dumps(response)
+
+        # Every non-Crucible harness must reach an explicit provider-owned
+        # branch above; reaching here means no generic adapter is registered.
         return json.dumps(
             {
                 "status": "rejected",
@@ -6716,6 +7047,130 @@ async def execute_benchmark(
                 "message": "No generic execution adapter is registered for this harness.",
             }
         )
+
+    if harness_name != _CRUCIBLE_TOOL_OWNER:
+        fence_ticket_id = os.environ.get("TICKET_ID", "")
+        fence_ticket: dict[str, Any] | None = None
+        # Legacy non-Crucible calls have no validation lifecycle. Derive the
+        # fence identity from the durable request (ticket, harness, run-file)
+        # so a blocked retry can identify the original intent.
+        fence_operation_id = launch_operation_identity(
+            ticket_id=fence_ticket_id,
+            harness=harness_name,
+            operation_type="benchmark-launch",
+            validation_id=validation_id,
+            controller=controller or "",
+            run_command=run_command or "",
+            run_file=run_file,
+        )
+        if not fence_ticket_id:
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "ticket_context_unavailable",
+                    "message": "Benchmark launch requires a ticket.",
+                }
+            )
+        try:
+            fence_rejection, fence_ticket = await refresh_launch_policy()
+        except Exception:
+            logger.exception("Could not refresh the ticket before non-Crucible launch")
+            fence_ticket = None
+            fence_rejection = {
+                "status": "rejected",
+                "reason_code": "ticket_context_unavailable",
+            }
+        if fence_rejection is not None:
+            return json.dumps(fence_rejection)
+        if not isinstance(fence_ticket, dict) or not isinstance(
+            fence_ticket.get("custom_fields"), dict
+        ):
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": "ticket_context_unavailable",
+                    "message": (
+                        "Could not verify the ticket's host bindings and "
+                        "ssh_key_management policy before launch; no side "
+                        "effect was attempted."
+                    ),
+                }
+            )
+        outcome: str | None = None
+        try:
+            async with ticket_launch_fence(
+                fence_ticket,
+                operation_id=fence_operation_id,
+                harness=harness_name,
+                ticket_id=fence_ticket_id or None,
+                validation_id=validation_id or fence_operation_id,
+                claim=_claim_host_bindings_launch_fence,
+                release=_release_host_bindings_launch_fence,
+                retain_on_error=SSHRemoteOutcomeUncertain.requires_reconciliation,
+            ) as fence:
+                outcome = await _run_non_crucible_branch()
+        except SSHRemoteOutcomeUncertain as exc:
+            return json.dumps(
+                {
+                    "status": "indeterminate",
+                    "remote_pid": exc.pid,
+                    **({"cleanup_pending": cleanup_pending} if cleanup_pending else {}),
+                    "remote_run_dir": exc.run_dir,
+                    "launch_fence_id": fence.launch_id,
+                    "message": launch_fence_retained_note(
+                        fence.ticket_id, fence.launch_id, "SSH"
+                    )
+                    if fence.launch_id
+                    else str(exc),
+                }
+            )
+        except HostBindingsLaunchFenceClaimRejected as exc:
+            payload: dict[str, Any] = {
+                "status": "rejected",
+                "reason_code": "host_bindings_launch_fence_failed",
+                "message": str(exc),
+            }
+            if exc.launch_id:
+                payload["launch_fence_id"] = exc.launch_id
+            return json.dumps(payload)
+        except HostBindingsLaunchFenceClaimUncertain as exc:
+            return json.dumps(
+                {
+                    "status": "rejected",
+                    "reason_code": ("host_bindings_launch_fence_claim_uncertain"),
+                    "launch_fence_id": exc.launch_id,
+                    "message": launch_fence_claim_uncertain_message(
+                        fence_ticket_id,
+                        exc.launch_id,
+                    ),
+                }
+            )
+        except HostBindingsLaunchFenceReleaseRejected as exc:
+            payload = json.loads(outcome) if outcome else {"status": "indeterminate"}
+            payload.update(exc.details())
+            return json.dumps(payload)
+        except HostBindingsLaunchFenceReleaseUncertain as exc:
+            if outcome is None:
+                cause = exc.__cause__
+                detail = (
+                    f"Non-Crucible execution failed ({type(cause).__name__}: "
+                    f"{cause}) and launch fence {exc.launch_id} could not be "
+                    "confirmed released. Verify no other launch is running, then "
+                    f"POST /api/v1/tickets/{fence_ticket_id}/host-bindings/"
+                    f"launch-fence/{exc.launch_id}/reconcile-release with a "
+                    "resolution and reference."
+                )
+                return json.dumps(
+                    {
+                        "status": "indeterminate",
+                        "reason_code": ("host_bindings_launch_fence_release_uncertain"),
+                        "launch_fence_id": exc.launch_id,
+                        "launch_fence_cleanup": "unconfirmed",
+                        "message": detail,
+                    }
+                )
+            outcome = _fence_release_guidance(outcome, fence_ticket_id, exc.launch_id)
+        return outcome
 
     ticket_id = os.environ.get("TICKET_ID", "")
     if validation_id and operation_guard is None:
@@ -6727,6 +7182,8 @@ async def execute_benchmark(
             harness_name,
             run_command or "crucible run",
         )
+        if rejection_payload := await prelaunch_policy_rejection():
+            return rejection_payload
         operation_guard = _validation_operation(
             intent_key, intent_hash, validation_id, record
         )
@@ -6811,27 +7268,97 @@ async def execute_benchmark(
     fence_claim_in_flight = False
     launch_fence_id: str | None = None
     launch_fence_ticket_id = ""
+    fence_handle: Any | None = None
     fence_release_unconfirmed = False
     mcp_job_id: str | None = None
 
+    observed_run_path: str | None = None
+    key_evidence = {
+        "run_key_generation": "unknown",
+        "run_key_files": "unknown",
+        "controller_authorized_keys_entry": "unknown",
+        "authorization_added": "unknown",
+        "authorization_cleanup": "unknown",
+    }
+
+    async def observe_keys() -> None:
+        files, entry = await observe_crucible_run_keys(
+            _ssh, controller, observed_run_path
+        )
+        if files == "present":
+            key_evidence["run_key_generation"] = "observed"
+        key_evidence["run_key_files"] = files
+        key_evidence["controller_authorized_keys_entry"] = entry
+        if entry == "present":
+            key_evidence["authorization_added"] = "observed"
+            key_evidence["authorization_cleanup"] = "entry_present"
+        elif (
+            entry == "unknown"
+            and key_evidence["authorization_cleanup"] == "entry_present"
+        ):
+            key_evidence["authorization_cleanup"] = "unknown"
+        elif entry == "absent" and key_evidence["authorization_added"] == "observed":
+            key_evidence["authorization_cleanup"] = "removed"
+        elif entry == "absent" and key_evidence["authorization_cleanup"] == "attempted":
+            key_evidence["authorization_cleanup"] = "removal_attempted_entry_absent"
+
+    async def record_key_evidence() -> dict[str, Any]:
+        await observe_keys()
+        result = {"harness_ssh_key_lifecycle": key_evidence}
+        if ticket_id:
+            try:
+                await _add_execution_note(
+                    ticket_id,
+                    f"Crucible SSH key lifecycle for validation {_redact_ticket_text(validation_id or '')} "
+                    f"(job {_redact_ticket_text(mcp_job_id or 'unconfirmed')}): {json.dumps(key_evidence)}",
+                )
+            except Exception:
+                logger.warning("Could not append Crucible SSH key lifecycle comment")
+                result["key_evidence_comment"] = "failed"
+        return result
+
     async def release_launch_fence() -> bool:
+        """Release through the shared manager's shielded, idempotent path."""
         nonlocal launch_fence_id, fence_release_unconfirmed
-        if not launch_fence_id:
+        if fence_handle is None:
+            launch_fence_id = None
             return True
         try:
-            await _release_host_bindings_launch_fence(
-                launch_fence_ticket_id, launch_fence_id
+            return await fence_handle.release()
+        finally:
+            fence_release_unconfirmed = fence_handle.release_unconfirmed
+            if not fence_handle.held:
+                launch_fence_id = None
+
+    async def reject_if_no_key_capability_lost() -> str | None:
+        """Re-probe the controller immediately before each start_run."""
+        if not require_no_keys:
+            return None
+        capability_rejection = await _crucible_no_key_capability_rejection()
+        if capability_rejection is None:
+            return None
+        if not await release_launch_fence():
+            return await finish_execution(
+                {
+                    "status": "indeterminate",
+                    "validation_id": validation_id,
+                    "launch_fence_id": launch_fence_id,
+                    "reason_code": ("host_bindings_launch_fence_release_uncertain"),
+                    "message": (
+                        "The controller lost its verified no-key launch "
+                        "capability, so start_run was not called, but launch "
+                        f"fence {launch_fence_id} could not be confirmed "
+                        "released. Verify no run was started, then POST "
+                        f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                        "host-bindings/launch-fence/"
+                        f"{launch_fence_id}/reconcile-release with "
+                        "resolution=launch_not_started and a "
+                        "resolution_reference."
+                    ),
+                },
+                "indeterminate",
             )
-        except Exception:
-            fence_release_unconfirmed = True
-            logger.exception(
-                "Could not confirm release of Crucible launch fence %s",
-                launch_fence_id,
-            )
-            return False
-        launch_fence_id = None
-        fence_release_unconfirmed = False
-        return True
+        return await finish_execution(capability_rejection, "fail")
 
     async def start_crucible_run(plan_handle_value: str) -> str:
         nonlocal launch_attempted, start_response_received
@@ -6843,6 +7370,7 @@ async def execute_benchmark(
                     "idempotency_key": idempotency_key,
                     "document": run_file,
                     "plan_handle": plan_handle_value,
+                    **({"ssh_key_management": "no_changes"} if require_no_keys else {}),
                 },
             )
         except MCPToolCallError as exc:
@@ -6871,6 +7399,34 @@ async def execute_benchmark(
         *,
         reconcile: bool = False,
     ) -> str:
+        if launch_attempted or start_response_received:
+            response.update(await record_key_evidence())
+        if (
+            fence_handle
+            and fence_handle.retained
+            and mcp_job_id
+            and outcome != "indeterminate"
+        ):
+            entry = key_evidence["controller_authorized_keys_entry"]
+            no_key_launch = (
+                require_no_keys
+                and entry == "unknown"
+                and key_evidence["authorization_added"] == "unknown"
+                and key_evidence["run_key_generation"] == "unknown"
+            )
+            if entry == "absent" or no_key_launch:
+                try:
+                    await release_launch_fence()
+                except HostBindingsLaunchFenceReleaseRejected:
+                    pass  # The handle carries the rejection details below.
+            else:
+                response["reason_code"] = "ssh_key_cleanup_unconfirmed"
+                response["message"] = (
+                    "Verify the terminal run's controller authorized_keys entry is absent before releasing the fence."
+                )
+            if launch_fence_id:
+                response["status"] = outcome = "indeterminate"
+                reconcile = True
         if approval_request_id:
             response["approval_request_id"] = approval_request_id
             response["execution_intent_id"] = execution.get("execution_intent_id")
@@ -6879,7 +7435,24 @@ async def execute_benchmark(
                 response["previous_execution_intent_id"] = approval.get(
                     "previous_execution_intent_id"
                 )
-        if fence_release_unconfirmed and launch_fence_id:
+        if (
+            fence_handle
+            and fence_handle.retained
+            and launch_fence_id
+            and not (fence_handle.release_rejection or fence_release_unconfirmed)
+        ):
+            response["launch_fence_id"] = launch_fence_id
+            response["message"] = (
+                str(response.get("message") or "")
+                + " "
+                + launch_fence_retained_note(
+                    launch_fence_ticket_id, launch_fence_id, "Crucible"
+                )
+            ).strip()
+        if fence_handle and fence_handle.release_rejection:
+            response.update(fence_handle.release_rejection.details())
+            reconcile = True
+        elif fence_release_unconfirmed and launch_fence_id:
             response.setdefault("launch_fence_id", launch_fence_id)
             response["launch_fence_cleanup"] = "unconfirmed"
             response["message"] = (
@@ -6937,12 +7510,7 @@ async def execute_benchmark(
 
     try:
         if harness_name == "crucible":
-            registry_rejection, current_ticket = await _current_registry_rejection(
-                record,
-                active_check
-                if isinstance(active_check.get("custom_fields"), dict)
-                else (_ticket or {}),
-            )
+            registry_rejection, current_ticket = await refresh_launch_policy()
             if registry_rejection is not None:
                 return await finish_execution(registry_rejection, "fail")
             if current_ticket is not None:
@@ -7055,17 +7623,6 @@ async def execute_benchmark(
                         }
                     )
 
-        registry_rejection, current_ticket = await _current_registry_rejection(
-            record,
-            active_check
-            if isinstance(active_check.get("custom_fields"), dict)
-            else (_ticket or {}),
-        )
-        if registry_rejection is not None:
-            return await finish_execution(registry_rejection, "fail")
-        if current_ticket is not None:
-            _ticket = current_ticket
-
         # A ticket object also establishes ticket scope. Missing TICKET_ID is
         # rejected before this point, so it cannot silently skip the fence.
         launch_fence_ticket_id = str(
@@ -7073,213 +7630,359 @@ async def execute_benchmark(
             or active_check.get("id")
             or os.environ.get("TICKET_ID", "")
         )
-        if harness_name == "crucible" and launch_fence_ticket_id:
-            launch_fence_id = _host_bindings_launch_fence_id(
-                launch_fence_ticket_id, scoped_intent or validation_id
-            )
-            if operation_guard and operation_owned:
-                assert operation_record is not None
-                operation_record = await operation_guard.transition(
-                    "external-id",
-                    operation_record,
-                    external_ids={
-                        **(operation_record.get("external_ids") or {}),
-                        "host_bindings_launch_fence_id": launch_fence_id,
-                    },
-                )
+
+        async def run_crucible_start_boundary() -> str | None:
+            """Run the fenced start boundary; return a final payload if any."""
+            global _ticket
+
+            nonlocal plan_handle, mcp_job_id
+            nonlocal launch_attempted, start_response_received
+            nonlocal operation_record
+
+            rejection, current_ticket = await refresh_launch_policy()
+            if rejection is not None:
+                if not await release_launch_fence():
+                    return await finish_execution(
+                        {
+                            "status": "indeterminate",
+                            "validation_id": validation_id,
+                            "launch_fence_id": launch_fence_id,
+                            "reason_code": (
+                                "host_bindings_launch_fence_release_uncertain"
+                            ),
+                            "message": (
+                                "A newly observed launch restriction stopped the "
+                                "start, but the launch fence could not be confirmed "
+                                "released. Verify no run was started, then POST "
+                                f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                "host-bindings/launch-fence/"
+                                f"{launch_fence_id}/reconcile-release with "
+                                "resolution=launch_not_started and a "
+                                "resolution_reference."
+                            ),
+                        },
+                        "indeterminate",
+                    )
+                return await finish_execution(rejection, "fail")
+            if current_ticket is not None:
+                _ticket = current_ticket
+
+            if capability_rejection := await reject_if_no_key_capability_lost():
+                return capability_rejection
+
             try:
-                fence_claim_in_flight = True
-                fence_error = await _claim_host_bindings_launch_fence(
-                    launch_fence_ticket_id,
-                    validation_id,
-                    current_ticket or _ticket or {},
-                    launch_fence_id,
-                )
-                fence_claim_in_flight = False
-            except HostBindingsLaunchFenceClaimUncertain as exc:
-                fence_claim_in_flight = False
-                message = (
-                    f"The launch fence claim for {exc.launch_id} could not be "
-                    "confirmed after retry; Crucible start_run was not called. "
-                    "A retry for this validation reuses the same fence ID. If the "
-                    "ticket remains fenced, verify no run was started, then use "
-                    f"POST /api/v1/tickets/{launch_fence_ticket_id}/"
-                    "host-bindings/launch-fence/"
-                    f"{exc.launch_id}/reconcile-release with "
-                    "resolution=launch_not_started and a "
-                    "resolution_reference."
-                )
-                await pause_for_reconciliation(message)
+                raw_start = await start_crucible_run(plan_handle)
+            except MCPToolCallError as exc:
+                if not _is_expired_plan_handle(exc):
+                    raise
+                # The controller definitively rejected the first start as
+                # expired, so the fence still protects a not-yet-happened
+                # launch while the plan is re-prepared and started again.
+                launch_attempted = False
+                try:
+                    rejection, _ = await refresh_launch_policy()
+                    if rejection:
+                        if not await release_launch_fence():
+                            return await finish_execution(
+                                {
+                                    "status": "indeterminate",
+                                    "validation_id": validation_id,
+                                    "launch_fence_id": launch_fence_id,
+                                    "reason_code": (
+                                        "host_bindings_launch_fence_release_uncertain"
+                                    ),
+                                    "message": (
+                                        "The first start attempt was definitively "
+                                        "rejected as expired, but the launch fence "
+                                        "could not be confirmed released. Verify no "
+                                        "run was started, then POST "
+                                        f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                        "host-bindings/launch-fence/"
+                                        f"{launch_fence_id}/reconcile-release with "
+                                        "resolution=launch_not_started and a "
+                                        "resolution_reference."
+                                    ),
+                                },
+                                "indeterminate",
+                            )
+                        return await finish_execution(rejection, "fail")
+                    raw_plan = await _crucible_mcp.call_tool(
+                        "prepare_run",
+                        {"document": run_file, "persist": True},
+                    )
+                    plan = decode_mcp_result(raw_plan)
+                    plan_validation = plan.get("validation")
+                    retry_handle = plan.get("plan_handle")
+                    if (
+                        not isinstance(plan_validation, dict)
+                        or plan_validation.get("valid") is not True
+                        or not isinstance(retry_handle, str)
+                        or not retry_handle
+                    ):
+                        raise ValueError(
+                            "Crucible could not prepare the expired plan retry"
+                        )
+                    if operation_guard and operation_owned:
+                        assert operation_record is not None
+                        operation_record = await operation_guard.transition(
+                            "external-id",
+                            operation_record,
+                            external_ids={
+                                **(operation_record.get("external_ids") or {}),
+                                "crucible_plan_handle": retry_handle,
+                                "crucible_idempotency_key": idempotency_key,
+                            },
+                        )
+                    plan_handle = retry_handle
+                    registry_rejection, current_ticket = await refresh_launch_policy()
+                    if registry_rejection is not None:
+                        if not await release_launch_fence():
+                            message = (
+                                "The first start attempt was definitively "
+                                "rejected as expired, but the launch fence could "
+                                "not be confirmed released. Verify no run was "
+                                "started, then POST "
+                                f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                "host-bindings/launch-fence/"
+                                f"{launch_fence_id}/reconcile-release with "
+                                "resolution=launch_not_started and a "
+                                "resolution_reference."
+                            )
+                            return await finish_execution(
+                                {
+                                    "status": "indeterminate",
+                                    "validation_id": validation_id,
+                                    "launch_fence_id": launch_fence_id,
+                                    "reason_code": (
+                                        "host_bindings_launch_fence_release_uncertain"
+                                    ),
+                                    "message": message,
+                                },
+                                "indeterminate",
+                            )
+                        return await finish_execution(registry_rejection, "fail")
+                    if current_ticket is not None:
+                        _ticket = current_ticket
+                    if capability_rejection := (
+                        await reject_if_no_key_capability_lost()
+                    ):
+                        return capability_rejection
+                    raw_start = await start_crucible_run(plan_handle)
+                except BaseException:
+                    # The shared manager releases (no start could have
+                    # happened) or retains (the retry start is ambiguous).
+                    raise
+            start_result = decode_mcp_result(raw_start)
+            job = start_result.get("job")
+            mcp_job_id = job.get("mcp_job_id") if isinstance(job, dict) else ""
+            if not isinstance(mcp_job_id, str) or not mcp_job_id.strip():
+                if fence_handle:
+                    fence_handle.retained = True
+                message = "MCP start succeeded but did not return a job identity."
                 return await finish_execution(
                     {
                         "status": "indeterminate",
+                        "harness": "crucible",
                         "validation_id": validation_id,
-                        "launch_fence_id": exc.launch_id,
-                        "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                        "crucible_idempotency_key": idempotency_key,
+                        "launch_fence_id": launch_fence_id,
+                        "reason_code": "mcp_job_id_missing",
                         "message": message,
                     },
                     "indeterminate",
-                )
-            except Exception:
-                fence_claim_in_flight = False
-                raise
-            if fence_error:
-                return await finish_execution(
-                    {
-                        "status": "rejected",
-                        "validation_id": validation_id,
-                        "launch_fence_id": launch_fence_id,
-                        "reason_code": "host_bindings_launch_fence_failed",
-                        "message": fence_error,
-                    },
-                    "fail",
+                    reconcile=True,
                 )
 
-        try:
-            raw_start = await start_crucible_run(plan_handle)
-        except MCPToolCallError as exc:
-            if not _is_expired_plan_handle(exc):
-                if not launch_attempted and launch_fence_id:
-                    await release_launch_fence()
-                raise
-            launch_attempted = False
-            try:
-                raw_plan = await _crucible_mcp.call_tool(
-                    "prepare_run",
-                    {"document": run_file, "persist": True},
-                )
-                plan = decode_mcp_result(raw_plan)
-                plan_validation = plan.get("validation")
-                retry_handle = plan.get("plan_handle")
-                if (
-                    not isinstance(plan_validation, dict)
-                    or plan_validation.get("valid") is not True
-                    or not isinstance(retry_handle, str)
-                    or not retry_handle
-                ):
-                    raise ValueError(
-                        "Crucible could not prepare the expired plan retry"
+            external_ids = {
+                **((operation_record or {}).get("external_ids") or {}),
+                "crucible_mcp_job_id": mcp_job_id,
+                "crucible_idempotency_key": idempotency_key,
+                **(
+                    {"host_bindings_launch_fence_id": launch_fence_id}
+                    if launch_fence_id
+                    else {}
+                ),
+            }
+
+            if operation_guard and operation_owned:
+                assert operation_record is not None
+                try:
+                    operation_record = await operation_guard.transition(
+                        "external-id", operation_record, external_ids=external_ids
                     )
+                except Exception:
+                    if fence_handle:
+                        fence_handle.retained = True
+                    await operation_guard.terminalize(
+                        operation_record,
+                        "indeterminate",
+                        {
+                            "outcome": "indeterminate",
+                            "external_id_persist_failed": True,
+                            "known_external_ids": external_ids,
+                        },
+                    )
+                    await operation_guard.close()
+                    await pause_for_reconciliation(
+                        "MCP job identity could not be persisted"
+                    )
+                    return json.dumps(
+                        {
+                            **await record_key_evidence(),
+                            "status": "indeterminate",
+                            "operation_id": intent_key,
+                            "crucible_mcp_job_id": mcp_job_id,
+                            "launch_fence_id": launch_fence_id,
+                            "reason_code": "external_id_persistence_failed",
+                            "message": launch_fence_retained_note(
+                                launch_fence_ticket_id, launch_fence_id, "Crucible"
+                            )
+                            if launch_fence_id
+                            else "Reconcile the recorded job ID.",
+                        }
+                    )
+            # Transfer the held fence to the poller. Only a terminal response
+            # and a confirmed clean authorization state permit its release.
+            if fence_handle:
+                fence_handle.retained = True
+            return None
+
+        if harness_name == "crucible":
+            if not launch_fence_ticket_id:
+                # No ticket scope: nothing to fence, but the start
+                # boundary and its persistence still run.
+                final_payload = await run_crucible_start_boundary()
+                if final_payload is not None:
+                    return final_payload
+            else:
+                fence_operation_id = _crucible_launch_operation_id(
+                    ticket_id=launch_fence_ticket_id,
+                    record=record,
+                    validation_id=validation_id,
+                    scoped_intent=scoped_intent,
+                )
+                launch_fence_id = _host_bindings_launch_fence_id(
+                    launch_fence_ticket_id, fence_operation_id
+                )
                 if operation_guard and operation_owned:
                     assert operation_record is not None
+                    # Record the fence identity before the claim so a cancellation
+                    # or crash during the claim is still reconcilable.
                     operation_record = await operation_guard.transition(
                         "external-id",
                         operation_record,
                         external_ids={
                             **(operation_record.get("external_ids") or {}),
-                            "crucible_plan_handle": retry_handle,
-                            "crucible_idempotency_key": idempotency_key,
+                            "host_bindings_launch_fence_id": launch_fence_id,
                         },
                     )
-                plan_handle = retry_handle
-                registry_rejection, current_ticket = await _current_registry_rejection(
-                    record,
-                    active_check
-                    if isinstance(active_check.get("custom_fields"), dict)
-                    else (_ticket or {}),
-                )
-                if registry_rejection is not None:
-                    if not await release_launch_fence():
-                        message = (
-                            "The first start attempt was definitively rejected as "
-                            "expired, but the launch fence could not be confirmed "
-                            "released. Verify no run was started, then POST "
-                            f"/api/v1/tickets/{launch_fence_ticket_id}/"
-                            "host-bindings/launch-fence/"
-                            f"{launch_fence_id}/reconcile-release with "
-                            "resolution=launch_not_started and a "
-                            "resolution_reference."
+                final_payload: str | None = None
+                fence_claim_in_flight = True
+                try:
+                    async with ticket_launch_fence(
+                        _ticket or {},
+                        operation_id=fence_operation_id,
+                        harness="crucible",
+                        ticket_id=launch_fence_ticket_id,
+                        validation_id=validation_id,
+                        claim=_claim_host_bindings_launch_fence,
+                        release=_release_host_bindings_launch_fence,
+                        retain_on_error=lambda _exc: (
+                            launch_attempted or start_response_received
+                        ),
+                    ) as fence_handle:
+                        fence_claim_in_flight = False
+                        final_payload = await run_crucible_start_boundary()
+                except HostBindingsLaunchFenceClaimRejected as exc:
+                    return await finish_execution(
+                        {
+                            "status": "rejected",
+                            "validation_id": validation_id,
+                            "launch_fence_id": exc.launch_id,
+                            "reason_code": "host_bindings_launch_fence_failed",
+                            "message": str(exc),
+                        },
+                        "fail",
+                    )
+                except HostBindingsLaunchFenceClaimUncertain as exc:
+                    message = launch_fence_claim_uncertain_message(
+                        launch_fence_ticket_id, exc.launch_id
+                    )
+                    await pause_for_reconciliation(message)
+                    return await finish_execution(
+                        {
+                            "status": "indeterminate",
+                            "validation_id": validation_id,
+                            "launch_fence_id": exc.launch_id,
+                            "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                            "message": message,
+                        },
+                        "indeterminate",
+                    )
+                except HostBindingsLaunchFenceReleaseRejected as exc:
+                    return await finish_execution(
+                        {"status": "indeterminate", **exc.details()},
+                        "indeterminate",
+                        reconcile=True,
+                    )
+                except HostBindingsLaunchFenceReleaseUncertain as exc:
+                    fence_release_unconfirmed = True
+                    launch_fence_id = exc.launch_id
+                    if launch_attempted or start_response_received:
+                        # The start outcome is known but its fence release is not;
+                        # report the job and reconcile guidance.
+                        return await finish_execution(
+                            {
+                                "status": "indeterminate",
+                                "harness": "crucible",
+                                "validation_id": validation_id,
+                                "crucible_idempotency_key": idempotency_key,
+                                "crucible_mcp_job_id": mcp_job_id,
+                                "launch_fence_id": exc.launch_id,
+                                "reason_code": str(exc),
+                                "message": (
+                                    "The MCP run response was decoded but launch "
+                                    f"fence {exc.launch_id} could not be confirmed "
+                                    "released. Verify the run outcome, then POST "
+                                    f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                    "host-bindings/launch-fence/"
+                                    f"{exc.launch_id}/reconcile-release with "
+                                    "resolution=launch_confirmed and the run ID as "
+                                    "resolution_reference."
+                                ),
+                            },
+                            "indeterminate",
+                            reconcile=True,
                         )
+                    else:
                         return await finish_execution(
                             {
                                 "status": "indeterminate",
                                 "validation_id": validation_id,
-                                "launch_fence_id": launch_fence_id,
-                                "reason_code": "host_bindings_launch_fence_release_uncertain",
-                                "message": message,
+                                "launch_fence_id": exc.launch_id,
+                                "reason_code": (
+                                    "host_bindings_launch_fence_release_uncertain"
+                                ),
+                                "message": (
+                                    "The start was stopped before launch, but launch "
+                                    f"fence {exc.launch_id} could not be confirmed "
+                                    "released. Verify no run was started, then POST "
+                                    f"/api/v1/tickets/{launch_fence_ticket_id}/"
+                                    "host-bindings/launch-fence/"
+                                    f"{exc.launch_id}/reconcile-release with "
+                                    "resolution=launch_not_started and a "
+                                    "resolution_reference."
+                                ),
                             },
                             "indeterminate",
                         )
-                    return await finish_execution(registry_rejection, "fail")
-                if current_ticket is not None:
-                    _ticket = current_ticket
-                raw_start = await start_crucible_run(plan_handle)
-            except BaseException:
-                if not launch_attempted and launch_fence_id:
-                    await asyncio.shield(release_launch_fence())
-                raise
-        start_result = decode_mcp_result(raw_start)
-        job = start_result.get("job")
-        mcp_job_id = job.get("mcp_job_id") if isinstance(job, dict) else ""
-        if not isinstance(mcp_job_id, str) or not mcp_job_id:
-            cleanup_ok = await release_launch_fence()
-            message = "MCP start succeeded but did not return a job identity."
-            if not cleanup_ok:
-                message += (
-                    f" Fence {launch_fence_id} could not be confirmed released; "
-                    "verify whether Crucible started the run before reconciling."
-                )
-            if cleanup_ok:
-                await pause_for_reconciliation(message)
-            return await finish_execution(
-                {
-                    "status": "indeterminate",
-                    "harness": "crucible",
-                    "validation_id": validation_id,
-                    "crucible_idempotency_key": idempotency_key,
-                    "launch_fence_id": launch_fence_id,
-                    "reason_code": "mcp_job_id_missing",
-                    "message": message,
-                },
-                "indeterminate",
-                reconcile=False,
-            )
-
-        external_ids = {
-            **((operation_record or {}).get("external_ids") or {}),
-            "crucible_mcp_job_id": mcp_job_id,
-            "crucible_idempotency_key": idempotency_key,
-            **(
-                {"host_bindings_launch_fence_id": launch_fence_id}
-                if launch_fence_id
-                else {}
-            ),
-        }
-
-        if operation_guard and operation_owned:
-            assert operation_record is not None
-            try:
-                operation_record = await operation_guard.transition(
-                    "external-id", operation_record, external_ids=external_ids
-                )
-            except Exception:
-                await operation_guard.terminalize(
-                    operation_record,
-                    "indeterminate",
-                    {
-                        "outcome": "indeterminate",
-                        "external_id_persist_failed": True,
-                        "known_external_ids": external_ids,
-                    },
-                )
-                await operation_guard.close()
-                await pause_for_reconciliation(
-                    "MCP job identity could not be persisted"
-                )
-                return json.dumps(
-                    {
-                        "status": "indeterminate",
-                        "operation_id": intent_key,
-                        "crucible_mcp_job_id": mcp_job_id,
-                        "launch_fence_id": launch_fence_id,
-                        "reason_code": "external_id_persistence_failed",
-                    }
-                )
-
-        if launch_fence_id:
-            # The returned job identity is now durable. A lost DELETE response
-            # can be retried safely, and must not erase the known run ID.
-            await release_launch_fence()
+                finally:
+                    if fence_handle is not None:
+                        fence_release_unconfirmed = fence_handle.release_unconfirmed
+                        if not fence_handle.held:
+                            launch_fence_id = None
+                if final_payload is not None:
+                    return final_payload
 
         response: dict[str, Any] = {
             "status": "running",
@@ -7309,7 +8012,16 @@ async def execute_benchmark(
             next_offset = logs.get("next_offset")
             if isinstance(next_offset, int):
                 log_offset = next_offset
-            return text if isinstance(text, str) else ""
+            if not isinstance(text, str):
+                return ""
+            if (
+                "Adding run SSH key as an authorized key" in text
+                and key_evidence["authorization_added"] == "unknown"
+            ):
+                key_evidence["authorization_added"] = "attempted"
+            if "Removing run SSH key as an authorized key" in text:
+                key_evidence["authorization_cleanup"] = "attempted"
+            return _redact_ticket_text(text)
 
         async def persist_status_identifiers(current_status: dict[str, Any]) -> bool:
             nonlocal operation_record
@@ -7388,15 +8100,24 @@ async def execute_benchmark(
             return True
 
         while True:
-            if launch_fence_id and fence_release_unconfirmed:
-                await release_launch_fence()
             raw_status = await _crucible_mcp.call_tool(
                 "get_run_status", {"mcp_job_id": mcp_job_id}
             )
             status = decode_mcp_result(raw_status)
             state = str(status.get("state", ""))
             result_status = str(status.get("result_status", ""))
+            first_path = not observed_run_path and isinstance(
+                status.get("run_directory"), str
+            )
+            if first_path:
+                observed_run_path = status["run_directory"]
             if not await persist_status_identifiers(status):
+                response.update(await record_key_evidence())
+                if launch_fence_id:
+                    response["launch_fence_id"] = launch_fence_id
+                    response["message"] += " " + launch_fence_retained_note(
+                        launch_fence_ticket_id, launch_fence_id, "Crucible"
+                    )
                 return json.dumps(response)
 
             if state in {
@@ -7406,6 +8127,12 @@ async def execute_benchmark(
                 "postprocessing",
                 "indexing",
             }:
+                if (
+                    observed_run_path
+                    and (first_path or poll_count % 5 == 0)
+                    and key_evidence["authorization_added"] != "observed"
+                ):
+                    await observe_keys()
                 poll_count += 1
                 if poll_count % 5 == 1:
                     try:
@@ -7441,7 +8168,7 @@ async def execute_benchmark(
                         "reason_code": status.get("error_category", "crucible_failed"),
                         "exit_code": status.get("exit_code"),
                         "message": (
-                            status.get("error_message")
+                            _redact_ticket_text(str(status.get("error_message") or ""))
                             or "Crucible reported a failed run."
                         ),
                     }
@@ -7488,6 +8215,14 @@ async def execute_benchmark(
                     }
                 )
                 return await finish_execution(response, "indeterminate", reconcile=True)
+
+            if observed_run_path and key_evidence["authorization_added"] != "observed":
+                try:
+                    await fetch_logs()
+                except Exception:
+                    logger.debug(
+                        "Crucible terminal SSH lifecycle logs were unavailable"
+                    )
 
             if result_status in {"partial", "unavailable"}:
                 response.update(
@@ -7558,25 +8293,9 @@ async def execute_benchmark(
                 "indeterminate",
                 reconcile=True,
             )
-        if launch_fence_id and not await release_launch_fence():
-            message = (
-                "Crucible start_run was not confirmed as attempted, but launch "
-                f"fence {launch_fence_id} could not be confirmed released. "
-                "Verify that no run started, then POST "
-                f"/api/v1/tickets/{launch_fence_ticket_id}/host-bindings/"
-                f"launch-fence/{launch_fence_id}/reconcile-release with "
-                "resolution=launch_not_started and a resolution_reference."
-            )
-            return await finish_execution(
-                {
-                    "status": "indeterminate",
-                    "validation_id": validation_id,
-                    "launch_fence_id": launch_fence_id,
-                    "reason_code": "host_bindings_launch_fence_release_uncertain",
-                    "message": message,
-                },
-                "indeterminate",
-            )
+        # A fence still held at this point was retained deliberately (an
+        # indeterminate launch or an unconfirmed release); the manager already
+        # released or reported it, so do not release it here.
         return await finish_execution(
             {
                 "status": "failed",
@@ -7590,10 +8309,18 @@ async def execute_benchmark(
         )
 
     except asyncio.CancelledError:
+        if launch_attempted or start_response_received:
+            await asyncio.shield(record_key_evidence())
         cancellation_uncertain = (
             fence_claim_in_flight or launch_attempted or start_response_received
         )
-        if launch_fence_id and not fence_claim_in_flight and not launch_attempted:
+        if (
+            launch_fence_id
+            and not fence_claim_in_flight
+            and not launch_attempted
+            and not (fence_handle and fence_handle.retained)
+            and not start_response_received
+        ):
             try:
                 await asyncio.shield(release_launch_fence())
             except BaseException:
@@ -7795,6 +8522,14 @@ async def validate_benchmark(
                 "harness": harness_name,
                 "errors": contract_errors,
             }
+        )
+
+    key_rejection = await _ssh_key_preflight(
+        restricts_ssh_keys(current_ticket.get("custom_fields", {})), harness_name
+    )
+    if key_rejection:
+        return json.dumps(
+            {**key_rejection, "valid": False, "errors": [key_rejection["message"]]}
         )
 
     if _crucible_mcp is None:
@@ -8474,11 +9209,12 @@ async def execute_boot_time_test(
         description: Human-readable test description.
     """
     await _ensure_init()
+    ticket, _ = await _ticket_snapshot_and_harness()
     return await run_boot_time_test(
         BootTimeContext(
             ssh=_ssh,
             repo_cache=_repo_cache,
-            ticket=_ticket,
+            ticket=ticket,
             require_tool_owner=lambda: _require_tool_owner(_BOOT_TIME_TOOL_OWNER),
         ),
         sut_host,

@@ -32,6 +32,7 @@ from providers.benchmark_identity import (
     comparison_step_requested,
     validation_approvals,
 )
+from providers.directives import restricts_ssh_keys, ticket_directives
 from providers.events import EventBus
 from providers.execution import (
     AmbiguousHTTPReplayError,
@@ -90,6 +91,16 @@ def _directive_mappings_equal(left: dict[str, Any], right: dict[str, Any]) -> bo
     )
 
 
+def _explicit_null_directives(cf: dict[str, Any]) -> bool:
+    """Treat a persisted ``directives: null`` as "no directives".
+
+    The webhook create path can persist an explicit JSON null without running
+    API normalization. Passing that through ``normalize_directives`` raises,
+    and the poll loop would otherwise retry triage forever.
+    """
+    return "directives" in cf and cf["directives"] is None
+
+
 def _directives_for_triage(
     directives: dict[str, Any], unrecognized: list[str]
 ) -> dict[str, Any]:
@@ -102,6 +113,31 @@ def _directives_for_triage(
     ):
         result.pop("sample_count", None)
     return result
+
+
+async def _redirect_malformed_directives(
+    store_url: str,
+    ticket_id: str,
+    error: ValueError,
+    event_bus: Any,
+    delivery_states: dict[str, dict[str, Any]],
+) -> None:
+    """Stop retrying a ticket whose persisted directives cannot be normalized.
+
+    The store rejects malformed directives on writes, so this covers legacy or
+    externally seeded rows. Parking the ticket in guidance with an explicit
+    fix instruction is better than polling and logging the same failure
+    forever.
+    """
+    delivery_states.pop(ticket_id, None)
+    await _transition_to_guidance(
+        store_url,
+        ticket_id,
+        "Ticket directives could not be normalized: "
+        f"{error}. Set custom_fields.directives to a JSON object (or null) "
+        "using recognized directive names, then resume the ticket.",
+        event_bus,
+    )
 
 
 async def _normalize_ticket_directives(
@@ -950,7 +986,7 @@ def _prepare_step_overrides(next_step: dict, cf: dict) -> dict:
 
     if agent_type in ("resource", "provision"):
         if step_params.get("directives"):
-            existing = dict(cf.get("directives", {}))
+            existing = dict(ticket_directives(cf))
             overrides = dict(step_params["directives"])
             if "package_mutation" in overrides:
                 requested = overrides.pop("package_mutation")
@@ -965,6 +1001,8 @@ def _prepare_step_overrides(next_step: dict, cf: dict) -> dict:
                     # Carry malformed restrictions into the fail-closed tool boundary.
                     existing["package_mutation"] = requested
             existing.update(overrides)
+            if restricts_ssh_keys(cf):
+                existing["ssh_key_management"] = "no_changes"
             override_fields["directives"] = existing
 
     # When a benchmark step follows an inconclusive analysis,
@@ -1647,8 +1685,7 @@ def _resource_reconciliation_required_before_resume(status: str, ticket: dict) -
     fields = ticket.get("custom_fields", {})
     if not isinstance(fields, dict):
         return True
-    directives = fields.get("directives", {})
-    directives = directives if isinstance(directives, dict) else {}
+    directives = ticket_directives(fields)
     provider = fields.get("resource_provider")
     if not provider and fields.get("quads_assignment_id"):
         provider = "quads"
@@ -4691,7 +4728,9 @@ async def _poll_loop_after_lease(
                     if status == "triage_pending":
                         cf = ticket.get("custom_fields", {})
                         raw_directives = cf.get("directives", {})
-                        if raw_directives or tid in normalization_delivery_states:
+                        if _explicit_null_directives(cf):
+                            normalization_delivery_states.pop(tid, None)
+                        elif "directives" in cf or tid in normalization_delivery_states:
                             try:
                                 (
                                     triage_directives,
@@ -4703,6 +4742,23 @@ async def _poll_loop_after_lease(
                                     events,
                                     normalization_delivery_states,
                                 )
+                            except ValueError as exc:
+                                # A malformed persisted container can never
+                                # normalize. Park it for the customer instead
+                                # of retrying triage on every poll.
+                                logger.warning(
+                                    "Directive normalization rejected for %s: %s",
+                                    tid,
+                                    exc,
+                                )
+                                await _redirect_malformed_directives(
+                                    config.state_store_url,
+                                    tid,
+                                    exc,
+                                    dispatcher.events,
+                                    normalization_delivery_states,
+                                )
+                                continue
                             except Exception:
                                 logger.warning(
                                     "Directive normalization failed for %s",

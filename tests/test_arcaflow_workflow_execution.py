@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -185,6 +186,81 @@ async def test_arcaflow_execution_passes_exported_input_to_engine():
     assert "latency p99: 1.8 ms" in review_content
     assert "samples: 5" in review_content
     assert "Benchmark completed; run metadata only." not in review_content
+
+
+@pytest.mark.asyncio
+async def test_workflow_execute_rechecks_key_policy_after_load(monkeypatch):
+    """A no_changes PATCH during workflow_load must stop WORKFLOW_EXECUTE."""
+    import agents.server_utils as server_utils
+
+    mcp = _WorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = "PERF-ARCA-RACE"
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return {"custom_fields": {"directives": {"harness": "arcaflow-workflows"}}}
+
+    async def refreshed_ticket(_ticket_id: str | None = None) -> dict:
+        return {
+            "custom_fields": {
+                "directives": {
+                    "harness": "arcaflow-workflows",
+                    "ssh_key_management": "no_changes",
+                }
+            }
+        }
+
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+
+    result = json.loads(
+        await agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert (
+        "workflow_load",
+        {
+            "source": "https://example.test/workflow.yaml",
+            "name": "benchmark",
+        },
+    ) in mcp.calls
+    assert not any(name == "workflow_execute" for name, _ in mcp.calls)
+
+
+@pytest.mark.asyncio
+async def test_workflow_execute_fails_closed_when_policy_refresh_fails(monkeypatch):
+    import agents.server_utils as server_utils
+
+    mcp = _WorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = "PERF-ARCA-REFRESH"
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return {"custom_fields": {}}
+
+    async def failed_refresh(_ticket_id: str | None = None) -> dict:
+        raise RuntimeError("state store unavailable")
+
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", failed_refresh)
+
+    result = json.loads(
+        await agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ticket_context_unavailable"
+    assert not any(name == "workflow_execute" for name, _ in mcp.calls)
 
 
 def test_benchmark_notes_are_bounded_for_ticket_and_review_context():
@@ -546,3 +622,213 @@ async def test_arcaflow_output_retrieval_failure_is_not_reported_as_completed():
     assert result["output"] is None
     assert "workflow_execution_output failed" in result["error"]
     assert "engine output unavailable" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_workflow_execute_holds_and_releases_launch_fence(monkeypatch):
+    """The workflow launch claims and releases the shared host-policy fence."""
+    import agents.server_utils as server_utils
+
+    allow = {
+        "id": "PERF-ARCA-FENCE",
+        "custom_fields": {"directives": {"harness": "arcaflow-workflows"}},
+    }
+    mcp = _WorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = allow["id"]
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return allow
+
+    async def refreshed_ticket(_ticket_id: str | None = None) -> dict:
+        return allow
+
+    claim = AsyncMock(return_value=None)
+    release = AsyncMock(return_value=None)
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+    monkeypatch.setattr(server_utils, "claim_host_bindings_launch_fence", claim)
+    monkeypatch.setattr(server_utils, "release_host_bindings_launch_fence", release)
+
+    result = json.loads(
+        await agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+    )
+
+    assert result["status"] == "completed"
+    claim.assert_awaited_once()
+    release.assert_awaited_once()
+    assert any(name == "workflow_execute" for name, _ in mcp.calls)
+
+
+@pytest.mark.asyncio
+async def test_workflow_execute_claim_rejection_blocks_engine_dispatch(monkeypatch):
+    """A refused fence claim stops WORKFLOW_EXECUTE before any engine call."""
+    import agents.server_utils as server_utils
+
+    allow = {
+        "id": "PERF-ARCA-CLAIM-REJECT",
+        "custom_fields": {"directives": {"harness": "arcaflow-workflows"}},
+    }
+    mcp = _WorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = allow["id"]
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return allow
+
+    async def refreshed_ticket(_ticket_id: str | None = None) -> dict:
+        return allow
+
+    async def refuse(*_args, **_kwargs):
+        raise server_utils.HostBindingsLaunchFenceClaimRejected(
+            "launch-refused", "another launch owns the fence"
+        )
+
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", refreshed_ticket)
+    monkeypatch.setattr(server_utils, "claim_host_bindings_launch_fence", refuse)
+    monkeypatch.setattr(
+        server_utils,
+        "release_host_bindings_launch_fence",
+        AsyncMock(return_value=None),
+    )
+
+    result = json.loads(
+        await agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": "5m"},
+            "benchmark",
+        )
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "host_bindings_launch_fence_failed"
+    assert result["launch_fence_id"] == "launch-refused"
+    assert not any(name == "workflow_execute" for name, _ in mcp.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "complete",
+        "ambiguous",
+        "hung",
+        "cancel_unconfirmed",
+        "cancel_confirmed",
+        "pre_send",
+    ],
+)
+async def test_workflow_launch_blocks_other_intents_until_reconciled(
+    monkeypatch, outcome
+):
+    """A second intent remains blocked until the first execution is resolved."""
+    import agents.server_utils as server_utils
+    from tests.conftest import InMemoryLaunchFenceClient
+
+    execute_started = asyncio.Event()
+    allow_release = asyncio.Event()
+    poll_started = asyncio.Event()
+    executes = 0
+    monkeypatch.setattr(
+        benchmark_agent_module,
+        "_ARCAFLOW_CANCELLATION_RECONCILIATION_TIMEOUT_SECONDS",
+        0.05,
+    )
+
+    class BlockingWorkflowMCP(_WorkflowMCP):
+        async def call_tool(self, name: str, arguments: dict) -> str:
+            nonlocal executes
+            if name == "workflow_execute":
+                executes += 1
+                execute_started.set()
+                await allow_release.wait()
+                from agents.mcp_client import MCPToolCallError
+
+                if outcome in ("ambiguous", "pre_send"):
+                    raise MCPToolCallError(
+                        "dispatch failed",
+                        "ambiguous_after_send"
+                        if outcome == "ambiguous"
+                        else "transport_before_send",
+                    )
+            if name == "workflow_execution_status" and outcome.startswith("cancel_"):
+                poll_started.set()
+                await asyncio.Event().wait()
+            if name == "workflow_execution_cancel":
+                return json.dumps({"cancelled": outcome == "cancel_confirmed"})
+            return await super().call_tool(name, arguments)
+
+    ticket = {
+        "id": "PERF-ARCA-CONCURRENT",
+        "custom_fields": {"directives": {"harness": "arcaflow-workflows"}},
+    }
+    mcp = BlockingWorkflowMCP(exported_payload='{"duration":300}')
+    agent = _workflow_agent(mcp)
+    agent._ticket_id = ticket["id"]
+
+    async def get_ticket(_ticket_id: str) -> dict:
+        return ticket
+
+    async def fetch_ticket(_ticket_id: str | None = None) -> dict:
+        return ticket
+
+    agent._get_ticket = get_ticket
+    monkeypatch.setattr(server_utils, "fetch_ticket", fetch_ticket)
+    InMemoryLaunchFenceClient.reset()
+    monkeypatch.setattr(
+        "providers.execution.AuditedAsyncHTTPClient", InMemoryLaunchFenceClient
+    )
+
+    def launch(duration="5m"):
+        return agent._execute_arcaflow_workflow(
+            "https://example.test/workflow.yaml",
+            {"duration": duration},
+            "benchmark",
+        )
+
+    first = asyncio.create_task(launch())
+    await _wait_for_event_or_producer(
+        execute_started, first, operation="workflow_execute"
+    )
+
+    second = json.loads(await asyncio.wait_for(launch("10m"), 2))
+    assert second["status"] == "rejected"
+    assert second["reason_code"] == "host_bindings_launch_fence_failed"
+    assert "reconcile-release" in second["message"]
+    assert executes == 1
+    assert len(InMemoryLaunchFenceClient.fences) == 1
+
+    active_id = InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"]
+    assert second["launch_fence_id"] == active_id
+    if outcome != "hung":
+        allow_release.set()
+    if outcome.startswith("cancel_"):
+        await _wait_for_event_or_producer(poll_started, first, operation="poll")
+    if outcome == "hung" or outcome.startswith("cancel_"):
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await asyncio.wait_for(first, 5)
+        if outcome == "cancel_confirmed":
+            assert InMemoryLaunchFenceClient.fences == {}
+        else:
+            assert (
+                InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"] == active_id
+            )
+            assert active_id + "/reconcile-release" in str(cancelled.value.__notes__)
+        return
+    first_result = json.loads(await asyncio.wait_for(first, timeout=10))
+    if outcome == "ambiguous":
+        assert first_result["status"] == "indeterminate"
+        assert first_result["launch_fence_id"] == active_id
+        assert active_id + "/reconcile-release" in first_result["message"]
+        assert InMemoryLaunchFenceClient.fences[ticket["id"]]["launch_id"] == active_id
+        return
+    assert first_result["status"] == (
+        "failed" if outcome == "pre_send" else "completed"
+    )
+    assert InMemoryLaunchFenceClient.fences == {}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -19,6 +20,11 @@ from providers.benchmark_identity import (
     approval_audit_envelopes,
     approval_creation_time,
     needs_automatic_approval_upgrade,
+)
+from providers.directives import (
+    restricts_ssh_keys,
+    ssh_key_policy_fingerprint,
+    ticket_directives,
 )
 from providers.execution import (
     AuditedFilesystem,
@@ -74,6 +80,11 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 
+def _kernel_reboot_policy(ticket: Ticket) -> object:
+    """Read the persisted reboot policy, tolerating legacy null directives."""
+    return ticket_directives(ticket.custom_fields).get("kernel_reboot_policy", "always")
+
+
 class InvalidTransition(Exception):
     pass
 
@@ -96,6 +107,16 @@ class ComparisonEvidenceChangedError(ValueError):
 
 class HostBindingsChangedError(ValueError):
     """A host registry update was based on a stale ticket snapshot."""
+
+
+class LaunchFenceConflict(HostBindingsChangedError):
+    def __init__(self, message: str, active_launch_id: str | None) -> None:
+        super().__init__(message)
+        self.active_launch_id = active_launch_id
+
+
+class HostBindingsFenceNarrowingError(ValueError):
+    """A policy PATCH tried to narrow SSH key use under a held launch fence."""
 
 
 class ClaimFenceError(Exception):
@@ -613,9 +634,7 @@ class TicketStore:
                 "previous kernel operation requires reconciliation: "
                 f"{unresolved.get('kind')} is {unresolved.get('state')}"
             )
-        policy = ticket.custom_fields.get("directives", {}).get(
-            "kernel_reboot_policy", "always"
-        )
+        policy = _kernel_reboot_policy(ticket)
         if (
             policy not in ("always", "if_needed")
             or intent.get("reboot_policy") != policy
@@ -769,9 +788,7 @@ class TicketStore:
                 covered, _ = require_full_coverage(allowed, refused, view)
                 if not covered or candidate.get("addresses") != pins:
                     raise ValueError("kernel transition target binding mismatch")
-                policy = ticket.custom_fields.get("directives", {}).get(
-                    "kernel_reboot_policy", "always"
-                )
+                policy = _kernel_reboot_policy(ticket)
                 if candidate.get("reboot_policy") != policy or policy not in (
                     "always",
                     "if_needed",
@@ -940,6 +957,16 @@ class TicketStore:
             protected = _VALIDATION_RESERVED_FIELDS.intersection(custom_fields)
             if protected:
                 raise ValueError("benchmark validation fields are reserved")
+            # Enforce the directives shape at the store boundary too: the
+            # webhook create path bypasses API normalization, and a malformed
+            # container there makes triage retry normalization forever.
+            # An explicit JSON null is the documented "no directives" value;
+            # persist it as absence so every reader sees a plain mapping.
+            if "directives" in custom_fields:
+                if custom_fields["directives"] is None:
+                    custom_fields.pop("directives")
+                elif not isinstance(custom_fields["directives"], dict):
+                    raise ValueError("directives must be a JSON object or null")
             verbatim_errors = validate_verbatim_targets(request.description)
             if verbatim_errors:
                 # An unsupported agent:<target> fence is stored verbatim by the
@@ -1758,7 +1785,34 @@ class TicketStore:
             self._validate_mutation_fence(
                 ticket_id, session_id, epoch, claim_id, leader_only=leader_only
             )
+            directives_cleared = "directives" in fields and (
+                fields["directives"] is None
+            )
             if "directives" in fields:
+                if not isinstance(fields["directives"], (dict, type(None))):
+                    raise ValueError("directives must be a JSON object or null")
+                # Null means "no directives": compare the resulting policy as
+                # an empty mapping so dropping a restriction is still refused.
+                incoming = {
+                    **fields,
+                    "directives": {} if directives_cleared else fields["directives"],
+                }
+                if (
+                    ticket.custom_fields.get("host_bindings_launch_fence")
+                    and not restricts_ssh_keys(ticket.custom_fields)
+                    and restricts_ssh_keys(incoming)
+                ):
+                    raise HostBindingsFenceNarrowingError(
+                        "ssh_key_management cannot be narrowed while a benchmark "
+                        "launch owns the host-bindings fence; retry after the "
+                        "launch completes or reconcile the launch."
+                    )
+                if restricts_ssh_keys(ticket.custom_fields) and not restricts_ssh_keys(
+                    incoming
+                ):
+                    raise ValueError(
+                        "To relax ssh_key_management, create a new ticket with the intended policy."
+                    )
                 # Generic field writers may narrow permissions but cannot
                 # grant new installation rights or discard a kernel restriction.
                 for role, kernel in (
@@ -1769,7 +1823,7 @@ class TicketStore:
                     if package_policy.restriction(
                         ticket.custom_fields, role, planned_kernel=kernel
                     ) and not package_policy.restriction(
-                        fields, role, planned_kernel=kernel
+                        incoming, role, planned_kernel=kernel
                     ):
                         raise ValueError(
                             "Generic field updates cannot widen package_mutation permissions. "
@@ -1945,6 +1999,10 @@ class TicketStore:
                     working["max_iterations_override"] = desired
                     ticket.custom_fields = working
             ticket.custom_fields.update(fields)
+            if directives_cleared:
+                # Null means "no directives"; store absence rather than a
+                # null that older readers indexed as a mapping.
+                ticket.custom_fields.pop("directives", None)
             ticket.updated_at = datetime.now(timezone.utc)
             if durable_grant or evidence_write:
                 self._persist_iteration_ticket(ticket)
@@ -2033,8 +2091,10 @@ class TicketStore:
         *,
         launch_id: str,
         validation_id: str,
+        claim_token: str | None = None,
         expected_fingerprint: str,
         expected_controller_assignment_fingerprint: str | None = None,
+        expected_directives_fingerprint: str | None = None,
         session_id: uuid.UUID | None = None,
         epoch: int | None = None,
         claim_id: str | None = None,
@@ -2053,6 +2113,11 @@ class TicketStore:
                 raise HostBindingsChangedError(
                     "ticket host bindings changed after benchmark validation"
                 )
+            if expected_directives_fingerprint is None:
+                raise ValueError(
+                    "a launch fence claim must bind the ticket SSH key policy "
+                    "fingerprint"
+                )
             current_assignment_fingerprint = controller_assignment_fingerprint(
                 ticket.model_dump(mode="json")
             )
@@ -2064,26 +2129,56 @@ class TicketStore:
                 raise HostBindingsChangedError(
                     "ticket controller assignment changed after benchmark validation"
                 )
+            current_directives_fingerprint = ssh_key_policy_fingerprint(
+                ticket.custom_fields
+            )
+            if (
+                expected_directives_fingerprint is not None
+                and current_directives_fingerprint != expected_directives_fingerprint
+            ):
+                raise HostBindingsChangedError(
+                    "ticket SSH key policy changed after benchmark validation"
+                )
             current = ticket.custom_fields.get("host_bindings_launch_fence")
+            digest = (
+                hashlib.sha256(claim_token.encode()).hexdigest() if claim_token else ""
+            )
             fence = {
                 "launch_id": launch_id,
                 "validation_id": validation_id,
+                "claim_token_digest": digest,
                 "host_bindings_fingerprint": expected_fingerprint,
                 "controller_assignment_fingerprint": current_assignment_fingerprint,
+                "directives_fingerprint": current_directives_fingerprint,
                 "claimed_at": datetime.now(timezone.utc).isoformat(),
             }
             if current:
-                if current == fence or (
-                    isinstance(current, dict)
+                # An active fence rejects every new claim, including a
+                # concurrent launch that derives the same deterministic ID.
+                # Only the exact claim sequence (same per-attempt token) may
+                # confirm an already-committed claim after a lost response.
+                # Re-claiming a stale fence requires the explicit operator
+                # reconcile-release path first.
+                if (
+                    claim_token
+                    and isinstance(current, dict)
+                    and hmac.compare_digest(
+                        current.get("claim_token_digest", ""), digest
+                    )
                     and current.get("launch_id") == launch_id
                     and current.get("validation_id") == validation_id
                     and current.get("host_bindings_fingerprint") == expected_fingerprint
                     and current.get("controller_assignment_fingerprint")
                     == current_assignment_fingerprint
+                    and current.get("directives_fingerprint")
+                    == current_directives_fingerprint
                 ):
                     return ticket.model_copy(deep=True)
-                raise HostBindingsChangedError(
-                    "another benchmark launch currently fences host bindings"
+                raise LaunchFenceConflict(
+                    "another benchmark launch currently fences host bindings; "
+                    "verify no run started and reconcile the existing fence "
+                    "before retrying",
+                    current.get("launch_id") if isinstance(current, dict) else None,
                 )
             working = ticket.model_copy(deep=True)
             working.custom_fields["host_bindings_launch_fence"] = fence
@@ -2096,10 +2191,12 @@ class TicketStore:
                 {
                     "launch_id": launch_id,
                     "validation_id": validation_id,
+                    "claim_token_digest": digest,
                     "host_bindings_fingerprint": expected_fingerprint,
                     "controller_assignment_fingerprint": (
                         current_assignment_fingerprint
                     ),
+                    "directives_fingerprint": current_directives_fingerprint,
                 },
             )
             self._trace_mutation(
@@ -2112,6 +2209,7 @@ class TicketStore:
                     "controller_assignment_fingerprint": (
                         current_assignment_fingerprint
                     ),
+                    "directives_fingerprint": current_directives_fingerprint,
                 },
             )
             return working.model_copy(deep=True)
@@ -2121,8 +2219,10 @@ class TicketStore:
         ticket_id: str,
         *,
         launch_id: str,
-        resolution: str = "start_response_received",
+        claim_token: str | None = None,
+        resolution: str = "owner_released",
         resolution_reference: str | None = None,
+        reconciler_id: str | None = None,
         session_id: uuid.UUID | None = None,
         epoch: int | None = None,
         claim_id: str | None = None,
@@ -2140,23 +2240,40 @@ class TicketStore:
                 # successful release whose response was lost.
                 return ticket.model_copy(deep=True)
             if not isinstance(current, dict) or current.get("launch_id") != launch_id:
-                raise HostBindingsChangedError(
-                    "host bindings launch fence is missing or owned by another launch"
+                raise LaunchFenceConflict(
+                    "host bindings launch fence is missing or owned by another launch",
+                    current.get("launch_id") if isinstance(current, dict) else None,
                 )
+            details = {
+                "launch_id": launch_id,
+                "resolution": resolution,
+                "resolution_reference": resolution_reference,
+            }
+            if resolution_reference is None:
+                if not claim_token or not hmac.compare_digest(
+                    current.get("claim_token_digest", ""),
+                    hashlib.sha256(claim_token.encode()).hexdigest(),
+                ):
+                    raise PermissionError("launch fence claim token mismatch")
+            if reconciler_id:
+                details["reconciler_id"] = reconciler_id
+            if self._audit is None:
+                from .trace_store import TraceStoreWriteError
+
+                raise TraceStoreWriteError("fence release requires a durable audit log")
+            self._audit.log_required(
+                "host_bindings_launch_fence_reconcile_authorized"
+                if resolution_reference is not None
+                else "host_bindings_launch_fence_owner_release_authorized",
+                ticket_id,
+                details,
+            )
             working = ticket.model_copy(deep=True)
             working.custom_fields.pop("host_bindings_launch_fence", None)
             working.updated_at = datetime.now(timezone.utc)
             self._persist_ticket(working, require_durable=True)
             self._tickets[working.id] = working
-            self._audit_log(
-                "host_bindings_launch_fence_released",
-                ticket_id,
-                {
-                    "launch_id": launch_id,
-                    "resolution": resolution,
-                    "resolution_reference": resolution_reference,
-                },
-            )
+            self._audit_log("host_bindings_launch_fence_released", ticket_id, details)
             self._trace_mutation(
                 ticket_id,
                 "host_bindings_launch_fence_released",
@@ -2790,9 +2907,13 @@ class TicketStore:
                         item.get("automatic_attempt_no") is not None
                         for item in previous
                     )
-                    if (ticket.custom_fields.get("directives") or {}).get(
-                        "user_pre_run_approval"
-                    ) is not False or request.automatic_attempt_no != auto_count + 1:
+                    if (
+                        ticket_directives(ticket.custom_fields).get(
+                            "user_pre_run_approval"
+                        )
+                        is not False
+                        or request.automatic_attempt_no != auto_count + 1
+                    ):
                         raise ValueError(
                             "automatic approval attempt does not match ticket state"
                         )
@@ -3794,51 +3915,52 @@ class TicketStore:
             if ticket_id not in self._tickets:
                 raise TicketNotFound(f"Ticket {ticket_id} not found")
             ticket = self._tickets[ticket_id]
+            if "host_bindings_launch_fence" in ticket.custom_fields:
+                raise ValueError("Ticket holds an active launch fence")
             if ticket.status != TicketStatus.CLOSED:
                 raise ValueError(
                     f"Ticket {ticket_id} is {ticket.status.value}, not closed. "
                     "Only closed tickets can be archived."
                 )
-        filesystem = self._filesystem(ticket_id)
-        filesystem.mkdir("archive/tickets")
-        archived = []
+            filesystem = self._filesystem(ticket_id)
+            filesystem.mkdir("archive/tickets")
+            archived = []
 
-        from paths import LOG_DIR
+            from paths import LOG_DIR
 
-        log_path = LOG_DIR / f"{ticket_id}.jsonl"
-        if log_path.exists():
-            filesystem.mkdir("archive/logs")
-            # Logs are outside the ticket persistence root.  Their move remains
-            # explicitly scoped and emits only ticket-owned logical references.
-            log_filesystem = AuditedFilesystem(
-                RootedPath(LOG_DIR.parent, "ticket"),
-                ticket_id=ticket_id,
-                emit=(
-                    self._trace_store.insert_event_result
-                    if self._trace_store
-                    else durable_filesystem_emitter()
-                ),
-                critical=True,
-            )
-            log_filesystem.rename(
-                f"logs/{ticket_id}.jsonl", f"archive/logs/{ticket_id}.jsonl"
-            )
-            archived.append(f"ticket://archive/logs/{ticket_id}.jsonl")
+            log_path = LOG_DIR / f"{ticket_id}.jsonl"
+            if log_path.exists():
+                filesystem.mkdir("archive/logs")
+                # Logs are outside the ticket persistence root.  Their move remains
+                # explicitly scoped and emits only ticket-owned logical references.
+                log_filesystem = AuditedFilesystem(
+                    RootedPath(LOG_DIR.parent, "ticket"),
+                    ticket_id=ticket_id,
+                    emit=(
+                        self._trace_store.insert_event_result
+                        if self._trace_store
+                        else durable_filesystem_emitter()
+                    ),
+                    critical=True,
+                )
+                log_filesystem.rename(
+                    f"logs/{ticket_id}.jsonl", f"archive/logs/{ticket_id}.jsonl"
+                )
+                archived.append(f"ticket://archive/logs/{ticket_id}.jsonl")
 
-        # Move the durable ticket record last.  If an earlier companion move
-        # fails, restart still loads the ticket and can safely retry archive.
-        ticket_path = self._persist_dir / f"{ticket_id}.json"
-        if ticket_path.exists():
-            filesystem.rename(
-                f"{self._persist_dir.name}/{ticket_id}.json",
-                f"archive/tickets/{ticket_id}.json",
-            )
-            archived.insert(0, f"ticket://archive/tickets/{ticket_id}.json")
+            # Move the durable ticket record last.  If an earlier companion move
+            # fails, restart still loads the ticket and can safely retry archive.
+            ticket_path = self._persist_dir / f"{ticket_id}.json"
+            if ticket_path.exists():
+                filesystem.rename(
+                    f"{self._persist_dir.name}/{ticket_id}.json",
+                    f"archive/tickets/{ticket_id}.json",
+                )
+                archived.insert(0, f"ticket://archive/tickets/{ticket_id}.json")
 
-        # Keep the closed ticket reachable if any durable move fails.  This is
-        # intentionally after both moves, so a primary archive failure is not
-        # hidden by an in-memory deletion.
-        with self._lock:
+            # Keep the closed ticket reachable if any durable move fails.  This is
+            # intentionally after both moves, so a primary archive failure is not
+            # hidden by an in-memory deletion.
             self._tickets.pop(ticket_id, None)
             self._unregister_ticket_id(ticket_id)
 

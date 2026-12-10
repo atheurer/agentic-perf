@@ -5,13 +5,16 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import inspect
+import logging
 import os
 import re
+import stat
 import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -49,6 +52,126 @@ def durable_filesystem_emitter() -> Callable[[TraceEventV1], None]:
 
 class FilesystemAuditError(RuntimeError):
     """Raised when a required audit record cannot be durably written."""
+
+
+@contextmanager
+def private_directory(
+    path: Path, *, create: bool, parent_fd: int | None = None
+) -> Iterator[int]:
+    """Pin an operator-owned 0700 directory without following its final link."""
+    name = path if parent_fd is None else path.name
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+    message = f"{path} must be a non-symlink directory owned by the launcher user with mode 0700"
+    try:
+        fd = os.open(
+            name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd
+        )
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise PermissionError(message) from exc
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid():
+            raise PermissionError(message)
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(fd, 0o700)
+            logging.getLogger(__name__).warning(
+                "Set launcher directory %s to mode 0700", path
+            )
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def launcher_file(path: Path, *, lock: bool = False) -> Iterator[int]:
+    """Pin a private regular launcher file before reading, locking or repair."""
+    flags = os.O_RDWR | os.O_CREAT if lock else os.O_RDONLY
+    message = f"{path} must be a singly linked regular file owned by the launcher with mode 0600"
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise PermissionError(message) from exc
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+        ):
+            raise PermissionError(message)
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+            logging.getLogger(__name__).warning(
+                "Set launcher file %s to mode 0600", path
+            )
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def system_token(path: Path, home: Path, *, create: bool) -> str:
+    """Read or initialize a deployment credential relative to pinned directories."""
+    message = f"{path} must be a nonempty regular non-symlink file owned by the launcher user with mode 0600"
+    with ExitStack() as stack:
+        try:
+            parent_fd = None
+            if path.parent.parent == home:
+                parent_fd = stack.enter_context(private_directory(home, create=create))
+            directory = stack.enter_context(
+                private_directory(path.parent, create=create, parent_fd=parent_fd)
+            )
+        except FileNotFoundError:
+            if create:
+                raise
+            return ""
+        # Readers cannot observe another initializer's partially written token.
+        fcntl.flock(directory, fcntl.LOCK_EX if create else fcntl.LOCK_SH)
+        flags = os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(
+                path.name, os.O_RDONLY | os.O_NONBLOCK | flags, dir_fd=directory
+            )
+        except FileNotFoundError:
+            if not create:
+                return ""
+            fd = os.open(
+                path.name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags,
+                0o600,
+                dir_fd=directory,
+            )
+            with os.fdopen(fd, "wb") as stream:
+                token = os.urandom(32).hex()
+                stream.write((token + "\n").encode("ascii"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            return token
+        except OSError as exc:
+            raise PermissionError(message) from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise PermissionError(message)
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+                logging.getLogger(__name__).warning(
+                    "Set launcher token file %s to mode 0600", path
+                )
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as stream:
+                token = stream.read().strip()
+            if not token:
+                raise ValueError(message)
+            return token
+        finally:
+            os.close(fd)
 
 
 class RootedPath:

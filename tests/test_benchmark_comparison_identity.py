@@ -956,7 +956,10 @@ async def test_generic_comparison_rejected_before_adapter_support_check(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_specialized_comparison_tools_reject_before_launch(monkeypatch):
+@pytest.mark.parametrize("ssh_policy", [False, True])
+async def test_specialized_comparison_tools_reject_before_launch(
+    monkeypatch, ssh_policy
+):
     cf, _, _ = _example()
     ticket = {"custom_fields": cf}
 
@@ -975,12 +978,32 @@ async def test_specialized_comparison_tools_reject_before_launch(monkeypatch):
     monkeypatch.setattr(plugin_server, "_ticket", ticket)
     monkeypatch.setattr(benchmark_server, "_require_tool_owner", owned)
     monkeypatch.setattr(plugin_server, "_require_tool_owner", owned)
+    if ssh_policy:
+        current = {
+            "custom_fields": {
+                **cf,
+                "directives": {"ssh_key_management": "no_changes"},
+            }
+        }
+        monkeypatch.setenv("TICKET_ID", "PERF-TEST")
+
+        async def fetch():
+            return current
+
+        monkeypatch.setattr(benchmark_server, "fetch_ticket", fetch)
+        monkeypatch.setattr(plugin_server, "fetch_ticket", fetch)
     boot = json.loads(await benchmark_server.execute_boot_time_test("192.0.2.1"))
     plugin = json.loads(
         await plugin_server.execute_arcaflow_plugin("image", "step", {})
     )
+    # Boot-time is key-free, so no_changes no longer short-circuits it; both
+    # policies reach the comparison guard. Arcaflow still owns key handling.
     assert boot["reason_code"] == "workload_group_harness_unsupported"
-    assert plugin["reason_code"] == "workload_group_harness_unsupported"
+    assert plugin["reason_code"] == (
+        "ssh_key_management_restricted"
+        if ssh_policy
+        else "workload_group_harness_unsupported"
+    )
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,7 @@ from agents.server_utils import (
     ticket_controller_host,
     ticket_state_headers,
 )
+from providers.directives import ticket_directives
 from providers.execution import AuditedAsyncHTTPClient
 from providers.rhel_kernel import (
     KernelSpec,
@@ -597,7 +598,7 @@ async def authorize_action(
         ):
             return False, "action_requires_reconciliation", unresolved
 
-        policy = cf.get("directives", {}).get("kernel_reboot_policy", "always")
+        policy = ticket_directives(cf).get("kernel_reboot_policy", "always")
         if intent.get("reboot_policy") != policy or policy not in (
             "always",
             "if_needed",
@@ -1202,7 +1203,7 @@ def verification_from_transition(
         transition.get("state") == "verified"
         and not refused
         and transition.get("reboot_policy")
-        == cf.get("directives", {}).get("kernel_reboot_policy", "always")
+        == ticket_directives(cf).get("kernel_reboot_policy", "always")
         and transition.get("addresses") == live_addresses
         and spec is not None
         and transition.get("kernel_spec") == spec.to_dict()

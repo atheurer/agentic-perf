@@ -586,10 +586,17 @@ class HostBindingsLaunchFenceRequest(BaseModel):
 
     launch_id: StrictStr = Field(min_length=1, max_length=128)
     validation_id: StrictStr = Field(min_length=1, max_length=255)
+    # A per-attempt nonce: it makes a retried POST for the same claim
+    # idempotent while a concurrent identical launch (different nonce) is
+    # rejected while the fence is active.
+    claim_token: StrictStr = Field(min_length=1, max_length=128)
     host_bindings_fingerprint: StrictStr = Field(pattern=r"^[a-f0-9]{64}$")
     controller_assignment_fingerprint: StrictStr | None = Field(
         default=None, pattern=r"^[a-f0-9]{64}$"
     )
+    # Required: the fence must bind the SSH key policy the caller validated.
+    # A claim without it could silently skip the key-policy recheck.
+    directives_fingerprint: StrictStr = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class HostBindingsLaunchFenceReconciliationRequest(BaseModel):

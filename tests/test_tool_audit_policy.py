@@ -139,7 +139,9 @@ def _import_aliases(tree: ast.AST) -> dict[str, str]:
 def _resolved_call_name(node: ast.expr, aliases: dict[str, str]) -> str:
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Call):
         constructor = _resolved_call_name(node.value.func, aliases)
-        if constructor == "pathlib.Path" and node.attr == "open":
+        if (
+            constructor == "pathlib.Path" and node.attr == "open"
+        ) or constructor.endswith(".AuditedSubprocessRunner"):
             return f"{constructor}.{node.attr}"
     raw = _call_name(node)
     root, dot, rest = raw.partition(".")
@@ -182,7 +184,13 @@ def _side_effect_category(path: str, call: str) -> str | None:
         token in lowered for token in ("call_tool", "call_internal_tool", "fastmcp")
     ):
         return "mcp"
-    if "ssh" in lowered and leaf in {"run", "copy_to", "copy_from", "connect"}:
+    if "ssh" in lowered and leaf in {
+        "run",
+        "run_with_progress",
+        "copy_to",
+        "copy_from",
+        "connect",
+    }:
         return "ssh"
     # Resource discovery is generally a cloud-resource boundary, but this
     # exact helper performs a state-store POST when a named device is
@@ -209,6 +217,7 @@ def _side_effect_category(path: str, call: str) -> str | None:
     if leaf in {
         "run",
         "Popen",
+        "run_sync",
         "create_subprocess_exec",
         "create_subprocess_shell",
         "start",

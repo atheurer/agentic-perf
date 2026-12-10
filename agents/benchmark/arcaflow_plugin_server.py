@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import shlex
 import sys
@@ -23,8 +24,22 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from agents.mcp_audit import create_ticket_mcp
+from agents.server_utils import (
+    HostBindingsLaunchFenceClaimRejected,
+    HostBindingsLaunchFenceClaimUncertain,
+    HostBindingsLaunchFenceReleaseRejected,
+    HostBindingsLaunchFenceReleaseUncertain,
+    fetch_ticket,
+    launch_fence_claim_uncertain_message,
+    launch_fence_retained_note,
+    launch_operation_identity,
+    ssh_key_policy_refresh_rejection,
+    ticket_launch_fence,
+)
 from agents.tool_ownership import ownership_metadata, require_ticket_harness
 from providers.benchmark_identity import comparison_step_requested
+from providers.directives import restricts_ssh_keys, ssh_key_rejection
+from providers.ssh import SSHRemoteOutcomeUncertain
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +172,9 @@ async def get_plugin_schema(
             if not specified.
     """
     await _require_tool_owner(_ARCAFLOW_PLUGIN_OWNER)
+    ticket = await fetch_ticket() if os.environ.get("TICKET_ID") else _ticket
+    if restricts_ssh_keys((ticket or {}).get("custom_fields", {})):
+        return json.dumps(ssh_key_rejection(_ARCAFLOW_PLUGIN_OWNER))
     if _ssh is None:
         return json.dumps({"error": "SSH not initialized"})
 
@@ -173,14 +191,103 @@ async def get_plugin_schema(
     # inputs, outputs) as YAML without needing a step selector.
     # --json-schema requires both -s <step> and input|output args
     # which we don't know yet at discovery time.
+    # The initial check ran before host validation. Re-read immediately
+    # before the schema container starts so a no_changes PATCH that landed
+    # since stops the launch with no further SSH.
+    if refusal := await ssh_key_policy_refresh_rejection(
+        _ARCAFLOW_PLUGIN_OWNER,
+        ticket_id=os.environ.get("TICKET_ID") or None,
+        fallback_ticket=_ticket,
+        behavior=(
+            "The ticket now prohibits SSH key changes, so the plugin schema "
+            "was not queried and no container was started."
+        ),
+    ):
+        return json.dumps(refusal)
+
     cmd = shlex.join(["podman", "run", "--rm", plugin_image, "--schema"])
-    result = await _ssh.run(target, cmd, timeout=120)
+    fence_ticket_id = str(
+        os.environ.get("TICKET_ID", "") or (_ticket or {}).get("id", "") or ""
+    )
+    fence_operation_id = launch_operation_identity(
+        ticket_id=fence_ticket_id,
+        harness=_ARCAFLOW_PLUGIN_OWNER,
+        operation_type="arcaflow-schema",
+        controller=target,
+        run_command=cmd,
+        extra={"action": "schema", "plugin_image": plugin_image, "host": target},
+    )
+    try:
+        async with ticket_launch_fence(
+            _ticket,
+            operation_id=fence_operation_id,
+            harness=_ARCAFLOW_PLUGIN_OWNER,
+            ticket_id=fence_ticket_id or None,
+            validation_id=fence_operation_id,
+            retain_on_error=SSHRemoteOutcomeUncertain.requires_reconciliation,
+        ) as fence:
+            result = await _ssh.run_with_progress(
+                target, cmd, poll_interval=1, timeout=120, mutating=True
+            )
+    except SSHRemoteOutcomeUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "remote_pid": exc.pid,
+                "remote_run_dir": exc.run_dir,
+                "launch_fence_id": fence.launch_id,
+                "message": launch_fence_retained_note(
+                    fence.ticket_id, fence.launch_id, "SSH"
+                )
+                if fence.launch_id
+                else str(exc),
+            }
+        )
+    except HostBindingsLaunchFenceClaimRejected as exc:
+        payload: dict[str, Any] = {
+            "status": "rejected",
+            "reason_code": "host_bindings_launch_fence_failed",
+            "message": str(exc),
+        }
+        if exc.launch_id:
+            payload["launch_fence_id"] = exc.launch_id
+        return json.dumps(payload)
+    except HostBindingsLaunchFenceClaimUncertain as exc:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                "launch_fence_id": exc.launch_id,
+                "message": launch_fence_claim_uncertain_message(
+                    fence_ticket_id, exc.launch_id
+                ),
+            }
+        )
+    except HostBindingsLaunchFenceReleaseRejected as exc:
+        return json.dumps({"status": "indeterminate", **exc.details()})
+    except HostBindingsLaunchFenceReleaseUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "reason_code": "host_bindings_launch_fence_release_uncertain",
+                "launch_fence_id": exc.launch_id,
+                "launch_fence_cleanup": "unconfirmed",
+                "message": (
+                    "The plugin schema query may have run, but launch fence "
+                    f"{exc.launch_id} could not be confirmed released. Verify no "
+                    "other launch is running, then POST "
+                    f"/api/v1/tickets/{fence_ticket_id}/host-bindings/"
+                    f"launch-fence/{exc.launch_id}/reconcile-release with a "
+                    "resolution and reference."
+                ),
+            }
+        )
 
     if result.exit_code != 0:
         return json.dumps(
             {
                 "error": (f"Failed to query plugin schema (exit {result.exit_code})"),
-                "stderr": result.stderr[:500] if result.stderr else "",
+                "stderr": (result.stderr or result.stdout or "")[:500],
                 "hint": (
                     "The plugin image may not exist or may not "
                     "support --schema. Check the image ref."
@@ -244,6 +351,9 @@ async def execute_arcaflow_plugin(
             if not specified.
     """
     await _require_tool_owner(_ARCAFLOW_PLUGIN_OWNER)
+    ticket = await fetch_ticket() if os.environ.get("TICKET_ID") else _ticket
+    if restricts_ssh_keys((ticket or {}).get("custom_fields", {})):
+        return json.dumps(ssh_key_rejection("arcaflow-plugins"))
     if comparison_step_requested(_ticket or {}):
         return json.dumps(
             {
@@ -294,84 +404,224 @@ async def execute_arcaflow_plugin(
     # Container args: -s step, -f - for stdin
     container_args = ["-s", plugin_step, "-f", "-"]
 
+    # The initial check ran before host validation and input serialization.
+    # Re-read immediately before plugin execution so a no_changes PATCH that
+    # landed during those steps stops the run before podman starts.
+    if refusal := await ssh_key_policy_refresh_rejection(
+        _ARCAFLOW_PLUGIN_OWNER,
+        ticket_id=os.environ.get("TICKET_ID") or None,
+        fallback_ticket=_ticket,
+        behavior=(
+            "The ticket now prohibits SSH key changes, so the plugin was not "
+            "executed and no container was started."
+        ),
+    ):
+        return json.dumps(refusal)
+
     # Local execution path: run podman directly when the
     # target is localhost (dev/CI without SSH keys).
     is_local = target in ("localhost", "127.0.0.1", "::1")
+    fence_ticket_id = str(
+        os.environ.get("TICKET_ID", "") or (_ticket or {}).get("id", "") or ""
+    )
+    fence_operation_id = launch_operation_identity(
+        ticket_id=fence_ticket_id,
+        harness=_ARCAFLOW_PLUGIN_OWNER,
+        operation_type="arcaflow-plugin",
+        controller=target,
+        run_command=" ".join(["podman", "run", *container_args]),
+        extra={
+            "plugin_image": plugin_image,
+            "plugin_step": plugin_step,
+            "host": target,
+            "input": input,
+        },
+    )
+    try:
+        async with ticket_launch_fence(
+            _ticket,
+            operation_id=fence_operation_id,
+            harness=_ARCAFLOW_PLUGIN_OWNER,
+            ticket_id=fence_ticket_id or None,
+            validation_id=fence_operation_id,
+            retain_on_error=SSHRemoteOutcomeUncertain.requires_reconciliation,
+        ) as fence:
+            if is_local:
+                import shutil
 
-    if is_local:
-        import shutil
+                from providers.execution import AuditedSubprocessRunner
 
-        from providers.execution import AuditedSubprocessRunner
+                logger.info("[arcaflow] Local execution: podman run %s", plugin_image)
+                podman_path = shutil.which("podman")
+                if not podman_path:
+                    return json.dumps(
+                        {
+                            "status": "failed",
+                            "exit_code": -1,
+                            "run_id": f"arcaflow-{run_uuid}",
+                            "error": "podman not found locally",
+                        }
+                    )
 
-        logger.info("[arcaflow] Local execution: podman run %s", plugin_image)
-        podman_path = shutil.which("podman")
-        if not podman_path:
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "exit_code": -1,
-                    "run_id": f"arcaflow-{run_uuid}",
-                    "error": "podman not found locally",
-                }
-            )
+                def set_spawn_pending(pending: bool) -> None:
+                    fence.retained = pending
 
-        proc = await AuditedSubprocessRunner().start(
-            [
-                podman_path,
-                "run",
-                "-i",
-                "--rm",
-                "--network=host",
-                plugin_image,
-                *container_args,
-            ],
-            stdin=input_content.encode(),
-            mutating=True,
+                proc = await AuditedSubprocessRunner().start(
+                    [
+                        podman_path,
+                        "run",
+                        "-i",
+                        "--rm",
+                        "--network=host",
+                        plugin_image,
+                        *container_args,
+                    ],
+                    stdin=input_content.encode(),
+                    mutating=True,
+                    set_spawn_pending=set_spawn_pending,
+                )
+                stdout_bytes, stderr_bytes = await proc.communicate()
+                fence.retained = proc.returncode != 0
+                exit_code = proc.returncode
+                stdout_str = stdout_bytes.decode(errors="replace")
+                stderr_str = stderr_bytes.decode(errors="replace")
+            else:
+                # Remote execution via SSH
+                podman_check = await _ssh.run(target, "which podman", timeout=10)
+                if podman_check.exit_code != 0:
+                    return json.dumps(
+                        {
+                            "status": "failed",
+                            "exit_code": -1,
+                            "run_id": f"arcaflow-{run_uuid}",
+                            "error": "podman not found on target host",
+                        }
+                    )
+
+                # Re-read after the podman probe so a no_changes PATCH that
+                # landed during discovery stops here, before the input transfer
+                # or launch.
+                if refusal := await ssh_key_policy_refresh_rejection(
+                    _ARCAFLOW_PLUGIN_OWNER,
+                    ticket_id=os.environ.get("TICKET_ID") or None,
+                    fallback_ticket=_ticket,
+                    behavior=(
+                        "The ticket now prohibits SSH key changes, so the plugin was not "
+                        "executed and no container was started."
+                    ),
+                ):
+                    return json.dumps(refusal)
+
+                # Feed the serialized input through stdin instead of a shell
+                # heredoc so plugin-controlled text cannot terminate the remote
+                # shell block.
+                input_path = f"/tmp/arcaflow-input-{run_uuid}.yaml"
+                written = await _ssh.run(
+                    target,
+                    f"cat > {input_path}",
+                    stdin_data=input_content.encode(),
+                )
+                if written.exit_code != 0:
+                    return json.dumps(
+                        {
+                            "status": "failed",
+                            "exit_code": -1,
+                            "run_id": f"arcaflow-{run_uuid}",
+                            "error": "failed to stage plugin input on target host",
+                        }
+                    )
+
+                # Re-read once more after the input transfer, immediately
+                # before the podman launch, so the checked policy is as fresh
+                # as possible.
+                if refusal := await ssh_key_policy_refresh_rejection(
+                    _ARCAFLOW_PLUGIN_OWNER,
+                    ticket_id=os.environ.get("TICKET_ID") or None,
+                    fallback_ticket=_ticket,
+                    behavior=(
+                        "The ticket now prohibits SSH key changes, so the plugin was not "
+                        "executed and no container was started."
+                    ),
+                ):
+                    await _ssh.run(
+                        target, f"rm -f {shlex.quote(input_path)}", timeout=10
+                    )
+                    return json.dumps(refusal)
+
+                podman_args = [
+                    "podman",
+                    "run",
+                    "-i",
+                    "--rm",
+                    plugin_image,
+                    *container_args,
+                ]
+                cmd = f"cat {shlex.quote(input_path)} | {shlex.join(podman_args)} 2>&1"
+                logger.info("[arcaflow] Executing plugin via SSH: %s", cmd)
+                result = await _ssh.run_with_progress(
+                    target,
+                    cmd,
+                    progress_callback=_plugin_progress,
+                )
+                exit_code = result.exit_code
+                stdout_str = result.stdout or ""
+                stderr_str = result.stderr or ""
+
+                # Clean up
+                await _ssh.run(target, f"rm -f {input_path}", timeout=10)
+    except SSHRemoteOutcomeUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "remote_pid": exc.pid,
+                "remote_run_dir": exc.run_dir,
+                "launch_fence_id": fence.launch_id,
+                "message": launch_fence_retained_note(
+                    fence.ticket_id, fence.launch_id, "SSH"
+                )
+                if fence.launch_id
+                else str(exc),
+            }
         )
-        stdout_bytes, stderr_bytes = await proc.communicate()
-        exit_code = proc.returncode or 0
-        stdout_str = stdout_bytes.decode(errors="replace")
-        stderr_str = stderr_bytes.decode(errors="replace")
-    else:
-        # Remote execution via SSH
-        podman_check = await _ssh.run(target, "which podman", timeout=10)
-        if podman_check.exit_code != 0:
-            return json.dumps(
-                {
-                    "status": "failed",
-                    "exit_code": -1,
-                    "run_id": f"arcaflow-{run_uuid}",
-                    "error": "podman not found on target host",
-                }
-            )
-
-        input_path = f"/tmp/arcaflow-input-{run_uuid}.yaml"
-        await _ssh.run(
-            target,
-            f"cat > {input_path} << 'ARCAEOF'\n{input_content}\nARCAEOF",
+    except HostBindingsLaunchFenceClaimRejected as exc:
+        payload: dict[str, Any] = {
+            "status": "rejected",
+            "reason_code": "host_bindings_launch_fence_failed",
+            "message": str(exc),
+        }
+        if exc.launch_id:
+            payload["launch_fence_id"] = exc.launch_id
+        return json.dumps(payload)
+    except HostBindingsLaunchFenceClaimUncertain as exc:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                "launch_fence_id": exc.launch_id,
+                "message": launch_fence_claim_uncertain_message(
+                    fence_ticket_id, exc.launch_id
+                ),
+            }
         )
-
-        podman_args = [
-            "podman",
-            "run",
-            "-i",
-            "--rm",
-            plugin_image,
-            *container_args,
-        ]
-        cmd = f"cat {shlex.quote(input_path)} | {shlex.join(podman_args)} 2>&1"
-        logger.info("[arcaflow] Executing plugin via SSH: %s", cmd)
-        result = await _ssh.run_with_progress(
-            target,
-            cmd,
-            progress_callback=_plugin_progress,
+    except HostBindingsLaunchFenceReleaseRejected as exc:
+        return json.dumps({"status": "indeterminate", **exc.details()})
+    except HostBindingsLaunchFenceReleaseUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "reason_code": "host_bindings_launch_fence_release_uncertain",
+                "launch_fence_id": exc.launch_id,
+                "launch_fence_cleanup": "unconfirmed",
+                "message": (
+                    "The Arcaflow plugin may have run, but launch fence "
+                    f"{exc.launch_id} could not be confirmed released. Verify no "
+                    "other launch is running, then POST "
+                    f"/api/v1/tickets/{fence_ticket_id}/host-bindings/"
+                    f"launch-fence/{exc.launch_id}/reconcile-release with a "
+                    "resolution and reference."
+                ),
+            }
         )
-        exit_code = result.exit_code
-        stdout_str = result.stdout or ""
-        stderr_str = result.stderr or ""
-
-        # Clean up
-        await _ssh.run(target, f"rm -f {input_path}", timeout=10)
 
     response: dict[str, Any] = {
         "status": "completed" if exit_code == 0 else "failed",
@@ -399,6 +649,15 @@ async def execute_arcaflow_plugin(
     if exit_code != 0:
         response["output"] = stdout_str[-3000:] if stdout_str else ""
         response["error"] = stderr_str[-1000:] if stderr_str else ""
+        if is_local:
+            response.update(
+                status="indeterminate", message="Local Podman cleanup is unconfirmed."
+            )
+            if fence.launch_id:
+                response["launch_fence_id"] = fence.launch_id
+                response["message"] += " " + launch_fence_retained_note(
+                    fence.ticket_id, fence.launch_id, "Arcaflow"
+                )
     return json.dumps(response)
 
 

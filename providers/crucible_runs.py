@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import shlex
 from pathlib import PurePosixPath
 from typing import Any
@@ -456,6 +457,75 @@ def validate_crucible_run_path(
         ):
             return None, "The listed run is outside the verified Crucible run root."
     return path.as_posix(), None
+
+
+async def observe_crucible_run_keys(
+    ssh: Any, controller: str, run_path: object
+) -> tuple[str, str]:
+    """Inspect only this job's key file metadata and controller authorization marker."""
+    path, error = validate_crucible_run_path(run_path)
+    if error or not path:
+        return "unknown", "unknown"
+    session = PurePosixPath(path).name.rsplit("--", 1)[-1]
+    if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", session):
+        return "unknown", "unknown"
+    script = (
+        _REMOTE_RUN_ROOT_RESOLVER
+        + _REMOTE_NOFOLLOW_OPEN_HELPER
+        + r"""
+import subprocess,sys
+run = pathlib.Path(sys.argv[1])
+session = sys.argv[2]
+if run.parent != configured_run_root():
+    raise ValueError("unexpected run root")
+root_fd = os.open(run.parent, _DIR_FLAGS)
+run_fd = open_beneath_directory(root_fd, (run.name,))
+try:
+    fd = open_beneath_directory(run_fd, ("config", "ssh"))
+except FileNotFoundError:
+    files = "absent"
+else:
+    present = 0
+    for name in (session, session + ".pub"):
+        try:
+            mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise ValueError("unexpected key file type")
+        present += 1
+    files = ("absent", "partial", "present")[present]
+    os.close(fd)
+os.close(run_fd)
+os.close(root_fd)
+# grep returns a status only. Never transfer a key or an authorized_keys line.
+auth = pathlib.Path("/root/.ssh/authorized_keys")
+try:
+    base_fd = os.open(auth.parent.parent, _DIR_FLAGS)
+    auth_fd = open_beneath_file(base_fd, (auth.parent.name, auth.name))
+except OSError:
+    status = 2
+else:
+    marker = "[[:space:]]crucible-run-" + session + "@[^[:space:]]+[[:space:]]*$"
+    status = subprocess.run(["grep", "-qE", marker], stdin=auth_fd, stderr=subprocess.DEVNULL).returncode
+    os.close(auth_fd)
+print(files, {0:"present", 1:"absent"}.get(status,"unknown"))
+"""
+    )
+    command = shlex.join(["python3", "-c", script, path, session])
+    try:
+        result = await ssh.run(controller, command, timeout=15, mutating=False)
+    except Exception:
+        return "unknown", "unknown"
+    values = (result.stdout or "").split()
+    if (
+        result.exit_code == 0
+        and len(values) == 2
+        and values[0] in ("present", "partial", "absent")
+        and values[1] in ("present", "absent", "unknown")
+    ):
+        return values[0], values[1]
+    return "unknown", "unknown"
 
 
 def crucible_run_root_command() -> str:

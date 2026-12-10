@@ -329,6 +329,33 @@ class TestToolExecution:
         assert parsed["id"] == "PERF-123"
         assert parsed["guidance_summary"]["reason"] == "timeout"
 
+    async def test_get_ticket_with_legacy_null_directives(self):
+        client = AsyncMock()
+        response = AsyncMock()
+        response.json = MagicMock(
+            return_value={
+                "id": "PERF-LEGACY",
+                "summary": "legacy ticket",
+                "status": "closed",
+                "custom_fields": {"directives": None, "harness": "boot-time"},
+                "comments": [],
+            }
+        )
+        response.raise_for_status = MagicMock()
+        client.get = AsyncMock(return_value=response)
+
+        result = await execute_tool(
+            "get_ticket",
+            {"ticket_id": "PERF-LEGACY"},
+            client,
+            "http://localhost:8090",
+            "token123",
+            audit=_audit(client),
+        )
+        parsed = json.loads(result)
+        assert parsed["directives"] == {}
+        assert parsed["harness"] == "boot-time"
+
     async def test_create_ticket(self):
         client = AsyncMock()
         response = AsyncMock()

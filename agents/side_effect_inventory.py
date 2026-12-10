@@ -8,6 +8,21 @@ to be consumed.  Each tuple is (relative path, enclosing symbol, category).
 from __future__ import annotations
 
 INVENTORIED_SIDE_EFFECTS = (
+    # Constructor-chained calls through the audited subprocess runner.
+    (
+        "agents/benchmark/arcaflow_plugin_server.py",
+        "execute_arcaflow_plugin",
+        "subprocess",
+    ),
+    ("providers/quads.py", "_copy_ssh_key", "subprocess"),
+    ("providers/quads.py", "cleanup_ssh_keys", "subprocess"),
+    ("providers/quads.py", "setup_ssh", "subprocess"),
+    ("providers/skills/arcaflow_plugins.py", "discover_plugin_schema", "subprocess"),
+    ("providers/skills/crucible.py", "_git_revision", "subprocess"),
+    ("providers/skills/crucible.py", "_revision", "subprocess"),
+    ("providers/skills/gateway.py", "search", "subprocess"),
+    ("providers/workspace/manager.py", "_filter_chart_json", "subprocess"),
+    ("providers/workspace/manager.py", "jq_query", "subprocess"),
     # Audited: the skill gateway probes the controller over ssh ONLY to decide whether
     # installed Crucible context should win over upstream context. Read-only, hosts the
     # ticket already targets, no writes; the result only picks a context source.
@@ -85,17 +100,18 @@ INVENTORIED_SIDE_EFFECTS = (
         "mutating_http_state",
     ),
     (
-        "agents/benchmark/server.py",
-        "_claim_host_bindings_launch_fence",
+        "agents/server_utils.py",
+        "claim_host_bindings_launch_fence",
         "mutating_http_state",
     ),
     (
-        "agents/benchmark/server.py",
-        "_release_host_bindings_launch_fence",
+        "agents/server_utils.py",
+        "release_host_bindings_launch_fence",
         "mutating_http_state",
     ),
     ("providers/crucible_runs.py", "find_local_crucible_run_over_ssh", "ssh"),
     ("providers/crucible_runs.py", "get_configured_crucible_run_root", "ssh"),
+    ("providers/crucible_runs.py", "observe_crucible_run_keys", "ssh"),
     ("providers/crucible_runs.py", "read_crucible_runfile", "ssh"),
     (
         "providers/crucible_runs.py",
@@ -128,20 +144,23 @@ INVENTORIED_SIDE_EFFECTS = (
         "_record_subprocess_kill_reason",
         "mutating_http_state",
     ),
-    ("agents/benchmark/server.py", "execute_benchmark", "filesystem"),
+    ("agents/benchmark/server.py", "_run_non_crucible_branch", "filesystem"),
     ("agents/benchmark/server.py", "execute_benchmark", "mcp"),
     ("agents/benchmark/server.py", "execute_benchmark", "mutating_http_state"),
+    ("agents/benchmark/server.py", "run_crucible_start_boundary", "mcp"),
     ("agents/benchmark/server.py", "_crucible_identity_preflight", "ssh"),
-    ("agents/benchmark/server.py", "execute_benchmark", "ssh"),
+    ("agents/benchmark/server.py", "_run_non_crucible_branch", "ssh"),
+    ("agents/benchmark/server.py", "kube_mutation", "ssh"),
+    ("agents/benchmark/server.py", "cleanup_k8s_netperf", "ssh"),
     ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"),
+    ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers", "filesystem"),
     (
         "agents/benchmark/harnesses/boot_time.py",
-        "run_boot_time_test",
+        "_run_boot_time_helpers",
         "mutating_http_state",
     ),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "ssh"),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "subprocess"),
+    ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers", "ssh"),
+    ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers", "subprocess"),
     ("agents/benchmark/arcaflow_plugin_server.py", "get_plugin_schema", "ssh"),
     ("agents/benchmark/arcaflow_plugin_server.py", "execute_arcaflow_plugin", "ssh"),
     ("agents/benchmark/server.py", "fetch_logs", "mcp"),
@@ -503,12 +522,15 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/execution/filesystem.py", "create", "filesystem"),
     ("providers/execution/filesystem.py", "create_archive", "filesystem"),
     ("providers/execution/filesystem.py", "hardlink", "filesystem"),
+    ("providers/execution/filesystem.py", "launcher_file", "filesystem"),
     ("providers/execution/filesystem.py", "lock_descriptor", "filesystem"),
     ("providers/execution/filesystem.py", "mkdir", "filesystem"),
     ("providers/execution/filesystem.py", "open_file", "filesystem"),
     ("providers/execution/filesystem.py", "open_stream", "filesystem"),
+    ("providers/execution/filesystem.py", "private_directory", "filesystem"),
     ("providers/execution/filesystem.py", "rename", "filesystem"),
     ("providers/execution/filesystem.py", "set_descriptor_mode", "filesystem"),
+    ("providers/execution/filesystem.py", "system_token", "filesystem"),
     ("providers/execution/filesystem.py", "touch", "filesystem"),
     ("providers/execution/filesystem.py", "unlink", "filesystem"),
     ("providers/execution/filesystem.py", "write_data", "filesystem"),
@@ -1039,7 +1061,6 @@ INVENTORIED_SIDE_EFFECTS = (
     ("state_store/api/webhooks.py", "receive_webhook", "mutating_http_state"),
     ("state_store/audit.py", "_recover_seq", "filesystem"),
     ("state_store/audit.py", "read", "filesystem"),
-    ("state_store/auth.py", "load_or_generate_token", "filesystem"),
     ("state_store/auth.py", "load_or_generate_validator_token", "filesystem"),
     ("state_store/auth.py", "verify_token", "filesystem"),
     ("state_store/identity.py", "_acquire_file_lock", "filesystem"),
@@ -1071,6 +1092,70 @@ INVENTORIED_SIDE_EFFECTS = (
 
 # Exact review disposition for every checked-in boundary.
 INVENTORY_DISPOSITIONS = {
+    (
+        "agents/benchmark/arcaflow_plugin_server.py",
+        "execute_arcaflow_plugin",
+        "subprocess",
+    ): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/arcaflow_plugin_server.py:execute_arcaflow_plugin",
+        "2027-12-31",
+    ),
+    ("providers/quads.py", "_copy_ssh_key", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/quads.py:_copy_ssh_key",
+        "2027-12-31",
+    ),
+    ("providers/quads.py", "cleanup_ssh_keys", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/quads.py:cleanup_ssh_keys",
+        "2027-12-31",
+    ),
+    ("providers/quads.py", "setup_ssh", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/quads.py:setup_ssh",
+        "2027-12-31",
+    ),
+    ("providers/skills/arcaflow_plugins.py", "discover_plugin_schema", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/skills/arcaflow_plugins.py:discover_plugin_schema",
+        "2027-12-31",
+    ),
+    ("providers/skills/crucible.py", "_git_revision", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/skills/crucible.py:_git_revision",
+        "2027-12-31",
+    ),
+    ("providers/skills/crucible.py", "_revision", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/skills/crucible.py:_revision",
+        "2027-12-31",
+    ),
+    ("providers/skills/gateway.py", "search", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/skills/gateway.py:search",
+        "2027-12-31",
+    ),
+    ("providers/workspace/manager.py", "_filter_chart_json", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/workspace/manager.py:_filter_chart_json",
+        "2027-12-31",
+    ),
+    ("providers/workspace/manager.py", "jq_query", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/workspace/manager.py:jq_query",
+        "2027-12-31",
+    ),
     (
         "agents/skill_gateway.py",
         "_controller_install_state",
@@ -1413,10 +1498,10 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/harnesses/boot_time.py:_record_subprocess_kill_reason",
         "2027-12-31",
     ),
-    ("agents/benchmark/server.py", "execute_benchmark", "filesystem"): (
+    ("agents/benchmark/server.py", "_run_non_crucible_branch", "filesystem"): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/server.py:execute_benchmark",
+        "agents/benchmark/server.py:_run_non_crucible_branch",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "execute_benchmark", "mutating_http_state"): (
@@ -1437,16 +1522,34 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/server.py:start_crucible_run",
         "2027-12-31",
     ),
+    ("agents/benchmark/server.py", "run_crucible_start_boundary", "mcp"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:run_crucible_start_boundary",
+        "2027-12-31",
+    ),
     ("agents/benchmark/server.py", "_crucible_identity_preflight", "ssh"): (
         "audited",
         "observability-maintainers",
         "agents/benchmark/server.py:_crucible_identity_preflight",
         "2027-12-31",
     ),
-    ("agents/benchmark/server.py", "execute_benchmark", "ssh"): (
+    ("agents/benchmark/server.py", "_run_non_crucible_branch", "ssh"): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/server.py:execute_benchmark",
+        "agents/benchmark/server.py:_run_non_crucible_branch",
+        "2027-12-31",
+    ),
+    ("agents/benchmark/server.py", "kube_mutation", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:kube_mutation",
+        "2027-12-31",
+    ),
+    ("agents/benchmark/server.py", "cleanup_k8s_netperf", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/benchmark/server.py:cleanup_k8s_netperf",
         "2027-12-31",
     ),
     ("agents/benchmark/server.py", "_ensure_crucible_mcp_available", "ssh"): (
@@ -1461,32 +1564,40 @@ INVENTORY_DISPOSITIONS = {
         "agents/benchmark/server.py:_endpoint_failure_diagnostics",
         "2027-12-31",
     ),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "filesystem"): (
+    (
+        "agents/benchmark/harnesses/boot_time.py",
+        "_run_boot_time_helpers",
+        "filesystem",
+    ): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/harnesses/boot_time.py:run_boot_time_test",
+        "agents/benchmark/harnesses/boot_time.py:_run_boot_time_helpers",
         "2027-12-31",
     ),
     (
         "agents/benchmark/harnesses/boot_time.py",
-        "run_boot_time_test",
+        "_run_boot_time_helpers",
         "mutating_http_state",
     ): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/harnesses/boot_time.py:run_boot_time_test",
+        "agents/benchmark/harnesses/boot_time.py:_run_boot_time_helpers",
         "2027-12-31",
     ),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "ssh"): (
+    ("agents/benchmark/harnesses/boot_time.py", "_run_boot_time_helpers", "ssh"): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/harnesses/boot_time.py:run_boot_time_test",
+        "agents/benchmark/harnesses/boot_time.py:_run_boot_time_helpers",
         "2027-12-31",
     ),
-    ("agents/benchmark/harnesses/boot_time.py", "run_boot_time_test", "subprocess"): (
+    (
+        "agents/benchmark/harnesses/boot_time.py",
+        "_run_boot_time_helpers",
+        "subprocess",
+    ): (
         "audited",
         "observability-maintainers",
-        "agents/benchmark/harnesses/boot_time.py:run_boot_time_test",
+        "agents/benchmark/harnesses/boot_time.py:_run_boot_time_helpers",
         "2027-12-31",
     ),
     ("agents/benchmark/arcaflow_plugin_server.py", "get_plugin_schema", "ssh"): (
@@ -1546,23 +1657,23 @@ INVENTORY_DISPOSITIONS = {
         "2027-12-31",
     ),
     (
-        "agents/benchmark/server.py",
-        "_claim_host_bindings_launch_fence",
+        "agents/server_utils.py",
+        "claim_host_bindings_launch_fence",
         "mutating_http_state",
     ): (
         "audited",
         "state-store-maintainers",
-        "agents/benchmark/server.py:_claim_host_bindings_launch_fence",
+        "agents/server_utils.py:claim_host_bindings_launch_fence",
         "2027-12-31",
     ),
     (
-        "agents/benchmark/server.py",
-        "_release_host_bindings_launch_fence",
+        "agents/server_utils.py",
+        "release_host_bindings_launch_fence",
         "mutating_http_state",
     ): (
         "audited",
         "state-store-maintainers",
-        "agents/benchmark/server.py:_release_host_bindings_launch_fence",
+        "agents/server_utils.py:release_host_bindings_launch_fence",
         "2027-12-31",
     ),
     ("providers/crucible_runs.py", "find_local_crucible_run_over_ssh", "ssh"): (
@@ -1575,6 +1686,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/crucible_runs.py:get_configured_crucible_run_root",
+        "2027-12-31",
+    ),
+    ("providers/crucible_runs.py", "observe_crucible_run_keys", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "providers/crucible_runs.py:observe_crucible_run_keys",
         "2027-12-31",
     ),
     ("providers/crucible_runs.py", "read_crucible_runfile", "ssh"): (
@@ -3379,6 +3496,12 @@ INVENTORY_DISPOSITIONS = {
         "providers/execution/filesystem.py:hardlink",
         "2027-12-31",
     ),
+    ("providers/execution/filesystem.py", "launcher_file", "filesystem"): (
+        "system_only",
+        "state-store-maintainers",
+        "providers/execution/filesystem.py:launcher_file",
+        "2027-12-31",
+    ),
     ("providers/execution/filesystem.py", "lock_descriptor", "filesystem"): (
         "audited",
         "observability-maintainers",
@@ -3403,6 +3526,12 @@ INVENTORY_DISPOSITIONS = {
         "providers/execution/filesystem.py:open_stream",
         "2027-12-31",
     ),
+    ("providers/execution/filesystem.py", "private_directory", "filesystem"): (
+        "system_only",
+        "state-store-maintainers",
+        "providers/execution/filesystem.py:private_directory",
+        "2027-12-31",
+    ),
     ("providers/execution/filesystem.py", "rename", "filesystem"): (
         "audited",
         "observability-maintainers",
@@ -3413,6 +3542,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/execution/filesystem.py:set_descriptor_mode",
+        "2027-12-31",
+    ),
+    ("providers/execution/filesystem.py", "system_token", "filesystem"): (
+        "system_only",
+        "state-store-maintainers",
+        "providers/execution/filesystem.py:system_token",
         "2027-12-31",
     ),
     ("providers/execution/filesystem.py", "touch", "filesystem"): (
@@ -5551,12 +5686,6 @@ INVENTORY_DISPOSITIONS = {
         "system_only",
         "state-store-maintainers",
         "state_store/audit.py:read",
-        "2027-12-31",
-    ),
-    ("state_store/auth.py", "load_or_generate_token", "filesystem"): (
-        "system_only",
-        "state-store-maintainers",
-        "state_store/auth.py:load_or_generate_token",
         "2027-12-31",
     ),
     ("state_store/auth.py", "load_or_generate_validator_token", "filesystem"): (

@@ -135,3 +135,26 @@ class TestApprovalStepSelection:
         assert "opted out" in prompt
         assert "present_runfile_for_approval" not in prompt
         assert "Run-file approval replies" not in prompt
+
+
+def test_legacy_null_directives_do_not_break_benchmark_prompt():
+    """Persisted null directives mean 'no directives' during prompt construction."""
+    builder = TestApprovalStepSelection()
+    agent = builder._make_agent(
+        ["execute_boot_time_test"],
+        owner_harnesses={"execute_boot_time_test": "boot-time"},
+    )
+    ticket = {
+        "id": "PERF-NULL-DIRECTIVES",
+        "summary": "legacy null directives",
+        "description": "Build the benchmark prompt without directives.",
+        "custom_fields": {"directives": None, "harness_name": "boot-time"},
+    }
+
+    agent._repo_cache = None
+    agent._apply_tool_scoping(ticket)
+    prompt = agent._system_prompt(ticket)
+    content = agent._build_messages(ticket)[0]["content"]
+
+    assert "boot-time" in prompt
+    assert "PERF-NULL-DIRECTIVES" in content

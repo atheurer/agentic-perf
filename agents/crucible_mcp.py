@@ -154,6 +154,11 @@ def _valid_http_url(value: str) -> bool:
     )
 
 
+def supports_no_key_launch(contract_info: dict[str, Any]) -> bool:
+    modes = contract_info.get("ssh_key_management_modes")
+    return isinstance(modes, list) and "no_changes" in modes
+
+
 class CrucibleMCPAdapter:
     """One ticket/controller-bound connection to a Crucible MCP server."""
 
@@ -443,28 +448,31 @@ class CrucibleMCPAdapter:
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """Call one Crucible MCP tool through the private client."""
-        await self._ensure_connected()
-        client = self._require_client()
-        try:
-            return await client.call_tool(
-                name,
-                arguments,
-                trace_context=self._trace_context(),
-            )
-        except MCPToolCallError as exc:
-            self._connected = False
-            if exc.retry_classification not in {
-                "service_unavailable",
-                "transport_before_send",
-            }:
-                raise
+        retry_available = True
+        while True:
             await self._ensure_connected()
             client = self._require_client()
-            return await client.call_tool(
-                name,
-                arguments,
-                trace_context=self._trace_context(),
-            )
+            if (
+                name == "start_run"
+                and arguments.get("ssh_key_management") == "no_changes"
+                and not supports_no_key_launch(self.contract_info)
+            ):
+                raise MCPToolCallError(
+                    "The connected Crucible launcher cannot enforce no_changes.",
+                    "request_rejected",
+                )
+            try:
+                return await client.call_tool(
+                    name, arguments, trace_context=self._trace_context()
+                )
+            except MCPToolCallError as exc:
+                self._connected = False
+                if not retry_available or exc.retry_classification not in {
+                    "service_unavailable",
+                    "transport_before_send",
+                }:
+                    raise
+                retry_available = False
 
     async def list_userenvs(self) -> dict[str, Any]:
         """Return Crucible userenvs from the controller MCP server."""

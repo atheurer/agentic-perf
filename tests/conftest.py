@@ -8,8 +8,10 @@ import tempfile as _tempfile
 import warnings as _warnings
 
 _TEST_HOME = _tempfile.mkdtemp(prefix="agentic-perf-tests-")
+_os.environ["AGENTIC_PERF_FENCE_RECONCILER_TOKEN"] = "test-only-reconciler"
 _os.environ["AGENTIC_PERF_HOME"] = _TEST_HOME
 _os.environ["AGENTIC_PERF_SECRETS"] = _os.path.join(_TEST_HOME, "secrets")
+_os.mkdir(_os.environ["AGENTIC_PERF_SECRETS"], mode=0o700)
 _os.environ["AGENTIC_PERF_SKILLS"] = _os.path.join(_TEST_HOME, "private-skills")
 _os.environ["AGENTIC_PERF_ARTIFACTS"] = _os.path.join(_TEST_HOME, "artifacts")
 
@@ -73,6 +75,17 @@ TEST_DEFS_YAML = textwrap.dedent("""\
 
 
 @pytest.fixture
+def launcher_tmp_path(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    # A shared, sticky system temp directory is deliberately outside the
+    # launcher's trust boundary. Honor private pytest temp roots when available.
+    root = tmp_path_factory.getbasetemp()
+    if any(p.stat().st_mode & 0o022 for p in (root, *root.parents)):
+        root = Path.home()
+    with _tempfile.TemporaryDirectory(dir=root, prefix="launcher-") as instance:
+        yield Path(instance)
+
+
+@pytest.fixture
 def tmp_zathras_repo(tmp_path: Path) -> Path:
     config_dir = tmp_path / "config"
     config_dir.mkdir()
@@ -93,6 +106,9 @@ def isolate_trace_store(
     history_path = trace_dir / "trace-history.db"
     monkeypatch.setattr(paths, "TRACE_DB_PATH", trace_path)
     monkeypatch.setattr(paths, "TRACE_HISTORY_DB_PATH", history_path)
+    # TraceStore imports this path at module load. Force-close migrates events
+    # there and subsequent stores seed their sequence from that history.
+    monkeypatch.setattr("state_store.trace_store.TRACE_HISTORY_DB_PATH", history_path)
 
 
 class MockSecretsProvider(SecretsProvider):
@@ -252,7 +268,7 @@ class MockSSHExecutor:
         return self._default
 
     async def run_with_progress(
-        self, host: str, command: str, progress_callback=None
+        self, host: str, command: str, progress_callback=None, **kwargs
     ) -> SSHResult:
         self.calls.append(
             {"method": "run_with_progress", "host": host, "command": command}
@@ -446,6 +462,99 @@ def make_resource_handlers(
             return _wrapper
 
     return _Handlers()
+
+
+# ---------------------------------------------------------------------------
+# In-memory launch-fence state store
+# ---------------------------------------------------------------------------
+
+
+class FenceTestResponse:
+    def __init__(self, status_code: int, detail: dict | None = None) -> None:
+        self.status_code = status_code
+        self.detail = detail or {}
+
+    def json(self) -> dict:
+        return {"detail": self.detail}
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"unexpected test response: {self.status_code}")
+
+
+class InMemoryLaunchFenceClient:
+    """Stand-in for AuditedAsyncHTTPClient with state-store claim semantics.
+
+    A claim is accepted only when the exact per-attempt token already owns the
+    fence (a retried POST after a lost response). Any other concurrent claim
+    for the same ticket is a 409, mirroring the store.
+    """
+
+    fences: dict[str, dict[str, Any]] = {}
+    claim_posts: list[dict[str, Any]] = []
+    drop_next_claim_response = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.fences = {}
+        cls.claim_posts = []
+        cls.drop_next_claim_response = False
+
+    async def __aenter__(self) -> "InMemoryLaunchFenceClient":
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    async def post(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:
+        if str(url).endswith("/host-bindings/launch-fence"):
+            payload = dict(kwargs.get("json") or {})
+            type(self).claim_posts.append(payload)
+            ticket_id = url.split("/tickets/")[1].split("/")[0]
+            existing = type(self).fences.get(ticket_id)
+            if existing is not None and any(
+                existing.get(key) != payload.get(key)
+                for key in (
+                    "launch_id",
+                    "claim_token",
+                    "validation_id",
+                    "host_bindings_fingerprint",
+                    "controller_assignment_fingerprint",
+                    "directives_fingerprint",
+                )
+            ):
+                return FenceTestResponse(
+                    409,
+                    {
+                        "reason": "active_fence",
+                        "active_launch_id": existing["launch_id"],
+                    },
+                )
+            type(self).fences[ticket_id] = payload
+            if type(self).drop_next_claim_response:
+                type(self).drop_next_claim_response = False
+                from providers.execution.http import AmbiguousHTTPReplayError
+
+                raise AmbiguousHTTPReplayError("claim committed, response lost")
+        return FenceTestResponse(200)
+
+    async def delete(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:
+        launch_id = str(url).rsplit("/", 1)[-1]
+        ticket_id = url.split("/tickets/")[1].split("/")[0]
+        current = type(self).fences.get(ticket_id)
+        if current and (
+            current["launch_id"] != launch_id
+            or kwargs["headers"]["X-Launch-Claim-Token"] != current["claim_token"]
+        ):
+            return FenceTestResponse(403)
+        type(self).fences.pop(ticket_id, None)
+        return FenceTestResponse(200)
+
+    async def get(self, url: str, *args: Any, **kwargs: Any) -> FenceTestResponse:
+        return FenceTestResponse(200)
 
 
 # ---------------------------------------------------------------------------

@@ -19,6 +19,7 @@ if _project_root not in sys.path:
 from agents.mcp_audit import create_ticket_mcp
 from agents.server_utils import build_skill_provider_async, read_skill_documents
 from agents.skill_gateway import SKILL_GATEWAY_TOOL_DESCRIPTION, skill_context_gateway
+from providers.directives import ticket_directives
 from providers.skills.base import HARNESS_ALIASES
 
 mcp = create_ticket_mcp("analyze-agent")
@@ -158,7 +159,7 @@ async def get_ticket_results(ticket_id: str) -> str:
         "ticket_id": ticket_id,
         "summary": ticket.get("summary", ""),
         "status": ticket.get("status", ""),
-        "harness": cf.get("directives", {}).get("harness", ""),
+        "harness": ticket_directives(cf).get("harness", ""),
         "benchmark_result": cf.get("benchmark_result"),
         "evaluation_result": cf.get("evaluation_result"),
         "analysis_result": cf.get("analysis_result"),
@@ -227,7 +228,7 @@ async def search_tickets(
         if status and t.get("status") != status:
             continue
         cf = t.get("custom_fields", {})
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         ticket_harness = directives.get("harness", "")
         # Normalize aliases so searches match across the
         # 'arcaflow' / 'arcaflow-plugins' boundary.

@@ -37,6 +37,11 @@ PY
 """
 
 
+@pytest.fixture
+def tmp_path(launcher_tmp_path: Path) -> Path:
+    return launcher_tmp_path
+
+
 def _holder(path: Path, *, role: str, lock_path: Path, store_id: str) -> None:
     if role in {"store", "unverifiable-store"}:
         argv0 = (
@@ -182,8 +187,9 @@ def _write_fake_orchestrator_python(
 
 def test_start_repairs_metadata_and_stop_uses_lock_owner(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -279,7 +285,8 @@ def test_start_repairs_metadata_and_stop_uses_lock_owner(tmp_path: Path) -> None
 
 def test_stop_reports_already_stopped_services(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     env = os.environ.copy()
     env.update(
         {
@@ -304,7 +311,8 @@ def test_stop_reports_already_stopped_services(tmp_path: Path) -> None:
 
 def test_start_stop_and_restart_share_lifecycle_lock(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     (home / "config.json").write_text("{}")
     env = os.environ.copy()
     env["AGENTIC_PERF_HOME"] = str(home)
@@ -334,7 +342,8 @@ def test_start_stop_and_restart_share_lifecycle_lock(tmp_path: Path) -> None:
 
 def test_restart_preflights_settings_before_stopping_services(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     (home / "config.json").write_text("{}")
     env = os.environ.copy()
     env.update(
@@ -381,7 +390,8 @@ def test_restart_preflights_application_config_before_stopping_services(
     tmp_path: Path, config_text: str, expected_error: str
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     (home / "config.json").write_text(config_text, encoding="utf-8")
     env = os.environ.copy()
     env["AGENTIC_PERF_HOME"] = str(home)
@@ -530,7 +540,8 @@ done
 
 def test_supervisor_restarts_and_reports_crash_loop(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     python = fake_bin / "python3"
@@ -609,7 +620,8 @@ def test_supervisor_stop_during_backoff_does_not_restart_orchestrator(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     invocations = home / "orchestrator-invocations"
@@ -684,7 +696,8 @@ def test_supervisor_startup_failure_preserves_store_when_cleanup_is_unconfirmed(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     (home / "config.json").write_text("{}")
     env = os.environ.copy()
     env.update(
@@ -707,7 +720,7 @@ terminate_process() {{
     kill -KILL "$1" 2>/dev/null || true
     return 1
 }}
-nohup() {{ sleep 30 >/dev/null 2>&1; }}
+launch_service() {{ sleep 30 >/dev/null 2>&1; }}
 if cmd_start; then status=0; else status=$?; fi
 [ "$status" -eq 1 ]
 """
@@ -733,7 +746,8 @@ def test_existing_orchestrator_startup_failure_preserves_fresh_store(
 ) -> None:
     for failure_mode in ("supervisor", "lease"):
         home = tmp_path / failure_mode
-        (home / "logs").mkdir(parents=True)
+        home.mkdir(mode=0o700)
+        (home / "logs").mkdir()
         (home / "config.json").write_text("{}")
         env = os.environ.copy()
         env.update(
@@ -778,7 +792,8 @@ def test_stale_supervisor_pid_without_lock_does_not_block_fresh_start(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     (home / "config.json").write_text("{}")
     (home / "logs" / "orchestrator-supervisor.pid").write_text("1111\n")
     env = os.environ.copy()
@@ -822,7 +837,8 @@ def test_active_supervisor_startup_failure_preserves_fresh_store(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     (home / "config.json").write_text("{}")
     env = os.environ.copy()
     env.update(
@@ -865,7 +881,8 @@ def test_active_supervisor_lock_without_pid_metadata_preserves_fresh_store(
 ) -> None:
     for metadata in ("missing", "stale"):
         home = tmp_path / metadata
-        (home / "logs").mkdir(parents=True)
+        home.mkdir(mode=0o700)
+        (home / "logs").mkdir()
         (home / "config.json").write_text("{}")
         env = os.environ.copy()
         env.update(
@@ -913,7 +930,8 @@ def test_supervisor_started_orchestrator_lease_failure_preserves_fresh_store(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     (home / "config.json").write_text("{}")
     env = os.environ.copy()
     env.update(
@@ -967,7 +985,8 @@ def test_supervisor_stop_and_status_use_lock_owner_over_stale_pid(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     (home / "logs" / "orchestrator-supervisor.pid").write_text("1111\n")
     env = os.environ.copy()
     env["AGENTIC_PERF_HOME"] = str(home)
@@ -1013,7 +1032,8 @@ def test_terminate_verified_process_refuses_pid_identity_change(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     env = os.environ.copy()
     env.update({"AGENTIC_PERF_HOME": str(home), "START_BG_STOP_TIMEOUT": "1"})
     process = subprocess.Popen(
@@ -1052,7 +1072,8 @@ def test_replacement_supervisor_acquires_lock_after_forced_backoff_exit(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     invocations = home / "orchestrator-invocations"
@@ -1136,7 +1157,8 @@ def test_stop_uses_supervisor_lock_owner_when_pid_file_is_missing(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     holder = tmp_path / "supervisor-holder"
     lock_path = home / "orchestrator-supervisor.lock"
     _supervisor_lock_holder(holder, lock_path=lock_path, write_pid=True)
@@ -1174,7 +1196,8 @@ def test_stop_uses_supervisor_lock_owner_when_pid_file_is_missing(
 
 def test_competing_supervisor_preserves_active_lock_metadata(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     holder = tmp_path / "supervisor-holder"
     lock_path = home / "orchestrator-supervisor.lock"
     _supervisor_lock_holder(holder, lock_path=lock_path, write_pid=True)
@@ -1215,7 +1238,8 @@ def test_competing_supervisor_preserves_active_lock_metadata(tmp_path: Path) -> 
 
 def test_stop_refuses_unverifiable_live_supervisor_lock(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     holder = tmp_path / "supervisor-holder"
     lock_path = home / "orchestrator-supervisor.lock"
     _supervisor_lock_holder(holder, lock_path=lock_path, write_pid=False)
@@ -1273,7 +1297,8 @@ def test_replacement_supervisor_acquires_lock_when_child_survives(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     invocations = home / "orchestrator-invocations"
@@ -1394,7 +1419,8 @@ def test_stop_reclaims_lock_metadata_after_launcher_kills_process(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     store_id = str(uuid.uuid4())
     holder = tmp_path / "stubborn-store-holder"
     _stubborn_store_holder(
@@ -1441,7 +1467,8 @@ def test_stop_reclaims_lock_metadata_after_launcher_kills_process(
 
 def test_lock_cleanup_refuses_live_replacement_owner(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     store_id = str(uuid.uuid4())
     lock_path = home / "state-store.lock"
     holder = tmp_path / "stubborn-store-holder"
@@ -1568,8 +1595,10 @@ time.sleep(600)
 def test_fresh_start_waits_for_lock_creation(tmp_path: Path) -> None:
     """A new process may exist briefly before it creates its persistence lock."""
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    home.mkdir()
+    home.chmod(0o755)
+    (home / "logs").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -1663,6 +1692,9 @@ exec \"$@\"
         )
 
     first_start = run_launcher("start")
+    for path in (home, home / "logs", home / "secrets"):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+    assert stat.S_IMODE((home / "config.json").stat().st_mode) == 0o600
     assert first_start.returncode == 0, first_start.stdout + first_start.stderr
     assert "State store started" in first_start.stdout
     assert "Orchestrator started" in first_start.stdout
@@ -1698,8 +1730,9 @@ exec \"$@\"
 def test_stop_terminates_replacement_orchestrator(tmp_path: Path) -> None:
     """stop keeps going when a replacement orchestrator takes the lock mid-stop."""
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -1813,7 +1846,8 @@ exec "$@"
 
 def test_orchestrator_watchdog_waits_for_lease_acquisition(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     lease_ready = home / "orchestrator-lease-ready"
@@ -1928,7 +1962,7 @@ def test_orchestrator_watchdog_waits_for_lease_acquisition(tmp_path: Path) -> No
 
 def test_default_lease_wait_covers_acquisition_retry_budget(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "config.json").write_text(
         json.dumps(
             {
@@ -1970,7 +2004,7 @@ def test_lease_wait_budget_handles_large_attempts_without_linear_loop(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "config.json").write_text(
         json.dumps({"orchestrator_lease": {"max_attempts": 10**400}})
     )
@@ -2000,7 +2034,8 @@ def test_lease_wait_budget_handles_large_attempts_without_linear_loop(
 
 def test_status_ignores_nonfinite_lease_settings(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     env = os.environ.copy()
     env.update(
         {
@@ -2025,7 +2060,8 @@ def test_status_ignores_nonfinite_lease_settings(tmp_path: Path) -> None:
 
 def test_supervisor_handoff_waits_for_leader_lease(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     lease_ready = home / "orchestrator-lease-ready"
@@ -2105,7 +2141,7 @@ time.sleep(5)
                 "bash",
                 "-c",
                 'source "$1" status >/dev/null 2>&1; '
-                "(sleep 0.4; python3 -m orchestrator.main) & child=$!; "
+                "(sleep 0.4; launch_service python3 -m orchestrator.main) & child=$!; "
                 'start_orchestrator; status=$?; kill "$child" 2>/dev/null || true; '
                 'wait "$child" 2>/dev/null || true; exit "$status"',
                 str(SCRIPT),
@@ -2130,8 +2166,9 @@ time.sleep(5)
 
 def test_start_waits_for_unverifiable_lock_owner_to_release(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -2181,8 +2218,9 @@ def test_start_waits_for_unverifiable_lock_owner_to_release(tmp_path: Path) -> N
 def test_start_store_surfaces_crash_diagnostics_promptly(tmp_path: Path) -> None:
     """If state store crashes immediately, launcher fails promptly and prints stderr diagnostics."""
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -2240,8 +2278,9 @@ esac
 def test_start_store_watchdog_resets_on_heartbeat(tmp_path: Path) -> None:
     """State store startup watchdog resets inactivity timer when status updates arrive."""
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -2368,8 +2407,9 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
     supervisor, and the late supervisor would relaunch an orchestrator the
     user believes was stopped."""
     home = tmp_path / "home"
-    (home / "logs").mkdir(parents=True)
-    (home / "secrets").mkdir()
+    home.mkdir(mode=0o700)
+    (home / "logs").mkdir()
+    (home / "secrets").mkdir(mode=0o700)
     store_id = str(uuid.uuid4())
     (home / "state-store.id").write_text(store_id + "\n")
     (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
@@ -2435,7 +2475,7 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
     )
     slow_supervisor.write_text(
         "#!/usr/bin/env bash\n"
-        'exec -a "bash start-bg.sh __supervise-orchestrator" '
+        f'exec -a "bash {SCRIPT} __supervise-orchestrator" '
         f"{shlex.quote(sys.executable)} {shlex.quote(str(slow_child))}\n"
     )
     slow_supervisor.chmod(slow_supervisor.stat().st_mode | stat.S_IXUSR)
@@ -2510,3 +2550,312 @@ def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
     status = run_launcher("status")
     assert status.returncode == 0, status.stdout + status.stderr
     assert "Orchestrator: STOPPED" in status.stdout, status.stdout + status.stderr
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["symlink", "file", "secrets-link", "token-link", "api-link", None],
+)
+def test_launcher_private_credentials(tmp_path: Path, invalid: str | None) -> None:
+    home = tmp_path / "home"
+    directory = home / "secrets"
+    marker = "private-test-credential"
+    target = tmp_path / "target"
+    target.write_text(marker)
+    target.chmod(0o600)
+    if invalid == "symlink":
+        home.symlink_to(tmp_path, target_is_directory=True)
+    elif invalid == "file":
+        home.write_text(marker)
+    elif invalid == "secrets-link":
+        home.mkdir(mode=0o700)
+        directory.symlink_to(tmp_path, target_is_directory=True)
+    # Prepare twice in the same launcher so a cached credential cannot hide replacement.
+    script = """
+umask 000
+source scripts/start-bg.sh status >/dev/null
+prepare_reconciler_token
+"""
+    if invalid in {"token-link", "api-link"}:
+        filename = "api-token" if invalid == "api-link" else "fence-reconciler-token"
+        script += f'ln -sf -- "$TARGET" "$AP_HOME/secrets/{filename}"\nprepare_reconciler_token\n'
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env=dict(
+            os.environ,
+            AGENTIC_PERF_HOME=str(home),
+            AGENTIC_PERF_SECRETS=str(directory),
+            AGENTIC_PERF_FENCE_RECONCILER_TOKEN="",
+            AGENTIC_PERF_API_TOKEN="",
+            TARGET=str(target),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert marker not in result.stdout + result.stderr
+    if invalid:
+        assert result.returncode != 0
+        if invalid in {"file", "symlink"}:
+            assert "0700" in result.stderr
+            assert not (home / "logs").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        for path in [home, directory, home / "logs"]:
+            assert stat.S_IMODE(path.stat().st_mode) == 0o700
+        assert (
+            stat.S_IMODE((directory / "fence-reconciler-token").stat().st_mode) == 0o600
+        )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "logs",
+        "secrets",
+        "state",
+        "artifacts",
+        "config.json",
+        "state-store-launch.lock",
+        "state-store.lock",
+        "state-store.id",
+        "orchestrator.pid",
+        "orchestrator-supervisor.lock",
+        "state-store.status",
+        "orchestrator.status",
+        "orchestrator-supervisor.status",
+        "orchestrator-supervisor.status.tmp.42",
+        "logs/state-store.pid",
+        "logs/orchestrator-supervisor.pid",
+        "logs/state-store.pid.tmp.42",
+        "logs/state-store.log",
+        "logs/orchestrator.log",
+        "logs/orchestrator-supervisor.log",
+        "logs/orchestrator.log.1",
+    ],
+)
+def test_launcher_rejects_linked_entry(tmp_path: Path, entry: str) -> None:
+    home = tmp_path / "legacy"
+    path = home / entry
+    path.parent.mkdir(parents=True)
+    home.chmod(0o777)
+    target = tmp_path / "target"
+    if entry in {"logs", "secrets", "state", "artifacts"}:
+        target.mkdir()
+    else:
+        target.write_text("{}")
+    original_mode = target.stat().st_mode
+    path.symlink_to(target)
+    result = subprocess.run(
+        [SCRIPT, "start"],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(home)),
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert entry in result.stderr
+    assert path.is_symlink()
+    assert target.stat().st_mode == original_mode
+    if target.is_dir():
+        assert list(target.iterdir()) == []
+    else:
+        assert target.read_text() == "{}"
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "read_port",
+        "read_orchestrator_lease_wait_timeout",
+        "validate_application_config",
+        "acquire_lifecycle_lock",
+    ],
+)
+def test_launcher_rechecks_opened_file(tmp_path: Path, operation: str) -> None:
+    home = tmp_path / "home"
+    entry = (
+        "state-store-launch.lock"
+        if operation == "acquire_lifecycle_lock"
+        else "config.json"
+    )
+    target = tmp_path / "fixture"
+    target.write_text("{}")
+    original_mode = target.stat().st_mode
+    script = """
+source "$1" status >/dev/null
+ln -s -- "$2" "$3"
+"$4"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "test", SCRIPT, target, entry, operation],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(home)),
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert entry in result.stderr
+    assert target.read_text() == "{}"
+    assert target.stat().st_mode == original_mode
+
+
+@pytest.mark.parametrize("lock", [False, True])
+def test_launcher_pins_and_repairs_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lock: bool
+) -> None:
+    from providers.execution.filesystem import launcher_file
+
+    path = tmp_path / "metadata"
+    path.write_bytes(b"existing")
+    path.chmod(0o644)
+    original_open = os.open
+
+    def checked_open(name: Path, flags: int, mode: int) -> int:
+        assert flags & os.O_NOFOLLOW
+        assert flags & os.O_NONBLOCK
+        return original_open(name, flags, mode)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", checked_open)
+        with launcher_file(path, lock=lock) as fd:
+            assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
+            assert os.read(fd, 8) == b"existing"
+
+
+@pytest.mark.parametrize("invalid", ["fifo", "hardlink", "owner"])
+def test_launcher_file_requires_private_regular_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    from providers.execution.filesystem import launcher_file
+
+    path = tmp_path / "config.json"
+    if invalid == "fifo":
+        os.mkfifo(path)
+    else:
+        path.touch()
+        if invalid == "hardlink":
+            (tmp_path / "second-name").hardlink_to(path)
+        else:
+            monkeypatch.setattr(os, "geteuid", lambda: path.stat().st_uid + 1)
+    with pytest.raises(PermissionError, match="config.json"), launcher_file(path):
+        pytest.fail("unsafe file accepted")
+
+
+@pytest.mark.parametrize(
+    "setting", ["relative/path", "~/literal", "/", "//", "/private/../instance"]
+)
+def test_launcher_requires_absolute_home(tmp_path: Path, setting: str) -> None:
+    result = subprocess.run(
+        [SCRIPT, "status"],
+        env=dict(os.environ, AGENTIC_PERF_HOME=setting),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "absolute instance directory" in result.stderr
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o1777])
+def test_launcher_requires_trusted_ancestors(tmp_path: Path, mode: int) -> None:
+    parent = tmp_path / "shared"
+    home = parent / "private" / "instance"
+    home.parent.mkdir(parents=True)
+    parent.chmod(mode)
+    result = subprocess.run(
+        [SCRIPT, "status"],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(home)),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert str(parent) in result.stderr and "group- or other-writable" in result.stderr
+    assert not home.exists()
+
+
+def test_launcher_writes_to_pinned_home(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    original = tmp_path / "original"
+    script = r"""
+source "$1" status >/dev/null
+mv -- "$AP_HOME" "$2"
+mkdir -- "$AP_HOME"
+write_pid_file "$STORE_PID_FILE" 123
+acquire_lifecycle_lock
+prepare_reconciler_token
+printf hello >> "$ORCH_LOG"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "test", SCRIPT, original],
+        env=dict(
+            os.environ,
+            AGENTIC_PERF_HOME=str(home),
+            AGENTIC_PERF_FENCE_RECONCILER_TOKEN="",
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert list(home.iterdir()) == []
+    assert (original / "logs/state-store.pid").read_text().strip() == "123"
+    assert (original / "logs/orchestrator.log").read_text() == "hello"
+    assert (original / "state-store-launch.lock").exists()
+    assert (original / "secrets/fence-reconciler-token").exists()
+
+
+def test_launcher_home_identity_must_match(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'stat() { echo mismatched; }; source "$1" status',
+            "test",
+            SCRIPT,
+        ],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(home)),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "home changed" in result.stderr
+    assert not (home / "logs").exists()
+
+
+def test_launcher_rejects_linked_ancestor(tmp_path: Path) -> None:
+    parent = tmp_path / "link"
+    parent.symlink_to(tmp_path, target_is_directory=True)
+    result = subprocess.run(
+        [SCRIPT, "status"],
+        env=dict(os.environ, AGENTIC_PERF_HOME=str(parent / "instance")),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "trusted" in result.stderr
+    assert not (tmp_path / "instance").exists()
+
+
+def test_dev_instance_creates_private_home(tmp_path: Path) -> None:
+    source = tmp_path / "source.json"
+    source.write_text("{}")
+    script = """
+umask 000
+source "$1" list >/dev/null
+instance_home="$2/home"
+source_config="$2/source.json"
+config="$instance_home/config.json"
+port=18999
+store_url=http://localhost:18999
+write_config
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "test", REPO / "scripts/dev-instance.sh", tmp_path],
+        env=dict(os.environ, AGENTIC_PERF_INSTANCE_ROOT=str(tmp_path / "instances")),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert stat.S_IMODE((tmp_path / "home").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / "home/config.json").stat().st_mode) == 0o600

@@ -20,6 +20,7 @@ in code.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 from difflib import get_close_matches
@@ -58,6 +59,7 @@ _CORE_DIRECTIVES: set[str] = {
     "system_config",
     "update_harness",
     "user_pre_run_approval",
+    "ssh_key_management",
     "ssh_host_key_policy",
     "package_mutation",
     "on_existing_install",
@@ -74,6 +76,7 @@ _CORE_DIRECTIVES: set[str] = {
 _CORE_ALIASES: dict[str, str] = {
     "exclude_host": "exclude_hosts",
     "kernel-comparison": "kernel_comparison",
+    "ssh-key-management": "ssh_key_management",
 }
 
 _CORE_DESCRIPTIONS: dict[str, str] = {
@@ -102,6 +105,7 @@ _CORE_DESCRIPTIONS: dict[str, str] = {
     "update_harness": "Update harness packages on target before benchmark (bool)",
     "jumpstarter_serial": "Enable Jumpstarter serial capture mode (bool)",
     "user_pre_run_approval": "Require user approval before executing the benchmark (bool, default true)",
+    "ssh_key_management": "Extract no_changes when the user prohibits generating, replacing, copying or authorizing SSH keys, including changes made by the harness.",
     "ssh_host_key_policy": "Changed SSH host keys: 'ask' (default) or 'replace' when explicitly authorized",
     "package_mutation": "Role-specific installation policy: map controller and/or target to read_only or allow. Extract explicit no-update or no-package-change restrictions as read_only. Target installation requires operator-supplied structured authorization.",
     "on_existing_install": "Policy for pre-existing installations: 'reinstall', 'update', 'skip', or 'ask_user'",
@@ -188,6 +192,83 @@ def get_recognized_directives() -> set[str]:
     except ImportError:
         pass
     return _CORE_DIRECTIVES | _contributed_directives
+
+
+def restricts_ssh_keys(fields: dict[str, Any]) -> bool:
+    """Whether the ticket prohibits SSH key changes.
+
+    An explicit JSON ``null`` is the documented "no directives" value, so it
+    does not restrict. Any other non-object container is malformed and fails
+    closed (normalization already rejects it on write).
+    """
+    directives = fields.get("directives", {})
+    if directives is None:
+        return False
+    if not isinstance(directives, dict):
+        return True
+    return any(
+        key in directives and directives[key] != "allow"
+        for key in ("ssh_key_management", "ssh-key-management")
+    )
+
+
+def ticket_directives(fields: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a ticket's directives as a mapping.
+
+    Persisted tickets from before directive validation may carry ``null`` or
+    omit the key entirely; both mean "no directives". A non-null non-mapping
+    value is still corrupt and must not be silently ignored.
+    """
+    if not isinstance(fields, dict):
+        return {}
+    directives = fields.get("directives")
+    if directives is None:
+        return {}
+    if not isinstance(directives, dict):
+        raise TypeError("ticket directives must be a JSON object or null")
+    return directives
+
+
+def ssh_key_rejection(harness: str, behavior: str = "") -> dict[str, str]:
+    behavior = (
+        behavior or f"{harness} does not guarantee a launch without SSH key changes."
+    )
+    return {
+        "status": "rejected",
+        "reason_code": "ssh_key_management_restricted",
+        "harness": harness,
+        "message": f"{behavior} Ask the ticket owner to select or upgrade to a harness with an enforced no-key mode, or create a new ticket with ssh_key_management set to allow.",
+    }
+
+
+def ssh_key_capability_unverified(harness: str) -> dict[str, str]:
+    """Reject when the controller capability probe itself failed.
+
+    A transient controller/MCP outage is not evidence that the ticket policy is
+    wrong, so this guidance must not suggest relaxing ssh_key_management.
+    """
+    return {
+        "status": "rejected",
+        "reason_code": "ssh_key_capability_unverified",
+        "harness": harness,
+        "message": (
+            "Could not verify the controller's no-key launch capability before "
+            "starting; no run was started. Retry once the controller service is "
+            "reachable and healthy, or check the controller/MCP service status. "
+            "Do not relax ssh_key_management to work around a controller outage."
+        ),
+    }
+
+
+def ssh_key_policy_fingerprint(fields: dict[str, Any]) -> str:
+    """Digest the ticket's key-management policy for launch fencing.
+
+    Only the restrict/allow state is bound: unrelated directive updates during
+    the short launch fence must not invalidate an idempotent fence retry, while
+    narrowing the policy must.
+    """
+    policy = b"restricted" if restricts_ssh_keys(fields) else b"allow"
+    return hashlib.sha256(policy).hexdigest()
 
 
 def reserve_without_os_requested(directives: Any) -> bool:
@@ -324,6 +405,8 @@ def normalize_directives(
     Returns:
         (normalized_directives, normalizations_applied, unrecognized_keys)
     """
+    if not isinstance(directives, dict):
+        raise ValueError("directives must be an object")
     recognized = get_recognized_directives()
     normalized: dict[str, Any] = {}
     applied: list[str] = []
@@ -362,6 +445,14 @@ def normalize_directives(
                 elif isinstance(value, bool) and not value:
                     applied.append(f"'{key}'=false skipped (no reboot method to infer)")
                     continue
+            if canonical == "ssh_key_management" and value not in (
+                "allow",
+                "no_changes",
+            ):
+                unrecognized.append(
+                    "Invalid ssh_key_management value. Enforcing no_changes."
+                )
+                value = "no_changes"
             if canonical == "sample_count":
                 original_value = value
                 converted = _coerce_sample_count(value)
@@ -377,6 +468,12 @@ def normalize_directives(
                         conversion_note = "'sample_count' value converted to an integer"
 
             if canonical in normalized:
+                if canonical == "ssh_key_management" and value == "no_changes":
+                    normalized[canonical] = value
+                    applied.append(
+                        "Retained no_changes for duplicate ssh_key_management directives."
+                    )
+                    continue
                 logger.warning(
                     "[directives] Duplicate key after normalization: "
                     "'%s' -> '%s' (already set, ignoring)",

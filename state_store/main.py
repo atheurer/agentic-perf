@@ -147,6 +147,17 @@ def _trace_read_ticket_id(request: Request) -> str | None:
 
 def _initialize_runtime(app: FastAPI, port: int, cfg: dict) -> None:
     """Construct writable runtime components only after the root lock is held."""
+    token = load_or_generate_token()
+    reconciler_token = os.environ.get("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "")
+    if not reconciler_token:
+        raise ValueError("AGENTIC_PERF_FENCE_RECONCILER_TOKEN is required")
+    if reconciler_token == token:
+        raise ValueError(
+            "Fence reconciler token must differ from the service API token"
+        )
+    app.state.fence_reconciler_token = reconciler_token
+    app.state.api_token = token
+
     logger.info("Initializing trace store...")
     from .status import record_store_status
 
@@ -204,8 +215,6 @@ def _initialize_runtime(app: FastAPI, port: int, cfg: dict) -> None:
         "ingestion_body_rejections": 0,
     }
 
-    token = load_or_generate_token()
-    app.state.api_token = token
     app.state.benchmark_validator_token = load_or_generate_validator_token()
     app.state.benchmark_validation_capabilities = {}
 

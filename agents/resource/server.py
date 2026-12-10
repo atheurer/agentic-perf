@@ -39,7 +39,7 @@ from agents.server_utils import (
 )
 from agents.skill_gateway import SKILL_GATEWAY_TOOL_DESCRIPTION, skill_context_gateway
 from paths import get_default_ssh_key
-from providers.directives import reserve_without_os_requested
+from providers.directives import reserve_without_os_requested, ticket_directives
 from providers.resource.base import (
     ResourceProvider,
     has_reservation_metadata,
@@ -302,7 +302,7 @@ def _reservation_ticket_context(
         or _ticket.get("id", ""),
         "required_hosts": required_hosts if isinstance(required_hosts, list) else [],
     }
-    if reserve_without_os_requested(fields.get("directives")):
+    if reserve_without_os_requested(ticket_directives(fields)):
         context["reserve_without_os"] = True
     return context
 
@@ -346,7 +346,7 @@ def _resolve_quads_ticket_key(ticket_id: str | None) -> str | None:
 def _ticket_resource_provider() -> tuple[str | None, bool]:
     """Return the authoritative managed provider and user-provided-only flag."""
     custom_fields = _ticket.get("custom_fields", {})
-    directives = custom_fields.get("directives", {})
+    directives = ticket_directives(custom_fields)
     configured = custom_fields.get("resource_provider")
     directed = directives.get("resource_provider")
     for candidate in (configured, directed):
@@ -1264,7 +1264,7 @@ async def check_available_resources(
         # 1. tested_hosts (fleet iteration tracking)
         # 2. user-provided exclude_hosts from directives
         # 3. LLM-provided exclude_hosts from tool arguments
-        user_excludes = fresh_cf.get("directives", {}).get("exclude_hosts") or []
+        user_excludes = ticket_directives(fresh_cf).get("exclude_hosts") or []
         if isinstance(user_excludes, str):
             user_excludes = [h.strip() for h in user_excludes.split(",") if h.strip()]
         llm_excludes = (requirements or {}).get("exclude_hosts") or []
@@ -1488,7 +1488,7 @@ def _quads_managed_os_values() -> set[str]:
 def _quads_ticket_requirements() -> dict[str, Any]:
     """Collect authoritative QUADS host, OS and wipe settings from ticket data."""
     custom_fields = _ticket.get("custom_fields", {})
-    directives = custom_fields.get("directives", {})
+    directives = ticket_directives(custom_fields)
     sources: list[dict[str, Any]] = []
     for source in (custom_fields, directives):
         for key in ("resource_selection", "quads_selection", "quads"):
@@ -2342,5 +2342,5 @@ def _get_board_selector(ticket: dict) -> str:
     behavior.
     """
     cf = ticket.get("custom_fields", {})
-    directives = cf.get("directives", {})
+    directives = ticket_directives(cf)
     return directives.get("board_selector", "") or cf.get("board_selector", "")

@@ -18,6 +18,7 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
 from agents.tool_ownership import selected_harness_from_ticket
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
 
@@ -330,7 +331,7 @@ class AnalyzeAgent(AgentBase):
             parts.append(f"**Hypothesis:** {hypothesis}")
             parts.append("")
 
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         if directives:
             parts.append(f"**Directives:** {json.dumps(directives, indent=2)}")
             parts.append("")

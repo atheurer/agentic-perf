@@ -22,6 +22,7 @@ from typing import Any
 
 from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.llm.base import LLMProvider, LLMResponse
 
@@ -115,7 +116,7 @@ class PlatformAgent(AgentBase):
         provider = cf.get("resource_provider", "unknown")
         metadata = cf.get("resource_provider_metadata", {})
         flash_info = cf.get("jumpstarter_flash") or {}
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
 
         content = f"## Platform Setup for {ticket['id']}\n\n"
         content += f"- **Provider:** {provider}\n"
@@ -198,8 +199,8 @@ class PlatformAgent(AgentBase):
         ticket: dict[str, Any] | None = None
         if platform_ready:
             ticket = await self._get_ticket(ticket_id)
-            directives = ticket.get("custom_fields", {}).get("directives", {})
-            if isinstance(directives, dict) and "platform_reinstall" in directives:
+            directives = ticket_directives(ticket.get("custom_fields", {}))
+            if "platform_reinstall" in directives:
                 from agents.platform.foreman_workflow import (
                     reinstall_verified,
                     selected_hosts,

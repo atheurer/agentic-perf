@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import logging
+import secrets
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -29,10 +31,13 @@ from ..store import (
     ComparisonEvidenceChangedError,
     ExecutionPlanChangedError,
     HostBindingsChangedError,
+    HostBindingsFenceNarrowingError,
+    LaunchFenceConflict,
     TicketDispatchBlocked,
     TicketNotFound,
     ValidationSupersededError,
 )
+from ..trace_store import TraceStoreWriteError
 from .action_hints import after_create
 from .fencing import mutation_fence
 
@@ -188,23 +193,30 @@ def create_ticket(body: CreateTicketRequest, request: Request):
     quota_warning = _check_creation_quota(request, created_by)
 
     # Normalize directives at creation time so tickets always
-    # start with canonical keys regardless of user terminology.
+    # start with canonical keys regardless of user terminology. An explicit
+    # JSON null means "no directives" and is stored as absence; non-null
+    # values must be objects (normalize_directives enforces that).
     normalization_report: str | None = None
     if body.custom_fields and "directives" in body.custom_fields:
         try:
-            import providers.skills.boot_time  # noqa: F401 — register aliases
-            from providers.directives import (
-                format_normalization_report,
-                normalize_directives,
-            )
+            if body.custom_fields["directives"] is None:
+                body.custom_fields.pop("directives")
+            else:
+                import providers.skills.boot_time  # noqa: F401 — register aliases
+                from providers.directives import (
+                    format_normalization_report,
+                    normalize_directives,
+                )
 
-            normalized, applied, unrecognized = normalize_directives(
-                body.custom_fields["directives"]
-            )
-            body.custom_fields["directives"] = normalized
-            normalization_report = format_normalization_report(applied, unrecognized)
-        except Exception:
-            pass
+                normalized, applied, unrecognized = normalize_directives(
+                    body.custom_fields["directives"]
+                )
+                body.custom_fields["directives"] = normalized
+                normalization_report = format_normalization_report(
+                    applied, unrecognized
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     try:
         ticket = store.create_ticket(
@@ -409,7 +421,7 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
             detail="Provisioning host snapshots require service authentication",
         )
     normalization_report: str | None = None
-    if "directives" in fields:
+    if "directives" in fields and fields["directives"] is not None:
         try:
             import providers.skills.boot_time  # noqa: F401 — register aliases
             from providers.directives import (
@@ -423,8 +435,8 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
             fields = dict(fields)
             fields["directives"] = normalized
             normalization_report = format_normalization_report(applied, unrecognized)
-        except Exception:
-            pass
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     try:
         session_id, epoch, claim_id, leader_only = mutation_fence(request)
@@ -485,6 +497,8 @@ def update_fields(ticket_id: str, body: UpdateFieldsRequest, request: Request):
     except ExecutionPlanChangedError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ComparisonEvidenceChangedError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except HostBindingsFenceNarrowingError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
@@ -590,10 +604,12 @@ def claim_host_bindings_launch_fence(
             ticket_id,
             launch_id=body.launch_id,
             validation_id=body.validation_id,
+            claim_token=body.claim_token,
             expected_fingerprint=body.host_bindings_fingerprint,
             expected_controller_assignment_fingerprint=(
                 body.controller_assignment_fingerprint
             ),
+            expected_directives_fingerprint=body.directives_fingerprint,
             session_id=session_id,
             epoch=epoch,
             claim_id=claim_id,
@@ -601,13 +617,27 @@ def claim_host_bindings_launch_fence(
         ).model_dump(mode="json")
     except TicketNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LaunchFenceConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "reason": "active_fence",
+                "active_launch_id": exc.active_launch_id,
+                "message": str(exc),
+            },
+        ) from exc
     except HostBindingsChangedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "fingerprint_changed", "message": str(exc)},
+        ) from exc
     except ClaimFenceError as exc:
         raise HTTPException(
             status_code=409,
             detail={"reason": exc.reason, "message": str(exc)},
         ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.delete("/{ticket_id}/host-bindings/launch-fence/{launch_id}")
@@ -624,6 +654,7 @@ def release_host_bindings_launch_fence(
         return store.release_host_bindings_launch_fence(
             ticket_id,
             launch_id=launch_id,
+            claim_token=request.headers.get("X-Launch-Claim-Token"),
             session_id=session_id,
             epoch=epoch,
             claim_id=claim_id,
@@ -631,8 +662,17 @@ def release_host_bindings_launch_fence(
         ).model_dump(mode="json")
     except TicketNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except HostBindingsChangedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TraceStoreWriteError as exc:
+        raise HTTPException(
+            status_code=503, detail="release audit could not be persisted"
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LaunchFenceConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "active_fence", "active_launch_id": exc.active_launch_id},
+        ) from exc
     except ClaimFenceError as exc:
         raise HTTPException(
             status_code=409,
@@ -652,11 +692,16 @@ def reconcile_release_host_bindings_launch_fence(
     principal = _get_principal(request)
     if principal.kind != "service":
         raise HTTPException(status_code=403, detail="service authentication required")
+    secret = request.app.state.fence_reconciler_token
+    presented = request.headers.get("X-Fence-Reconciler-Token", "")
+    if not secret or not secrets.compare_digest(secret.encode(), presented.encode()):
+        raise HTTPException(status_code=403, detail="reconciler capability required")
     try:
         session_id, epoch, claim_id, leader_only = mutation_fence(request)
         return store.release_host_bindings_launch_fence(
             ticket_id,
             launch_id=launch_id,
+            reconciler_id=hashlib.sha256(secret.encode()).hexdigest()[:16],
             resolution=body.resolution,
             resolution_reference=body.resolution_reference,
             session_id=session_id,
@@ -666,8 +711,15 @@ def reconcile_release_host_bindings_launch_fence(
         ).model_dump(mode="json")
     except TicketNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except HostBindingsChangedError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LaunchFenceConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "active_fence", "active_launch_id": exc.active_launch_id},
+        ) from exc
+    except TraceStoreWriteError as exc:
+        raise HTTPException(
+            status_code=503, detail="reconciliation audit could not be persisted"
+        ) from exc
     except ClaimFenceError as exc:
         raise HTTPException(
             status_code=409,

@@ -116,6 +116,7 @@ Your job is to analyze a performance test request ticket and:
    - "use the existing installation" → on_existing_install: "skip"
    - "use zathras, not crucible" → harness: "zathras"
    - "don't ask me for approval" / "just run it" → user_pre_run_approval: false
+   - "do not generate/replace/copy SSH keys on the controller" → ssh_key_management: "no_changes"
    - "automatically replace changed SSH host keys for this ticket" → ssh_host_key_policy: "replace"
      Only set this host-key policy for a harness that does not own its
      controller-to-endpoint trust, and only when the user explicitly authorizes

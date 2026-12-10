@@ -13,6 +13,7 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.skill_context import skill_context_prompt
 from providers import package_policy
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.host_identity import parse_host_ref_argument, resolve_app_host_reference
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
@@ -870,7 +871,7 @@ class ProvisioningAgent(AgentBase):
 
         if current_kernel_step({"custom_fields": cf}) is None:
             return False
-        mode = (cf.get("directives") or {}).get("kernel_step_mode", "deterministic")
+        mode = ticket_directives(cf).get("kernel_step_mode", "deterministic")
         return mode != "llm"
 
     async def _kernel_tool(
@@ -1068,11 +1069,9 @@ class ProvisioningAgent(AgentBase):
             and (candidate.get("params") or {}).get("kernel")
         ]
         harness = self._effective_harness(
-            cf.get("directives", {}), getattr(self, "_skill_provider", None)
+            ticket_directives(cf), getattr(self, "_skill_provider", None)
         )
-        reboot_policy = (cf.get("directives") or {}).get(
-            "kernel_reboot_policy", "always"
-        )
+        reboot_policy = ticket_directives(cf).get("kernel_reboot_policy", "always")
         requested_source = self._display_kernel_source(spec.repo_url)
         if not hosts:
             await self._kernel_step_stop(
@@ -2255,7 +2254,7 @@ class ProvisioningAgent(AgentBase):
         agent to do. Set provisioning_complete and advance.
         """
         hosts = cf.get("hosts_provisioned", [])
-        harness = cf.get("directives", {}).get("harness", "unknown")
+        harness = ticket_directives(cf).get("harness", "unknown")
         fields = {
             "provisioning_complete": True,
             "harness_name": harness,
@@ -2329,7 +2328,7 @@ class ProvisioningAgent(AgentBase):
             ticket = await self._get_ticket(ticket_id)
             cf = ticket.get("custom_fields", {})
             harness = self._effective_harness(
-                cf.get("directives", {}), getattr(self, "_skill_provider", None)
+                ticket_directives(cf), getattr(self, "_skill_provider", None)
             )
             self._harness_self_installing = await self._is_self_installing(harness)
             is_jumpstarter = cf.get("resource_provider") == "jumpstarter"
@@ -2370,7 +2369,7 @@ class ProvisioningAgent(AgentBase):
             ):
 
                 def system_config_for(fields: dict[str, Any]) -> list:
-                    config = fields.get("directives", {}).get("system_config")
+                    config = ticket_directives(fields).get("system_config")
                     # Triage may store a description in directives and the
                     # structured operations in the top-level field.
                     if isinstance(config, list) and config:
@@ -2468,7 +2467,7 @@ class ProvisioningAgent(AgentBase):
 
     def _system_prompt(self, ticket: dict[str, Any]) -> str:
         cf = ticket.get("custom_fields", {})
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         provider = cf.get("resource_provider") or directives.get("resource_provider")
         endpoint = directives.get("endpoint_type", "remotehosts")
         harness = self._effective_harness(
@@ -2567,8 +2566,8 @@ class ProvisioningAgent(AgentBase):
             content += (
                 "\n**Fresh Host:** true (freshly provisioned, no existing harness)\n"
             )
-        if cf.get("directives"):
-            content += f"\n## User Directives\n```json\n{json.dumps(cf['directives'], indent=2)}\n```\n"
+        if directives := ticket_directives(cf):
+            content += f"\n## User Directives\n```json\n{json.dumps(directives, indent=2)}\n```\n"
         if cf.get("benchmark_suite"):
             content += f"\n**Benchmark Suite:** {cf['benchmark_suite']}\n"
         if cf.get("resource_provider_metadata"):

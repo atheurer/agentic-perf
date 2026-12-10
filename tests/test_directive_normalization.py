@@ -13,6 +13,8 @@ from providers.directives import (
     format_normalization_report,
     normalize_directives,
     normalize_key,
+    restricts_ssh_keys,
+    ticket_directives,
 )
 
 
@@ -314,3 +316,145 @@ class TestFormatReport:
         )
         assert "normalization" in report.lower()
         assert "Unrecognized" in report
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("allow", "allow"),
+        ("no_changes", "no_changes"),
+        (None, "no_changes"),
+        ({"unexpected": "value"}, "no_changes"),
+    ],
+)
+def test_ssh_key_management_fails_closed(value, expected):
+    normalized, _, warnings = normalize_directives({"ssh_key_management": value})
+    assert normalized == {"ssh_key_management": expected}
+    assert bool(warnings) == (value != expected)
+
+
+def test_ssh_key_alias_cannot_shadow_restriction():
+    for directives in (
+        {"ssh-key-management": "allow", "ssh_key_management": "no_changes"},
+        {"ssh_key_management": "no_changes", "ssh-key-management": "allow"},
+    ):
+        assert normalize_directives(directives)[0] == {
+            "ssh_key_management": "no_changes"
+        }
+
+
+@pytest.mark.parametrize("directives", [["unexpected"], "unexpected"])
+def test_malformed_directives_container_fails_closed(directives: object) -> None:
+    assert not restricts_ssh_keys({})
+    assert restricts_ssh_keys({"directives": directives})
+    with pytest.raises(ValueError, match="directives must be an object"):
+        normalize_directives(directives)
+
+
+def test_explicit_null_directives_does_not_restrict() -> None:
+    """JSON null means "no directives", not "restriction"."""
+    assert not restricts_ssh_keys({"directives": None})
+    assert not restricts_ssh_keys({"directives": {"ssh_key_management": "allow"}})
+    assert restricts_ssh_keys({"directives": {"ssh_key_management": "no_changes"}})
+    assert restricts_ssh_keys({"directives": ["unexpected"]})
+
+
+def test_triage_gate_treats_explicit_null_directives_as_absent() -> None:
+    from orchestrator.main import _explicit_null_directives
+
+    assert _explicit_null_directives({"directives": None})
+    assert not _explicit_null_directives({"directives": {}})
+    assert not _explicit_null_directives({})
+    # Malformed non-null containers still flow through normalization and fail
+    # there instead of being mistaken for "no directives".
+    assert not _explicit_null_directives({"directives": []})
+
+
+def test_ticket_directives_treats_legacy_null_as_empty() -> None:
+    assert ticket_directives(None) == {}
+    assert ticket_directives({}) == {}
+    assert ticket_directives({"directives": None}) == {}
+    assert ticket_directives({"directives": {"harness": "boot-time"}}) == {
+        "harness": "boot-time"
+    }
+    with pytest.raises(TypeError, match="JSON object or null"):
+        ticket_directives({"directives": ["invalid"]})
+
+
+def test_orchestrator_step_overrides_accept_legacy_null_directives() -> None:
+    from orchestrator.main import _prepare_step_overrides
+
+    step = {
+        "agent_type": "resource",
+        "params": {"directives": {"board_selector": "board-type=qc8775"}},
+    }
+    fields = _prepare_step_overrides(step, {"directives": None})
+
+    assert fields["directives"] == {"board_selector": "board-type=qc8775"}
+
+
+@pytest.mark.asyncio
+async def test_malformed_persisted_directives_park_ticket_for_guidance(
+    monkeypatch,
+) -> None:
+    """A legacy malformed directives row must not be retried forever."""
+    from unittest.mock import AsyncMock
+
+    import orchestrator.main as orch
+
+    transition = AsyncMock()
+    monkeypatch.setattr(orch, "_transition_to_guidance", transition)
+    delivery_states = {"PERF-1": {"fingerprint": "old"}}
+
+    await orch._redirect_malformed_directives(
+        "http://store",
+        "PERF-1",
+        ValueError("directives must be an object"),
+        object(),
+        delivery_states,
+    )
+
+    assert delivery_states == {}
+    transition.assert_awaited_once()
+    args = transition.await_args.args
+    assert args[0] == "http://store"
+    assert args[1] == "PERF-1"
+    assert "custom_fields.directives" in args[2]
+    assert "JSON object" in args[2]
+
+
+@pytest.mark.parametrize(
+    "directives",
+    [
+        {"ssh_key_management": True},
+        {"ssh_key_management": "Allow"},
+        {"ssh_key_management": "No_Changes"},
+        {"ssh_key_management": 0},
+        {"ssh_key_management": 1},
+        {"ssh_key_management": 3.5},
+        {"ssh-key-management": True},
+        {"ssh-key-management": "Allow"},
+        {"ssh-key-management": "no_changes"},
+        {"ssh_key_management": "allow", "ssh-key-management": "no_changes"},
+        {"ssh_key_management": "no_changes", "ssh-key-management": "allow"},
+    ],
+)
+def test_restricts_ssh_keys_fails_closed_for_unknown_values(directives) -> None:
+    """Only the exact string "allow" may lift the restriction.
+
+    Mutation guard: rewriting ``!= "allow"`` to ``== "no_changes"`` would let
+    unknown, alias, or numeric values through and must fail here.
+    """
+    assert restricts_ssh_keys({"directives": directives})
+
+
+@pytest.mark.parametrize(
+    "directives",
+    [
+        {"ssh_key_management": "allow"},
+        {"ssh-key-management": "allow"},
+        {"ssh_key_management": "allow", "ssh-key-management": "allow"},
+    ],
+)
+def test_restricts_ssh_keys_exact_allow_only(directives) -> None:
+    assert not restricts_ssh_keys({"directives": directives})

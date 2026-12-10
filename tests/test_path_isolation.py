@@ -9,6 +9,7 @@ inside that sandbox, never touching the real home directory.
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 import paths
@@ -33,6 +34,7 @@ class TestPathIsolation:
 
     def test_secrets_dir_inside_sandbox(self):
         assert paths.SECRETS_DIR.resolve().is_relative_to(_SANDBOX)
+        assert stat.S_IMODE(paths.SECRETS_DIR.stat().st_mode) == 0o700
 
     def test_artifact_dir_inside_sandbox(self):
         assert paths.ARTIFACT_DIR.resolve().is_relative_to(_SANDBOX)

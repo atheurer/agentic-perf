@@ -12,6 +12,8 @@ import difflib
 import logging
 from typing import Any
 
+from providers.directives import ticket_directives
+
 logger = logging.getLogger(__name__)
 
 
@@ -243,7 +245,7 @@ def _check_awaiting_provision(ticket: dict[str, Any]) -> tuple[bool, str]:
     if controller_canonical:
         unique_targets.discard(controller_canonical)
 
-    endpoint_type = cf.get("directives", {}).get("endpoint_type", "remotehosts")
+    endpoint_type = ticket_directives(cf).get("endpoint_type", "remotehosts")
     no_separate_endpoint_host = (
         cf.get("execution_model") == "direct" or endpoint_type == "kube"
     )

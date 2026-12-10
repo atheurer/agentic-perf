@@ -289,3 +289,27 @@ def test_review_bounds_analysis_finding_and_root_cause_context():
     assert finding.endswith("...[truncated]")
     assert len(root_line.removeprefix("**Root cause:** ")) <= 1000
     assert root_line.endswith("...[truncated]")
+
+
+def test_legacy_null_directives_do_not_break_review_prompt():
+    """Persisted null directives mean 'no directives' for review prompts."""
+    from agents.review.agent import ReviewAgent
+
+    agent = ReviewAgent.__new__(ReviewAgent)
+    agent._skill_provider = None
+    agent._repo_cache = None
+    agent.tools = [
+        type("Tool", (), {"name": "get_crucible_benchmark_context"})(),
+    ]
+    ticket = {
+        "id": "PERF-NULL-REVIEW",
+        "summary": "legacy null directives",
+        "description": "Review without directives.",
+        "custom_fields": {"directives": None, "harness_name": "boot-time"},
+    }
+
+    prompt = agent._system_prompt(ticket)
+    agent._apply_review_tool_scoping(ticket)
+
+    assert prompt == REVIEW_SYSTEM_PROMPT
+    assert all(tool.name != "get_crucible_benchmark_context" for tool in agent.tools)

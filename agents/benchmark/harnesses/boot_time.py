@@ -21,8 +21,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from agents.server_utils import is_self_host
+from agents.server_utils import (
+    HostBindingsLaunchFenceClaimRejected,
+    HostBindingsLaunchFenceClaimUncertain,
+    HostBindingsLaunchFenceReleaseRejected,
+    HostBindingsLaunchFenceReleaseUncertain,
+    is_self_host,
+    launch_fence_claim_uncertain_message,
+    launch_fence_release_guidance,
+    launch_fence_retained_note,
+    launch_operation_identity,
+    ticket_launch_fence,
+)
 from providers.benchmark_identity import comparison_step_requested
+from providers.directives import (
+    restricts_ssh_keys,
+    ssh_key_rejection,
+    ticket_directives,
+)
 from providers.execution import (
     AuditedFilesystem,
     AuditedSubprocessRunner,
@@ -206,6 +222,83 @@ async def run_boot_time_test(
             }
         )
 
+    ticket = ctx.ticket or {}
+    if restricts_ssh_keys(ticket.get("custom_fields", {})):
+        return json.dumps(ssh_key_rejection("boot-time"))
+    ticket_id = str(ticket.get("id") or os.environ.get("TICKET_ID", ""))
+    operation = launch_operation_identity(
+        ticket_id=ticket_id,
+        harness="boot-time",
+        operation_type="benchmark-launch",
+        controller=sut_host,
+        extra={
+            "samples": samples,
+            "kpi_pattern": kpi_pattern,
+            "clean_journal": clean_journal,
+            "description": description,
+            "directives": ticket_directives(ticket.get("custom_fields", {})),
+        },
+    )
+    try:
+        async with ticket_launch_fence(
+            ticket,
+            ticket_id=ticket_id,
+            harness="boot-time",
+            operation_id=operation,
+            retain_on_error=lambda exc: True,
+        ) as fence:
+            result = await _run_boot_time_helpers(
+                ctx, sut_host, samples, kpi_pattern, clean_journal, description
+            )
+            payload = json.loads(result)
+            if payload.get("uboot_config_state") == "indeterminate" and fence.launch_id:
+                fence.retained = True
+                payload.update(
+                    status="indeterminate",
+                    launch_fence_id=fence.launch_id,
+                    message=launch_fence_retained_note(
+                        ticket_id, fence.launch_id, "Boot-time"
+                    ),
+                )
+                return json.dumps(payload)
+            return result
+    except HostBindingsLaunchFenceClaimRejected as exc:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "host_bindings_launch_fence_failed",
+                "launch_fence_id": exc.launch_id,
+                "message": str(exc),
+            }
+        )
+    except HostBindingsLaunchFenceClaimUncertain as exc:
+        return json.dumps(
+            {
+                "status": "indeterminate",
+                "reason_code": "host_bindings_launch_fence_claim_uncertain",
+                "launch_fence_id": exc.launch_id,
+                "message": launch_fence_claim_uncertain_message(
+                    ticket_id, exc.launch_id
+                ),
+            }
+        )
+    except HostBindingsLaunchFenceReleaseRejected as exc:
+        return json.dumps({**payload, "status": "indeterminate", **exc.details()})
+    except HostBindingsLaunchFenceReleaseUncertain as exc:
+        payload["status"] = "indeterminate"
+        return launch_fence_release_guidance(
+            json.dumps(payload), ticket_id, exc.launch_id
+        )
+
+
+async def _run_boot_time_helpers(
+    ctx: BootTimeContext,
+    sut_host: str,
+    samples: int,
+    kpi_pattern: str,
+    clean_journal: bool,
+    description: str,
+) -> str:
     # ── Guardrail: one execution per agent session ───────
     global _boot_time_executed
     if _boot_time_executed:
@@ -420,7 +513,7 @@ async def run_boot_time_test(
     # Opt out per-ticket with directive: configure_bootdelay=false
     # Force on for non-S32G boards with: configure_bootdelay=true
     _uboot_custom_fields = fields if ctx.ticket else {}
-    _uboot_directives = _uboot_custom_fields.get("directives", {})
+    _uboot_directives = ticket_directives(_uboot_custom_fields)
     _uboot_meta = _js_meta if ctx.ticket else {}  # extracted in SSH-wait section
     _board_target = str(_uboot_meta.get("board_target", "")).lower()
     _board_selector = str(_uboot_meta.get("selector", "")).lower()
@@ -829,7 +922,7 @@ async def run_boot_time_test(
         fields = ctx.ticket.get("custom_fields", {})
         metadata = fields.get("resource_provider_metadata", {})
         lease_id = metadata.get("lease_id", "")
-        directives = fields.get("directives", {})
+        directives = ticket_directives(fields)
         serial_enabled = directives.get("jumpstarter_serial", False)
         is_jumpstarter = lease_id and fields.get("resource_provider") == "jumpstarter"
         # Resolve reboot method once — used by both branches.
@@ -916,7 +1009,7 @@ async def run_boot_time_test(
                 {},
             )
             _lease_id = _metadata.get("lease_id", "")
-            _directives = _fields.get("directives", {})
+            _directives = ticket_directives(_fields)
             # Default to serial capture for Jumpstarter boards.
             # Serial output is the only diagnostic evidence when
             # boards fail to come back from reboots.
@@ -1687,9 +1780,7 @@ async def run_boot_time_test(
         # Check both canonical (reboot_method) and legacy (boot_type)
         # directive keys for the user's requested reboot method.
         _directives = (
-            ctx.ticket.get("custom_fields", {}).get("directives", {})
-            if ctx.ticket
-            else {}
+            ticket_directives(ctx.ticket.get("custom_fields", {})) if ctx.ticket else {}
         )
         requested_method = _directives.get("reboot_method", "") or _directives.get(
             "boot_type", ""

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from providers.directives import ticket_directives
+
 from .base import (
     EXECUTION_MODEL_CONTROLLER,
     EXECUTION_MODEL_DIRECT,
@@ -163,7 +165,7 @@ async def resolve_ticket_execution_model(provider: Any, ticket: dict[str, Any]) 
     if "execution_model" in custom_fields:
         return custom_fields["execution_model"]
 
-    directives = custom_fields.get("directives", {})
+    directives = ticket_directives(custom_fields)
     harness = directives.get("harness", "")
     if directives.get("workflow_source"):
         from providers.skills.base import WORKFLOW_HARNESS

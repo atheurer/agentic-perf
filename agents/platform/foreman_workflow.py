@@ -19,6 +19,7 @@ from agents.server_utils import (
     ticket_state_headers,
     tool_progress,
 )
+from providers.directives import ticket_directives
 from providers.execution import AuditedAsyncHTTPClient
 from providers.foreman import ForemanClient, ForemanError
 from providers.foreman_config import foreman_credentials, resolve_foreman_config
@@ -116,10 +117,8 @@ def assignment_metadata(
 
 
 def request_fingerprint(cf: dict[str, Any]) -> str:
-    directives = cf.get("directives", {})
-    request = (
-        directives.get("platform_reinstall") if isinstance(directives, dict) else None
-    )
+    directives = ticket_directives(cf)
+    request = directives.get("platform_reinstall")
     if not isinstance(request, dict):
         raise ForemanError("configuration", "Invalid platform reinstall request")
     metadata, _directive = assignment_metadata(cf)
@@ -141,7 +140,7 @@ def reinstall_verified(cf: dict[str, Any]) -> bool:
     if not isinstance(state, dict) or state.get("status") != "verified":
         return False
     try:
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         hosts = selected_hosts(cf, directives["platform_reinstall"])
         records = state.get("hosts")
         return (
@@ -590,7 +589,7 @@ async def provision_foreman(
 ) -> dict[str, Any]:
     """Run or safely resume one explicitly requested Foreman reinstall."""
     cf = ticket.get("custom_fields", {})
-    request = cf.get("directives", {}).get("platform_reinstall")
+    request = ticket_directives(cf).get("platform_reinstall")
     if not isinstance(request, dict) or request.get("provider") != "foreman":
         raise ForemanError("configuration", "Invalid Foreman reinstall request")
     os_name = request.get("os")

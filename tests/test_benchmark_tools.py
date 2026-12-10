@@ -349,6 +349,9 @@ class BenchmarkMCP:
         self.start_count = 0
         self.jobs_by_key: dict[str, dict] = {}
 
+    async def health_check(self) -> None:
+        """Healthy legacy controller: reachable, but no no-key contract."""
+
     async def call_tool(self, name: str, arguments: dict) -> str:
         self.calls.append((name, arguments))
         if name == "validate_run":
@@ -464,6 +467,11 @@ def benchmark_mcp(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENTIC_PERF_API_TOKEN", raising=False)
     monkeypatch.delenv("TICKET_ID", raising=False)
 
+    monkeypatch.setattr(
+        server,
+        "observe_crucible_run_keys",
+        AsyncMock(return_value=("present", "absent")),
+    )
     adapter = BenchmarkMCP()
     monkeypatch.setattr(server, "_crucible_mcp", adapter)
     monkeypatch.setattr(
@@ -901,6 +909,7 @@ async def test_crucible_execution_uses_prepare_start_and_distinct_ids(benchmark_
         "prepare_run",
         "start_run",
         "get_run_status",
+        "get_run_logs",
         "get_run_summary",
     ]
     prepare = benchmark_mcp.calls[1]
@@ -1044,9 +1053,11 @@ async def test_reference_runfile_is_validated_approved_and_launched_resolved(
     assert result["status"] == "completed", result
     assert benchmark_mcp.start_count == 1
     if ticket_id:
-        post.assert_awaited_once()
-        assert post.await_args.args[0].endswith(f"/approvals/{approval_id}/consume")
-        assert post.await_args.kwargs["json"]["validation_id"] == validation_id
+        consume, lifecycle = post.await_args_list
+        assert consume.args[0].endswith(f"/approvals/{approval_id}/consume")
+        assert consume.kwargs["json"]["validation_id"] == validation_id
+        assert lifecycle.args[0].endswith(f"/tickets/{ticket_id}/comments")
+        assert "Crucible SSH key lifecycle" in lifecycle.kwargs["json"]["body"]
         claim_launch_fence.assert_awaited_once()
         release_launch_fence.assert_awaited_once()
     else:
@@ -1413,14 +1424,14 @@ async def test_execution_fences_correction_after_final_check_before_start(
     monkeypatch.setattr(
         server,
         "_claim_host_bindings_launch_fence",
-        lambda _ticket_id, _validation_id, snapshot, launch_id: _async_claim(
+        lambda _ticket_id, _validation_id, snapshot, launch_id, **kw: _async_claim(
             fence_store, snapshot, launch_id
         ),
     )
     monkeypatch.setattr(
         server,
         "_release_host_bindings_launch_fence",
-        lambda _ticket_id, launch_id: _async_release(fence_store, launch_id),
+        lambda _ticket_id, launch_id, **kw: _async_release(fence_store, launch_id),
     )
     handlers = _benchmark_handlers_with_mcp()
     validation = await handlers["validate_benchmark"](
@@ -1492,15 +1503,205 @@ async def _async_release(store, launch_id):
     store.release(launch_id)
 
 
-@pytest.mark.asyncio
-async def test_zathras_execution_accepts_allowed_run_command(monkeypatch):
-    import agents.benchmark.server as server
+HOSTILE_KEY_HARNESSES = [
+    "vstorm",
+    "forge",
+    "benchmark-runner",
+    "kube-burner",
+    "clusterbuster",
+    "k8s-netperf",
+    "zathras",
+    "ioscale",
+    "arcaflow-plugins",
+    "arcaflow-workflows",
+]
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", HOSTILE_KEY_HARNESSES)
+async def test_no_changes_rejects_hostile_runfiles_before_any_ssh(
+    monkeypatch, harness: str
+) -> None:
+    """No_key harnesses interpolate runfile text into remote shell commands.
+
+    A no_changes ticket must reject them before any SSH call or controller
+    mutation, even when cli_args/paths carry shell metacharacters.
+    """
+    from copy import deepcopy
+
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    hostile = "; ssh-keygen -t ed25519 -f /root/.ssh/bypass $(id) `id`"
+    ticket = {
+        "id": "PERF-HOSTILE",
+        "status": "executing_benchmark",
+        "custom_fields": {
+            "directives": {
+                "harness": harness,
+                "ssh_key_management": "no_changes",
+            }
+        },
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
     monkeypatch.setattr(
-        server,
-        "_ticket",
-        {"custom_fields": {"directives": {"harness": "zathras"}}},
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
     )
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+    ssh = MockSSHExecutor()
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+    acquire = AsyncMock()
+    monkeypatch.setattr(server._BenchmarkOperation, "acquire", acquire)
+    before = deepcopy(ticket)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness=harness,
+        run_file={
+            "cli_args": ["--vms=1", hostile],
+            "presets": [hostile],
+            "container_image": f"quay.io/example/image{hostile}",
+            "kubeconfig": f"/root/.kube/config{hostile}",
+            "artifacts_dir": f"/tmp/artifacts{hostile}",
+            "host_config_name": hostile,
+            "config": {"injected": hostile},
+            "templates": {"injected.yml": hostile},
+            "vm_config": {"storage_class": hostile, "image_url": hostile},
+        },
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert ssh.calls == []
+    assert ticket == before
+    acquire.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ioscale_rechecks_key_policy_before_ssh_keygen(monkeypatch) -> None:
+    """A no_changes PATCH after the initial preflight must stop ioscale before
+    it runs ssh-keygen, with zero SSH calls."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = {
+        "id": "PERF-IOSCALE",
+        "status": "executing_benchmark",
+        "custom_fields": {"directives": {"harness": "ioscale"}},
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+    ssh = MockSSHExecutor()
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+    flipped = False
+    original_preflight = server._ssh_key_preflight
+
+    async def preflight(restricted: bool, harness: str):
+        nonlocal flipped
+        if not restricted and not flipped:
+            flipped = True
+            ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+        return await original_preflight(restricted, harness)
+
+    monkeypatch.setattr(server, "_ssh_key_preflight", preflight)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="ioscale",
+        run_file={},
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert ssh.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["vstorm", "forge", "k8s-netperf"])
+async def test_non_crucible_dispatch_rechecks_key_policy_before_side_effects(
+    monkeypatch, harness: str
+) -> None:
+    """A no_changes PATCH after the initial preflight must stop every legacy
+    non-Crucible dispatch branch before it interpolates hostile runfile text."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    hostile = "; ssh-keygen -t ed25519 -f /root/.ssh/bypass $(id) `id`"
+    ticket = {
+        "id": "PERF-DISPATCH-RACE",
+        "status": "executing_benchmark",
+        "custom_fields": {"directives": {"harness": harness}},
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils,
+        "assert_ticket_active",
+        AsyncMock(return_value=ticket),
+    )
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+    ssh = MockSSHExecutor()
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+    flipped = False
+    original_preflight = server._ssh_key_preflight
+
+    async def preflight(restricted: bool, harness_name: str):
+        nonlocal flipped
+        if not restricted and not flipped:
+            flipped = True
+            ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+        return await original_preflight(restricted, harness_name)
+
+    monkeypatch.setattr(server, "_ssh_key_preflight", preflight)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness=harness,
+        run_file={
+            "cli_args": ["--vms=1", hostile],
+            "presets": [hostile],
+            "container_image": f"quay.io/example/image{hostile}",
+            "kubeconfig": f"/root/.kube/config{hostile}",
+            "artifacts_dir": f"/tmp/artifacts{hostile}",
+            "host_config_name": hostile,
+            "config": {"injected": hostile},
+            "templates": {"injected.yml": hostile},
+            "vm_config": {"storage_class": hostile, "image_url": hostile},
+        },
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert ssh.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [True, False])
+async def test_zathras_execution_accepts_allowed_run_command(monkeypatch, scoped):
+    import agents.benchmark.server as server
+    import agents.server_utils as server_utils
+
+    ticket = _non_crucible_ticket("PERF-ZATHRAS", "zathras")
+    monkeypatch.setenv("TICKET_ID", ticket["id"] if scoped else "")
+    if not scoped:
+        ticket.pop("id")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(
+        server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    _pin_non_crucible_fence(monkeypatch, server)
     skill_provider = MockSkillProvider(
         private_config={
             "zathras": {
@@ -1529,6 +1730,11 @@ async def test_zathras_execution_accepts_allowed_run_command(monkeypatch):
         },
     )
 
+    if not scoped:
+        assert result["message"] == "Benchmark launch requires a ticket."
+        assert result["reason_code"] == "ticket_context_unavailable"
+        assert not ssh.calls
+        return
     assert result["status"] == "completed"
     assert ssh.calls
     assert any("burden" in call["command"] for call in ssh.calls)
@@ -2130,6 +2336,8 @@ class TestValidateRunCommand:
         [
             ("crucible run", "crucible"),
             ("crucible", "crucible"),
+            ("/usr/bin/crucible", "crucible"),
+            ("/opt/crucible/bin/crucible", "crucible"),
             ("/usr/local/bin/crucible", "crucible"),
             ("burden", "zathras"),
             ("/opt/zathras/bin/burden", "zathras"),
@@ -2139,7 +2347,9 @@ class TestValidateRunCommand:
             ("run_cli", "forge"),
             ("/opt/forge/bin/run_cli", "forge"),
             ("clusterbuster", "clusterbuster"),
+            ("/opt/clusterbuster/clusterbuster", "clusterbuster"),
             ("k8s-netperf", "k8s-netperf"),
+            ("/usr/local/bin/k8s-netperf", "k8s-netperf"),
         ],
     )
     def test_allowed_harness_binaries(self, run_command, harness):
@@ -2149,10 +2359,12 @@ class TestValidateRunCommand:
     @pytest.mark.parametrize(
         "run_command,harness",
         [
+            ("PATH=/somewhere /opt/crucible/bin/crucible", "crucible"),
+            ("/untrusted/crucible", "crucible"),
             ("bash -c 'rm -rf /'", "crucible"),
             ("ssh root@host 'ip addr'", "crucible"),
             ("rm -rf /tmp", "zathras"),
-            ("python3 -c 'print(1)'", "kube-burner"),
+            ("python3 -c print", "kube-burner"),
             ("curl http://evil.com", "vstorm"),
         ],
     )
@@ -2170,12 +2382,29 @@ class TestValidateRunCommand:
             "crucible run $(whoami)",
             "crucible run `id`",
             "crucible run | tee /etc/passwd",
+            "crucible run & ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519",
+            "crucible run\nssh-keygen -t ed25519",
+            "crucible run\rssh-keygen -t ed25519",
+            "crucible run < /etc/passwd",
+            "crucible run > /etc/passwd",
+            "crucible run (id)",
+            "crucible run )id(",
         ],
     )
     def test_reject_shell_injection(self, run_command):
         allowed, reason = _validate_run_command(run_command, "crucible")
         assert not allowed
         assert "shell metacharacters" in reason
+
+    def test_first_token_binary_check_still_applies(self):
+        """Metacharacter hardening does not replace the binary allowlist."""
+        allowed, reason = _validate_run_command("ssh-keygen -t ed25519", "crucible")
+        assert not allowed
+        assert "not allowed" in reason
+        allowed, reason = _validate_run_command(
+            "/usr/local/bin/crucible run --config x.yml", "crucible"
+        )
+        assert allowed, reason
 
     def test_reject_unknown_harness(self):
         allowed, reason = _validate_run_command("some-binary", "unknown-harness")
@@ -2298,3 +2527,456 @@ def test_every_requirement_class_has_a_capability():
         if entry["verifies"] in REQUIREMENT_CLASSES
     )
     assert REQUIREMENT_CLASSES <= covered
+
+
+@pytest.mark.asyncio
+async def test_validate_reports_capability_probe_failure_distinctly(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible", "ssh_key_management": "no_changes"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(
+        benchmark_mcp,
+        "health_check",
+        AsyncMock(side_effect=TimeoutError("controller service unavailable")),
+        raising=False,
+    )
+    handlers = _benchmark_handlers_with_mcp()
+    result = await handlers["validate_benchmark"](
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        controller="controller.example",
+    )
+    assert result["reason_code"] == "ssh_key_capability_unverified"
+    assert "retry" in result["message"].lower()
+    assert "controller" in result["message"].lower()
+    assert "new ticket" not in result["message"].lower()
+    assert not result["valid"] and not benchmark_mcp.calls
+
+
+@pytest.mark.asyncio
+async def test_key_preflight_without_adapter_reports_unverified(monkeypatch) -> None:
+    """No MCP adapter is a capability gap, not a ticket-policy failure."""
+    import agents.benchmark.server as server
+
+    monkeypatch.setattr(server, "_crucible_mcp", None)
+    result = await server._ssh_key_preflight(True, "crucible")
+    assert result is not None
+    assert result["reason_code"] == "ssh_key_capability_unverified"
+    assert "retry" in result["message"].lower()
+    assert "new ticket" not in result["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_validate_refuses_legacy_key_lifecycle_before_controller_validation(
+    benchmark_mcp, monkeypatch
+):
+    import agents.benchmark.server as server
+
+    ticket = {
+        "custom_fields": {
+            "directives": {"harness": "crucible", "ssh_key_management": "no_changes"},
+            "assigned_hardware_ips": {"controller": "controller.example"},
+        }
+    }
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setattr(benchmark_mcp, "health_check", AsyncMock(), raising=False)
+    handlers = _benchmark_handlers_with_mcp()
+    result = await handlers["validate_benchmark"](
+        run_file={"benchmarks": [{"name": "uperf"}], "tags": {}},
+        controller="controller.example",
+    )
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert not result["valid"] and not benchmark_mcp.calls
+
+
+class _FlipOnCommandSSH(MockSSHExecutor):
+    """Mock SSH executor that flips the ticket policy on a chosen command."""
+
+    def __init__(self, flip_substring: str, flip) -> None:
+        super().__init__()
+        self._flip_substring = flip_substring
+        self._flip = flip
+
+    async def run(self, host, command, timeout=300, mutating=None, **kwargs):  # type: ignore[no-untyped-def]
+        result = await super().run(
+            host, command, timeout=timeout, mutating=mutating, **kwargs
+        )
+        if self._flip_substring in command:
+            self._flip()
+        return result
+
+
+def _non_crucible_ticket(ticket_id: str, harness: str) -> dict:
+    return {
+        "id": ticket_id,
+        "status": "executing_benchmark",
+        "custom_fields": {"directives": {"harness": harness}},
+    }
+
+
+def _pin_non_crucible_fence(monkeypatch, server) -> tuple[AsyncMock, AsyncMock]:
+    claim = AsyncMock(return_value=None)
+    release = AsyncMock(return_value=None)
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim)
+    monkeypatch.setattr(server, "_release_host_bindings_launch_fence", release)
+    return claim, release
+
+
+@pytest.mark.asyncio
+async def test_ioscale_rechecks_key_policy_after_mkdir(monkeypatch) -> None:
+    """A no_changes PATCH during the ioscale mkdir stops before ssh-keygen."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = _non_crucible_ticket("PERF-IOSCALE-MKDIR", "ioscale")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    claim, release = _pin_non_crucible_fence(monkeypatch, server)
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+
+    def flip() -> None:
+        ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+
+    ssh = _FlipOnCommandSSH("mkdir -p /tmp/ioscale-", flip)
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="ioscale",
+        run_file={"vm_config": {"storage_class": "ocs-storagecluster-ceph-rbd"}},
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    run_calls = [call for call in ssh.calls if call["method"] == "run"]
+    assert len(run_calls) == 1
+    assert "mkdir -p /tmp/ioscale-" in run_calls[0]["command"]
+    assert all("ssh-keygen" not in call["command"] for call in ssh.calls)
+    claim.assert_awaited_once()
+    release.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_benchmark_runner_rechecks_key_policy_before_privileged_podman(
+    monkeypatch,
+) -> None:
+    """A no_changes PATCH during benchmark-runner prep stops the podman launch."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = _non_crucible_ticket("PERF-BR-PREP", "benchmark-runner")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    _pin_non_crucible_fence(monkeypatch, server)
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+
+    def flip() -> None:
+        ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+
+    artifacts_dir = "/tmp/br-fence-test"
+    ssh = _FlipOnCommandSSH(f"mkdir -p {artifacts_dir}", flip)
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="benchmark-runner",
+        run_file={
+            "container_image": "quay.io/benchmark-runner/benchmark-runner:latest",
+            "artifacts_dir": artifacts_dir,
+            "kubeconfig_path": "/root/.kube/config",
+        },
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert all("podman run" not in call["command"] for call in ssh.calls)
+    assert all(call["method"] != "run_with_progress" for call in ssh.calls)
+
+
+@pytest.mark.asyncio
+async def test_vstorm_rechecks_key_policy_before_final_command(monkeypatch) -> None:
+    """A restriction observed after the fence claim still stops the final run."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = _non_crucible_ticket("PERF-VSTORM-RECHECK", "vstorm")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+
+    async def claim(*_args, **_kwargs):
+        ticket["custom_fields"]["directives"]["ssh_key_management"] = "no_changes"
+        return None
+
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim)
+    monkeypatch.setattr(
+        server, "_release_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+    ssh = MockSSHExecutor()
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=skill_provider)
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="vstorm",
+        run_file={"cli_args": ["--vms=1"]},
+    )
+
+    assert result["status"] == "rejected"
+    assert result["reason_code"] == "ssh_key_management_restricted"
+    assert ssh.calls == []
+
+
+@pytest.mark.asyncio
+async def test_non_crucible_exception_release_failure_surfaces_fence(monkeypatch):
+    """A release failure while propagating a branch error is not swallowed."""
+    import agents.benchmark.server as server
+    import agents.server_utils
+
+    ticket = _non_crucible_ticket("PERF-RELEASE-ERR", "kube-burner")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    claim = AsyncMock(return_value=None)
+    release = AsyncMock(side_effect=RuntimeError("delete failed"))
+    monkeypatch.setattr(server, "_claim_host_bindings_launch_fence", claim)
+    monkeypatch.setattr(server, "_release_host_bindings_launch_fence", release)
+
+    class ExplodingSSH(MockSSHExecutor):
+        async def run(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+            raise RuntimeError("mkdir failed")
+
+    skill_provider = MockSkillProvider()
+    skill_provider.generic_execution_supported = True
+    handlers = make_benchmark_handlers(
+        ssh=ExplodingSSH(), skill_provider=skill_provider
+    )
+
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="kube-burner",
+        run_file={"config": {}, "templates": {}},
+    )
+
+    assert result["status"] == "indeterminate"
+    assert result["reason_code"] == "host_bindings_launch_fence_release_uncertain"
+    assert result["launch_fence_id"]
+    assert "mkdir failed" in result["message"]
+    assert "reconcile-release" in result["message"]
+    claim.assert_awaited_once()
+    release.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "command", ["PATH=/tmp/evil crucible", "/tmp/evil/crucible", "crucible '"]
+)
+def test_run_command_requires_exact_harness_executable(command):
+    from agents.benchmark.server import _validate_run_command
+
+    assert not _validate_run_command(command, "crucible")[0]
+
+
+@pytest.mark.parametrize("failed_command", ["ssh-keygen", "oc apply -f /tmp/ioscale-"])
+async def test_ioscale_setup_failure_stops_execution(
+    monkeypatch, failed_command
+) -> None:
+    import agents.benchmark.server as server
+    import agents.server_utils
+    from tests.conftest import SSHResult
+
+    ticket = _non_crucible_ticket("PERF-KEY-FAIL", "ioscale")
+    monkeypatch.setattr(server, "_ticket", ticket)
+    monkeypatch.setenv("TICKET_ID", ticket["id"])
+    monkeypatch.setattr(
+        agents.server_utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+    )
+    claim, release = _pin_non_crucible_fence(monkeypatch, server)
+    ssh = MockSSHExecutor(
+        {failed_command: SSHResult(exit_code=1, stdout="setup failed")}
+    )
+    provider = MockSkillProvider()
+    provider.generic_execution_supported = True
+    handlers = make_benchmark_handlers(ssh=ssh, skill_provider=provider)
+    result = await handlers["execute_benchmark"](
+        controller="controller.example",
+        harness="ioscale",
+        run_file={"vm_config": {"storage_class": "storage"}},
+    )
+    assert result["status"] == "failed"
+    assert result["message"] == "setup failed"
+    assert failed_command in ssh.calls[-1]["command"]
+    claim.assert_awaited_once()
+    release.assert_awaited_once()
+
+
+async def test_provider_run_command_contract(tmp_zathras_repo):
+    from agents.server_utils import build_skill_provider
+
+    registry = build_skill_provider(
+        catalog_only=True, zathras_home=str(tmp_zathras_repo)
+    )
+    for harness in registry.list_harnesses():
+        config = await registry.get_provider(harness).get_default_config()
+        command = config.get("execution", {}).get("run_command")
+        if command is None:
+            continue
+        if (
+            harness in {"arcaflow-plugins", "arcaflow-workflows"}
+            and command == "podman run"
+        ):
+            # Arcaflow assembles container arguments in its dedicated adapter.
+            continue
+        allowed, reason = _validate_run_command(command, harness)
+        assert allowed, (harness, command, reason)
+
+
+@pytest.mark.parametrize(
+    "harness,mutation",
+    [
+        ("ioscale", "oc apply -f /tmp/ioscale-"),
+        ("k8s-netperf", "kubectl label node/worker node-role.kubernetes.io/worker-"),
+        ("k8s-netperf", "kubectl delete namespace"),
+        ("k8s-netperf", "kubectl create namespace"),
+        ("k8s-netperf", "kubectl create serviceaccount"),
+        ("k8s-netperf", "kubectl label node/worker node-role.kubernetes.io/worker="),
+    ],
+)
+async def test_committed_kube_mutation_lost_response_blocks_patch(
+    monkeypatch, harness, mutation
+):
+    from unittest.mock import Mock
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    import agents.benchmark.server as server
+    import agents.server_utils as utils
+    from providers.ssh import SSHExecutor, SSHResult
+    from providers.tracing import new_trace_context
+    from state_store.main import create_app
+    from state_store.models import CreateTicketRequest
+
+    app = create_app()
+    with TestClient(app) as api:
+        headers = {"Authorization": f"Bearer {app.state.api_token}"}
+        monkeypatch.setattr(
+            "providers.execution.AuditedAsyncHTTPClient",
+            lambda **kwargs: httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), headers=headers
+            ),
+        )
+        ticket = app.state.store.create_ticket(
+            CreateTicketRequest(
+                summary="cluster mutation",
+                description="test",
+                custom_fields={
+                    "directives": {"harness": harness},
+                    "assigned_hardware_ips": {"controller": "controller.example"},
+                },
+            )
+        ).model_dump(mode="json")
+        ticket_id = ticket["id"]
+        monkeypatch.setattr(server, "_ticket", ticket)
+        monkeypatch.setenv("TICKET_ID", ticket_id)
+        monkeypatch.setattr(
+            utils, "assert_ticket_active", AsyncMock(return_value=ticket)
+        )
+        ssh = MockSSHExecutor(
+            {
+                "kubectl get namespace": SSHResult("", "NotFound", 1),
+                "kubectl get nodes": SSHResult("node/worker", "", 0),
+            }
+        )
+        executor = SSHExecutor(
+            trace_context=new_trace_context(ticket_id=ticket_id), trace_recorder=Mock()
+        )
+        committed = []
+
+        async def wire(host, command, **kwargs):
+            if command.startswith("mktemp"):
+                return SSHResult("/remote/capture", "", 0)
+            if command.startswith("nohup") and mutation in command:
+                committed.append(command)
+                return SSHResult("__PID:97", "", 0)
+            assert committed and command == "test -f /remote/capture/rc"
+            return SSHResult("", "response lost", -1)
+
+        monkeypatch.setattr(executor, "run", wire)
+        monkeypatch.setattr(executor, "_MAX_SSH_POLL_FAILURES", 1)
+
+        async def progress(host, command, **kwargs):
+            assert not committed, "cleanup raced an unconfirmed mutation"
+            if mutation not in command:
+                return SSHResult("", "", 0)
+            assert kwargs["mutating"] is True
+            expected_timeout = (
+                300
+                if harness == "ioscale"
+                else 120
+                if "delete namespace" in mutation
+                else 60
+            )
+            assert kwargs["timeout"] == expected_timeout
+            assert kwargs["poll_interval"] == 1
+            return await executor.run_with_progress(
+                host, command, **{**kwargs, "poll_interval": 0}
+            )
+
+        monkeypatch.setattr(ssh, "run_with_progress", progress)
+        provider = MockSkillProvider()
+        provider.generic_execution_supported = True
+        handlers = make_benchmark_handlers(ssh=ssh, skill_provider=provider)
+        result = await handlers["execute_benchmark"](
+            controller="controller.example",
+            harness=harness,
+            run_file={"vm_config": {"storage_class": "storage"}},
+        )
+        assert len(committed) == 1, result
+        assert result["status"] == "indeterminate"
+        assert (
+            result["remote_pid"] == 97 and result["remote_run_dir"] == "/remote/capture"
+        )
+        assert (
+            result["launch_fence_id"]
+            == app.state.store.get_ticket(ticket_id).custom_fields[
+                "host_bindings_launch_fence"
+            ]["launch_id"]
+        )
+        if harness == "k8s-netperf":
+            assert not any(call["command"].startswith("rm -rf") for call in ssh.calls)
+            assert "namespace netperf" in result["cleanup_pending"]
+            assert "node/worker" in result["cleanup_pending"]
+        patch = api.patch(
+            f"/api/v1/tickets/{ticket_id}/fields",
+            headers=headers,
+            json={
+                "fields": {
+                    "directives": {
+                        "harness": harness,
+                        "ssh_key_management": "no_changes",
+                    }
+                }
+            },
+        )
+        assert patch.status_code == 409, patch.text
+        assert "cannot be narrowed" in patch.json()["detail"]

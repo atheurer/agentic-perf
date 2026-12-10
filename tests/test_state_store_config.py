@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
+import subprocess
 import threading
 import time
 import traceback
@@ -385,3 +387,245 @@ def test_strict_loader_does_not_change_tolerant_callers(
     assert _load_config_file() == {}
     with pytest.raises(ConfigFileError):
         _load_config_file(strict=True)
+
+
+def test_reconciler_token_configuration(monkeypatch):
+    import state_store.main as main
+
+    monkeypatch.setenv("AGENTIC_PERF_API_TOKEN", "shared")
+    monkeypatch.setenv("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", "shared")
+    with pytest.raises(ValueError, match="must differ"):
+        main.create_app(initialize_immediately=True)
+    monkeypatch.delenv("AGENTIC_PERF_FENCE_RECONCILER_TOKEN")
+    with pytest.raises(
+        ValueError, match="AGENTIC_PERF_FENCE_RECONCILER_TOKEN is required"
+    ):
+        main.create_app(initialize_immediately=True)
+
+
+@pytest.mark.parametrize("source", ["generated", "file", "env", "equal"])
+def test_launcher_reconciler_token_initializes_store(
+    launcher_tmp_path: Path, source: str
+) -> None:
+    tmp_path = launcher_tmp_path
+    secret_file = tmp_path / "secrets" / "fence-reconciler-token"
+    if source != "generated":
+        secret_file.parent.mkdir(mode=0o700)
+    if source in {"file", "env"}:
+        secret_file.write_text("configured-file-secret")
+        secret_file.chmod(0o644)
+        if source == "file":
+            tmp_path.chmod(0o755)
+            secret_file.parent.chmod(0o755)
+    env = dict(
+        os.environ,
+        AGENTIC_PERF_HOME=str(tmp_path),
+        AGENTIC_PERF_API_TOKEN="service-test-secret",
+        STORE_PORT="18909",
+    )
+    env.pop("AGENTIC_PERF_FENCE_RECONCILER_TOKEN", None)
+    if source in {"env", "equal"}:
+        env["AGENTIC_PERF_FENCE_RECONCILER_TOKEN"] = (
+            "configured-env-secret"
+            if source == "env"
+            else env["AGENTIC_PERF_API_TOKEN"]
+        )
+    (tmp_path / "config.json").write_text("{}")
+    script = """
+source scripts/start-bg.sh status >/dev/null
+endpoint_identity() { return 1; }
+launch_service() {
+    python3 - <<'PY'
+from state_store.main import create_app, _close_runtime
+from pathlib import Path
+import os
+app = create_app(initialize_immediately=True)
+try:
+    home = Path(os.environ["AGENTIC_PERF_HOME"])
+    expected = os.environ.get("EXPECTED_TOKEN") or (home / "secrets/fence-reconciler-token").read_text().strip()
+    assert app.state.fence_reconciler_token == expected
+finally:
+    _close_runtime(app)
+PY
+}
+wait_for_store() { wait "$1"; }
+prepare_start && start_store
+"""
+    if source == "env":
+        env["EXPECTED_TOKEN"] = env["AGENTIC_PERF_FENCE_RECONCILER_TOKEN"]
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert "configured-file-secret" not in result.stdout + result.stderr
+    if source == "file":
+        assert result.stderr.count("mode 0700") == 2
+        assert "mode 0600" in result.stderr
+        assert tmp_path.stat().st_mode & 0o7777 == 0o700
+        assert secret_file.parent.stat().st_mode & 0o7777 == 0o700
+        assert secret_file.stat().st_mode & 0o7777 == 0o600
+    if source == "equal":
+        assert result.returncode
+        assert "distinct from the API token" in result.stderr
+        assert "service-test-secret" not in result.stdout + result.stderr
+        assert not (tmp_path / "logs/state-store.pid").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        if source == "generated":
+            assert len(bytes.fromhex(secret_file.read_text().strip())) == 32
+            assert secret_file.stat().st_mode & 0o7777 == 0o600
+            assert secret_file.parent.stat().st_mode & 0o7777 == 0o700
+        else:
+            assert secret_file.read_text() == "configured-file-secret"
+
+
+@pytest.mark.parametrize("invalid", ["symlink", "dangling", "directory"])
+def test_launcher_rejects_unsafe_reconciler_token(
+    launcher_tmp_path: Path, invalid: str
+) -> None:
+    tmp_path = launcher_tmp_path
+    path = tmp_path / "secrets" / "fence-reconciler-token"
+    path.parent.mkdir(mode=0o700)
+    secret = "preconfigured-private-value"
+    target = tmp_path / "target"
+    if invalid in {"symlink", "dangling"}:
+        if invalid == "symlink":
+            target.write_text(secret)
+            target.chmod(0o600)
+        path.symlink_to(target)
+    elif invalid == "directory":
+        path.mkdir(mode=0o600)
+    (tmp_path / "config.json").write_text("{}")
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+source scripts/start-bg.sh status >/dev/null
+cmd_start_locked() { touch "$AP_HOME/services-started"; }
+cmd_start
+""",
+        ],
+        env=dict(
+            os.environ,
+            AGENTIC_PERF_HOME=str(tmp_path),
+            AGENTIC_PERF_FENCE_RECONCILER_TOKEN="",
+            AGENTIC_PERF_API_TOKEN="service-test-secret",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert not (tmp_path / "services-started").exists()
+    assert secret not in result.stderr + result.stdout
+    assert "service-test-secret" not in result.stderr + result.stdout
+    assert path.name in result.stderr
+    assert "0600" in result.stderr
+    if invalid == "dangling":
+        assert not target.exists()
+
+
+def test_api_file_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from state_store import auth
+
+    home = tmp_path / "instance"
+    path = home / "secrets/api-token"
+    monkeypatch.setattr(auth, "AGENTIC_PERF_HOME", home)
+    monkeypatch.setattr(auth, "TOKEN_FILE", path)
+    monkeypatch.delenv(auth.TOKEN_ENV_VAR, raising=False)
+    assert auth.read_token_from_file() == ""
+    open_fd = os.open
+    synced = []
+    fsync = os.fsync
+
+    def check_open(
+        name: Path | str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        assert name in {home, path.name, path.parent.name}
+        if name != home:
+            parent = path.parent if name == path.name else home
+            assert os.fstat(dir_fd).st_ino == parent.stat().st_ino
+        assert flags & os.O_NOFOLLOW
+        assert flags & os.O_CLOEXEC
+        if name != path.name:
+            assert flags & os.O_DIRECTORY
+        else:
+            # A second initializer must wait until the first has synced the file.
+            other = open_fd(path.parent, os.O_DIRECTORY)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(other)
+            if flags & os.O_CREAT:
+                assert flags & os.O_EXCL
+                assert mode == 0o600
+            else:
+                assert flags & os.O_NONBLOCK
+        return open_fd(name, flags, mode, dir_fd=dir_fd)
+
+    def record_sync(fd: int) -> None:
+        fsync(fd)
+        synced.append(os.fstat(fd).st_ino)
+
+    monkeypatch.setattr(os, "open", check_open)
+    monkeypatch.setattr(os, "fsync", record_sync)
+    previous = os.umask(0)
+    try:
+        token = auth.load_or_generate_token()
+    finally:
+        os.umask(previous)
+    assert len(bytes.fromhex(token)) == 32
+    assert synced == [path.stat().st_ino]
+    assert path.read_bytes() == token.encode() + b"\n"
+    assert path.stat().st_mode & 0o7777 == 0o600
+    assert path.parent.stat().st_mode & 0o7777 == 0o700
+    assert home.stat().st_mode & 0o7777 == 0o700
+    assert auth.read_token_from_file() == auth.load_or_generate_token() == token
+
+
+@pytest.mark.parametrize("invalid", ["empty", "owner", "dir-owner", "symlink", "fifo"])
+def test_api_file_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: str
+) -> None:
+    from state_store import auth
+
+    path = tmp_path / "secrets/api-token"
+    path.parent.mkdir(mode=0o700)
+    marker = "private-test-credential"
+    if invalid == "symlink":
+        target = tmp_path / "target"
+        target.write_text(marker)
+        target.chmod(0o600)
+        path.symlink_to(target)
+    elif invalid == "fifo":
+        os.mkfifo(path, 0o600)
+    else:
+        path.write_text(" \n" if invalid == "empty" else marker)
+        path.chmod(0o640)
+    if invalid in {"owner", "dir-owner"}:
+        fstat = os.fstat
+        inode = (path if invalid == "owner" else path.parent).stat().st_ino
+
+        def different_owner(fd: int) -> os.stat_result:
+            info = fstat(fd)
+            if info.st_ino != inode:
+                return info
+            fields = list(info)
+            fields[4] = os.geteuid() + 1
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(os, "fstat", different_owner)
+    monkeypatch.setattr(auth, "AGENTIC_PERF_HOME", tmp_path)
+    monkeypatch.setattr(auth, "TOKEN_FILE", path)
+    monkeypatch.delenv(auth.TOKEN_ENV_VAR, raising=False)
+    for load in (auth.read_token_from_file, auth.load_or_generate_token):
+        with pytest.raises(
+            ValueError if invalid == "empty" else PermissionError
+        ) as error:
+            load()
+        assert marker not in str(error.value)
+    monkeypatch.setenv(auth.TOKEN_ENV_VAR, "configured")
+    assert auth.read_token_from_file() == auth.load_or_generate_token() == "configured"

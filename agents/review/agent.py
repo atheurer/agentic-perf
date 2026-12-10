@@ -9,6 +9,7 @@ from agents.base import AgentBase
 from agents.mcp_client import AgentMCPClient
 from agents.prompt_context import bounded_prompt_value
 from agents.skill_context import skill_context_prompt
+from providers.directives import ticket_directives
 from providers.events import EventBus
 from providers.llm.base import LLMProvider, LLMResponse, ToolCall, ToolDefinition
 from providers.skills.repo_cache import RepoCache
@@ -240,7 +241,7 @@ class ReviewAgent(AgentBase):
         # Pre-fetch artifact paths for referenced tickets
         # so _build_messages can include them in context.
         await self._resolve_referenced_artifacts(ticket)
-        directives = ticket.get("custom_fields", {}).get("directives", {})
+        directives = ticket_directives(ticket.get("custom_fields", {}))
         if directives.get("review_mode") == "interactive":
             self._user_approved_submit = False
 
@@ -311,7 +312,7 @@ class ReviewAgent(AgentBase):
     def _apply_review_tool_scoping(self, ticket: dict[str, Any]) -> None:
         """Limit runtime tools by harness and use gateway docs for Crucible."""
         harness = self._effective_harness(
-            ticket.get("custom_fields", {}).get("directives", {}),
+            ticket_directives(ticket.get("custom_fields", {})),
             getattr(self, "_skill_provider", None),
         )
         if harness != "crucible":
@@ -334,7 +335,7 @@ class ReviewAgent(AgentBase):
 
     def _system_prompt(self, ticket: dict[str, Any]) -> str:
         cf = ticket.get("custom_fields", {})
-        directives = cf.get("directives", {})
+        directives = ticket_directives(cf)
         prompt = REVIEW_SYSTEM_PROMPT
         harness = self._effective_harness(
             directives, getattr(self, "_skill_provider", None)
@@ -466,7 +467,7 @@ class ReviewAgent(AgentBase):
         if isinstance(benchmark_notes, str) and benchmark_notes:
             content += f"\n## Benchmark Output Summary\n{benchmark_notes[:4000]}\n"
         elif self._effective_harness(
-            cf.get("directives", {}), getattr(self, "_skill_provider", None)
+            ticket_directives(cf), getattr(self, "_skill_provider", None)
         ) in ("arcaflow-plugins", "arcaflow-workflows"):
             content += (
                 "\n## Benchmark Output Summary\n"
@@ -552,7 +553,7 @@ class ReviewAgent(AgentBase):
                             f"to see all files\n"
                         )
 
-        harness = cf.get("harness_name") or cf.get("directives", {}).get(
+        harness = cf.get("harness_name") or ticket_directives(cf).get(
             "harness", "crucible"
         )
         content += f"**Harness:** {harness}\n"

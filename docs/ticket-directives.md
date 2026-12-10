@@ -7,8 +7,13 @@ use, what image to flash, and how to execute the benchmark.
 
 Directives you provide are stored under `custom_fields.directives` and take
 precedence over triage's inferred values. Omitted directives use defaults or
-are inferred from the description. The CLI has no `--directive` option; use
-the API example below (or describe the requirement in the ticket text).
+are inferred from the description. An explicit JSON `null` means "no
+directives" everywhere: create and update accept it, triage treats it as
+absent, and reads never interpret it as a restriction. Persisted directives
+are either absent or a JSON object; any other non-null value (a list, string,
+or number) is rejected with a 4xx instead of being stored. The CLI has no
+`--directive` option; use the API example below (or describe the requirement
+in the ticket text).
 
 ### Field placement and precedence
 
@@ -112,15 +117,47 @@ corrections require a user token with ticket write access and the source
 `authorized_user_correction`. Agent tools expose only the application-defined
 registration workflows and cannot select either correction source.
 
-Before a validated Crucible start, state store atomically fences the exact
-registry fingerprint. Authorized corrections wait until the start request
-resolves. If the benchmark process exits while the outcome is ambiguous, the
-fence remains and corrections stay blocked. A trusted service reconciles the
+Before a validated Crucible start, and for every non-Crucible harness launch,
+state store atomically fences the exact registry fingerprint together with a
+fingerprint of the ticket's SSH key policy. Authorized corrections wait until
+the fenced launch finishes. Crucible holds the fence through terminal job status
+and verification that the run's controller authorization is absent (or the
+controller enforced its no-key contract). Inconclusive status or cleanup
+requires reconciliation before release. While any launch owns the fence, a PATCH that
+narrows `ssh_key_management` — including clearing `directives` to drop the
+restriction — is refused with `409 Conflict`/`ValueError`, so the policy cannot
+change under a running launch. Per-side-effect rechecks are additional defense
+in depth, not the primary guarantee. If the benchmark process exits while the
+outcome is ambiguous, the fence remains and corrections stay blocked. A trusted
+service reconciles the
 external operation, then calls
 `POST /api/v1/tickets/{ticket_id}/host-bindings/launch-fence/{launch_id}/reconcile-release`
 with `resolution` set to `launch_confirmed` or `launch_not_started` and a
 reconciliation record reference. The state store records that resolution in
 its audit trail before allowing corrections again.
+
+### Reconciling a retained launch fence
+
+Use the service API for this procedure. There is no CLI release command.
+
+1. Authenticate to the state store with the service bearer token and GET
+   `/api/v1/tickets/{ticket_id}`. Read
+   `custom_fields.host_bindings_launch_fence.launch_id`. An active-fence
+   conflict also returns that ID in `detail.active_launch_id`.
+2. Check the controller or workflow engine using the idempotency key, job ID,
+   workflow ID, or remote PID and run directory in the operation evidence.
+   For SSH, match the PID start time and capture directory contents (including
+   the exit-status file) to the launch time and command digest in the trace.
+   A live PID alone can belong to a different process. Record the verified outcome. Keep the fence held while the outcome is unknown.
+3. POST to the reconcile-release URL above with the service bearer token and
+   the separate `X-Fence-Reconciler-Token` capability. Before starting the state store, configure its value
+   through `AGENTIC_PERF_FENCE_RECONCILER_TOKEN` on the state-store process
+   and supply it only to trusted reconcilers. Supply a JSON `resolution` and
+   `resolution_reference` pointing to the verification record. Choose
+   `launch_not_started` only after verifying no launch occurred.
+4. Fetch the ticket again to confirm removal. Ordinary DELETE uses the
+   original attempt's `X-Launch-Claim-Token`. Fences from before claim
+   digests were introduced require reconciliation.
 
 ## Submitting Directives
 
@@ -288,10 +325,56 @@ To target a specific board instance:
 |---|---|---|
 | `on_existing_install` | How to handle existing harness | `reinstall`, `update`, `skip`, `ask_user` (default is provider/agent choice) |
 | `user_pre_run_approval` | Require approval before benchmark | `true`, `false` |
+| `ssh_key_management` | User and harness SSH credential changes during benchmark launches | `no_changes`, `allow` (default) |
 | `ssh_host_key_policy` | Non-Crucible handling of changed controller-to-endpoint host keys | `ask` (default), `replace` |
 | `host_cleanup` | Host cleanup policy | `required` (default), `skip` |
 | `firewall_policy` | Firewall handling | `flush` |
 | `skip_teardown` | Keep hosts after run | `true` |
+
+Triage extracts `ssh_key_management: no_changes` from prohibitions on generating,
+replacing, copying, or authorizing SSH keys. Unknown values enforce the restriction.
+Plan steps and ticket updates must retain this restriction. Relaxing it requires
+a new ticket with the intended policy. While a launch owns the launch fence the
+state store refuses a narrowing PATCH, so the policy cannot change under a
+running launch. As defense in depth, launch and key-copy paths also re-read the
+ticket immediately before each final key or privileged side effect; a
+`no_changes` update observed after an earlier preflight still stops execution.
+With this directive, execution requires the selected harness to prove there is
+no runfile-derived shell interpolation: no ticket- or runfile-controlled text is
+placed into a controller shell command. For Crucible, the live `crucible_info`
+response must advertise `"ssh_key_management_modes": ["no_changes"]`; that opts
+the controller into enforcing `ssh_key_management: "no_changes"` on `start_run`
+before making any key changes, including on failure. Stock controllers that
+generate run keys cannot pass this check. An endpoint SSH profile does not
+establish this capability.
+
+Boot-time requires the effective `ssh_key_management: "allow"` policy and
+holds the ticket fence while its external install, U-Boot, and measurement
+helpers run. These helpers have no verified no-key mode.
+Other harnesses interpolate runfile-controlled values into a
+remote shell command: `benchmark-runner` (container image, kubeconfig and
+artifacts paths), `clusterbuster` (kubeconfig), `forge` (presets and
+`cli_args`), `k8s-netperf` and `kube-burner` (config/templates), `vstorm`
+(`cli_args`), and `zathras` (`host_config_name`). A no_changes ticket therefore
+rejects all of them with `ssh_key_management_restricted`, because a crafted
+value could smuggle `;`, `$(...)`, or backticks into the SSH command. The same
+applies to harnesses that create keys directly: `ioscale` runs `ssh-keygen`
+for a VM key, Arcaflow owns its key handling, and `setup_passwordless_ssh`
+copies authorizations. If the controller's capability probe cannot be reached,
+the launch fails closed with `ssh_key_capability_unverified`; retry after the
+controller service recovers rather than relaxing the directive. The directive
+is launch-scoped: it governs key changes made by agents and harnesses during
+benchmark launch. Provisioning-time key setup (for example provisioning's
+`ssh-keygen` and the QUADS provider's access setup) is outside its scope.
+
+For a Crucible launch the ticket comment and execution result report observed
+run key files and the run-specific controller authorization entry. Cleanup is
+confirmed when an observed entry disappears. If the comment fails, the execution
+result includes `key_evidence_comment: failed` alongside the observations. Log
+markers describe attempts. Missing run identity, inaccessible evidence, or a
+change to Crucible's log-marker format degrades the outcome to `unknown` rather
+than reporting a false clean result.
+Agentic-perf leaves retained run files and recovery decisions to the operator.
 
 `ssh_host_key_policy` applies only to non-Crucible harnesses.
 `ssh_host_key_policy: replace` authorizes the benchmark agent to replace a

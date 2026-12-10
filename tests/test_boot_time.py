@@ -16,6 +16,16 @@ from providers.execution import AmbiguousHTTPReplayError, AuditedSubprocessRunne
 from providers.tracing import bind_trace_context, new_trace_context, reset_trace_context
 
 
+@pytest.fixture(autouse=True)
+def _current_boot_ticket(monkeypatch):
+    from agents.benchmark import server
+
+    async def fetch():
+        return server._ticket
+
+    monkeypatch.setattr(server, "fetch_ticket", fetch)
+
+
 def _make_mock_stream(data: bytes = b"") -> MagicMock:
     """Create a mock async stream reader that yields data then EOF."""
     returns = [data[i : i + 65536] for i in range(0, len(data), 65536)] + [b""]
@@ -45,7 +55,9 @@ def _make_mock_process(
     return proc
 
 
-async def _run_mock_benchmark(tmp_path: Path, process: MagicMock) -> dict:
+async def _run_mock_benchmark(
+    tmp_path: Path, process: MagicMock, custom_fields: dict | None = None
+) -> dict:
     from agents.benchmark import server
 
     (tmp_path / "boot-timings-test.sh").write_text("#!/bin/bash\n")
@@ -56,7 +68,7 @@ async def _run_mock_benchmark(tmp_path: Path, process: MagicMock) -> dict:
     with (
         patch.object(server, "_initialized", True),
         patch.object(server, "_repo_cache", cache),
-        patch.object(server, "_ticket", _boot_time_ticket()),
+        patch.object(server, "_ticket", _boot_time_ticket(custom_fields)),
         patch.object(harness, "_BOOT_TIME_DRAIN_TIMEOUT", 0.05),
         patch("paths.create_artifact_dir", return_value=tmp_path),
         patch("socket.create_connection", return_value=MagicMock()),
@@ -81,6 +93,41 @@ def _boot_time_ticket(
         "status": "executing_benchmark",
         "custom_fields": fields,
     }
+
+
+class TestBootTimeKeyPolicy:
+    async def test_no_changes_rejects_before_boot_time_helpers(
+        self, tmp_path, monkeypatch
+    ):
+        from agents.benchmark import server
+
+        helpers = AsyncMock()
+        monkeypatch.setattr(harness, "_run_boot_time_helpers", helpers)
+        rejection = await server._ssh_key_preflight(True, "boot-time")
+        assert rejection["reason_code"] == "ssh_key_management_restricted"
+        result = await _run_mock_benchmark(
+            tmp_path,
+            _make_mock_process(),
+            custom_fields={"directives": {"ssh_key_management": "no_changes"}},
+        )
+        assert result == rejection
+        assert "allow" in result["message"]
+        helpers.assert_not_awaited()
+
+    async def test_allow_holds_fence_through_boot_time_helpers(
+        self, tmp_path, monkeypatch
+    ):
+        import agents.server_utils as utils
+
+        async def run(*args):
+            utils.claim_host_bindings_launch_fence.assert_awaited_once()
+            utils.release_host_bindings_launch_fence.assert_not_awaited()
+            return json.dumps({"status": "completed"})
+
+        monkeypatch.setattr(harness, "_run_boot_time_helpers", run)
+        result = await _run_mock_benchmark(tmp_path, _make_mock_process())
+        assert result["status"] == "completed"
+        utils.release_host_bindings_launch_fence.assert_awaited_once()
 
 
 class TestBootTimeOutputDrain:
@@ -230,7 +277,12 @@ def _reset_boot_time_guard(monkeypatch):
     """Reset the one-execution-per-session guard between tests."""
     import agents.benchmark.harnesses.boot_time as harness_mod
     import agents.benchmark.server as srv
+    import agents.server_utils as utils
 
+    monkeypatch.setattr(
+        utils, "claim_host_bindings_launch_fence", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(utils, "release_host_bindings_launch_fence", AsyncMock())
     harness_mod._boot_time_executed = False
     monkeypatch.setattr(srv, "_ticket", _boot_time_ticket())
     yield
@@ -1670,7 +1722,8 @@ class TestBootTimeUBootConfig:
             http_client,
         )
 
-        assert result["status"] == "failed"
+        assert result["status"] == "indeterminate"
+        assert result["launch_fence_id"]
         assert result["uboot_config_state"] == "indeterminate"
         assert "uboot_config_applied" not in result
         assert "exited nonzero (rc=1)" in result["notes"]
@@ -1704,7 +1757,8 @@ class TestBootTimeUBootConfig:
             http_client,
         )
 
-        assert result["status"] == "failed"
+        assert result["status"] == "indeterminate"
+        assert result["launch_fence_id"]
         assert result["uboot_config_state"] == "indeterminate"
         assert "uboot_config_applied" not in result
         assert "timed out after 120 seconds" in result["notes"]
@@ -1812,7 +1866,8 @@ class TestBootTimeUBootConfig:
             http_client,
         )
 
-        assert result["status"] == "failed"
+        assert result["status"] == "indeterminate"
+        assert result["launch_fence_id"]
         assert result["uboot_config_state"] == "indeterminate"
         assert "uboot_config_applied" not in result
         assert "helper reported success" in result["notes"]
@@ -1857,7 +1912,8 @@ class TestBootTimeUBootConfig:
             http_client,
         )
 
-        assert result["status"] == "failed"
+        assert result["status"] == "indeterminate"
+        assert result["launch_fence_id"]
         assert result["uboot_config_state"] == "indeterminate"
         assert "uboot_config_applied" not in result
         assert "helper reported success" in result["notes"]
