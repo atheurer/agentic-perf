@@ -133,7 +133,7 @@ class TraceStore:
         # Serialize all transaction-bearing operations on the
         # shared connection.  Multiple callers (audit log,
         # store mutations, API handlers) access this store
-        # concurrently; without a lock the manual BEGIN/COMMIT
+        # concurrently; without the lock the manual BEGIN/COMMIT
         # calls collide.
         self._lock = threading.RLock()
         self._connection: sqlite3.Connection | None = None
@@ -293,6 +293,18 @@ class TraceStore:
 
     _PRUNE_BATCH_SIZE = 1000
 
+    def _prune_connection_is_open(self, connection: sqlite3.Connection) -> bool:
+        """Return whether *connection* is still owned by this store.
+
+        Accepts either the active or the history connection because both
+        prune paths share this check and this helper's batch loop. The
+        identity (``is``) comparison is deliberate: ``close()`` clears the
+        store's connection attributes, so a captured connection that no
+        longer matches is by definition closed or superseded. Do not
+        tighten this to a single attribute — the history path relies on it.
+        """
+        return connection is self._connection or connection is self._history_connection
+
     def _prune_trace_events_batched(
         self, connection: sqlite3.Connection, cutoff_iso: str
     ) -> int:
@@ -300,6 +312,11 @@ class TraceStore:
         total = 0
         while True:
             with self._lock:
+                if not self._prune_connection_is_open(connection):
+                    logger.info(
+                        "Trace retention stopped because the trace store closed"
+                    )
+                    return total
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     cursor = connection.execute(
@@ -322,8 +339,10 @@ class TraceStore:
         self, connection: sqlite3.Connection, cutoff_iso: str
     ) -> int:
         """Delete old terminal operation_history rows in batches."""
-        # Ensure occurred_at is indexed for the retention query.
         with self._lock:
+            if not self._prune_connection_is_open(connection):
+                logger.info("Trace retention stopped because the trace store closed")
+                return 0
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS "
                 "operation_history_occurred_at_idx "
@@ -332,6 +351,11 @@ class TraceStore:
         total = 0
         while True:
             with self._lock:
+                if not self._prune_connection_is_open(connection):
+                    logger.info(
+                        "Trace retention stopped because the trace store closed"
+                    )
+                    return total
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     cursor = connection.execute(
@@ -363,8 +387,8 @@ class TraceStore:
         loop trace writes and stall lease renewal.
 
         Deletes are performed in batches of ~1000 rows with the lock
-        released between batches so that ``insert_event()`` calls on
-        the event loop thread are not starved.
+        released between batches so that ``insert_event()`` calls on the
+        event loop thread are not starved.
 
         Both the active trace DB and the history DB (if present) are
         pruned.
@@ -378,13 +402,22 @@ class TraceStore:
 
         total_deleted = 0
 
+        with self._lock:
+            if self._connection is None:
+                logger.info("Trace retention skipped because the trace store is closed")
+                return 0
+            connection = self._connection
+            history_conn = self._history_connection
+
         # --- prune active trace DB ---
-        connection = self._open_connection()
         total_deleted += self._prune_trace_events_batched(connection, cutoff_iso)
         total_deleted += self._prune_operation_history_batched(connection, cutoff_iso)
 
         # --- prune history DB ---
-        history_conn = self._open_history_connection()
+        # Reads the captured local, not self._history_connection, so this is
+        # safe outside the lock; close() clearing the attribute does not
+        # affect the connection object we hold here (the identity check
+        # inside the prune loop stops it if it is no longer owned).
         if history_conn is not None:
             total_deleted += self._prune_trace_events_batched(history_conn, cutoff_iso)
 
