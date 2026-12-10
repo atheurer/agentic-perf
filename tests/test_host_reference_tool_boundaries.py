@@ -61,6 +61,13 @@ async def test_provisioning_host_lists_and_target_objects_resolve_and_redact(
     monkeypatch.setattr(server, "_check_host_prerequisites_one", check_one)
     monkeypatch.setattr(server, "_install_packages_one", install_one)
 
+    async def query(host: str, packages: list[str]):
+        # install_packages queries observed state before gating (#1583) so
+        # an already-present package on a read_only host raises no question.
+        return [], list(packages), []
+
+    monkeypatch.setattr(server, "_query_packages_with_evidence", query)
+
     checks = json.loads(await server.check_host_prerequisites(["host_ref:H1"]))
     installs = json.loads(
         await server.install_packages([{"host": "host_ref:H1", "packages": ["iperf3"]}])
