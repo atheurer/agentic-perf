@@ -193,8 +193,64 @@ def benchmark_intent_identity(
     return operation_key, _digest(immutable), immutable
 
 
-def comparison_fingerprint(record: dict[str, Any]) -> str:
-    """Fingerprint runfile and execution details that must match across steps."""
+def _controller_identity(record: dict[str, Any], ticket: dict[str, Any] | None) -> str:
+    """Representation-stable controller identity for comparison digests.
+
+    When the ticket carries a host registry, the controller address maps to
+    its binding ref: two spellings of the same host (bare IP and FQDN, both
+    listed on the binding) digest identically, while different controller
+    hosts digest differently. Without a registry the address itself —
+    normalized — is used, which keeps the strict (representation-sensitive)
+    behavior for legacy tickets.
+    """
+    from providers.host_identity import host_binding_ref
+
+    controller = record.get("controller")
+    if not isinstance(controller, str) or not controller.strip():
+        return ""
+    fields = (ticket or {}).get("custom_fields") if isinstance(ticket, dict) else None
+    bindings = fields.get("host_bindings") if isinstance(fields, dict) else None
+    ref = host_binding_ref(controller, bindings)
+    if ref:
+        return f"binding:{ref}"
+    return f"address:{controller.strip().rstrip('.').casefold()}"
+
+
+def comparison_fingerprint(
+    record: dict[str, Any], ticket: dict[str, Any] | None = None
+) -> str:
+    """Fingerprint runfile and execution details that must match across steps.
+
+    The controller contributes a binding-stable identity, not its raw
+    network representation: the deployment treats bare IPs and FQDNs as
+    interchangeable (the platform guardrail resolves FQDNs to IPs for
+    run-file endpoints because container DNS in the labs returns stale A
+    records), and the ticket-assigned controller representation can be
+    corrected mid-flight without changing which host runs the workload.
+    Digesting the raw string made those corrections falsely trip
+    ``workload_drift`` across workload-group steps (observed live: the
+    baseline step validated with the controller as an IP, the candidate
+    step as its FQDN).
+    """
+    return _digest(
+        {
+            "runfile": record.get("runfile_fingerprint"),
+            "harness": record.get("harness"),
+            "controller": _controller_identity(record, ticket),
+            "run_command": record.get("run_command") or "crucible run",
+        }
+    )
+
+
+def legacy_comparison_fingerprint(record: dict[str, Any]) -> str:
+    """Pre-binding-identity digest, kept only to bridge the upgrade boundary.
+
+    Step results recorded before the controller-identity change store this
+    digest. ``_check_workload_group_drift`` accepts it for the executing
+    step's own record so comparison tickets whose baseline completed on the
+    old algorithm are not falsely rejected; every newly recorded fingerprint
+    uses :func:`comparison_fingerprint`.
+    """
     return _digest(
         {
             "runfile": record.get("runfile_fingerprint"),
