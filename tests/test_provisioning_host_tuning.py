@@ -217,6 +217,46 @@ class TestTuneNic:
         assert not any("ethtool -L" in c["command"] for c in ssh.calls)
 
     @pytest.mark.asyncio
+    async def test_failed_channel_read_skips_mutation(self):
+        """A nonzero `ethtool -l` used to yield before_channels=None, the
+        function still issued `ethtool -L`, and a zero-exit mutation could
+        report `ok` — failing reads must fail the call before any mutation
+        (#1536)."""
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(
+                    stdout="netlink error: Operation not supported", exit_code=1
+                )
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1", interface="eno16695np0", channels=4
+        )
+        assert result["status"] == "error"
+        assert any("ethtool -l read failed (exit 1)" in e for e in result["errors"])
+        assert not any("ethtool -L" in c["command"] for c in ssh.calls)
+
+    @pytest.mark.asyncio
+    async def test_mutation_failure_output_is_bounded_with_exit_code(self):
+        """ethtool failure text is remote output: it must be bounded and
+        carry the exit code, not be embedded verbatim (#1536)."""
+        ssh = MockSSHExecutor(
+            results={
+                "ethtool -l": SSHResult(stdout=ETHTOOL_L_MULTI_QUEUE),
+                "ethtool -L": SSHResult(stdout="x" * 700, exit_code=95),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["tune_nic"](
+            host="10.0.0.1", interface="eno16695np0", channels=1
+        )
+        assert result["status"] == "error"
+        failure = next(e for e in result["errors"] if "ethtool -L" in e)
+        assert "(exit 95)" in failure
+        assert len(failure) <= 500
+
+    @pytest.mark.asyncio
     async def test_rx_tx_only_channels_idempotent(self):
         """RX/TX-only drivers are compared by sum and not needlessly reset."""
         ssh = MockSSHExecutor(
@@ -349,6 +389,24 @@ def test_strict_qdisc_accepts_valid_classids(root: str, major: str) -> None:
 
 
 class TestTuneTcp:
+    @pytest.mark.asyncio
+    async def test_tune_hosts_verification_failure_summary_is_bounded(
+        self,
+    ) -> None:
+        """The aggregate verification message used to embed the entire checks
+        dict (37 KB observed with 64 mq leaves). It must stay bounded and
+        still name the failing checks (#1536)."""
+        host = await self._tune_hosts_with_final_snapshot(
+            TC_MQ_FQ + "qdisc fq 0: parent 10:1", 2, 0
+        )
+        assert host["status"] == "error"
+        message = host["errors"][0]
+        assert len(message) <= 500
+        assert message.startswith("Verification failed (")
+        # Informational checks (irq/irqbalance carry no `ok` when no IRQ
+        # expectation was supplied) must not be misreported as failing.
+        assert "failing check(s): qdisc" in message[:120]
+
     @pytest.mark.parametrize(
         ("snapshot", "live_count", "exit_code", "error"),
         [
@@ -2764,6 +2822,28 @@ class TestResetIrqPinning:
 
 class TestVerifyHostTuning:
     @pytest.mark.asyncio
+    async def test_empty_tc_output_fails_closed_without_qdisc_expectation(self):
+        """A zero-exit but empty `tc qdisc show` means the interface has no
+        root qdisc. That used to verify as ok when no qdisc expectation was
+        supplied, while get_nic_state rejects it; verify must fail closed too
+        (#1536)."""
+        ssh = MockSSHExecutor(
+            results={
+                "net.ipv4.tcp_congestion_control": SSHResult(stdout="bbr"),
+                "tc qdisc show": SSHResult(stdout=""),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["verify_host_tuning"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            expected={"congestion_control": "bbr"},
+        )
+        assert result["all_ok"] is False
+        assert result["checks"]["qdisc"]["ok"] is False
+        assert "no root qdisc" in result["checks"]["qdisc"]["error"]
+
+    @pytest.mark.asyncio
     async def test_all_correct(self):
         ssh = MockSSHExecutor(
             results={
@@ -3071,6 +3151,10 @@ class TestVerifyHostTuning:
         async def tracking_run(host, command, timeout=300, **kwargs):
             if command == CPU_TOPOLOGY_READS[0]:
                 return SSHResult(stdout="0-767")
+            if command.startswith("tc qdisc show"):
+                # Needed since #1536: verify fails closed on an empty tc
+                # readback, which a real interface never produces.
+                return SSHResult(stdout="qdisc fq 0: root")
             if "/proc/sys/kernel/random/boot_id" in command:
                 return SSHResult(stdout="11111111-1111-1111-1111-111111111111")
             if "/proc/interrupts" in command:
@@ -3467,6 +3551,34 @@ class TestPinIrqByName:
 
 
 class TestCoalesceVerification:
+    def test_bounds_untrusted_driver_text(self):
+        """Every parsed branch passes driver text into tool results, not
+        just the raw-string fallback; keys, values and the field count must
+        all be clamped so a hostile or buggy driver cannot push unbounded
+        data through (issue #1536)."""
+        long_value = "A" * 600
+        long_key = "bad_" * 30 + "field: 1"
+        text = (
+            "Coalesce parameters for ens1:\n"
+            f"weird_field: {long_value}\n"
+            f"Adaptive RX: {'B' * 600}\n"
+            f"CQE mode RX: {'C' * 600}\n"
+            "huge_number: " + "9" * 400 + "\n"
+            f"{long_key}\n"
+        )
+        result = parse_ethtool_coalesce(text)
+        values = result["values"]
+        assert values["weird_field"] == "A" * 64
+        assert values["adaptive_rx"] == "b" * 64
+        assert values["cqe_mode_rx"] == "c" * 64
+        # A huge all-digit string must not survive as a gigantic int.
+        assert values["huge_number"] == "9" * 64
+        assert all(len(str(key)) <= 64 for key in values)
+        # The field count is capped: the result cannot grow without bound.
+        spam = "\n".join(f"field_{i}: {i}" for i in range(500))
+        capped = parse_ethtool_coalesce(spam)
+        assert len(capped["values"]) <= 128
+
     def test_parses_spaced_cqe_mode_labels(self):
         result = parse_ethtool_coalesce(COALESCE_TEXT_SPACED_CQE)
 
