@@ -2550,7 +2550,7 @@ async def disable_firewall(host: str, user: str = "root") -> str:
         if r.exit_code == 0:
             results.append(label)
         else:
-            errors.append(f"{label}: {r.stdout.strip()}")
+            errors.append(_diagnostic(f"{label}: {r.stdout.strip()}"))
 
     r_verify = await _ssh.run(host, "iptables -L INPUT -n | head -5")
     return json.dumps(
@@ -2559,7 +2559,8 @@ async def disable_firewall(host: str, user: str = "root") -> str:
             "status": "error" if errors else "ok",
             "applied": results,
             "errors": errors,
-            "iptables_input": r_verify.stdout.strip(),
+            # Remote output: sanitized like every other diagnostic (#1536).
+            "iptables_input": _diagnostic(r_verify.stdout.strip()),
         }
     )
 
@@ -2587,7 +2588,7 @@ async def open_firewall_port(
             if r.exit_code == 0:
                 applied.append(f"{proto}/{port}")
             else:
-                errors.append(f"{proto}/{port}: {r.stdout.strip()}")
+                errors.append(_diagnostic(f"{proto}/{port}: {r.stdout.strip()}"))
 
     return json.dumps(
         {
@@ -2619,8 +2620,18 @@ async def _tune_nic_one(
         channels = None
 
     if channels is not None:
-        # Read current channel count
+        # Read current channel count.  The exit status is part of the read:
+        # a failed `ethtool -l` used to yield before_channels=None and the
+        # function still issued `ethtool -L` and could report `ok` (#1536).
         r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
+        if r.exit_code != 0:
+            errors.append(
+                _diagnostic(
+                    f"ethtool -l read failed (exit {r.exit_code}): {r.stdout.strip()}"
+                )
+            )
+            channels = None
+    if channels is not None:
         channel_info = parse_ethtool_channels(r.stdout)
         before_channels: int | None = channel_info.get("combined", {}).get("current")
         if before_channels is None:
@@ -2636,7 +2647,11 @@ async def _tune_nic_one(
             if r2.exit_code == 0:
                 applied.append(f"channels: {before_channels} → {channels}")
             else:
-                errors.append(f"ethtool -L failed: {r2.stdout.strip()}")
+                errors.append(
+                    _diagnostic(
+                        f"ethtool -L failed (exit {r2.exit_code}): {r2.stdout.strip()}"
+                    )
+                )
         else:
             applied.append(f"channels: already {channels}")
 
@@ -2656,7 +2671,12 @@ async def _tune_nic_one(
         if not errors:
             rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
             if rb.exit_code != 0:
-                errors.append(f"ethtool -c read-back failed: {rb.stdout.strip()}")
+                errors.append(
+                    _diagnostic(
+                        f"ethtool -c read-back failed (exit {rb.exit_code}): "
+                        f"{rb.stdout.strip()}"
+                    )
+                )
             else:
                 coalesce_before = parse_ethtool_coalesce(rb.stdout)
                 rc = await _ssh.run(
@@ -2671,10 +2691,18 @@ async def _tune_nic_one(
                         coalesce_after = parse_ethtool_coalesce(ra.stdout)
                     else:
                         errors.append(
-                            f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                            _diagnostic(
+                                f"ethtool -c after-state read failed "
+                                f"(exit {ra.exit_code}): {ra.stdout.strip()}"
+                            )
                         )
                 else:
-                    errors.append(f"ethtool -C failed: {rc.stdout.strip()}")
+                    errors.append(
+                        _diagnostic(
+                            f"ethtool -C failed (exit {rc.exit_code}): "
+                            f"{rc.stdout.strip()}"
+                        )
+                    )
 
     # Ring buffers
     if ring_rx is not None or ring_tx is not None:
@@ -2693,7 +2721,11 @@ async def _tune_nic_one(
             if r3.exit_code == 0:
                 applied.append(f"ring buffers: {' '.join(parts)}")
             else:
-                errors.append(f"ethtool -G failed: {r3.stdout.strip()}")
+                errors.append(
+                    _diagnostic(
+                        f"ethtool -G failed (exit {r3.exit_code}): {r3.stdout.strip()}"
+                    )
+                )
 
     # Offloads (skip if an earlier stage already failed, like coalesce/ring)
     if not errors:
@@ -2706,7 +2738,12 @@ async def _tune_nic_one(
             if r4.exit_code == 0:
                 applied.append(f"offload {flag}={value}")
             else:
-                errors.append(f"ethtool -K {flag}={value} failed: {r4.stdout.strip()}")
+                errors.append(
+                    _diagnostic(
+                        f"ethtool -K {flag}={value} failed (exit {r4.exit_code}): "
+                        f"{r4.stdout.strip()}"
+                    )
+                )
 
     result = {
         "host": host,
@@ -3176,7 +3213,7 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
     result["addresses"] = addresses
     result["warnings"] = warnings
     result["status"] = "error" if errors else "ok"
-    result["errors"] = [_qdisc_diagnostic(error) for error in errors]
+    result["errors"] = [_diagnostic(error) for error in errors]
     return result
 
 
@@ -3748,14 +3785,21 @@ def _free_mq_handle(handles: list[str]) -> str:
     raise ValueError("no free qdisc handle for mq root")
 
 
-def _qdisc_diagnostic(message: str) -> str:
+def _diagnostic(message: str) -> str:
+    """Shared sanitizer for remote-text diagnostics: redact, then bound.
+
+    Every provisioning tool result that embeds remote output goes through
+    here (#1536): raw text can carry secrets and unbounded strings bloat
+    tool results that accumulate in agent context.  Plain messages from
+    local code are unaffected by redaction and harmless to truncate.
+    """
     ticket = _ticket.get("id") or os.environ.get("TICKET_ID") or "unscoped"
     return get_shared_redactor().redact_string(ticket, message)[:500]
 
 
 def _qdisc_command_error(result: SSHResult) -> str:
     parts = [f"exit {result.exit_code}", result.stdout.strip(), result.stderr.strip()]
-    return _qdisc_diagnostic(": ".join(part for part in parts if part))
+    return _diagnostic(": ".join(part for part in parts if part))
 
 
 async def _tx_queue_count(host: str, interface: str) -> int | None:
@@ -3909,8 +3953,8 @@ _QDISC_LIST_LIMIT = 64
 def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
     return [
         {
-            "kind": _qdisc_diagnostic(leaf["kind"]),
-            "parent": _qdisc_diagnostic(leaf["parent"]),
+            "kind": _diagnostic(leaf["kind"]),
+            "parent": _diagnostic(leaf["parent"]),
         }
         for leaf in parsed["leaves"][:_QDISC_LIST_LIMIT]
     ]
@@ -3918,10 +3962,10 @@ def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
 
 def _qdisc_result(parsed: dict) -> dict:
     kinds = effective_qdisc_kinds(parsed)
-    effective = [_qdisc_diagnostic(kind) for kind in kinds[:_QDISC_LIST_LIMIT]]
+    effective = [_diagnostic(kind) for kind in kinds[:_QDISC_LIST_LIMIT]]
     return {
-        "root": _qdisc_diagnostic(parsed["root"]) if parsed["root"] else None,
-        "root_handle": _qdisc_diagnostic(parsed["root_handle"])
+        "root": _diagnostic(parsed["root"]) if parsed["root"] else None,
+        "root_handle": _diagnostic(parsed["root_handle"])
         if parsed["root_handle"]
         else None,
         "hooks": parsed["hooks"],
@@ -4059,9 +4103,7 @@ async def _apply_interface_qdisc(
                 )
                 _check_qdisc_hooks(result, before)
     except Exception as exc:
-        result["error"] = _qdisc_diagnostic(
-            f"{operation}: {str(exc) or type(exc).__name__}"
-        )
+        result["error"] = _diagnostic(f"{operation}: {str(exc) or type(exc).__name__}")
         if result["root_recreation_state"] == "unknown":
             # A transport failure can follow a successful remote mutation.
             # A snapshot aids recovery but cannot prove who changed the root.
@@ -4070,10 +4112,10 @@ async def _apply_interface_qdisc(
                 result["root_recreation_readback"] = (
                     _qdisc_command_error(snapshot)
                     if snapshot.exit_code
-                    else _qdisc_diagnostic(snapshot.stdout.strip())
+                    else _diagnostic(snapshot.stdout.strip())
                 )
             except Exception as read_error:
-                result["root_recreation_readback"] = _qdisc_diagnostic(
+                result["root_recreation_readback"] = _diagnostic(
                     f"tc qdisc readback failed: {str(read_error) or type(read_error).__name__}"
                 )
         return result
@@ -4099,7 +4141,7 @@ async def _apply_interface_qdisc(
 
     try:
         readback = await _ssh.run(host, show, mutating=False)
-        result["output"] = _qdisc_diagnostic(readback.stdout.strip())
+        result["output"] = _diagnostic(readback.stdout.strip())
         if readback.exit_code:
             raise ValueError(_qdisc_command_error(readback))
         after = parse_tc_qdisc(readback.stdout, strict=True)
@@ -4130,7 +4172,7 @@ async def _apply_interface_qdisc(
             f"tc qdisc readback {interface}: {str(exc) or type(exc).__name__}"
         )
     if errors:
-        result["error"] = _qdisc_diagnostic("; ".join(errors))
+        result["error"] = _diagnostic("; ".join(errors))
     else:
         result["ok"] = True
     return result
@@ -4171,8 +4213,8 @@ async def _tune_tcp_one(
     except ValueError as exc:
         tc_result = _initial_tc_qdisc_result(interface, qdisc)
         if isinstance(qdisc, str):
-            tc_result["qdisc"] = _qdisc_diagnostic(qdisc)
-        tc_result["error"] = _qdisc_diagnostic(str(exc))
+            tc_result["qdisc"] = _diagnostic(qdisc)
+        tc_result["error"] = _diagnostic(str(exc))
 
     if tc_result and not tc_result["ok"]:
         return {
@@ -4203,12 +4245,12 @@ async def _tune_tcp_one(
     for key, value in sysctls.items():
         quoted_key = shlex.quote(key)
         rb = await _ssh.run(host, f"sysctl -n {quoted_key} 2>&1", mutating=False)
-        before = _qdisc_diagnostic(rb.stdout.strip())
+        before = _diagnostic(rb.stdout.strip())
         if rb.exit_code:
             errors.append(f"{key}: initial read exited {rb.exit_code}: {before}")
             results[key] = {
                 "before": before,
-                "requested": _qdisc_diagnostic(value),
+                "requested": _diagnostic(value),
                 "ok": False,
             }
             continue
@@ -4217,7 +4259,7 @@ async def _tune_tcp_one(
             errors.append(f"{key}: {rw.stdout.strip()}")
             results[key] = {
                 "before": before,
-                "requested": _qdisc_diagnostic(value),
+                "requested": _diagnostic(value),
                 "ok": False,
             }
             continue
@@ -4227,11 +4269,11 @@ async def _tune_tcp_one(
             errors.append(f"{key}: readback exited {rv.exit_code}: {after}")
         elif after != value:
             errors.append(
-                f"{key}: expected {_qdisc_diagnostic(value)!r}, read back {_qdisc_diagnostic(after)!r}"
+                f"{key}: expected {_diagnostic(value)!r}, read back {_diagnostic(after)!r}"
             )
         results[key] = {
             "before": before,
-            "after": _qdisc_diagnostic(after),
+            "after": _diagnostic(after),
             "ok": rv.exit_code == 0 and after == value,
         }
 
@@ -4240,7 +4282,7 @@ async def _tune_tcp_one(
         "status": "error" if errors else "ok",
         "sysctls": results,
         "tc_qdisc": tc_result,
-        "errors": [_qdisc_diagnostic(error) for error in errors],
+        "errors": [_diagnostic(error) for error in errors],
     }
 
 
@@ -5788,7 +5830,7 @@ async def _verify_host_tuning_one(
     cc_ok = (expected_cc is None) or (actual_cc.casefold() == expected_cc)
     all_ok = all_ok and cc_ok
     checks["net.ipv4.tcp_congestion_control"] = {
-        "actual": _qdisc_diagnostic(actual_cc),
+        "actual": _diagnostic(actual_cc),
         "expected": expected_cc,
         "ok": cc_ok,
     }
@@ -5834,6 +5876,12 @@ async def _verify_host_tuning_one(
         if r_tc.exit_code:
             raise ValueError(f"tc qdisc show failed: {_qdisc_command_error(r_tc)}")
         qdisc_parsed = parse_tc_qdisc(tc_output, strict=True)
+        if qdisc_parsed["root"] is None:
+            # Fail closed, matching get_nic_state: a zero-exit but empty
+            # `tc qdisc show` is a detached/no-qdisc interface, not a
+            # verification pass when no qdisc expectation was supplied
+            # (#1536).
+            raise ValueError("tc qdisc show reported no root qdisc")
         if "hook_records" in exp:
             _verify_hook_records(exp["hook_records"], qdisc_parsed["hook_records"])
         if "hooks" in exp and qdisc_parsed["hooks"] != exp["hooks"]:
@@ -5875,7 +5923,7 @@ async def _verify_host_tuning_one(
             if expected_qdisc is not None:
                 _check_mq_leaf_kinds(qdisc_parsed, expected_qdisc)
     except Exception as exc:
-        error = _qdisc_diagnostic(str(exc) or type(exc).__name__)
+        error = _diagnostic(str(exc) or type(exc).__name__)
     kinds = effective_qdisc_kinds(qdisc_parsed)
     qdisc_ok = error is None and (expected_qdisc is None or kinds == [expected_qdisc])
     summary = _qdisc_result(qdisc_parsed)
@@ -5889,7 +5937,7 @@ async def _verify_host_tuning_one(
         "expected_tx_queues": expected_tx_queues,
         "expected": expected_qdisc,
         "ok": qdisc_ok,
-        "tc_output": _qdisc_diagnostic(tc_output),
+        "tc_output": _diagnostic(tc_output),
         **({"error": error} if error else {}),
     }
 
@@ -5903,7 +5951,7 @@ async def _verify_host_tuning_one(
         if r_c.exit_code != 0:
             checks["coalesce"] = {
                 "expected": expected_coalesce,
-                "error": _qdisc_diagnostic(f"ethtool -c failed: {r_c.stdout.strip()}"),
+                "error": _diagnostic(f"ethtool -c failed: {r_c.stdout.strip()}"),
                 "ok": False,
             }
             all_ok = False
@@ -5915,9 +5963,7 @@ async def _verify_host_tuning_one(
             not_applicable = []
             for key, want in expected_coalesce.items():
                 have = values.get(key)
-                reported[key] = (
-                    _qdisc_diagnostic(have) if isinstance(have, str) else have
-                )
+                reported[key] = _diagnostic(have) if isinstance(have, str) else have
                 if have == "n/a":
                     not_applicable.append(key)
                     if want == "n/a":
@@ -6887,9 +6933,7 @@ async def tune_hosts(
                 }
             )
     except Exception as exc:
-        return json.dumps(
-            {"evidence_recorded": False, "error": _qdisc_diagnostic(str(exc))}
-        )
+        return json.dumps({"evidence_recorded": False, "error": _diagnostic(str(exc))})
 
     declarations: dict[str, dict[str, dict]] = {}
     warnings_by_host: dict[str, list[str]] = {}
@@ -7068,7 +7112,7 @@ async def tune_hosts(
                 )
                 require_mq = require_mq or before["root"] == "mq"
         except Exception as exc:
-            error = _qdisc_diagnostic(str(exc) or type(exc).__name__)
+            error = _diagnostic(str(exc) or type(exc).__name__)
             if isinstance(exc, _ProtectedQueueError) and t.get("channels") is not None:
                 error += (
                     ". Preflight checks queues before changing channels. To drop an "
@@ -7218,7 +7262,37 @@ async def tune_hosts(
                 applied_revisions=saved_revisions if qdisc_verified else None,
             )
             if not r.get("all_ok"):
-                errors.append(f"Verification failed: {r.get('checks', {})}")
+                checks_dict = r.get("checks") or {}
+                # `ok` is tri-state in checks: absent means the check was
+                # informational (no expectation supplied); only an explicit
+                # False is a failure and only an explicit True a pass, so an
+                # unassessed check is never misreported as failing.
+                failed = sorted(
+                    name
+                    for name, check in checks_dict.items()
+                    if check.get("ok") is False
+                )
+                passed = sorted(
+                    name
+                    for name, check in checks_dict.items()
+                    if check.get("ok") is True
+                )
+                # The full checks dict can reach tens of KB (64 qdisc leaves
+                # observed) and cannot survive a 500-char bound intact, so
+                # the message carries the complete per-check outcomes:
+                # failing names with their errors, then the passing count.
+                # Full details remain in steps[-1]["verify"]["checks"].
+                summaries = "; ".join(
+                    f"{name}: {checks_dict[name].get('error') or checks_dict[name].get('actual')}"
+                    for name in failed
+                )
+                message = (
+                    f"Verification failed ({len(failed)} failing check(s): "
+                    f"{', '.join(failed)}); {summaries}"
+                )
+                if passed:
+                    message += f"; {len(passed)} passing: {', '.join(passed)}"
+                errors.append(_diagnostic(message))
 
         return {
             "host": h,
