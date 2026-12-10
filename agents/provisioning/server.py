@@ -757,20 +757,55 @@ async def validate_platform_contract(
 
 
 async def _check_host_prerequisites_one(host: str) -> dict:
-    """Check single host for required software."""
+    """Check single host for required software.
+
+    Presence is detected with ``rpm -q --`` — the same package-database read
+    the install path relies on, in the same SSH context — because
+    "installed" and "the shell can find it" can disagree: the old `which`
+    lookup in the non-interactive SSH shell misreported present packages as
+    missing on a fully provisioned controller (issue #1583). The exact
+    detection command and its output are returned so a future false positive
+    is diagnosable from the tool result alone.
+    """
     prereqs = {}
-    for cmd in ["podman", "git", "jq", "curl"]:
-        result = await _ssh.run(
-            host, f"which {cmd} 2>/dev/null && {cmd} --version 2>/dev/null | head -1"
+    for cmd in _CONTROLLER_PREREQUISITES:
+        check = await _ssh.run(
+            host,
+            f"rpm -q -- {shlex.quote(cmd)}",
+            timeout=10,
+            mutating=False,
         )
-        if result.exit_code == 0 and result.stdout.strip():
-            lines = result.stdout.strip().split("\n")
-            prereqs[cmd] = {
-                "installed": True,
-                "version": lines[-1] if len(lines) > 1 else lines[0],
-            }
-        else:
-            prereqs[cmd] = {"installed": False, "version": None}
+        installed = check.exit_code == 0
+        entry: dict[str, Any] = {
+            "installed": installed,
+            "version": (check.stdout.strip().splitlines() or [""])[-1]
+            if installed
+            else None,
+            "detection": {
+                "command": f"rpm -q -- {shlex.quote(cmd)}",
+                "exit_code": check.exit_code,
+                "output": check.stdout.strip()[:200],
+            },
+        }
+        if not installed:
+            # Secondary evidence, not the primary signal: an executable on
+            # PATH outside the rpm database (distroless image, container
+            # mount, static binary) still satisfies the requirement's
+            # intent. Use `command -v`, not `which`: `which` is not POSIX
+            # and can be absent where `command -v` exists.
+            probe = await _ssh.run(
+                host,
+                f"command -v {shlex.quote(cmd)} 2>/dev/null "
+                f"&& {shlex.quote(cmd)} --version 2>/dev/null | head -1",
+                timeout=10,
+                mutating=False,
+            )
+            on_path = probe.exit_code == 0 and probe.stdout.strip()
+            if on_path:
+                entry["installed"] = True
+                entry["version"] = probe.stdout.strip().splitlines()[-1]
+                entry["detection"]["fallback_output"] = probe.stdout.strip()[:200]
+        prereqs[cmd] = entry
 
     all_met = all(p["installed"] for p in prereqs.values())
     return {
@@ -786,8 +821,13 @@ async def _check_host_prerequisites_one(host: str) -> dict:
 async def _install_packages_one(host: str, packages: list[str]) -> dict:
     """Install packages on a single host."""
     pkg_list = shlex.join(packages)
+    # LC_ALL=C: the caller reads "Nothing to do" from this output to classify
+    # a no-transaction success (#1583), and the phrase is locale-dependent.
     result = await _ssh.run(
-        host, f"dnf install -y -- {pkg_list}", timeout=300, mutating=True
+        host,
+        f"env LC_ALL=C dnf install -y -- {pkg_list}",
+        timeout=300,
+        mutating=True,
     )
     response = {
         "host": host,
@@ -795,25 +835,41 @@ async def _install_packages_one(host: str, packages: list[str]) -> dict:
         "status": "success" if result.exit_code == 0 else "failed",
         "exit_code": result.exit_code,
     }
+    # Always return the transaction output: "Nothing to do" on success is
+    # the observable difference between "dnf changed the host" and "dnf
+    # changed nothing", which the mutation report depends on (#1583).
+    response["output"] = result.stdout.strip()[:500]
     if result.exit_code != 0:
-        response["output"] = result.stdout or ""
         response["error"] = result.stderr or ""
     return response
 
 
 BASE_HOST_PACKAGES = ["nmap-ncat"]
 
+# Harness commands required on the controller. Detected by package name
+# with rpm (see _check_host_prerequisites_one, #1583).
+_CONTROLLER_PREREQUISITES = ("podman", "git", "jq", "curl")
 
-async def _query_packages(
+
+async def _query_packages_with_evidence(
     host: str, packages: list[str]
-) -> tuple[list[str], list[str]]:
-    present, missing = [], []
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    """Split packages by rpm presence, keeping each read as evidence.
+
+    The per-package command and output are what make a "missing" report
+    actionable (and contestable) instead of a bare name (issue #1583).
+    """
+    present, missing, evidence = [], [], []
     for pkg in dict.fromkeys(packages):
-        check = await _ssh.run(
-            host,
-            f"rpm -q -- {shlex.quote(pkg)} 2>/dev/null",
-            timeout=10,
-            mutating=False,
+        command = f"rpm -q -- {shlex.quote(pkg)} 2>/dev/null"
+        check = await _ssh.run(host, command, timeout=10, mutating=False)
+        evidence.append(
+            {
+                "package": pkg,
+                "command": command,
+                "exit_code": check.exit_code,
+                "output": check.stdout.strip()[:200],
+            }
         )
         if check.exit_code == 0:
             present.append(pkg)
@@ -821,6 +877,13 @@ async def _query_packages(
             missing.append(pkg)
         else:
             raise RuntimeError(f"Could not check package {pkg}")
+    return present, missing, evidence
+
+
+async def _query_packages(
+    host: str, packages: list[str]
+) -> tuple[list[str], list[str]]:
+    present, missing, _ = await _query_packages_with_evidence(host, packages)
     return present, missing
 
 
@@ -830,9 +893,19 @@ async def _ensure_prerequisites_one(
     extra_packages: list[str],
     endpoint_type: str,
 ) -> dict:
-    """Check and install missing prerequisites on a single host."""
+    """Check and install missing prerequisites on a single host.
+
+    Mutations are reported from OBSERVATION, never from intent (issue
+    #1583): a package counts as newly installed only when the rpm
+    database shows it missing before the dnf call and present after it.
+    This is what keeps a read_only ticket unstalled on an already
+    provisioned host, and what keeps dnf's "Nothing to do" from being
+    reported as an installation.
+    """
     base = BASE_HOST_PACKAGES if endpoint_type == "remotehosts" else []
-    already_present, to_install = await _query_packages(host, [*base, *extra_packages])
+    already_present, to_install, evidence = await _query_packages_with_evidence(
+        host, [*base, *extra_packages]
+    )
 
     if is_controller:
         prereqs = await _check_host_prerequisites_one(host)
@@ -841,6 +914,15 @@ async def _ensure_prerequisites_one(
                 already_present.append(pkg)
             elif pkg not in to_install:
                 to_install.append(pkg)
+                if "detection" in info:
+                    # A missing controller prerequisite must carry the same
+                    # actionable evidence as a missing base package (#1583).
+                    evidence.append(
+                        {
+                            "package": pkg,
+                            **info["detection"],
+                        }
+                    )
 
     reason = _install_restriction(host, mutation_required=bool(to_install))
     if reason:
@@ -850,6 +932,9 @@ async def _ensure_prerequisites_one(
             "missing_packages": to_install,
             "newly_installed": [],
             "failed": [],
+            # The guidance consumer sees exactly which read reported the
+            # package missing, not just the conclusion.
+            "detection_evidence": [item for item in evidence if item["exit_code"] != 0],
         }
 
     newly_installed = []
@@ -857,16 +942,35 @@ async def _ensure_prerequisites_one(
     if to_install:
         result = await _install_packages_one(host, to_install)
         if result.get("status") == "success":
-            newly_installed = to_install
+            # Observed transition, not intent: re-query the package database
+            # whatever the dnf text said (#1583). "Nothing to do" (parsed
+            # under LC_ALL=C) means dnf created no transaction -- packages
+            # confirmed present by the re-query were present all along, so
+            # they are already present, never newly installed; anything the
+            # re-query still cannot see is a failure, indeterminate text or
+            # not.
+            present_after, still_missing, _ = await _query_packages_with_evidence(
+                host, to_install
+            )
+            newly_installed = [
+                pkg
+                for pkg in present_after
+                if "nothing to do" not in (result.get("output") or "").lower()
+            ]
+            failed = still_missing
+            if "nothing to do" in (result.get("output") or "").lower():
+                already_present.extend(present_after)
         else:
             failed = to_install
 
+    already_satisfied = not failed and not newly_installed
     return {
         "host": host,
         "already_present": already_present,
         "newly_installed": newly_installed,
         "failed": failed,
         "status": "success" if not failed else "failed",
+        "already_satisfied": already_satisfied,
     }
 
 
@@ -2141,14 +2245,20 @@ async def install_packages(targets: list[dict], user: str = "root") -> str:
     await _ensure_init()
 
     async def install(host: str, packages: list[str]) -> dict:
-        reason = _install_restriction(host)
+        # Query state before gating: a read-only role only blocks a mutation
+        # that is actually needed, mirroring ensure_prerequisites (#1583) --
+        # an already-present package must not raise a policy question.
+        present, missing, evidence = await _query_packages_with_evidence(host, packages)
+        reason = _install_restriction(host, mutation_required=bool(missing))
         if reason:
-            present, missing = await _query_packages(host, packages)
             return {
                 **package_policy.skipped(host, reason),
                 "already_present": present,
                 "missing_packages": missing,
                 "newly_installed": [],
+                "detection_evidence": [
+                    item for item in evidence if item["exit_code"] != 0
+                ],
             }
         return await _install_packages_one(host, packages)
 
