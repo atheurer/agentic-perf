@@ -4,9 +4,10 @@ import asyncio
 import hashlib
 import logging
 import re
+import subprocess
 import time
-import traceback
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -47,11 +48,135 @@ class SSHKeyResolutionError(Exception):
     """
 
 
+def ambiguous_ssh_exit(exit_code: int) -> bool:
+    """A lost SSH session cannot confirm the remote command's outcome."""
+    return exit_code < 0 or exit_code == 255
+
+
+class SSHNotDispatched(RuntimeError):
+    """The remote command could not have passed its dispatch gate."""
+
+
 @dataclass
 class SSHResult:
     stdout: str
     stderr: str
     exit_code: int
+    capture_truncated: bool = False
+
+
+_CAPTURE_LIMIT = 1024 * 1024
+_DRAIN_TIMEOUT = 0.5
+
+
+class _GuardedProcess:
+    """Own the local child before the first cancellable pipe setup step."""
+
+    def __init__(self, args: list[str]) -> None:
+        self.stdin: asyncio.StreamWriter | None = None
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.transports: list[asyncio.BaseTransport] = []
+        self.child = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        self.pid = self.child.pid
+
+    async def connect_pipes(self) -> None:
+        loop = asyncio.get_running_loop()
+        for reader, pipe in (
+            (self.stdout, self.child.stdout),
+            (self.stderr, self.child.stderr),
+        ):
+            protocol = asyncio.StreamReaderProtocol(reader)
+            transport, _ = await loop.connect_read_pipe(lambda: protocol, pipe)
+            self.transports.append(transport)
+        flow = asyncio.streams.FlowControlMixin(loop=loop)
+        writer, _ = await loop.connect_write_pipe(lambda: flow, self.child.stdin)
+        self.transports.append(writer)
+        self.stdin = asyncio.StreamWriter(writer, flow, None, loop)
+
+    def kill(self) -> None:
+        self.child.kill()
+
+    @property
+    def returncode(self) -> int | None:
+        return self.child.returncode
+
+    async def wait(self) -> int:
+        return await asyncio.to_thread(self.child.wait)
+
+    def close(self) -> None:
+        for transport in self.transports:
+            transport.close()
+        # Setup may have stopped before a pipe acquired a transport.
+        for pipe in (self.child.stdin, self.child.stdout, self.child.stderr):
+            if pipe is not None:
+                pipe.close()
+
+
+async def _capture_command(
+    proc: asyncio.subprocess.Process | _GuardedProcess, data: bytes | None
+) -> tuple[bytes, bytes, bool]:
+    """Drain both pipes concurrently, retaining at most one prefix per stream."""
+    truncated = False
+
+    async def read(stream: asyncio.StreamReader) -> bytes:
+        nonlocal truncated
+        prefix = bytearray()
+        overflow = False
+        while chunk := await stream.read(64 * 1024):
+            remaining = _CAPTURE_LIMIT - len(prefix)
+            prefix.extend(chunk[:remaining])
+            if len(chunk) > remaining and not overflow:
+                overflow = truncated = True
+                with suppress(ProcessLookupError):
+                    proc.kill()
+        if overflow:
+            prefix.extend(b"\n[SSH output truncated at capture limit]")
+        return bytes(prefix)
+
+    async def send() -> None:
+        if proc.stdin is not None:
+            try:
+                if data is not None:
+                    proc.stdin.write(data)
+                    await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # The child exited before consuming its input.
+            finally:
+                proc.stdin.close()
+
+    assert proc.stdout is not None and proc.stderr is not None
+    tasks = [
+        asyncio.create_task(io) for io in (read(proc.stdout), read(proc.stderr), send())
+    ]
+    pending = asyncio.gather(*tasks)
+    try:
+        stdout, stderr, _ = await asyncio.shield(pending)
+        await proc.wait()
+    except BaseException:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        # Keep draining after kill so a paused pipe cannot deadlock wait().
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(pending, *tasks, return_exceptions=True), _DRAIN_TIMEOUT
+            )
+        except TimeoutError:
+            # A descendant may still own the write end after ssh dies.
+            if isinstance(proc, _GuardedProcess):
+                proc.close()
+            else:
+                proc._transport.close()
+
+        await proc.wait()
+        raise
+    return stdout, stderr, truncated
 
 
 def annotate_host_key_error(stderr: str) -> str:
@@ -248,62 +373,89 @@ class SSHExecutor:
         key_path: str | None = None,
         stdin_data: bytes | None = None,
         mutating: bool | None = None,
+        *,
+        guard_dispatch: bool = False,
+        dispatch_cancelled: Callable[[], bool] | None = None,
     ) -> SSHResult:
-        args = self._ssh_args(host, key_path=key_path) + [command]
-        started = time.monotonic()
-        trace = _SSHTraceAction(self, "ssh", host)
-        resolved_mutating = self._resolved_mutation(trace, mutating)
-        trace.record(
-            LifecycleState.REQUESTED,
-            user=self.user,
-            timeout=timeout,
-            command_digest=self._digest(command),
-            stdin=PayloadDescriptor(
-                digest=self._digest(stdin_data),
-                digest_kind="sha256",
-                size_bytes=len(stdin_data),
-            )
-            if stdin_data is not None
-            else None,
-            key_identity=self._digest(key_path or self.key_path),
-            resolved_mutating=resolved_mutating,
-        )
-        logger.info(f"[ssh] {self.user}@{host}: {command[:120]}")
-
+        proc = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                # SSH is an automation child, never an interactive terminal.
-                # Do not let a long-lived child inherit the service's stdin;
-                # explicit payloads still use a pipe below.
-                stdin=(
-                    asyncio.subprocess.PIPE
-                    if stdin_data is not None
-                    else asyncio.subprocess.DEVNULL
-                ),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except BaseException as exc:
-            trace.terminal(
-                LifecycleState.FAILED,
-                launch_failed=True,
-                error_type=type(exc).__name__,
-            )
-            raise
-        trace.record(LifecycleState.LAUNCHED, local_pid=proc.pid)
-
-        try:
-            coro = proc.communicate(input=stdin_data)
-            if timeout > 0:
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    coro, timeout=timeout
+            args = self._ssh_args(host, key_path=key_path)
+            started = time.monotonic()
+            trace = _SSHTraceAction(self, "ssh", host)
+            resolved_mutating = self._resolved_mutation(trace, mutating)
+            trace.record(
+                LifecycleState.REQUESTED,
+                user=self.user,
+                timeout=timeout,
+                command_digest=self._digest(command),
+                stdin=PayloadDescriptor(
+                    digest=self._digest(stdin_data),
+                    digest_kind="sha256",
+                    size_bytes=len(stdin_data),
                 )
-            else:
-                stdout_bytes, stderr_bytes = await coro
+                if stdin_data is not None
+                else None,
+                key_identity=self._digest(key_path or self.key_path),
+                resolved_mutating=resolved_mutating,
+            )
+            logger.info("[ssh] command_digest=%s", self._digest(command))
+            # A leased command waits for local pipe setup and its launch receipt.
+            if guard_dispatch:
+                command = "IFS= read -r _agentic_start || exit 1\n" + command
+
+            args.append(command)
+
+            try:
+                if guard_dispatch:
+                    proc = _GuardedProcess(args)
+                    await proc.connect_pipes()
+                else:
+                    proc = await asyncio.create_subprocess_exec(
+                        *args,
+                        # SSH is an automation child, never an interactive terminal.
+                        # Do not let a long-lived child inherit the service's stdin;
+                        # explicit payloads still use a pipe below.
+                        stdin=(
+                            asyncio.subprocess.PIPE
+                            if stdin_data is not None
+                            else asyncio.subprocess.DEVNULL
+                        ),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+            except BaseException as exc:
+                trace.terminal(
+                    LifecycleState.CANCELLED
+                    if isinstance(exc, asyncio.CancelledError)
+                    else LifecycleState.FAILED,
+                    launch_failed=True,
+                    error_type=type(exc).__name__,
+                )
+                raise
+            trace.record(LifecycleState.LAUNCHED, local_pid=proc.pid)
+            if dispatch_cancelled and dispatch_cancelled():
+                trace.terminal(LifecycleState.CANCELLED, local_pid=proc.pid)
+                raise asyncio.CancelledError
+        except BaseException as exc:
+            if guard_dispatch:
+                if proc is not None:
+                    with suppress(ProcessLookupError):
+                        proc.kill()
+                    proc.close()
+                    await proc.wait()
+                raise SSHNotDispatched(str(exc)) from exc
+            raise
+
+        unknown_write = {"mutation_state": "unknown"} if guard_dispatch else {}
+        try:
+            if guard_dispatch:
+                assert proc.stdin is not None
+                proc.stdin.write(b"\n")
+            async with asyncio.timeout(timeout if timeout > 0 else None):
+                stdout_bytes, stderr_bytes, truncated = await _capture_command(
+                    proc, stdin_data
+                )
         except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
             result = SSHResult(
                 stdout="",
                 stderr=f"Command timed out after {timeout}s",
@@ -313,31 +465,45 @@ class SSHExecutor:
                 LifecycleState.TIMED_OUT,
                 exit_code=-1,
                 timeout=True,
+                **unknown_write,
                 duration_ms=(time.monotonic() - started) * 1000,
             )
             return result
         except asyncio.CancelledError:
-            proc.kill()
-            await proc.wait()
             trace.terminal(
                 LifecycleState.CANCELLED,
                 local_pid=proc.pid,
                 cancelled=True,
+                **unknown_write,
                 duration_ms=(time.monotonic() - started) * 1000,
             )
             raise
+        except Exception as exc:
+            trace.terminal(
+                LifecycleState.FAILED, error_type=type(exc).__name__, **unknown_write
+            )
+            raise
+
+        finally:
+            if isinstance(proc, _GuardedProcess):
+                proc.close()
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
 
         result = SSHResult(
             stdout=stdout_bytes.decode("utf-8", errors="replace"),
             stderr=stderr_bytes.decode("utf-8", errors="replace"),
-            exit_code=proc.returncode or 0,
+            exit_code=-1 if truncated else (proc.returncode or 0),
+            capture_truncated=truncated,
         )
 
         if result.exit_code != 0:
-            caller = "".join(traceback.format_stack(limit=4)[:-1]).strip()
             logger.warning(
-                f"[ssh] {host} exit={result.exit_code}: {result.stderr[:200]}"
-                f"\n  caller: {caller}"
+                "[ssh] exit=%d stderr_digest=%s stderr_bytes=%d",
+                result.exit_code,
+                self._digest(stderr_bytes),
+                len(stderr_bytes),
             )
 
         trace.terminal(
@@ -346,11 +512,12 @@ class SSHExecutor:
             else LifecycleState.FAILED,
             local_pid=proc.pid,
             remote_pid=None,
-            capture_status="not_requested",
+            capture_status="truncated" if truncated else "not_requested",
             exit_code=result.exit_code,
             duration_ms=(time.monotonic() - started) * 1000,
             stdout_digest=self._digest(result.stdout),
             stderr_digest=self._digest(result.stderr),
+            **(unknown_write if ambiguous_ssh_exit(result.exit_code) else {}),
         )
 
         return result
@@ -424,7 +591,7 @@ class SSHExecutor:
                             result.stderr = (
                                 f"{result.stderr}; {cleanup.stderr or 'Cleanup failed'}"
                             ).strip("; ")
-                        logger.warning("[ssh] %s: capture cleanup failed", state.host)
+                        logger.warning("[ssh] capture cleanup failed")
                 except BaseException as cleanup_error:
                     cleanup_failed = True
                     if primary_error is None and result is not None:
@@ -432,9 +599,8 @@ class SSHExecutor:
                             f"{result.stderr}; cleanup failed: {cleanup_error}"
                         ).strip("; ")
                     logger.warning(
-                        "[ssh] %s: capture cleanup raised: %s",
-                        state.host,
-                        cleanup_error,
+                        "[ssh] capture cleanup raised %s",
+                        type(cleanup_error).__name__,
                     )
                 if not state.action.closed and result is not None:
                     state.action.terminal(
@@ -546,7 +712,9 @@ class SSHExecutor:
                 stderr=launch.stderr or "Failed to launch background command",
                 exit_code=launch.exit_code or 1,
             )
-        logger.info(f"[ssh] {host}: background pid={pid} for: {command[:120]}")
+        logger.info(
+            "[ssh] background pid=%d command_digest=%s", pid, self._digest(command)
+        )
         state = _PROGRESS_STATE.get()
         if state is not None:
             state.remote_pid = pid
@@ -587,7 +755,7 @@ class SSHExecutor:
                 consecutive_ssh_failures += 1
                 if consecutive_ssh_failures >= self._MAX_SSH_POLL_FAILURES:
                     logger.error(
-                        f"[ssh] {host}: {consecutive_ssh_failures} consecutive SSH"
+                        f"[ssh] {consecutive_ssh_failures} consecutive SSH"
                         f" failures polling pid={pid}, giving up"
                     )
                     progress.terminal(
@@ -606,8 +774,7 @@ class SSHExecutor:
                         exit_code=1,
                     )
                 logger.warning(
-                    f"[ssh] {host}: SSH poll failure #{consecutive_ssh_failures}"
-                    f" for pid={pid}"
+                    f"[ssh] SSH poll failure #{consecutive_ssh_failures} for pid={pid}"
                 )
                 continue
             else:
@@ -743,7 +910,7 @@ class SSHExecutor:
             args.extend(["-i", effective_key])
         args.extend([f"{self.user}@{host}:{remote_path}", local_path])
 
-        logger.info(f"[scp] {self.user}@{host}:{remote_path} -> {local_path}")
+        logger.info("[scp] copy_from remote_path_digest=%s", self._digest(remote_path))
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -842,7 +1009,7 @@ class SSHExecutor:
             args.extend(["-i", effective_key])
         args.extend([local_path, f"{self.user}@{host}:{remote_path}"])
 
-        logger.info(f"[scp] {local_path} -> {self.user}@{host}:{remote_path}")
+        logger.info("[scp] copy_to remote_path_digest=%s", self._digest(remote_path))
 
         try:
             proc = await asyncio.create_subprocess_exec(

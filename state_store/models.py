@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
+from time import time
 from typing import Any, Literal
 from uuid import UUID
 
@@ -18,11 +19,15 @@ from pydantic import (
 from providers.iteration_budget import ITERATION_BUDGET_FIELD
 from providers.tracing import PayloadDescriptor
 
+TUNING_LEASE = "direct_tuning_lease"
+
 
 def is_tuning_field(key: str) -> bool:
-    return key in ("tuning_contract", "tuning_evidence") or key.startswith(
-        ("tuning_contract:", "tuning_evidence:")
-    )
+    return key in (
+        "tuning_contract",
+        "tuning_evidence",
+        TUNING_LEASE,
+    ) or key.startswith(("tuning_contract:", "tuning_evidence:"))
 
 
 def has_tuning_fields(fields: dict[str, Any]) -> bool:
@@ -40,6 +45,98 @@ class TuningContractConflict(ValueError):
         )
 
 
+def _update_apply_state(
+    nic: str, item: dict, prior: dict, proof: dict, reason: object
+) -> None:
+    """Only the matching apply completion or explicit crash recovery can end applying."""
+    from agents.provisioning.host_state import verification_failure
+
+    finish = item.pop("finish_apply_id", None)
+    recover = item.pop("recover_apply_id", None)
+    if finish is not None or recover is not None:
+        if prior.get("apply_state") != "applying" or prior.get("apply_id") != (
+            finish or recover
+        ):
+            raise ValueError(f"{nic}: active apply ID changed")
+        if recover is not None:
+            if (
+                finish is not None
+                or proof
+                or not isinstance(reason, str)
+                or not reason.strip()
+                or item["elements"] != prior["elements"]
+            ):
+                raise ValueError(
+                    f"{nic}: recovery requires a reason and the original settings without evidence"
+                )
+        elif not proof:
+            raise ValueError(f"{nic}: apply completion requires evidence")
+    elif prior.get("apply_state") == "applying":
+        if item.get("apply_id", prior["apply_id"]) != prior["apply_id"]:
+            raise ValueError(f"{nic}: another apply is in progress")
+        item.update(
+            apply_id=prior["apply_id"],
+            apply_state="applying",
+            pending_verification=True,
+        )
+        return
+    elif item.get("apply_state") == "applying":
+        if not item.get("apply_id") or item.get("pending_verification") is not True:
+            raise ValueError(f"{nic}: applying requires an ID and a verification hold")
+        return
+    if prior.get("pending_verification"):
+        if verification_failure(proof, proof.get("boot_id"), item["elements"]):
+            item["pending_verification"] = True
+            if prior.get("apply_id"):
+                item.update(apply_id=prior["apply_id"], apply_state="awaiting_proof")
+        else:
+            for field in ("pending_verification", "apply_id", "apply_state"):
+                item.pop(field, None)
+
+
+def _direct_tuning_transition(current: dict, request: object) -> dict | None:
+    """Compare and swap the operation owner and SSH dispatch state under the ticket lock."""
+    if not isinstance(request, dict) or not isinstance(request.get("id"), str):
+        raise ValueError("direct tuning requires a lease ID and operation")
+    lease_id = str(UUID(request["id"]))
+    action = request.get("action")
+    lease = current.get(TUNING_LEASE)
+    now = time()
+    if lease and lease["state"] == "idle" and lease["expires_at"] <= now:
+        lease = None
+    idle = {"id": lease_id, "state": "idle", "expires_at": now + 300}
+    if action == "acquire":
+        if any(
+            k == "tuning_contract" or k.startswith("tuning_contract:") for k in current
+        ):
+            raise ValueError(
+                "Ticket has a tuning contract; use tune_hosts for tuning changes."
+            )
+        if lease:
+            raise ValueError("another direct tuning operation holds the lease")
+        return idle
+    if not lease or lease["id"] != lease_id:
+        raise ValueError(
+            "direct tuning lease changed; inspect the ticket and use tune_hosts"
+        )
+    if action == "recover":
+        if not isinstance(request.get("reason"), str) or not request["reason"].strip():
+            raise ValueError("direct tuning recovery requires a reason")
+        return None
+    transitions = {
+        ("idle", "begin"): "writing",
+        ("writing", "end"): "idle",
+        ("idle", "release"): None,
+    }
+    key = (lease["state"], action)
+    if not isinstance(action, str) or key not in transitions:
+        raise ValueError("invalid direct tuning lease transition")
+    state = transitions[key]
+    if state == "idle":
+        return idle
+    return {"id": lease_id, "state": state} if state else None
+
+
 def apply_tuning_updates(
     current: dict, fields: dict, expected_versions: dict, append_evidence: dict
 ) -> dict:
@@ -54,6 +151,11 @@ def apply_tuning_updates(
         target_boot_evidence,
         validate_contract_interfaces,
     )
+
+    if TUNING_LEASE in fields:
+        if len(fields) != 1 or expected_versions or append_evidence:
+            raise ValueError("direct tuning lease requires a separate operation")
+        return {TUNING_LEASE: _direct_tuning_transition(current, fields[TUNING_LEASE])}
 
     evidence_updates = {}
     if any(is_tuning_field(k) and not k.startswith("tuning_contract:") for k in fields):
@@ -96,6 +198,11 @@ def apply_tuning_updates(
     contract_keys = {k for k in fields if k.startswith("tuning_contract:")}
     if contract_keys != expected_versions.keys():
         raise ValueError("each tuning contract requires an expected version")
+    lease = current.get(TUNING_LEASE)
+    if contract_keys and lease:
+        if lease["state"] != "idle":
+            raise ValueError("direct tuning SSH write in progress")
+        updates[TUNING_LEASE] = None
     for key in contract_keys:
         value = fields[key]
         if not isinstance(value, dict) or not isinstance(value.get("host"), str):
@@ -137,7 +244,25 @@ def apply_tuning_updates(
         retained = retained_interfaces(
             old, interfaces, replace=not merge, remove=remove, evidence=evidence
         )
-        entry["interfaces"] = validate_contract_interfaces({**retained, **interfaces})
+        recovering = {
+            nic
+            for nic, item in interfaces.items()
+            if old.get(nic, {}).get("apply_state") == "applying"
+            and isinstance(item, dict)
+            and item.get("recover_apply_id") is not None
+            and item.get("elements") == old[nic]["elements"]
+        }
+        entry["interfaces"] = validate_contract_interfaces(
+            {**retained, **interfaces}, retained=retained.keys() | recovering
+        )
+        pending = {nic for nic in omitted if old[nic].get("pending_verification")}
+        for nic in omitted.intersection(remove):
+            if old[nic].get("apply_state") == "applying":
+                raise ValueError(f"{nic}: recover the active apply before removal")
+        for nic, item in entry["interfaces"].items():
+            prior = old.get(nic, {})
+            proof = append_evidence.get(evidence_field(host, nic), {})
+            _update_apply_state(nic, item, prior, proof, entry.get("reason"))
         if previous:
             entry["previous"] = {k: v for k, v in previous.items() if k != "previous"}
             interfaces = {nic: entry["interfaces"][nic] for nic in interfaces}
@@ -149,7 +274,12 @@ def apply_tuning_updates(
                     if isinstance(w, str)
                     and (
                         (merge and w.partition(": ")[0] in retained)
-                        or w.endswith(": explicitly removed verified interface")
+                        or w.endswith(
+                            (
+                                ": explicitly removed verified interface",
+                                ": explicitly removed pending interface",
+                            )
+                        )
                         or ": dropped verified " in w
                     )
                 )
@@ -161,9 +291,24 @@ def apply_tuning_updates(
                 for nic, item in interfaces.items()
                 for element in item["elements"]
             )
+            warnings.difference_update(
+                f"{nic}: explicitly removed pending interface" for nic in interfaces
+            )
+            warnings.difference_update(
+                f"{nic}: retained pending verification; verify or list in remove_interfaces"
+                for nic in old.keys() - (pending - set(remove))
+            )
             warnings.update(
                 f"{nic}: explicitly removed verified interface"
                 for nic in omitted.intersection(remove, protected)
+            )
+            warnings.update(
+                f"{nic}: retained pending verification; verify or list in remove_interfaces"
+                for nic in pending - set(remove)
+            )
+            warnings.update(
+                f"{nic}: explicitly removed pending interface"
+                for nic in pending.intersection(remove)
             )
             for rec in evidence:
                 nic = rec["interface"]

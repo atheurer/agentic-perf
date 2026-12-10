@@ -8,9 +8,34 @@ from pathlib import Path
 
 import pytest
 
-from providers.ssh import SSHExecutor, SSHResult
+from providers.ssh import SSHExecutor, SSHNotDispatched, SSHResult
 from providers.tracing import LifecycleState, new_trace_context
 from state_store.trace_store import TraceStore
+
+
+class _Process:
+    def __init__(
+        self, pid: int, returncode: int | None, stdout: bytes = b"", stderr: bytes = b""
+    ) -> None:
+        self.pid = pid
+        self.returncode = returncode
+        self.stdin = None
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.stdout.feed_data(stdout)
+        self.stderr.feed_data(stderr)
+        if returncode is not None:
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+    def kill(self) -> None:
+        self.returncode = -9
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
+
+    async def wait(self) -> int:
+        assert self.returncode is not None
+        return self.returncode
 
 
 def test_ssh_trace_is_correlated_and_never_contains_command_secret(
@@ -347,15 +372,8 @@ async def test_explicit_no_ticket_read_only_ssh_remains_compatible(
 ) -> None:
     """System/no-ticket probes may explicitly remain outside ticket auditing."""
 
-    class Process:
-        pid = 22
-        returncode = 0
-
-        async def communicate(self, input=None):
-            return b"ok", b""
-
-    async def spawn(*_args: object, **_kwargs: object) -> Process:
-        return Process()
+    async def spawn(*_args: object, **_kwargs: object) -> _Process:
+        return _Process(22, 0, b"ok")
 
     monkeypatch.setattr("providers.ssh.asyncio.create_subprocess_exec", spawn)
     assert (await SSHExecutor().run("host", "echo ok", mutating=False)).stdout == "ok"
@@ -367,18 +385,10 @@ async def test_ssh_run_is_detached_from_callers_terminal(
     """Automation SSH must not inherit terminal input or request a remote PTY."""
     captured: dict[str, object] = {}
 
-    class Process:
-        pid = 123
-        returncode = 0
-
-        async def communicate(self, input: bytes | None = None):
-            captured["input"] = input
-            return b"ok", b""
-
-    async def spawn(*args: object, **kwargs: object) -> Process:
+    async def spawn(*args: object, **kwargs: object) -> _Process:
         captured["args"] = args
         captured["kwargs"] = kwargs
-        return Process()
+        return _Process(123, 0, b"ok")
 
     monkeypatch.setattr("providers.ssh.asyncio.create_subprocess_exec", spawn)
     result = await SSHExecutor().run("host", "true")
@@ -386,7 +396,6 @@ async def test_ssh_run_is_detached_from_callers_terminal(
     assert result.exit_code == 0
     assert "-tt" not in captured["args"]
     assert captured["kwargs"]["stdin"] is asyncio.subprocess.DEVNULL
-    assert captured["input"] is None
 
 
 @pytest.mark.parametrize("failure", ["preflight", "readback"])
@@ -429,17 +438,8 @@ async def test_qdisc_inspections_record_read_only_and_redact_errors(
         ]
     )
 
-    class Process:
-        pid = 23
-
-        def __init__(self) -> None:
-            self.returncode, self.stdout, self.stderr = next(responses)
-
-        async def communicate(self, input=None):
-            return self.stdout, self.stderr
-
-    async def spawn(*_args: object, **_kwargs: object) -> Process:
-        return Process()
+    async def spawn(*_args: object, **_kwargs: object) -> _Process:
+        return _Process(23, *next(responses))
 
     monkeypatch.setattr("providers.ssh.asyncio.create_subprocess_exec", spawn)
     executor = SSHExecutor(
@@ -493,6 +493,11 @@ async def test_sysctl_and_final_verification_reads_are_audited_and_redacted(
     ssh = MockSSHExecutor(
         results={
             "sysctl -n": SSHResult(stdout=remote),
+            "ethtool -l": SSHResult(
+                stdout="Channel parameters for eth0:\n"
+                "Pre-set maximums:\nCombined: 16\n"
+                "Current hardware settings:\nCombined: 1\n"
+            ),
             "tc qdisc show": SSHResult(stdout=snapshot),
             "queues/tx-*": SSHResult(stdout="69"),
             "tc class show": SSHResult(stdout=""),
@@ -541,7 +546,8 @@ async def test_sysctl_and_final_verification_reads_are_audited_and_redacted(
         ):
             assert call.kwargs.get("mutating") is False, command
     assert commands.count("ethtool -c eth0 2>&1") == 4
-    assert commands.count("ethtool -l eth0 2>&1") == 3
+    assert commands.count("ethtool -l eth0") == 2
+    assert commands.count("ethtool -l eth0 2>&1") == 1
     assert commands.count("ip -o addr show dev eth0 2>/dev/null") == 2
     assert {
         "ip link show dev eth0 2>/dev/null",
@@ -558,15 +564,8 @@ async def test_ssh_run_audits_success_and_remote_failures(
     """SSH records request, spawn, and exactly one terminal for all RCs."""
     events: list[object] = []
 
-    class Process:
-        pid = 17
-        returncode = exit_code
-
-        async def communicate(self, input=None):
-            return b"visible-output", b"visible-error"
-
-    async def spawn(*_args: object, **_kwargs: object) -> Process:
-        return Process()
+    async def spawn(*_args: object, **_kwargs: object) -> _Process:
+        return _Process(17, exit_code, b"visible-output", b"visible-error")
 
     monkeypatch.setattr("providers.ssh.asyncio.create_subprocess_exec", spawn)
     executor = SSHExecutor(
@@ -590,19 +589,6 @@ async def test_ssh_run_timeout_cancellation_and_launch_failure_are_terminal(
 ) -> None:
     """Timeout, task cancellation, and spawn errors each close the action."""
 
-    class Process:
-        pid = 18
-        returncode = None
-
-        async def communicate(self, input=None):
-            await asyncio.Event().wait()
-
-        def kill(self) -> None:
-            self.returncode = -9
-
-        async def wait(self) -> None:
-            return None
-
     for mode, expected in (
         ("timeout", LifecycleState.TIMED_OUT),
         ("cancel", LifecycleState.CANCELLED),
@@ -610,10 +596,10 @@ async def test_ssh_run_timeout_cancellation_and_launch_failure_are_terminal(
     ):
         events: list[object] = []
 
-        async def spawn(*_args: object, **_kwargs: object) -> Process:
+        async def spawn(*_args: object, **_kwargs: object) -> _Process:
             if mode == "launch":
                 raise OSError("spawn failed")
-            return Process()
+            return _Process(18, None)
 
         monkeypatch.setattr("providers.ssh.asyncio.create_subprocess_exec", spawn)
         executor = SSHExecutor(
@@ -636,6 +622,54 @@ async def test_ssh_run_timeout_cancellation_and_launch_failure_are_terminal(
             with pytest.raises(OSError, match="spawn failed"):
                 await executor.run("host", "command")
         assert events[-1].lifecycle.state == expected
+
+
+@pytest.mark.parametrize("failure", ["pipe setup", "launch receipt"])
+async def test_guarded_ssh_waits_for_dispatch_before_running_command(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    import subprocess
+
+    from providers.ssh import _GuardedProcess
+
+    spawn = subprocess.Popen
+    children = []
+    fail_setup = True
+
+    class Recorder:
+        def record_critical(self, event) -> None:
+            if (
+                fail_setup
+                and failure == "launch receipt"
+                and event.lifecycle.state == LifecycleState.LAUNCHED
+            ):
+                raise RuntimeError("launch receipt failed")
+
+    def local_shell(args, **pipes):
+        child = spawn(["sh", "-c", args[-1]], **pipes)
+        children.append(child)
+        return child
+
+    connect = _GuardedProcess.connect_pipes
+
+    async def setup(proc):
+        if fail_setup and failure == "pipe setup":
+            raise OSError("pipe setup failed")
+        await connect(proc)
+
+    monkeypatch.setattr(subprocess, "Popen", local_shell)
+    monkeypatch.setattr(_GuardedProcess, "connect_pipes", setup)
+    executor = SSHExecutor(
+        trace_context=new_trace_context(ticket_id="PERF-SSH"), trace_recorder=Recorder()
+    )
+    args = {"guard_dispatch": True, "stdin_data": b"payload"}
+    with pytest.raises(SSHNotDispatched, match=f"{failure} failed"):
+        await executor.run("host", "echo dispatched && cat", **args)
+    assert children[0].returncode is not None and children[0].returncode != 0
+    fail_setup = False
+    result = await executor.run("host", "echo dispatched && cat", **args)
+    assert result.exit_code == 0 and result.stdout == "dispatched\npayload"
 
 
 @pytest.mark.parametrize("method", ["copy_to", "copy_from"])
@@ -818,15 +852,8 @@ def test_audit_events_never_persist_command_stdin_or_stream_secrets(
     """The durable fixture proves all three sensitive values stay out of traces."""
     secret = "audit-secret-must-not-persist"
 
-    class Process:
-        pid = 20
-        returncode = 0
-
-        async def communicate(self, input=None):
-            return f"output {secret}".encode(), f"error {secret}".encode()
-
-    async def spawn(*_args: object, **_kwargs: object) -> Process:
-        return Process()
+    async def spawn(*_args: object, **_kwargs: object) -> _Process:
+        return _Process(20, 0, f"output {secret}".encode(), f"error {secret}".encode())
 
     async def exercise() -> None:
         with TraceStore(tmp_path / "trace.db") as store:
@@ -849,15 +876,8 @@ def test_requested_and_launched_actions_have_one_terminal() -> None:
     """The action lifecycle invariant holds for a concrete SSH operation."""
     events: list[object] = []
 
-    class Process:
-        pid = 21
-        returncode = 0
-
-        async def communicate(self, input=None):
-            return b"", b""
-
-    async def spawn(*_args: object, **_kwargs: object) -> Process:
-        return Process()
+    async def spawn(*_args: object, **_kwargs: object) -> _Process:
+        return _Process(21, 0)
 
     async def exercise() -> None:
         executor = SSHExecutor(
@@ -891,3 +911,97 @@ def test_requested_and_launched_actions_have_one_terminal() -> None:
             for event in lifecycle
         ):
             assert sum(event.lifecycle.state in terminal for event in lifecycle) == 1
+
+
+@pytest.mark.parametrize(
+    "path", ["success", "failure", "exception", "progress", "copy_to", "copy_from"]
+)
+async def test_provider_logs_exclude_registered_secret(
+    path: str, caplog, monkeypatch
+) -> None:
+    from unittest.mock import Mock
+
+    from providers.redaction import get_shared_redactor
+
+    secret = "log-test-credential"
+    ticket = "PERF-LOG-TEST"
+    redactor = get_shared_redactor()
+    redactor.register(ticket, "ssh.password", secret)
+    executor = SSHExecutor(
+        trace_context=new_trace_context(ticket_id=ticket), trace_recorder=Mock()
+    )
+    caplog.set_level("DEBUG", logger="providers.ssh")
+    local_spawn = asyncio.create_subprocess_exec
+
+    async def spawn(*args: str, **pipes: object) -> asyncio.subprocess.Process:
+        if path == "exception":
+            raise OSError(secret)
+        return await local_spawn(
+            "sh",
+            "-c",
+            'echo "$1" >&2; exit "$2"',
+            "sh",
+            secret,
+            "1" if path == "failure" else "0",
+            **pipes,
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    try:
+        if path == "progress":
+            replies = iter(["dir", "__PID:17", "", "output", "0"])
+
+            async def run(host: str, command: str, **kwargs: object) -> SSHResult:
+                if command.startswith("rm -rf"):
+                    raise OSError(secret)
+                return SSHResult(next(replies), "", 0)
+
+            monkeypatch.setattr(executor, "run", run)
+            await executor.run_with_progress("host", secret, poll_interval=0)
+        elif path.startswith("copy_"):
+            await getattr(executor, path)("host", secret, secret)
+        elif path == "exception":
+            with pytest.raises(OSError):
+                await executor.run("host", secret)
+        else:
+            result = await executor.run("host", secret)
+            assert result.exit_code == int(path == "failure")
+        assert secret not in caplog.text
+    finally:
+        redactor.deregister_ticket(ticket)
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+async def test_timeout_bounds_drain_with_inherited_pipe(
+    monkeypatch, guarded: bool
+) -> None:
+    import os
+    import subprocess
+
+    from providers import ssh
+
+    spawn = subprocess.Popen
+    held = []
+    children = []
+
+    def hold_pipe(args, **kwargs):
+        child = spawn(["sleep", "60"], **kwargs)
+        children.append(child)
+        # Keep the same write end that a descendant inheriting stdout would own.
+        held.append(os.open(f"/proc/{child.pid}/fd/1", os.O_WRONLY))
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", hold_pipe)
+    monkeypatch.setattr(ssh, "_DRAIN_TIMEOUT", 0.03)
+    task = asyncio.create_task(
+        SSHExecutor().run("host", "ignored", guard_dispatch=guarded, timeout=0.05)
+    )
+    try:
+        done, _ = await asyncio.wait([task], timeout=2)
+        assert task in done
+        assert task.result().exit_code == -1
+        assert children[0].poll() is not None
+    finally:
+        for fd in held:
+            os.close(fd)
+        await task

@@ -15,6 +15,11 @@ Settings scoped to a specific network interface via ethtool:
   keys are touched and the result carries parsed before/after blocks. Fields a
   driver reports as `n/a` mean "not applicable", not "failed".
 
+Channel changes and verification parse the channel table from stdout. A successful
+read may also emit driver warnings on stderr. If a tuning command loses its
+connection, inspect the completed steps and `channels_after_failure` before
+retrying a result marked `mutation_state="unknown"`.
+
 **XPS (TX packet steering)** is not an ethtool knob: it is per-tx-queue
 `/sys/class/net/<if>/queues/tx-N/xps_cpus`. Use `configure_xps` after the
 channel count is set. It does the CPU->bitmap math server-side, decodes every
@@ -172,7 +177,8 @@ Do not ask the operator for state a getter can read:
 
 - `get_nic_state(host, interface)` — channels (current vs max), coalescing,
   qdisc **including per-queue leaf kinds**, decoded XPS masks, MTU, driver,
-  PCI address, and live addresses. On a multiqueue device the `mq` root hides
+  PCI address, and live addresses. The redacted baseline fits within 64 KiB.
+  XPS lists show up to 64 entries and mark omitted queues. On a multiqueue device the `mq` root hides
   the leaves; a channel change can leave new queues on `pfifo_fast` while old
   ones stay on `fq_codel`, and a flow only ever hits one leaf.
 - `get_irq_affinity(host, interface | pci, name_pattern)` — the bounded
@@ -335,8 +341,99 @@ under `interfaces` in parsed specs or applied configuration, even for ambiguous
 values. The gate enforces the declared settings on every declared NIC. Resolve
 ticket prose, interface names and free-form values when making the declaration.
 
+Before changing a ticketed interface, `tune_hosts` declares its settings with
+`pending_verification=true`, a unique `apply_id` and `apply_state="applying"`.
+Once a ticket has a tuning contract, individual NIC, TCP, steering, IRQ and
+NetworkManager mutation tools reject changes. Configure static IP or DHCP
+before declaration. For a ring or offload change, include a verifiable setting
+or use an interface with an existing contract to recheck.
+
+On a contract-less ticket, each direct tool acquires `direct_tuning_lease`
+with the service-authenticated provisioning claim. Each SSH write changes
+the lease from `idle` to `writing` before dispatch and back after the command
+returns. A declaration revokes an idle lease in the same commit as the
+contract, so the old tool fails before its next write. If a write is in
+progress, retry the declaration after it finishes. Verification reads keep the
+lease idle. Cancellation before the SSH dispatch gate releases the lease after
+the local child stops. Direct tools report the outcome of the individual
+failed SSH write. For `mutation_state: not_dispatched`, the lease has been
+released. Check any earlier writes in the same call, correct the failure
+and retry. For `mutation_state: unknown`, the error includes the writing
+lease's `lease_id` and operator instructions in `recovery.steps`.
+Both outcomes include the host, command digest and bounded, redacted
+diagnostics. An unknown outcome includes the exit code and output from
+each stream.
+
+SSH captures up to 1 MiB each of stdout and stderr. On overflow it marks
+the truncated stream and stops the local SSH client. A dispatched write
+keeps its `writing` lease because the remote process may still be running.
+SSH service logs use digests for commands, paths and stderr.
+
+An idle lease is released on return, error or cancellation and expires after
+five minutes without a write. Cancellation during SSH waits for the command
+to finish. A lost SSH reply, worker crash during a write, or lost completion
+receipt can leave a durable `writing` lease. Before recovering it, confirm
+both the old worker and its remote command have stopped. Both lease and apply
+recovery require the ticket to still be `awaiting_provision`. PATCH the
+ticket's `/fields` with service authentication and the active provisioning
+claim's session, epoch and claim ID headers. For a lease, use its stored UUID
+and describe how you confirmed the stop.
+
+```json
+{
+  "fields": {
+    "direct_tuning_lease": {
+      "action": "recover",
+      "id": "d42e5ce5-74ea-46e4-929c-b8d8e397afb1",
+      "reason": "Operator confirmed the worker and remote SSH command stopped"
+    }
+  }
+}
+```
+
+Then retry the declaration and verify the affected settings.
+
+While applying, even a full passing `verify_host_tuning` leaves the gate on
+hold. Apply completion records evidence and changes the hold in one revisioned
+write. After a failed apply, `awaiting_proof` requires passing verification
+with the complete stored interface elements, including applied qdisc topology.
+
+If an apply crashes or its terminal write is lost, first confirm the worker
+and remote mutation have stopped. With operator authorization, use the
+same claim-fenced PATCH. Copy the current host, contract field key, revision,
+affected interface's stored elements and apply ID into the body. For example,
+for host `sut` at revision 7 with one applying MTU setting, send
+
+```json
+{
+  "fields": {
+    "tuning_contract:9e5ebbe8be1494a2c8c76b6f16416959d234a272d2630e0ba0704e0153887612": {
+      "host": "sut",
+      "version": 2,
+      "complete": true,
+      "replace": false,
+      "reason": "Operator confirmed the worker and remote MTU change stopped",
+      "interfaces": {
+        "eno1": {
+          "elements": {"mtu": 9000},
+          "recover_apply_id": "35e0bb32-d133-49f5-931a-f657fe409506"
+        }
+      }
+    }
+  },
+  "expected_contract_versions": {
+    "tuning_contract:9e5ebbe8be1494a2c8c76b6f16416959d234a272d2630e0ba0704e0153887612": 7
+  }
+}
+```
+
+On a revision conflict,
+inspect the current owner and state again. Recovery moves the interface to
+`awaiting_proof` and keeps the hold. Run `verify_host_tuning` with the full
+stored elements to release it.
+
 For a rename, declare the new name and pass the old one in `remove_interfaces`.
-Replacement retains omitted NICs with passing target-boot evidence. Check
+Replacement retains omitted NICs with pending verification or passing target-boot evidence. Check
 declaration warnings for retired verified settings or interfaces. The runner
 posts non-blocking warnings before completion. Verify each interface on the
 target boot. Offloads and rings lack readback (#1519). A boot change between

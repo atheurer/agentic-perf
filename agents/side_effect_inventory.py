@@ -269,7 +269,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/provisioning/server.py", "_probe_host", "ssh"),
     ("agents/provisioning/server.py", "_kernel_inventory_one", "ssh"),
     ("agents/provisioning/server.py", "_reboot_and_verify_one", "ssh"),
-    ("agents/provisioning/server.py", "_nm_find_connection", "ssh"),
+    ("agents/provisioning/server.py", "_direct_tuning_read", "ssh"),
     ("agents/provisioning/server.py", "_nm_set_mtu_one", "ssh"),
     ("agents/provisioning/server.py", "_pin_irq_one", "ssh"),
     ("agents/provisioning/server.py", "_set_irqbalance_service", "ssh"),
@@ -277,6 +277,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/provisioning/server.py", "_reset_irq_pinning_one", "ssh"),
     ("agents/provisioning/server.py", "_resolve_target_cpus", "ssh"),
     ("agents/provisioning/server.py", "_select_default_kernel_one", "ssh"),
+    ("agents/provisioning/server.py", "_channel_failure_snapshot", "ssh"),
     ("agents/provisioning/server.py", "_tune_nic_one", "ssh"),
     ("agents/provisioning/server.py", "_tune_tcp_one", "ssh"),
     ("agents/provisioning/server.py", "_update_install_one", "ssh"),
@@ -926,6 +927,7 @@ INVENTORIED_SIDE_EFFECTS = (
     ("providers/crucible_service.py", "_container", "ssh"),
     ("providers/crucible_service.py", "logs", "ssh"),
     ("providers/crucible_service.py", "restart", "ssh"),
+    ("providers/ssh.py", "__init__", "subprocess"),
     ("providers/ssh.py", "copy_from", "subprocess"),
     ("providers/ssh.py", "copy_to", "subprocess"),
     ("providers/ssh.py", "run", "subprocess"),
@@ -2269,10 +2271,10 @@ INVENTORY_DISPOSITIONS = {
         "agents/provisioning/server.py:_reboot_and_verify_one",
         "2027-12-31",
     ),
-    ("agents/provisioning/server.py", "_nm_find_connection", "ssh"): (
+    ("agents/provisioning/server.py", "_direct_tuning_read", "ssh"): (
         "audited",
         "observability-maintainers",
-        "agents/provisioning/server.py:_nm_find_connection",
+        "agents/provisioning/server.py:_direct_tuning_read",
         "2027-12-31",
     ),
     ("agents/provisioning/server.py", "_nm_set_mtu_one", "ssh"): (
@@ -2315,6 +2317,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "agents/provisioning/server.py:_select_default_kernel_one",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_channel_failure_snapshot", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_channel_failure_snapshot",
         "2027-12-31",
     ),
     ("agents/provisioning/server.py", "_tune_nic_one", "ssh"): (
@@ -4955,6 +4963,12 @@ INVENTORY_DISPOSITIONS = {
         "audited",
         "observability-maintainers",
         "providers/ssh.py:_run_with_progress_impl",
+        "2027-12-31",
+    ),
+    ("providers/ssh.py", "__init__", "subprocess"): (
+        "audited",
+        "observability-maintainers",
+        "providers/ssh.py:__init__",
         "2027-12-31",
     ),
     ("providers/ssh.py", "copy_from", "subprocess"): (
