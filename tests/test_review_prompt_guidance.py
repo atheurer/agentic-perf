@@ -362,7 +362,9 @@ def test_crucible_review_teaches_value_filtered_breakouts_and_table_output():
     assert "cpu=192" in prompt
     assert "`filter` argument is not a breakout filter" in prompt
     assert "side-by-side table" in prompt
-    assert "Metric | Run A | Run B" in prompt
+    assert "Metric | <label 1> | <label 2> | Delta" in prompt
+    assert "RHEL 10.3 | RHEL 9.9" in prompt
+    assert "never a" in prompt
     assert "turbostat (including IPC)" in prompt
     assert "every perf-record metric type" in prompt
 
@@ -395,3 +397,15 @@ def test_crucible_review_teaches_exact_name_redactor_bypass_and_normalization():
     assert ".values | keys" in prompt
     assert "Normalize rate-like second-order metrics" in prompt
     assert "per-packet" in prompt
+
+
+def test_review_prompt_teaches_primary_metric_chart_and_charts_section():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    assert "The single attached chart is the primary-metric chart." in prompt
+    assert "as a function of the swept parameter" in prompt
+    assert "Never attach a diagnostic or secondary chart" in prompt
+    assert "## Charts` section" in prompt
+    assert "one-line interpretation" in prompt
+    assert "never fabricate points" in prompt
+    assert "honestly-reported" in prompt

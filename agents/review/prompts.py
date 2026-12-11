@@ -194,12 +194,12 @@ result size.
    **Exact-name bypass — try this before falling back to aggregates.**
    The label *keys* in the spilled multi-label response are still
    readable: `jq_file_from_workspace` with `.values | keys` enumerates
-   every function series that was indexed (including Run A's). Re-query
+   every function series that was indexed (including the newer-OS run's). Re-query
    the function breakout one exact name per call
    (`["hostname=<server>", "function=<exact-name>", "cpu=192"]`, or
    through `compare_results` with the same exact-name breakout). A
    single-label (or few-label) response contains no redactor trigger,
-   so Run A's per-function values come back numeric — this is a read of
+   so the per-function values come back numeric — this is a read of
    the same archive data, not fabricated data. Do NOT use regex
    breakouts (`function=r/…/`): CDM rejects them with
    `result_query_failed`. If an exact-name call returns `[redacted]`,
@@ -235,14 +235,23 @@ between unlike queries are meaningless. Use `compare_results` with an
 explicit `periods` mapping for headline metrics. With one sample per
 run, report single values and say so; do not invent variance.
 
-**Comparison output must include a side-by-side table.** Whenever the
-review compares two or more runs, the `detailed_analysis` must contain a
-markdown table with one row per retrieved metric (Metric | Run A | Run B
-| Delta) before any prose. Every number in the table must come from an
-actual CDM tool call listed in the report. Include every source you
-queried — benchmark, NIC, interrupts, softirqs/polls, CPU modes,
-turbostat (including IPC), and every perf-record metric type the archive
-exposes — so the table is the complete picture, not a selection.
+**Comparison output must include a side-by-side table with literal labels.**
+Whenever the review compares two or more runs, the `detailed_analysis` must
+contain a markdown table with one row per retrieved metric
+(`Metric | <label 1> | <label 2> | Delta`) before any prose. Use short
+literal labels for the compared runs as column headers — e.g.
+`RHEL 10.3 | RHEL 9.9` (or `10.3 | 9.9` when space is tight) — never a
+bare `Run A`/`Run B` when the literal labels fit a cell. A/B is acceptable
+only when the alternative descriptions are unwieldy for a table cell; in
+that case open the report with `Legend: A = <label> (run <id>), B = <label>
+(run <id>)` AND repeat that one-line legend directly above every table.
+Single-letter operands (`A vs B`, `A/B`) without that legend are defective.
+If the reader has to hunt for which OS is which, the report is defective.
+Every number in the table must come from an actual CDM tool call listed in
+the report. Include every source you queried — benchmark, NIC, interrupts,
+softirqs/polls, CPU modes, turbostat (including IPC), and every perf-record
+metric type the archive exposes — so the table is the complete picture, not
+a selection.
 
 When artifact listings return `next_offset`, pass that value as the next call's
 `listing_offset` until `complete` is true. Keep `offset` for paginating the
@@ -333,6 +342,23 @@ Call submit_review_result with:
   - **bar** — comparing values across categories / CPU breakout
   - **line** — trends over time or swept parameter
   - **doughnut** — proportions (CPU breakdown, time distribution)
+  - **The single attached chart is the primary-metric chart.** When the review
+    compares two or more runs or iterations, the one chart you attach must
+    visualize the benchmark's primary metric as a function of the swept
+    parameter or the compared runs/iterations — e.g. throughput by payload
+    length or throughput by iteration — with unit-labeled axes, literal
+    series labels (the compared runs' own names, e.g. `RHEL 10.3 (Gbps)`),
+    and a title naming both compared runs. Never attach a diagnostic or
+    secondary chart (e.g. a CPU-busy timeline) in the primary slot even if
+    it is more interesting; the dashboard renders exactly one chart.
+  - **Tool-data charts belong in the analysis.** Generate diagnostic charts
+    from tool data via `generate_chart_from_workspace` and enumerate them in
+    a `## Charts` section of the detailed analysis — each with chart title,
+    chart_ref, a one-line interpretation, and the source calls/files behind
+    it. If a chart you intended cannot be produced (missing series,
+    redaction, no usable spill), say exactly that with the verbatim error;
+    never fabricate points or pad with zeros. A requested chart that is
+    silently omitted is defective output; an honestly-reported one is not.
 - results_url if a harness-specific viewer is available
 
 If you cannot retrieve results through any available method, explain what you

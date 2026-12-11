@@ -46,3 +46,45 @@ returned values and period IDs in the review.
 - Interrupts of interest are the device interrupts for the data-plane NIC under test (the interface carrying the benchmark traffic), not aggregate system interrupts. Use `procstat` with breakouts that isolate the data-plane device/IRQ where available, and document which NIC/IRQ you queried.
 - When comparing `mpstat::Busy-CPU` (or any continuously sampled tool metric) across runs or samples, ensure the query is identical: same source, type, breakout, filter, and period scope. A whole-run or differently filtered query is not comparable to a per-period, filtered query.
 
+## Resolution and over-time queries
+
+Nearly all CDM metric queries accept a `resolution` parameter: the number of
+time slices per group (datapoints per series) across the queried period — NOT
+a duration in seconds. Whole-period aggregate is `resolution: 1` (the
+default); the period length divided by `resolution` is the slice width
+(`duration = floor((end - begin) / resolution)`), and each slice carries the
+same aggregation (avg or sum) as the unsliced query.
+
+Use `resolution` when the comparison needs the time profile, not just the
+period total: per-second mpstat/softirq dips and spikes, per-second
+rx-Gbps/rate-search shape, IRQ rates, loss bursts, cache-miss bursts. Match
+`resolution` to the sampling interval you actually want — `total_time /
+sampling_interval` is the natural choice (for example 60 s at 1 s sampling →
+`resolution: 60`; at 3 s sampling → `resolution: 20`). Keep `resolution` and
+aggregation IDENTICAL across compared runs or the comparison is invalid.
+Do not request a huge `resolution`: every slice multiplies the response size
+and the number of breakout series, so data volume grows as resolution ×
+#breakout keys. As a rule of thumb stay at or below ~120 points per group, or
+lower the breakout cardinality first. Use high-resolution queries for the one
+question at hand, not as a blanket setting for every call.
+
+## Function-set delta (perf-record)
+
+When comparing `perf-record` function-breakout data across kernels, do not
+stop at matched-function weights. Enumerate the FULL set of indexed function
+keys in each run (`jq_file_from_workspace` with `.values | keys` once the
+response spills, or `remainingBreakouts`) and report functions that are
+entirely ABSENT in one run but present in the other — a new hot path in 10.3
+or one that disappeared. Give each new function's cycle share. Keep an eye
+specifically on:
+
+- CPU-mitigation functions (SRSO/retbleed/retpoline thunks such as
+  `__x86_indirect_thunk_*`, `__x86_return_thunk`, `srso_*`, speculation/
+  lfence mitigation entries, `FILL_RETURN_BUFFER`-related paths) — these are
+  the usual source of cross-kernel deltas that are NOT workload changes.
+- IOMMU-related paths (`iommu_*`, `swiotlb_*`) — relevant when DMA mapping
+  costs moved; normally expected to be flat here, so a change is a finding.
+
+Never silently merge, ignore, or drop new functions from the comparison, and
+call out when the two key sets differ before drawing conclusions from the
+matched ones.
