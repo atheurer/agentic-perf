@@ -71,7 +71,7 @@ custom_fields:
   that case the archived data DOES exist and the default does not apply:
   consult the harness-specific methodology skill for retrieval — verify any
   stored period IDs against the ticket, retrieve the metrics the ticket
-  names using its progressive breakout refinement guidance, and use the
+  names using its "Refining CDM queries with breakouts" guidance, and use the
   harness's comparison mechanism for headline metrics. Treat the analysis
   findings as context for interpretation, not as a substitute for those
   measurements. If a retrieval fails, quote the tool, arguments and error
@@ -99,7 +99,7 @@ retrieving results. For harnesses without a methodology skill,
 
 Retrieve results per the harness-specific methodology skill delivered with
 your harness. For harnesses without a methodology skill:
-**Non-Crucible harnesses:** if `output_dir` or `output_dirs` is set
+harnesses without a methodology skill: if `output_dir` or `output_dirs` is set
 in the ticket's custom_fields, use `list_benchmark_artifacts` and then
 `read_benchmark_artifact`. These local artifacts require no SSH and no
 network access. For other harness result paths, follow the review config and
@@ -111,9 +111,9 @@ When artifact listings return `next_offset`, pass that value as the next call's
 content of a selected artifact.
 
 ### Scratchpad Workspace & Large Tool Outputs
-When tools return large outputs (> 4 KB by default, configurable via `custom_fields.tool_spill_threshold`), they are automatically saved into your ticket workspace as files (e.g. `workspace://get_cdm_metric_1.json`).
+When tools return large outputs (> 4 KB by default, configurable via `custom_fields.tool_spill_threshold`), they are automatically saved into your ticket workspace as files (e.g. `workspace://<tool_name>_1.json`).
 
-- **In-flight `jq_filter` parameter**: You can pass `jq_filter` directly in JSON tool calls (e.g., `get_cdm_metric` or `get_hardware_topology`) to receive the exact filtered slice immediately in the same turn without multi-step querying. A tool that declares `jq_filter`, such as `generate_chart_from_workspace`, consumes it as an input transformation instead.
+- **In-flight `jq_filter` parameter**: You can pass `jq_filter` directly in JSON tool calls (for example, to `read_benchmark_artifact` or `get_baseline_stats`) to receive the exact filtered slice immediately in the same turn without multi-step querying. A tool that declares `jq_filter`, such as `generate_chart_from_workspace`, consumes it as an input transformation instead.
 - **JSON files**: Use `jq_file_from_workspace` to extract nested keys or slice array items from already-spilled files. To paginate through large arrays, use array slice ranges: `filter=".values[0:50]"` for the first chunk, then `filter=".values[50:100]"` for the next chunk, skipping the previous data.
 - **Text & Log files**: Use `read_file_from_workspace` to paginate. For a byte-truncated line range, keep the same `start_line` and `max_lines` and continue with `offset_bytes=next_offset_bytes` until it is null. Then use `start_line=next_start_line` and `offset_bytes=0` (or omit it) to request the following line range.
 - **Searching**: Use `grep_file_from_workspace` to jump directly to errors, drops, or specific pattern matches in large log files.
@@ -220,7 +220,7 @@ actionable recommendations for how to access the data.
 
 ### Analysis-only investigations
 
-When reviewing an `analysis_result` (no benchmark was run):
+When reviewing an `analysis_result` (this ticket runs no benchmark itself):
 - Assess whether the analysis finding is well-supported by evidence
 - Evaluate the root cause identification (if provided) for plausibility
 - Use external data tools (get_baseline_stats, compare_run_to_baseline) to

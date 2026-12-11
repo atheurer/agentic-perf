@@ -84,15 +84,18 @@ result size.
    receive-side bottleneck this is the server: once the data names it,
    scope every subsequent CDM query to that host instead of collecting
    whole-fleet series.
-3. **Break out by `cpu` to isolate the hot CPU.** On the bottleneck
-   host, split the metric by `cpu`. A single-queue workload concentrates
-   on one CPU — for example, every packet interrupt and the iperf3
-   receiver pinned to CPU 192 — and the `cpu` breakout turns a
-   whole-host average into the real per-CPU picture. To pull a single
-   series, use the value-filtered breakout syntax
-   (`["hostname=<server>", "cpu=192"]`) — CDM returns just the matching
-   series. The `filter` argument is not a breakout filter; do not rely
-   on it for this.
+3. **Break out by the per-CPU dimension to isolate the hot CPU.** On the
+   bottleneck host, split the metric by its per-CPU breakout — `num`
+   for mpstat (requesting `cpu` for mpstat silently aggregates and the
+   per-CPU view is lost), `cpu` for procstat and perf-record profiles.
+   A single-queue workload concentrates on one CPU — for example, every
+   packet interrupt and the iperf3 receiver pinned to CPU 192 — and the
+   per-CPU breakout turns a whole-host average into the real per-CPU
+   picture. To pull a single series, use the value-filtered breakout
+   syntax (`["hostname=<server>", "num=192"]` for mpstat,
+   `["hostname=<server>", "cpu=192"]` for procstat) — CDM returns just
+   the matching series. The `filter` argument is not a breakout filter;
+   do not rely on it for this.
 4. **Drill into profiles by function.** For `perf-record`, pull one
    series per function on the hot host with the value-filtered breakout
    (`["hostname=<server>", "function", "cpu=192"]`) and rank client-side:
@@ -190,7 +193,7 @@ through their structured review tools.
 
 The single chart attached to the submitted review is the primary-metric
 chart (see the chart discipline in the base review prompt) — for Crucible
-comparisons that is almost always the benchmark's primary KPI across the
+comparison reviews it MUST be the benchmark's primary KPI across the
 compared runs/iterations (e.g. aggregate iperf RX Gbps by swept payload
 length), one series per run, literal run labels, unit-labeled axes, a title
 naming both runs. Attach it via `chart_ref` (validated on submit) or inline

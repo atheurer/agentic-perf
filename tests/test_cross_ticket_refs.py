@@ -274,7 +274,10 @@ def test_triage_prefers_data_only_plan_over_benchmark_first_for_cross_ticket():
         "id": "PERF-00000001",
         "summary": "Compare results from PERF-11111111 and PERF-22222222",
         "description": "Compare the archived runs.",
-        "custom_fields": {"reference_tickets": ["PERF-11111111", "PERF-22222222"]},
+        "custom_fields": {
+            "reference_tickets": ["PERF-11111111", "PERF-22222222"],
+            "directives": {"harness": "crucible"},
+        },
     }
     content = agent._build_messages(ticket)[0]["content"]
     assert "cross-ticket comparison with archived" in content
@@ -287,3 +290,13 @@ def test_triage_prefers_data_only_plan_over_benchmark_first_for_cross_ticket():
     content = agent._build_messages(ticket_without_refs)[0]["content"]
     assert "Do NOT " in content
     assert "benchmark-first plan." in content
+
+    # Non-Crucible tickets: reference_tickets are context, not a plan directive.
+    ticket_non_crucible = dict(ticket)
+    ticket_non_crucible["custom_fields"] = {
+        "reference_tickets": ["PERF-11111111", "PERF-22222222"],
+        "directives": {"harness": "boot-time"},
+    }
+    content = agent._build_messages(ticket_non_crucible)[0]["content"]
+    assert "context only" in content
+    assert "Emit the data-only plan" not in content

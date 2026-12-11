@@ -214,7 +214,7 @@ async def get_skill_context(
         agent_name="review-agent",
         phase="review",
         ssh=_ssh,
-        controller_host=ticket_controller_host(_ticket),
+        controller_host=_review_assigned_controller(_ticket),
         mcp_adapter=_crucible_mcp,
         subject=subject,
         operation=operation,
@@ -287,7 +287,7 @@ async def _get_crucible_benchmark_context_tool(
         )
     return await controller_context_gateway(
         ssh=_ssh,
-        controller_host=ticket_controller_host(_ticket),
+        controller_host=_review_assigned_controller(_ticket),
         mcp_adapter=_crucible_mcp,
         install_root=crucible_controller_root(),
         ticket_id=os.environ.get("TICKET_ID", ""),
@@ -320,7 +320,7 @@ async def _legacy_get_crucible_benchmark_context(
         gateway_operation = "manifest" if operation == "list" else operation
         return await controller_context_gateway(
             ssh=_ssh,
-            controller_host=ticket_controller_host(_ticket),
+            controller_host=_review_assigned_controller(_ticket),
             mcp_adapter=_crucible_mcp,
             install_root=crucible_controller_root(),
             ticket_id=os.environ.get("TICKET_ID", ""),
@@ -1291,13 +1291,15 @@ async def get_cdm_metric(
     Refine progressively instead of pulling everything at once: start with
     no breakout to establish the headline value, then breakout by
     ``hostname`` to isolate the bottleneck host (for a receive-side
-    bottleneck, the server), then by ``cpu`` to isolate the hot CPU on
+    bottleneck, the server), then the per-CPU dimension for that source
+    (``num`` for mpstat, ``cpu`` for procstat) to isolate the hot CPU on
     that host. To pull one series, use the value-filtered breakout syntax
-    (``["hostname=<host>", "cpu=192"]``); the ``filter`` argument is not
-    a breakout filter. Each response lists ``remainingBreakouts``, the
-    dimensions still available for disaggregation; use it to choose the
-    next refinement instead of guessing. Keep source, type, aggregation,
-    breakout, filter, and period identical across runs you compare —
+    (for example ``["hostname=<host>", "num=192"]`` for mpstat); the
+    ``filter`` argument is not a breakout filter. Each response lists
+    ``remainingBreakouts``, the dimensions still available for
+    disaggregation; use it to choose the next refinement instead of
+    guessing. Keep source, type, aggregation, breakout, filter, and
+    period identical across runs you compare —
     deltas between unlike queries are meaningless.
     """
     await _ensure_cdm_init()

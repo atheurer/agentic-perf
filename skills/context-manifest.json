@@ -153,9 +153,9 @@
       "entrypoint": true
     },
     {
-      "id": "general-network-perf-investigation",
-      "path": "skills/general/network-perf-investigation.md",
-      "harness": "general",
+      "id": "crucible-network-perf-investigation",
+      "path": "skills/crucible/network-perf-investigation.md",
+      "harness": "crucible",
       "phase": "review",
       "agent": "review-agent",
       "subjects": [

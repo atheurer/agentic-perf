@@ -308,7 +308,7 @@ def test_crucible_review_teaches_progressive_breakout_refinement():
     assert "Refining CDM queries with breakouts" in prompt
     assert "Start coarse" in prompt
     assert "Break out by `hostname` to find the bottleneck host" in prompt
-    assert "Break out by `cpu` to isolate the hot CPU" in prompt
+    assert "per-CPU dimension to isolate the hot CPU" in prompt
     assert "`remainingBreakouts`" in prompt
     assert "`perf-record`" in prompt
     assert "scope every subsequent CDM query to that host" in prompt
@@ -332,6 +332,8 @@ def test_crucible_review_tool_descriptions_teach_breakout_drilldown():
     metric_doc = get_cdm_metric.__doc__ or ""
     assert "remainingBreakouts" in metric_doc
     assert "bottleneck host" in metric_doc
+    assert "num" in metric_doc
+    assert "`num`" in metric_doc or "num=" in metric_doc
 
     compare_doc = compare_results.__doc__ or ""
     assert "periods" in compare_doc
@@ -443,3 +445,41 @@ def test_crucible_review_methodology_is_crucible_scoped_in_manifest():
     assert entry["harness"] == "crucible"
     agents = entry.get("agents", entry.get("agent"))
     assert agents in ("review-agent", ["review-agent"])
+    assert entry.get("phase") == "review" or "review" in entry.get("phases", [])
+    assert entry.get("entrypoint") is True
+
+
+def test_network_perf_investigation_skill_is_crucible_scoped():
+    import json as _json
+
+    manifest = _json.loads(CONTEXT_MANIFEST.read_text())
+    entries = [
+        e
+        for e in manifest["entries"]
+        if e["path"] == "skills/crucible/network-perf-investigation.md"
+    ]
+    assert len(entries) == 1
+    assert entries[0]["harness"] == "crucible"
+    assert entries[0].get("phase") == "review"
+    assert (REPO_ROOT / entries[0]["path"]).is_file()
+
+
+def test_global_review_prompt_contains_no_crucible_only_tool_names():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+    for tool in (
+        "get_cdm_metric",
+        "get_run_summary",
+        "list_cdm_periods",
+        "compare_results",
+        "get_run_metric_by_period",
+        "get_indexed_metric",
+    ):
+        assert tool not in prompt, f"global prompt leaks Crucible-only tool {tool}"
+
+
+def test_mpstat_breakout_uses_num_not_cpu():
+    prompt = crucible_review_skill()
+    assert "`num` for mpstat" in prompt
+    assert "num=192" in prompt
+    # The mpstat guidance must never instruct requesting `cpu` for mpstat
+    assert "mpstat silently aggregates" in prompt
