@@ -444,6 +444,8 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/server_utils.py", "_inspect_controller_path_ssh", "ssh"),
     ("agents/server_utils.py", "_list_controller_directory_ssh", "ssh"),
     ("agents/server_utils.py", "_read_controller_document_ssh", "ssh"),
+    ("agents/server_utils.py", "_search_controller_files_ssh", "ssh"),
+    ("agents/server_utils.py", "read_controller_file_ssh", "ssh"),
     ("agents/server_utils.py", "read_artifact_file_impl", "filesystem"),
     ("agents/server_utils.py", "assert_ticket_active", "filesystem"),
     ("agents/server_utils.py", "tool_progress", "mutating_http_state"),
@@ -3029,6 +3031,18 @@ INVENTORY_DISPOSITIONS = {
         "system_only",
         "observability-maintainers",
         "agents/server_utils.py:_read_controller_document_ssh",
+        "2027-12-31",
+    ),
+    ("agents/server_utils.py", "_search_controller_files_ssh", "ssh"): (
+        "system_only",
+        "observability-maintainers",
+        "agents/server_utils.py:_search_controller_files_ssh",
+        "2027-12-31",
+    ),
+    ("agents/server_utils.py", "read_controller_file_ssh", "ssh"): (
+        "system_only",
+        "observability-maintainers",
+        "agents/server_utils.py:read_controller_file_ssh",
         "2027-12-31",
     ),
     ("agents/server_utils.py", "read_artifact_file_impl", "filesystem"): (

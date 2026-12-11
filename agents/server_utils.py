@@ -609,25 +609,41 @@ def _emit_context_audit_event(
     )
 
 
+def _normalize_controller_host(value: str) -> str:
+    """Trim whitespace and an FQDN trailing dot from a controller host."""
+    return value.strip().rstrip(".").strip()
+
+
 def ticket_controller_host(ticket: dict[str, Any]) -> str | None:
-    """Return the explicitly assigned Crucible controller from ticket data."""
+    """Return the explicitly assigned Crucible controller from ticket data.
+
+    Whitespace and a trailing dot on an FQDN are stripped so the result is
+    usable as an SSH destination and comparable regardless of the ticket's
+    spelling.
+    """
     fields = ticket.get("custom_fields", {}) if isinstance(ticket, dict) else {}
     context = fields.get("crucible_controller_context")
     if isinstance(context, dict):
         for key in ("host", "controller"):
             value = context.get(key)
             if isinstance(value, str) and value.strip():
-                return value.strip()
+                normalized = _normalize_controller_host(value)
+                if normalized:
+                    return normalized
     ssh_addresses = fields.get("ssh_hardware_ips")
     if isinstance(ssh_addresses, dict):
         value = ssh_addresses.get("controller")
         if isinstance(value, str) and value.strip():
-            return value.strip()
+            normalized = _normalize_controller_host(value)
+            if normalized:
+                return normalized
     assigned = fields.get("assigned_hardware_ips")
     if isinstance(assigned, dict):
         value = assigned.get("controller")
         if isinstance(value, str) and value.strip():
-            return value.strip()
+            normalized = _normalize_controller_host(value)
+            if normalized:
+                return normalized
     return None
 
 
@@ -774,6 +790,9 @@ def _controller_relative_path(path: str) -> str | None:
     credential or VCS internals.
     """
     value = str(path or "").strip().removeprefix("crucible://")
+    root = crucible_controller_root().rstrip("/")
+    if root and value.startswith(root + "/"):
+        value = value[len(root) + 1 :]
     value = value.removeprefix("/opt/crucible/")
     if (
         not value
@@ -1257,6 +1276,88 @@ async def _read_controller_document_ssh(
     )
     result = await ssh.run(
         host, _controller_ssh_script(install_root, target, body), timeout=30
+    )
+    return SimpleNamespace(
+        stdout=result.stdout or "",
+        stderr=result.stderr or "",
+        exit_code=result.exit_code,
+    )
+
+
+_CONTROLLER_SEARCH_MAX_MATCHES = 100
+
+
+async def _search_controller_files_ssh(
+    ssh: Any,
+    host: str,
+    install_root: str,
+    relative: str,
+    query: str,
+    max_matches: int = _CONTROLLER_SEARCH_MAX_MATCHES,
+) -> SimpleNamespace:
+    """Recursively grep controller files under one in-root directory.
+
+    Uses the same confined-path contract as the read/list host readers
+    (realpath confinement, secret/VCS exclusions, stable exit codes) so a
+    search can never widen the readable surface.
+    """
+    target = (
+        f"{install_root.rstrip('/')}/{relative.lstrip('/')}"
+        if relative
+        else install_root
+    )
+    body = (
+        '[ -d "$candidate" ] || exit 23\n'
+        'cd "$candidate" && LC_ALL=C grep -rIl --exclude-dir=.git '
+        "--binary-files=without-match -e "
+        f"{shlex.quote(query)} -- . | head -n {int(max_matches)}"
+    )
+    result = await ssh.run(
+        host, _controller_ssh_script(install_root, target, body), timeout=60
+    )
+    return SimpleNamespace(
+        stdout=result.stdout or "",
+        stderr=result.stderr or "",
+        exit_code=result.exit_code,
+    )
+
+
+async def read_controller_file_ssh(
+    ssh: Any,
+    host: str,
+    install_root: str,
+    relative: str,
+    max_bytes: int = 10000,
+) -> SimpleNamespace:
+    """Read at most ``max_bytes`` from one file under the installed tree.
+
+    Same confined-reader contract as ``_read_controller_document_ssh``
+    (realpath confinement, exclusions, structured exit codes) but bounded
+    with ``head -c`` so a large file cannot be streamed wholesale into
+    memory or a model-facing payload. Callers must already have validated
+    ``relative`` (see ``_controller_relative_path``).
+    """
+    target = (
+        f"{install_root.rstrip('/')}/{relative.lstrip('/')}"
+        if relative
+        else install_root
+    )
+    try:
+        limit = int(max_bytes)
+    except (TypeError, ValueError, OverflowError):
+        limit = 10000
+    limit = max(1, min(limit, (1 << 20) + 1))
+    body = (
+        '[ -d "$candidate" ] && exit 23\n'
+        '[ ! -f "$candidate" ] && exit 24\n'
+        '[ ! -r "$candidate" ] && exit 25\n'
+        f'head -c {limit} -- "$candidate" || exit 26'
+    )
+    result = await ssh.run(
+        host,
+        _controller_ssh_script(install_root, target, body),
+        timeout=30,
+        mutating=False,
     )
     return SimpleNamespace(
         stdout=result.stdout or "",
@@ -1969,6 +2070,12 @@ async def controller_context_gateway(
                         resolved_relative = candidate
                     break
         content = result.stdout
+        try:
+            from providers.redaction import get_shared_redactor
+
+            content = get_shared_redactor().redact_string(ticket_id, content)
+        except Exception:
+            content = "[REDACTED:redaction_unavailable]"
         provenance = {**base_provenance, "resolved_path": resolved_relative}
         saved = manager.save_source_snapshot(
             "controller", provenance, {relative: content}
@@ -2164,28 +2271,106 @@ async def controller_context_gateway(
             }
         )
     elif operation == "search":
-        if path and not from_ref:
-            return failure(
-                "invalid_origin",
-                "A relative search path requires a returned from_ref.",
-                path_type="invalid_pointer",
-                next_action="Use from_ref with a relative path or search an explicit scope.",
-            )
-        invalid_scope = (from_ref and relative is None) or (
-            scope_path and _controller_relative_path(scope_path) is None
-        )
-        requested_scope = relative if from_ref else scope_path
+        # A plain controller path is a valid search scope (#1591): the confined
+        # host reader is the source of truth for controller content, exactly as
+        # it is for 'read' and 'list'. The MCP search adapter stays as a
+        # fallback for controllers whose content lives in the metadata service.
+        requested_scope = relative if from_ref else (scope_path or relative)
         checked_scope = (
             _controller_relative_path(requested_scope) if requested_scope else ""
         )
-        if invalid_scope:
+        if (from_ref and relative is None) or (requested_scope and not checked_scope):
             return failure(
                 "invalid_origin",
-                "The search scope must be a returned controller ref.",
-                requested_ref=origin if from_ref else "",
+                "The search scope must stay inside the controller's installed root.",
+                requested_ref=str(requested_scope or ""),
                 path_type="invalid_pointer" if from_ref and path else "invalid_scope",
-                next_action="Use a current ref returned by bootstrap, list, or search.",
+                next_action=(
+                    "Pass a relative or in-root absolute controller path, or a "
+                    "current ref returned by bootstrap, list, or search."
+                ),
             )
+        if host_reads_available and query.strip():
+            searched = None
+            try:
+                searched = await _search_controller_files_ssh(
+                    ssh, controller_host, install_root, checked_scope, query
+                )
+            except Exception:
+                searched = None
+            if searched is not None:
+                if searched.exit_code != 0:
+                    denial = {
+                        20: "controller_root_unavailable",
+                        21: "controller_document_not_found",
+                        22: "controller_path_outside_root",
+                        23: "controller_path_not_directory",
+                        25: "controller_path_inaccessible",
+                        27: "controller_path_excluded",
+                    }.get(searched.exit_code)
+                    if denial:
+                        return failure(
+                            denial,
+                            "The search scope could not be read safely on the controller.",
+                            requested_ref=checked_scope or ".",
+                            path_type="unknown",
+                            next_action="Use an in-root controller path and retry.",
+                        )
+                else:
+                    entries = []
+                    scope = (checked_scope or "").strip("/")
+                    raw_hits = 0
+                    for line in (searched.stdout or "").splitlines():
+                        match_path = line.strip()
+                        if match_path.startswith("./"):
+                            match_path = match_path[2:]
+                        if not match_path:
+                            continue
+                        raw_hits += 1
+                        if scope:
+                            match_path = f"{scope}/{match_path}"
+                        match_ref = _controller_relative_path(match_path)
+                        if not match_ref:
+                            continue
+                        entries.append(
+                            {
+                                "ref": match_ref,
+                                "uri": f"crucible://{match_ref}",
+                                "path": match_ref,
+                                "type": "file",
+                                "size_bytes": None,
+                            }
+                        )
+                    if raw_hits and not entries:
+                        return failure(
+                            "search_result_unusable",
+                            "The controller returned search matches that could not be "
+                            "validated as in-root relative paths; refusing to report "
+                            "absence.",
+                            requested_ref=checked_scope or ".",
+                            path_type="unknown",
+                            next_action=(
+                                "Retry the search with a narrower in-root path scope, "
+                                "or use list/read on the resolved directory."
+                            ),
+                        )
+                    return finish(
+                        {
+                            "found": bool(entries),
+                            "operation": operation,
+                            "requested_ref": checked_scope or ".",
+                            "resolved_ref": checked_scope or ".",
+                            "path_type": "directory",
+                            "results": entries,
+                            "total_entries": len(entries),
+                            "complete": len(entries) < _CONTROLLER_SEARCH_MAX_MATCHES,
+                            "scope": (
+                                "recursive_subtree" if checked_scope else "installation"
+                            ),
+                            "recursive": True,
+                            "transport": "controller_host_read",
+                        }
+                    )
         try:
             result = await _search_controller_source_mcp(
                 mcp_adapter,

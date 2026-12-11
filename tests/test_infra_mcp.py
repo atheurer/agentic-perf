@@ -305,7 +305,7 @@ async def test_multi_server_routing(mock_triage_server: Path, mock_infra_server:
 
 @pytest.mark.asyncio
 async def test_multi_server_tool_conflict(tmp_path: Path):
-    """Verify that duplicate tool names across servers raise ValueError."""
+    """Duplicate tool names across servers are skipped, first registration wins."""
     server_a = tmp_path / "server_a.py"
     server_b = tmp_path / "server_b.py"
 
@@ -327,8 +327,11 @@ async def test_multi_server_tool_conflict(tmp_path: Path):
 
     client = AgentMCPClient()
     await client.connect(str(server_a), name="a")
-    with pytest.raises(ValueError, match="conflicts"):
-        await client.connect(str(server_b), name="b")
+    # A second server that re-exposes the same tool name is still connected, but
+    # the duplicate is skipped so the first server keeps routing for that name.
+    await client.connect(str(server_b), name="b")
+    assert client._tool_routing.get("duplicate_tool") == "a"
+    assert "b" in client._servers
     await client.disconnect()
 
 

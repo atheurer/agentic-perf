@@ -2220,7 +2220,7 @@ async def test_client_failed_initial_list_tools_cleans_up_connection(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_client_conflicting_initial_list_tools_cleans_up_connected_state(
+async def test_client_conflicting_initial_list_tools_skips_duplicate_and_connects(
     monkeypatch,
 ):
     _TestClientSession.list_tools_started = None
@@ -2231,26 +2231,18 @@ async def test_client_conflicting_initial_list_tools_cleans_up_connected_state(
     client = AgentMCPClient()
     client._tool_routing["existing"] = "already-connected"
 
-    with pytest.raises(ValueError, match="conflicts"):
-        await client._connect_transport(
-            "local",
-            _ReadyTransport(),
-            transport="stdio",
-            endpoint="server.py",
-            ticket_id="PERF-1",
-        )
+    # Duplicate cross-server tool names are skipped (first registration wins),
+    # not fatal; the connecting server still becomes available for its novel tools.
+    await client._connect_transport(
+        "local",
+        _ReadyTransport(),
+        transport="stdio",
+        endpoint="server.py",
+        ticket_id="PERF-1",
+    )
 
-    assert client._servers == {}
     assert client._tool_routing == {"existing": "already-connected"}
-    assert [event.lifecycle.state for event in client.audit_events] == [
-        LifecycleState.CONNECTING,
-        LifecycleState.REQUEST_SENT,
-        LifecycleState.RESPONSE_RECEIVED,
-        LifecycleState.CONNECTED,
-        LifecycleState.REQUEST_SENT,
-        LifecycleState.RESPONSE_RECEIVED,
-        LifecycleState.DISCONNECTED,
-    ]
+    assert "local" in client._servers
 
 
 @pytest.mark.asyncio

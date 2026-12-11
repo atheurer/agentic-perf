@@ -45,6 +45,7 @@ from agents.mcp_client import (
 from agents.requirement_catalog import REQUIREMENT_CLASSES, capability_catalog
 from agents.server_utils import (
     FORBIDDEN_REBOOT_HOSTS,
+    _controller_relative_path,
     _emit_context_audit_event,
     _public_context_result,
     build_crucible_context_gateway,
@@ -56,6 +57,7 @@ from agents.server_utils import (
     crucible_controller_root,
     fetch_ticket,
     is_self_host,
+    read_controller_file_ssh,
     read_skill_documents,
     ticket_controller_host,
     tool_progress,
@@ -2642,20 +2644,43 @@ async def get_runfile_schema(harness: str = "crucible") -> str:
 
 @mcp.tool()
 async def get_benchmark_params(benchmark: str, harness: str = "crucible") -> str:
-    """Get the parameter definitions for a specific benchmark. For Crucible, bootstrap harness/crucible, follow the benchmarks inventory read_action, then read skill://software/controller/harness/crucible/benchmark/<name> for a listed name."""
+    """Get the parameter definitions for a specific benchmark. For Crucible, this returns the installed benchmark's multiplex.json from the controller (validations for every allowed arg/val). If that file cannot be read, bootstrap harness/crucible, follow the benchmarks inventory read_action, then read skill://software/controller/harness/crucible/benchmark/<name> for a listed name."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
+        if not _CONTROLLER_NAME_RE.fullmatch(benchmark or ""):
+            return json.dumps(
+                {
+                    "found": False,
+                    "benchmark": benchmark,
+                    "harness": "crucible",
+                    "reason_code": "invalid_name",
+                    "message": "Invalid benchmark name.",
+                }
+            )
+        payload, reason = await _read_controller_multiplex(
+            [f"subprojects/benchmarks/{benchmark}/multiplex.json"]
+        )
+        if payload is not None:
+            logger.info(
+                "[benchmark] crucible benchmark params for %r served from the "
+                "controller multiplex.json",
+                benchmark,
+            )
+            return _multiplex_found_response("benchmark", benchmark, payload)
         return json.dumps(
             {
                 "found": False,
                 "benchmark": benchmark,
                 "harness": "crucible",
+                "reason_code": reason,
                 "message": (
-                    "Crucible benchmark metadata is controller-sourced context. "
-                    "Call get_skill_context(subject='harness/crucible', "
-                    "operation='bootstrap') and follow the benchmarks inventory read_action. "
-                    "For a listed name, read skill://software/controller/harness/crucible/benchmark/<name> "
+                    "Crucible benchmark metadata is controller-sourced context, "
+                    "and the installed multiplex.json could not be read "
+                    f"({reason}). Call get_skill_context(subject='harness/crucible', "
+                    "operation='bootstrap') and follow the benchmarks inventory "
+                    "read_action. For a listed name, read "
+                    "skill://software/controller/harness/crucible/benchmark/<name> "
                     "with the same subject for the benchmark description, "
                     "CDM/output metadata, and parameter_validation rules. Named "
                     "presets are not exposed; parameters that are omitted keep "
@@ -3483,19 +3508,419 @@ async def update_registry_from_run_id(
     )
 
 
+_CONTROLLER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MULTIPLEX_READ_BYTES = 256 * 1024
+_REMOTE_READ_DEFAULT_BYTES = 10000
+_REMOTE_READ_MAX_BYTES = 1 << 20
+# Structured verdicts from the confined controller reader (#1422), mapped to
+# stable reason codes. 20-27 mirror the reader's exit-code contract.
+_CONTROLLER_READ_REASONS = {
+    20: "controller_root_unavailable",
+    21: "controller_document_not_found",
+    22: "controller_path_outside_root",
+    23: "controller_path_is_directory",
+    24: "controller_path_not_file",
+    25: "controller_path_inaccessible",
+    26: "controller_read_failed",
+    27: "controller_path_excluded",
+}
+
+
+def _safe_int(value: object, default: int) -> int:
+    """int() that never raises: inf/nan/float overflow fall back to default."""
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _controller_relative_argument(path: str) -> str | None:
+    """Map a user-supplied controller path to a confined relative path.
+
+    Absolute paths must stay inside the installed Crucible root
+    (``CRUCIBLE_HOME``, default ``/opt/crucible``); relative paths are
+    taken relative to that root. Anything else is rejected.
+    """
+    value = str(path or "").strip()
+    if not value:
+        return None
+    root = crucible_controller_root().rstrip("/")
+    if not root:
+        # A root of "/" (or empty) would confine nothing; refuse everything.
+        return None
+    if value.startswith("/"):
+        if value != root and not value.startswith(root + "/"):
+            return None
+        value = value[len(root) :].lstrip("/")
+    return _controller_relative_path(value)
+
+
+def _controller_host_match(candidate: object, assigned: object) -> bool:
+    """Case-insensitive controller comparison, ignoring an FQDN's trailing dot."""
+
+    def normalize(value: object) -> str:
+        normalized = str(value or "").strip().lower()
+        if (
+            len(normalized) > 2
+            and normalized.startswith("[")
+            and normalized.endswith("]")
+        ):
+            normalized = normalized[1:-1]
+        return normalized.rstrip(".")
+
+    normalized_candidate = normalize(candidate)
+    return bool(normalized_candidate) and normalized_candidate == normalize(assigned)
+
+
+async def _read_controller_multiplex(
+    relative_candidates: list[str],
+) -> tuple[dict | None, str | None]:
+    """Read the first available multiplex.json under the installed root.
+
+    Host reads work without the controller MCP metadata service (#1422),
+    so this is the fallback when bootstrap advertises no selectors, or
+    when the metadata service answers without the parameter validations
+    the run-file needs (#1489). Returns ``(payload, None)`` on success,
+    otherwise ``(None, reason_code)``.
+    """
+    if _ssh is None:
+        return None, "ssh_unavailable"
+    assigned = _controller_host()
+    if not assigned:
+        return None, "controller_not_assigned"
+    root = crucible_controller_root()
+    last_reason = "controller_document_not_found"
+    for relative in relative_candidates:
+        checked = _controller_relative_path(relative)
+        if not checked:
+            # A rejected candidate is not evidence the others are; continue.
+            last_reason = "invalid_controller_path"
+            continue
+        # Read one byte past the cap so an over-limit file is distinguishable
+        # from a truncated-but-parseable one.
+        result = await read_controller_file_ssh(
+            _ssh,
+            assigned,
+            root,
+            checked,
+            max_bytes=_MULTIPLEX_READ_BYTES + 1,
+        )
+        if result.exit_code == 21:
+            last_reason = "controller_document_not_found"
+            continue
+        if result.exit_code != 0:
+            return (
+                None,
+                _CONTROLLER_READ_REASONS.get(
+                    result.exit_code, "controller_transport_error"
+                ),
+            )
+        raw = result.stdout or ""
+        if len(raw.encode("utf-8", errors="ignore")) > _MULTIPLEX_READ_BYTES:
+            return None, "controller_document_too_large"
+        try:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, RecursionError, ValueError):
+            # Consistent with the no-replacement contract: an unreadable or
+            # unparsable candidate is final; only a clean 21 advances.
+            return None, "controller_document_invalid"
+        if not isinstance(payload, dict):
+            return None, "controller_document_invalid"
+        return payload, None
+    return None, last_reason
+
+
+def _redact_payload_strings(value):
+    """Redact registered secrets inside every string leaf of a payload."""
+    if isinstance(value, str):
+        return _redact_ticket_text(value)
+    if isinstance(value, list):
+        return [_redact_payload_strings(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _redact_ticket_text(str(k)): _redact_payload_strings(v)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _flatten_multiplex_parameters(payload: dict) -> dict[str, dict[str, object]]:
+    """Invert multiplex's validator->args map into an arg->validator table.
+
+    The installed multiplex.json groups arguments by validator
+    (``validations[<name>].args``), so an agent has to invert the mapping
+    before it can answer "is this arg allowed, and what may its value be?".
+    Doing that here keeps the answer unambiguous and small.
+    """
+    parameters: dict[str, dict[str, object]] = {}
+    validations = payload.get("validations")
+    if not isinstance(validations, dict):
+        return parameters
+    for validator, spec in validations.items():
+        if not isinstance(spec, dict):
+            continue
+        args = spec.get("args")
+        if isinstance(args, str):
+            args = [args]
+        if not isinstance(args, list):
+            continue
+        for arg in args:
+            if not isinstance(arg, str) or not arg:
+                continue
+            entry = parameters.setdefault(arg, {})
+            entry.setdefault("validator", validator)
+            if "vals" in spec:
+                entry.setdefault("vals", spec["vals"])
+            if spec.get("description"):
+                entry.setdefault("description", spec["description"])
+
+    return dict(sorted(parameters.items()))
+
+
+def _flatten_multiplex_presets(payload: dict) -> dict[str, dict[str, object]]:
+    """Turn multiplex's preset entry lists into name->{arg: default} maps."""
+    presets: dict[str, dict[str, object]] = {}
+    raw = payload.get("presets")
+    if not isinstance(raw, dict):
+        return presets
+    for preset, entries in raw.items():
+        args: dict[str, object] = {}
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("arg"), str):
+                    args[entry["arg"]] = entry.get("vals")
+        elif isinstance(entries, dict):
+            args = dict(entries)
+        presets[preset] = args
+    return presets
+
+
+def _multiplex_found_response(key: str, name: str, payload: dict) -> str:
+    payload = _redact_payload_strings(payload)
+    parameters = _flatten_multiplex_parameters(payload)
+    return json.dumps(
+        {
+            "found": True,
+            key: name,
+            "harness": "crucible",
+            "source": "controller_multiplex",
+            "parameter_count": len(parameters),
+            "parameters": parameters,
+            "presets": _flatten_multiplex_presets(payload),
+            "multiplex": payload,
+            "message": (
+                "Parameter validations read from the controller's installed "
+                "multiplex.json and inverted into 'parameters': each entry maps "
+                "an allowed arg to its validator, 'vals', and description. "
+                "'vals' is either a regex string or an array of alternative "
+                "regex strings (any one must match). An arg that is absent "
+                "from 'parameters' is not a valid parameter. Omitting an arg "
+                "keeps that preset's default from 'presets'. When two "
+                "validators both list the same arg, the first validator wins "
+                "(deterministic first-wins by document order)."
+            ),
+        }
+    )
+
+
+@mcp.tool(name="read_controller_file", meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
+async def read_controller_file(
+    host: str,
+    remote_path: str,
+    max_bytes: int = _REMOTE_READ_DEFAULT_BYTES,
+) -> str:
+    """Read a text file from the ticket's Crucible controller.
+
+    Confined to the controller's installed Crucible root (``CRUCIBLE_HOME``,
+    default ``/opt/crucible``); paths outside it — absolute or via ``..`` —
+    are rejected, as are credential and VCS internals. Any installed file is
+    readable: benchmark and tool ``multiplex.json``/``rickshaw.json``/
+    ``workshop.json``, README and markdown documentation, controller and
+    benchmark config files, and the benchmark/tool scripts and source code
+    themselves. Prefer this over guessing when the MCP catalogue does not
+    expose what you need. Content is truncated to ``max_bytes`` (default 10000,
+    max 1 MiB); ``truncated`` is true when the file is strictly longer than
+    ``max_bytes`` (one extra byte is read to detect this) and ``size_bytes``
+    is the size of the returned content — after truncation and redaction —
+    not the remote file's size. Content is served as UTF-8 text; binary files
+    come back with replacement characters and byte accounting is approximate.
+    Content is redacted with the ticket-scoped redactor and the default
+    patterns; registered secrets are removed, unregistered ones are not
+    guaranteed to be.
+    """
+    await _require_tool_owner(_CRUCIBLE_TOOL_OWNER)
+    if _ssh is None:
+        return json.dumps(
+            {
+                "status": "unavailable",
+                "reason_code": "ssh_unavailable",
+                "message": "SSH to the controller is not available in this ticket.",
+            }
+        )
+    assigned = _controller_host()
+    if not assigned:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "controller_not_assigned",
+                "message": "The ticket has no controller assigned.",
+            }
+        )
+    if not _controller_host_match(host, assigned):
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "controller_mismatch",
+                "message": "host does not match the ticket-assigned controller.",
+            }
+        )
+    limit = _safe_int(max_bytes, _REMOTE_READ_DEFAULT_BYTES)
+    limit = max(1, min(limit, _REMOTE_READ_MAX_BYTES))
+    relative = _controller_relative_argument(remote_path)
+    if not relative:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "path_outside_controller_root",
+                "message": "remote_path must stay inside the installed Crucible root.",
+            }
+        )
+    # Read one byte past the cap to distinguish an exact-full file from a cut.
+    probe_limit = min(limit + 1, _REMOTE_READ_MAX_BYTES + 1)
+    result = await read_controller_file_ssh(
+        _ssh,
+        assigned,
+        crucible_controller_root(),
+        relative,
+        max_bytes=probe_limit,
+    )
+    if result.exit_code != 0:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason_code": _CONTROLLER_READ_REASONS.get(
+                    result.exit_code, "controller_transport_error"
+                ),
+                "path": relative,
+            }
+        )
+    raw = result.stdout or ""
+    raw_bytes = raw.encode("utf-8", errors="ignore")
+    truncated = len(raw_bytes) > limit
+    if truncated:
+        raw = raw_bytes[:limit].decode("utf-8", errors="ignore")
+        raw_bytes = raw.encode("utf-8", errors="ignore")
+    content = _redact_ticket_text(raw)
+    size_bytes = len(content.encode("utf-8", errors="ignore"))
+    return json.dumps(
+        {
+            "status": "ok",
+            "path": relative,
+            "truncated": truncated,
+            "size_bytes": size_bytes,
+            "content": content,
+        }
+    )
+
+
+@mcp.tool(meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
+async def crucible_service_probe(controller: str) -> str:
+    """Independently probe the assigned controller's Crucible MCP service.
+
+    Read-only: checks the TCP listener, the container state, and the
+    authenticated ``/health`` endpoint. Use this when the controller seems
+    unresponsive, to distinguish a service outage from a discovery or
+    metadata gap. Restarting the service is not possible from this tool;
+    execution-time remediation is handled automatically, otherwise contact
+    the operator.
+    """
+    await _require_tool_owner(_CRUCIBLE_TOOL_OWNER)
+    assigned = _controller_host()
+    if not assigned:
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "controller_not_assigned",
+                "message": "The ticket has no controller assigned.",
+            }
+        )
+    if not _controller_host_match(controller, assigned):
+        return json.dumps(
+            {
+                "status": "rejected",
+                "reason_code": "controller_mismatch",
+                "message": "controller does not match the ticket-assigned controller.",
+            }
+        )
+    context = await _controller_diagnostic_context()
+    if context is None:
+        return json.dumps(
+            {
+                "status": "unavailable",
+                "reason_code": "probe_unavailable",
+                "message": "The read-only service probe is not available for this ticket.",
+            }
+        )
+    probe, token, scheme, health_host, port, trust = context
+    try:
+        result = await probe.probe(
+            assigned,
+            health_host=health_host,
+            port=port,
+            token=token,
+            scheme=scheme,
+            trust=trust,
+        )
+        payload = json.dumps(result, sort_keys=True)
+    except Exception as exc:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason_code": "service_probe_failed",
+                "message": _redact_ticket_text(f"{type(exc).__name__}: {exc}")[:500],
+            }
+        )
+    return payload
+
+
 @mcp.tool()
 async def get_tool_params(tool: str, harness: str = "crucible") -> str:
-    """Get parameter definitions (multiplex.json) and metadata for a performance profiling tool (e.g. 'sysstat', 'procstat', 'ethtool', 'forkstat'). Returns presets (default arguments) and validations (regex patterns for allowed argument values) along with tool description and CDM metric info. Use this to construct valid 'tool-params' entries in the run-file."""
+    """Get parameter definitions (multiplex.json) for a performance profiling tool (e.g. 'sysstat', 'procstat', 'ethtool', 'forkstat', 'kernel'). For Crucible this returns the installed tool's multiplex.json from the controller: presets (default arguments) and validations (allowed arg names and regex patterns for their values). Use this to construct valid 'tool-params' entries — only emit args listed under 'validations' with vals matching their regex. If the file cannot be read, bootstrap harness/crucible and follow the tools inventory read_action instead."""
     await _ensure_init()
     harness_name = harness or "crucible"
     if harness_name == "crucible":
+        if not _CONTROLLER_NAME_RE.fullmatch(tool or ""):
+            return json.dumps(
+                {
+                    "found": False,
+                    "tool": tool,
+                    "harness": "crucible",
+                    "reason_code": "invalid_name",
+                    "message": "Invalid tool name.",
+                }
+            )
+        payload, reason = await _read_controller_multiplex(
+            [
+                f"subprojects/tools/{tool}/multiplex.json",
+                f"repos/https:github.com:perftool-incubator/tool-{tool}/multiplex.json",
+            ]
+        )
+        if payload is not None:
+            logger.info(
+                "[benchmark] crucible tool params for %r served from the "
+                "controller multiplex.json",
+                tool,
+            )
+            return _multiplex_found_response("tool", tool, payload)
         return json.dumps(
             {
                 "found": False,
                 "tool": tool,
                 "harness": "crucible",
+                "reason_code": reason,
                 "message": (
-                    "Crucible tool metadata is controller-sourced context. "
+                    "Crucible tool metadata is controller-sourced context, and "
+                    f"the installed multiplex.json could not be read ({reason}). "
                     "Call get_skill_context(subject='harness/crucible', "
                     "operation='bootstrap') and follow the tools inventory read_action. "
                     "For a listed name, read skill://software/controller/harness/crucible/tools/<name> "

@@ -360,8 +360,8 @@ class AgentMCPClient:
 
     Call any connect method once per server. list_tools() merges
     tools from all servers. call_tool() routes to the server that
-    provides the tool. Tool name conflicts across servers raise
-    ValueError at connect time.
+    provides the tool. Tool name conflicts across servers keep the
+    first registration and skip the duplicates with a warning.
     """
 
     def __init__(
@@ -857,8 +857,6 @@ class AgentMCPClient:
         self._record_boundary(conn, LifecycleState.CONNECTING)
         startup_terminal_recorded = False
         startup_cancellation_state = LifecycleState.CANCELLED
-        conflicting_tool: str | None = None
-        conflicting_server: str | None = None
         previous_task: asyncio.Task[None] | None = None
 
         def _cancellation_state(exc: asyncio.CancelledError) -> LifecycleState:
@@ -1109,49 +1107,65 @@ class AgentMCPClient:
                     outcome=OperationOutcome.SUCCESS,
                 )
                 seen_tools: set[str] = set()
+                accepted_tools: list = []
+                skipped_tools: list[tuple[str, str]] = []
                 for tool in result.tools:
                     if tool.name in seen_tools:
-                        conflicting_tool = tool.name
-                        conflicting_server = name
-                        break
+                        skipped_tools.append((tool.name, name))
+                        continue
                     seen_tools.add(tool.name)
                     existing_server = self._tool_routing.get(tool.name)
                     if existing_server is not None and not (
                         existing_server == name and tool.name in previous_routes
                     ):
-                        conflicting_tool = tool.name
-                        conflicting_server = existing_server
-                        break
-                if conflicting_tool is None:
-                    if previous is not None:
-                        if previous.connected:
-                            self._record_boundary(previous, LifecycleState.DISCONNECTED)
-                        previous.connected = False
-                        previous._shutdown.set()
-                        previous_task = previous._task
-                        if previous_task is not None and not previous_task.done():
-                            self._retiring_connection_tasks.add(previous_task)
-                            previous_task.add_done_callback(
-                                self._retiring_connection_tasks.discard
-                            )
-                            previous_task.cancel()
-                    self._servers[name] = conn
-                    self._tool_routing = {
-                        tool_name: server
-                        for tool_name, server in self._tool_routing.items()
-                        if server != name
-                    }
-                    self._tool_owners = {
-                        tool_name: owner
-                        for tool_name, owner in self._tool_owners.items()
-                        if self._tool_routing.get(tool_name) is not None
-                    }
-                    for tool in result.tools:
-                        self._tool_routing[tool.name] = name
-                        owner = self._tool_owner(name, tool)
-                        if owner is not None:
-                            self._tool_owners[tool.name] = owner
-                    conn._task = task
+                        skipped_tools.append((tool.name, existing_server))
+                        continue
+                    accepted_tools.append(tool)
+                if skipped_tools:
+                    # Two MCP servers may legitimately expose the same helper
+                    # (for example the Crucible service probe or a remote file
+                    # reader). Keep the first registration and skip the
+                    # duplicates instead of refusing the whole server, which
+                    # used to abort the agent at startup.
+                    logger.warning(
+                        "MCP server %s exposes tool names already provided by "
+                        "another server; keeping the existing registration and "
+                        "skipping duplicates: %s",
+                        name,
+                        ", ".join(
+                            f"{tool_name} (kept {server})"
+                            for tool_name, server in skipped_tools
+                        ),
+                    )
+                if previous is not None:
+                    if previous.connected:
+                        self._record_boundary(previous, LifecycleState.DISCONNECTED)
+                    previous.connected = False
+                    previous._shutdown.set()
+                    previous_task = previous._task
+                    if previous_task is not None and not previous_task.done():
+                        self._retiring_connection_tasks.add(previous_task)
+                        previous_task.add_done_callback(
+                            self._retiring_connection_tasks.discard
+                        )
+                        previous_task.cancel()
+                self._servers[name] = conn
+                self._tool_routing = {
+                    tool_name: server
+                    for tool_name, server in self._tool_routing.items()
+                    if server != name
+                }
+                self._tool_owners = {
+                    tool_name: owner
+                    for tool_name, owner in self._tool_owners.items()
+                    if self._tool_routing.get(tool_name) is not None
+                }
+                for tool in accepted_tools:
+                    self._tool_routing[tool.name] = name
+                    owner = self._tool_owner(name, tool)
+                    if owner is not None:
+                        self._tool_owners[tool.name] = owner
+                conn._task = task
         except asyncio.CancelledError as exc:
             cancellation_state = _cancellation_state(exc)
             self._record_boundary(
@@ -1232,20 +1246,12 @@ class AgentMCPClient:
             )
             await _cleanup_connection()
             raise
-        if conflicting_tool is not None:
-            await _cleanup_connection()
-            raise ValueError(
-                f"Tool {conflicting_tool!r} from server "
-                f"{name!r} conflicts with server "
-                f"{conflicting_server!r}"
-            )
-
         if previous_task is not None:
             await asyncio.shield(asyncio.gather(previous_task, return_exceptions=True))
         logger.info(
             "MCP client connected to %s (%d tools)",
             name,
-            len(result.tools),
+            len(accepted_tools),
         )
 
     async def list_tools(
@@ -1268,6 +1274,11 @@ class AgentMCPClient:
                 continue
             result = await session.list_tools()
             for t in result.tools:
+                # Skip tools this connection did not register (duplicates
+                # already provided by an earlier server); they must not be
+                # advertised twice or mutate ownership metadata.
+                if self._tool_routing.get(t.name) != conn.name:
+                    continue
                 owner_harness = self._tool_owner(conn.name, t)
                 if (
                     owner_harness is None

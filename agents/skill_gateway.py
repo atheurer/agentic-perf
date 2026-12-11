@@ -61,6 +61,15 @@ directories are not exposed; listing that source reports an unsupported
 capability. Relative reads and lists use from_ref plus path. The server checks
 whether from_ref is a file or directory: file origins use their parent directory,
 and directory origins use that directory.
+For a harness whose software source is installed on the controller, a bare
+path is itself a valid origin: pass
+path='subprojects/benchmarks/<benchmark>/multiplex.json' (relative to that
+installed root, or an absolute path inside it) with operation='read',
+operation='list' for a directory, or operation='search' with query. That exposes
+everything installed there - benchmark and tool multiplex.json, rickshaw.json
+and workshop.json, README and markdown documents, configuration files, and the
+benchmark and tool scripts and code themselves - not only documents returned by
+bootstrap.
 
 Search without from_ref searches every applicable source. A file origin searches
 its parent directory; a directory origin searches recursively inside that
@@ -2137,10 +2146,11 @@ async def _skill_context_list_search(
         raise SkillGatewayError(
             "page_too_small", "max_bytes must leave 512 bytes for the complete result."
         )
-    if operation == "list" and not cursor and (not ref and not from_ref):
+    if operation == "list" and not cursor and (not ref and not from_ref and not path):
         raise SkillGatewayError(
             "origin_required",
-            "List a returned directory ref or a directory relative to from_ref.",
+            "List a returned directory ref, a controller directory path, or a "
+            "directory relative to from_ref.",
         )
     if operation == "search" and ref:
         raise SkillGatewayError("invalid_search", "Use from_ref to scope a search.")
@@ -2170,19 +2180,24 @@ async def _skill_context_list_search(
     else:
         saved_binding = saved_state = None
         if operation == "list":
-            selected_sources = [
-                "controller"
-                if (ref or from_ref).startswith(_SOFTWARE_PREFIX)
-                else "project"
-                if (ref or from_ref).startswith(_PROJECT_PREFIX)
-                else "local"
-                if (ref or from_ref).startswith(_LOCAL_PREFIX)
-                else "upstream"
-                if (ref or from_ref).startswith(_UPSTREAM_PREFIX)
-                else "organization"
-                if is_organization_ref(ref or from_ref)
-                else ""
-            ]
+            if path and not (ref or from_ref) and subject == "harness/crucible":
+                # #1591: a bare controller directory path is a list origin.
+                selected_sources = ["controller"]
+            else:
+                origin_token = ref or from_ref
+                selected_sources = [
+                    "controller"
+                    if origin_token.startswith(_SOFTWARE_PREFIX)
+                    else "project"
+                    if origin_token.startswith(_PROJECT_PREFIX)
+                    else "local"
+                    if origin_token.startswith(_LOCAL_PREFIX)
+                    else "upstream"
+                    if origin_token.startswith(_UPSTREAM_PREFIX)
+                    else "organization"
+                    if is_organization_ref(origin_token)
+                    else ""
+                ]
         elif from_ref:
             selected_sources = [
                 "organization"
@@ -2201,7 +2216,9 @@ async def _skill_context_list_search(
             selected_sources = []
             if organization.get("status") in {"available", "unavailable"}:
                 selected_sources.append("organization")
-            if subject == "harness/crucible" and phase in {"benchmark", "review"}:
+            if subject == "harness/crucible" and (
+                phase in {"benchmark", "review"} or bool(path or ref or from_ref)
+            ):
                 controller_state = await _controller_install_state(ssh, controller_host)
                 selected_sources.append(_elect_software_source(controller_state))
             if subject in _LOCAL_SUBJECT_DIRS:
@@ -2350,7 +2367,9 @@ async def _skill_context_list_search(
                     )
                 )
             else:
-                controller_path = _software_path(ref, subject)
+                # #1591: a bare controller path is a first-class list target;
+                # a catalogue ref keeps working as before.
+                controller_path = _software_path(ref, subject) if ref else path
                 software = json.loads(
                     await controller_context_gateway(
                         ssh=ssh,
@@ -2702,6 +2721,7 @@ async def _skill_context_list_search(
                         phase=phase,
                         operation="search",
                         query=query,
+                        scope_path=path,
                     )
                 )
             if software.get("reason"):
@@ -2960,9 +2980,17 @@ async def skill_context_gateway(
                 )
             if cursor and not isinstance(cursor, str):
                 raise SkillGatewayError("invalid_cursor", "Cursor must be a string")
-            if path and not from_ref:
+            if (
+                path
+                and not from_ref
+                and not (
+                    subject == "harness/crucible" and phase in {"benchmark", "review"}
+                )
+            ):
                 raise SkillGatewayError(
-                    "invalid_origin", "Use from_ref with a relative list or search path"
+                    "invalid_origin",
+                    "Use from_ref with a relative list or search path, or a "
+                    "controller path for the Crucible harness",
                 )
             response_budget = max_bytes - max(0, response_overhead_bytes)
             if response_budget < 512:
@@ -3524,13 +3552,22 @@ async def skill_context_gateway(
                         ),
                     }
                 )
+            raw_path = ""
             if path:
-                if ref or not from_ref:
+                if ref:
                     raise SkillGatewayError(
-                        "invalid_document", "Use a software origin and relative pointer"
+                        "invalid_document",
+                        "Use either a document ref or a controller path, not both",
                     )
-                origin = _software_path(from_ref, subject)
-                relative = ""
+                if from_ref:
+                    origin = _software_path(from_ref, subject)
+                    relative = ""
+                else:
+                    # #1591: a bare controller path is a first-class read
+                    # target; the confined reader is the gatekeeper.
+                    origin = ""
+                    relative = ""
+                    raw_path = path
             else:
                 origin = ""
                 relative = _software_path(ref, subject)
@@ -3546,7 +3583,7 @@ async def skill_context_gateway(
                     subject=subject,
                     operation="read",
                     from_ref=origin,
-                    path=path if origin else relative,
+                    path=(path if origin else (raw_path or relative)),
                     max_bytes=max_bytes,
                     offset_bytes=offset_bytes,
                 )
