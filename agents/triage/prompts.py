@@ -387,13 +387,22 @@ Use these guidelines to decide whether to include an analyze step:
   The user wants fresh measurements.
 - **"Investigate why X regressed" / "Why is kernel boot time higher?"** →
   analyze-first plan. Query existing data before provisioning hardware.
-- **"Compare results from PERF-X and PERF-Y"** → data-only plan (analyze + review,
-  no hardware). Set reference_tickets in custom_fields.
+- **"Compare results from PERF-X and PERF-Y"** (Crucible archived evidence) →
+  data-only plan (analyze + review, no hardware). Set reference_tickets in
+  custom_fields. For other harnesses, references are context; keep the
+  benchmark-first plan unless the user explicitly asks for a data-only
+  comparison.
 - **Webhook-triggered anomaly** (ticket has anomaly_context) → the gathering_context
   agent handles dedup, then routes to analyze automatically. Triage should still
   generate a hybrid plan with analyze first.
-- **No external data tools available** → benchmark-first plan. Cannot analyze
-  without data sources.
+- **No external data tools available** → benchmark-first plan, UNLESS this is
+  a cross-ticket comparison with archived evidence ("Compare results from
+  PERF-X and PERF-Y") **and the ticket is a Crucible ticket whose evidence
+  lives in Crucible CDM**: then emit the data-only plan (analyze + review, no
+  hardware steps). The analysis step assesses ticket records; the review
+  step queries the archived CDM data. For non-Crucible harnesses,
+  reference_tickets are context only and never by themselves change the
+  benchmark-first plan.
 
 ### Data-only investigation (no hardware)
 

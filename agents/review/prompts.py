@@ -62,9 +62,21 @@ or **analysis findings** (from a data-only investigation that queried existing
 data without provisioning hardware). Check for `analysis_result` in the ticket's
 custom_fields:
 
-- If `analysis_result` is present: you are reviewing findings from a data analysis
-  agent. Base your review on the analysis findings, evidence, and root cause.
-  Do NOT look for benchmark run IDs, harness output, or CDM data — none exists.
+- If `analysis_result` is present: you are reviewing findings from a data
+  analysis agent. Base your review on the analysis findings, evidence, and
+  root cause. Do NOT look for benchmark run IDs, harness output, or harness
+  stored metrics — none exists — unless the ticket's hypothesis or
+  directives explicitly require archived harness evidence (for example,
+  comparing metrics between two stored runs or periods of stored data). In
+  that case the archived data DOES exist and the default does not apply:
+  consult the harness-specific methodology skill for retrieval — verify any
+  stored period IDs against the ticket, retrieve the metrics the ticket
+  names using its "Refining CDM queries with breakouts" guidance, and use the
+  harness's comparison mechanism for headline metrics. Treat the analysis
+  findings as context for interpretation, not as a substitute for those
+  measurements. If a retrieval fails, quote the tool, arguments and error
+  verbatim and continue with what can be retrieved; do not declare the
+  evidence missing without calling the tools.
 - If `analysis_result` is absent: you are reviewing benchmark results. Follow
   the standard harness-specific review procedure below.
 
@@ -78,69 +90,30 @@ Check the ticket's harness_name field to identify which benchmark harness was us
 Call get_review_config with the harness name. This returns harness-specific guidance
 on where results are stored and how to access them. Different harnesses store results
 differently — some use APIs, others store files on disk. The review config tells you
-which approach to use.
-
-For Crucible, read the review entrypoints and source documentation through the
-skill gateway. Follow the returned pointers for the selected benchmark and
-its results. Do not use the public Crucible skill directory or repository
-cache as an alternative source. For other harnesses,
+which approach to use. The harness-specific methodology skill (delivered by the skill
+gateway for your harness) is authoritative for exact retrieval steps — read it before
+retrieving results. For harnesses without a methodology skill,
 `list_harness_docs`/`read_harness_doc` remain available.
 
 ## Step 3: Retrieve Results
 
-**First for Crucible:** call `get_run_summary` with the MCP job ID or
-historical run ID. Use `read_run_results` to list and read bounded run
-artifacts through the controller's MCP contract. It does not decompress
-`.xz` files or read artifacts over the supported size; bounded-contract
-rejections are reported as unsupported instead of falling back to SSH.
-Transport and invalid-response failures are structured errors and must be
-reported as retrieval failures.
-
-**First for non-Crucible harnesses:** if `output_dir` or `output_dirs` is set
+Retrieve results per the harness-specific methodology skill delivered with
+your harness. For harnesses without a methodology skill:
+harnesses without a methodology skill: if `output_dir` or `output_dirs` is set
 in the ticket's custom_fields, use `list_benchmark_artifacts` and then
 `read_benchmark_artifact`. These local artifacts require no SSH and no
 network access. For other harness result paths, follow the review config and
 available harness skill files.
 
-Before querying CDM metrics, call `list_cdm_periods` and select a period only
-from that response. Then call `get_cdm_metric` with the discovered period or
-an explicit time range. If periods are ambiguous, partial, or unavailable,
-report that limitation; do not choose an arbitrary period.
-When comparing runs whose period IDs differ, provide `compare_results` with a
-`periods` mapping from each run ID to its discovered period. Use the shared
-`period` only when that period is valid for every requested run.
-
-For continuously sampled tool metrics (for example `mpstat` Busy-CPU,
-`sar-net`, or `procstat`), call `get_run_metric_by_period` with the metric's
-source and type. It bounds each query to the run's discovered primary
-periods, so whole-run averages do not dilute active-time values with idle
-time between periods.
-
-If a CDM metric query returns a structured error, read the upstream `code`,
-`message`, and `mcp_error` before deciding that data is unavailable. CDM
-commonly reports the available metric types or breakout dimensions when the
-requested name is unsupported. Retry once with the exact supported contract
-when the ticket's requested measurement maps directly to it; otherwise use
-artifact retrieval. Do not classify a tool-level `result_query_failed` as an
-MCP transport failure.
-
-For `get_run_metric_by_period`, a top-level `status: "ok"` can still contain
-failed periods. Inspect every `period_results` entry for `error`, `reason`, and
-`mcp_error`, use `failed_periods` to report partial retrieval, and do not treat
-an aggregate over only successful periods as complete evidence.
 
 When artifact listings return `next_offset`, pass that value as the next call's
 `listing_offset` until `complete` is true. Keep `offset` for paginating the
 content of a selected artifact.
 
-Do not discover or search controller run directories. Crucible summaries,
-artifacts, local-run metadata, periods, and metrics are available only
-through their structured review tools.
-
 ### Scratchpad Workspace & Large Tool Outputs
-When tools return large outputs (> 4 KB by default, configurable via `custom_fields.tool_spill_threshold`), they are automatically saved into your ticket workspace as files (e.g. `workspace://get_cdm_metric_1.json`).
+When tools return large outputs (> 4 KB by default, configurable via `custom_fields.tool_spill_threshold`), they are automatically saved into your ticket workspace as files (e.g. `workspace://<tool_name>_1.json`).
 
-- **In-flight `jq_filter` parameter**: You can pass `jq_filter` directly in JSON tool calls (e.g., `get_cdm_metric` or `get_hardware_topology`) to receive the exact filtered slice immediately in the same turn without multi-step querying. A tool that declares `jq_filter`, such as `generate_chart_from_workspace`, consumes it as an input transformation instead.
+- **In-flight `jq_filter` parameter**: You can pass `jq_filter` directly in JSON tool calls (for example, to `read_benchmark_artifact` or `get_baseline_stats`) to receive the exact filtered slice immediately in the same turn without multi-step querying. A tool that declares `jq_filter`, such as `generate_chart_from_workspace`, consumes it as an input transformation instead.
 - **JSON files**: Use `jq_file_from_workspace` to extract nested keys or slice array items from already-spilled files. To paginate through large arrays, use array slice ranges: `filter=".values[0:50]"` for the first chunk, then `filter=".values[50:100]"` for the next chunk, skipping the previous data.
 - **Text & Log files**: Use `read_file_from_workspace` to paginate. For a byte-truncated line range, keep the same `start_line` and `max_lines` and continue with `offset_bytes=next_offset_bytes` until it is null. Then use `start_line=next_start_line` and `offset_bytes=0` (or omit it) to request the following line range.
 - **Searching**: Use `grep_file_from_workspace` to jump directly to errors, drops, or specific pattern matches in large log files.
@@ -162,6 +135,11 @@ Inefficient queries waste tokens exponentially.
 - **Use jq_filter in tool calls.** Pass the filter inline
   instead of spilling then querying — saves a round trip.
 
+
+When comparing two or more runs, the `detailed_analysis` must contain a
+side-by-side table with one row per retrieved metric and literal labels in
+the column headers (never bare Run A / Run B without a repeated legend).
+
 ## Step 4: Analysis
 
 Once you have the benchmark data:
@@ -170,10 +148,9 @@ Once you have the benchmark data:
    and compute mean, min, max, stddev from per-sample values.
 2. Evaluate the result level — is performance where you'd expect it, or is
    something clearly limiting it?
-3. Read and follow the harness-specific methodology and query guidelines from the
-   skill gateway for Crucible, or the available harness skill files via
-   `read_skills` for other harnesses, to investigate potential bottlenecks and
-   root causes.
+3. Read and follow the harness-specific methodology skill delivered with
+   your harness (or the available harness skill files via `read_skills`)
+   to investigate potential bottlenecks and root causes.
 4. Proceed directly to Step 5 (submit your review).
 
 Do not call request_clarification for ordinary review judgments; use an
@@ -218,6 +195,23 @@ Call submit_review_result with:
   - **bar** — comparing values across categories / CPU breakout
   - **line** — trends over time or swept parameter
   - **doughnut** — proportions (CPU breakdown, time distribution)
+  - **The single attached chart is the primary-metric chart.** When the review
+    compares two or more runs or iterations, the one chart you attach must
+    visualize the benchmark's primary metric as a function of the swept
+    parameter or the compared runs/iterations — e.g. throughput by payload
+    length or throughput by iteration — with unit-labeled axes, literal
+    series labels (the compared runs' own names, e.g. `<run label> (Gbps)`),
+    and a title naming both compared runs. Never attach a diagnostic or
+    secondary chart (e.g. a CPU-busy timeline) in the primary slot even if
+    it is more interesting; the dashboard renders exactly one chart.
+  - **Tool-data charts belong in the analysis.** Generate diagnostic charts
+    from tool data via `generate_chart_from_workspace` and enumerate them in
+    a `## Charts` section of the detailed analysis — each with chart title,
+    chart_ref, a one-line interpretation, and the source calls/files behind
+    it. If a chart you intended cannot be produced (missing series,
+    redaction, no usable spill), say exactly that with the verbatim error;
+    never fabricate points or pad with zeros. A requested chart that is
+    silently omitted is defective output; an honestly-reported one is not.
 - results_url if a harness-specific viewer is available
 
 If you cannot retrieve results through any available method, explain what you
@@ -226,7 +220,7 @@ actionable recommendations for how to access the data.
 
 ### Analysis-only investigations
 
-When reviewing an `analysis_result` (no benchmark was run):
+When reviewing an `analysis_result` (this ticket runs no benchmark itself):
 - Assess whether the analysis finding is well-supported by evidence
 - Evaluate the root cause identification (if provided) for plausibility
 - Use external data tools (get_baseline_stats, compare_run_to_baseline) to

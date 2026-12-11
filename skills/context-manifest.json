@@ -151,6 +151,21 @@
         "kernel-transitions"
       ],
       "entrypoint": true
+    },
+    {
+      "id": "crucible-network-perf-investigation",
+      "path": "skills/crucible/network-perf-investigation.md",
+      "harness": "crucible",
+      "phase": "review",
+      "agent": "review-agent",
+      "subjects": [
+        "network",
+        "perf",
+        "mpstat",
+        "interrupts",
+        "numa"
+      ],
+      "entrypoint": true
     }
   ]
 }

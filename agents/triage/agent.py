@@ -1688,6 +1688,13 @@ class TriageAgent(AgentBase):
         cf = ticket.get("custom_fields", {})
         has_anomaly = bool(cf.get("anomaly_context"))
         ref_tickets = cf.get("reference_tickets", [])
+        harness = self._effective_harness(
+            cf.get("directives") or {}, getattr(self, "skill_provider", None)
+        )
+        # The archived-evidence data-only branch is Crucible-specific:
+        # CDM/compare_results custody exists only there. Non-Crucible
+        # reference_tickets are context, not a plan directive.
+        is_archived_crucible_comparison = bool(ref_tickets) and harness == "crucible"
 
         content += "\n## Data Analysis Capability\n\n"
         if has_data_tools:
@@ -1699,22 +1706,40 @@ class TriageAgent(AgentBase):
                 "hardware.\n"
             )
         else:
-            content += (
-                "External data tools are NOT available. Do NOT "
-                "include an `analyze` step — use the standard "
-                "benchmark-first plan.\n"
-            )
+            if is_archived_crucible_comparison:
+                content += (
+                    "External data tools are NOT available, but this "
+                    "Crucible ticket is a cross-ticket comparison with archived "
+                    "evidence. Emit the data-only plan (analyze + "
+                    "review, no hardware steps): the analysis step "
+                    "assesses ticket records, and the review step "
+                    "queries the archived CDM data. Do not add resource, "
+                    "provision, platform, or benchmark steps.\n"
+                )
+            else:
+                content += (
+                    "External data tools are NOT available. Do NOT "
+                    "include an `analyze` step — use the standard "
+                    "benchmark-first plan.\n"
+                )
         if has_anomaly:
             content += (
                 "\nThis ticket has anomaly_context (alert-triggered). "
                 "It will route through gathering_context for dedup "
                 "before reaching the execution plan.\n"
             )
-        if ref_tickets:
+        if is_archived_crucible_comparison:
             content += (
                 f"\nReference tickets provided: {ref_tickets}. "
                 "Include an analyze step for cross-ticket "
                 "comparison.\n"
+            )
+        elif ref_tickets:
+            content += (
+                f"\nReference tickets provided (context only): {ref_tickets}. "
+                "They do not change the plan; treat them as context and use "
+                "the standard benchmark-first plan unless the user explicitly "
+                "asked for a data-only comparison.\n"
             )
 
         # Surface existing directives so the LLM knows

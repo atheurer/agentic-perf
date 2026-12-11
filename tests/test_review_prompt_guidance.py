@@ -1,10 +1,19 @@
 """Regression checks for evidence and verdict instructions in review prompts."""
 
 import json
+from pathlib import Path
 
 import pytest
 
 from agents.review.prompts import REVIEW_SYSTEM_PROMPT
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CRUCIBLE_REVIEW_SKILL = REPO_ROOT / "skills" / "crucible" / "review-methodology.md"
+CONTEXT_MANIFEST = REPO_ROOT / "skills" / "context-manifest.json"
+
+
+def crucible_review_skill() -> str:
+    return " ".join(CRUCIBLE_REVIEW_SKILL.read_text().split())
 
 
 def test_inconclusive_remains_available_when_relevant_evidence_is_insufficient():
@@ -25,7 +34,7 @@ def test_valid_zeros_and_unexpected_patterns_are_still_reported_as_evidence():
 
 
 def test_crucible_review_requires_period_discovery_and_mcp_artifacts():
-    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+    prompt = crucible_review_skill()
 
     assert "call `get_run_summary` with the MCP job ID" in prompt
     assert "call `list_cdm_periods`" in prompt
@@ -36,8 +45,10 @@ def test_crucible_review_requires_period_discovery_and_mcp_artifacts():
     assert (
         "whole-run averages do not dilute active-time values with idle time" in prompt
     )
-    assert "pass that value as the next call's `listing_offset`" in prompt
-    assert "Keep `offset` for paginating the content" in prompt
+    # Artifact pagination guidance is harness-agnostic and stays in the global prompt.
+    global_prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+    assert "pass that value as the next call's `listing_offset`" in global_prompt
+    assert "Keep `offset` for paginating the content" in global_prompt
     assert "Do not discover or search controller run directories" in prompt
     assert "does not decompress `.xz` files" in prompt
     assert "cdm_api_requests" not in prompt
@@ -289,3 +300,186 @@ def test_review_bounds_analysis_finding_and_root_cause_context():
     assert finding.endswith("...[truncated]")
     assert len(root_line.removeprefix("**Root cause:** ")) <= 1000
     assert root_line.endswith("...[truncated]")
+
+
+def test_crucible_review_teaches_progressive_breakout_refinement():
+    prompt = crucible_review_skill()
+
+    assert "Refining CDM queries with breakouts" in prompt
+    assert "Start coarse" in prompt
+    assert "Break out by `hostname` to find the bottleneck host" in prompt
+    assert "per-CPU dimension to isolate the hot CPU" in prompt
+    assert "`remainingBreakouts`" in prompt
+    assert "`perf-record`" in prompt
+    assert "scope every subsequent CDM query to that host" in prompt
+    assert "compute each function's share of the spilled" in prompt
+    assert "compare_results` with an explicit `periods` mapping" in prompt
+    assert "deltas between unlike queries are meaningless" in prompt
+
+
+def test_crucible_review_tool_descriptions_teach_breakout_drilldown():
+    from agents.review.server import (
+        compare_results,
+        get_cdm_metric,
+        get_run_metric_by_period,
+    )
+
+    for tool in (get_cdm_metric, compare_results, get_run_metric_by_period):
+        doc = tool.__doc__ or ""
+        assert "hostname" in doc
+        assert "cpu" in doc
+
+    metric_doc = get_cdm_metric.__doc__ or ""
+    assert "remainingBreakouts" in metric_doc
+    assert "bottleneck host" in metric_doc
+    assert "num" in metric_doc
+    assert "`num`" in metric_doc or "num=" in metric_doc
+
+    compare_doc = compare_results.__doc__ or ""
+    assert "periods" in compare_doc
+    assert "bottleneck host" in compare_doc
+
+    period_doc = get_run_metric_by_period.__doc__ or ""
+    assert "['hostname']" in period_doc
+    assert "bottleneck host" in period_doc
+
+
+def test_analysis_result_branch_permits_ticket_demanded_cdm_retrieval():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+    skill = crucible_review_skill()
+
+    # The global prompt delegates harness-specific archived-evidence retrieval
+    # to the harness-specific methodology skill.
+    assert (
+        "unless the ticket's hypothesis or directives explicitly require archived"
+        in prompt
+    )
+    assert "consult the harness-specific methodology skill" in prompt
+    assert "do not declare the" in prompt
+    # The Crucible skill carries the retrieval protocol.
+    assert "call `list_cdm_periods` for each specified run" in skill
+    assert "call `get_run_summary` with the MCP job ID" in skill
+    assert "not as a substitute for those measurements" in skill
+
+
+def test_analysis_result_branch_still_defaults_to_no_cdm_for_ticket_data_reviews():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    # The exception is scoped: absent an explicit archived-CDM requirement,
+    # the analysis-review branch still forbids CDM retrieval.
+    assert "reviewing findings from a data analysis agent" in prompt
+    assert prompt.index("unless the ticket's hypothesis") > prompt.index(
+        "reviewing findings from a data analysis agent"
+    )
+    # The default remains: no harness-stored data unless explicitly required.
+    assert "none exists" in prompt
+
+
+def test_crucible_review_teaches_value_filtered_breakouts_and_table_output():
+    prompt = crucible_review_skill()
+
+    assert "value-filtered breakout syntax" in prompt
+    assert "cpu=192" in prompt
+    assert "`filter` argument is not a breakout filter" in prompt
+    assert "side-by-side table" in prompt
+    assert "Metric | <label 1> | <label 2> | Delta" in prompt
+    assert "RHEL 10.3 | RHEL 9.9" in prompt
+    assert "never a" in prompt
+    assert "turbostat (including IPC)" in prompt
+    assert "every perf-record metric type" in prompt
+
+
+def test_crucible_review_tool_docstrings_teach_value_filtered_breakouts():
+    from agents.review.server import compare_results, get_cdm_metric
+
+    metric_doc = " ".join((get_cdm_metric.__doc__ or "").split())
+    compare_doc = " ".join((compare_results.__doc__ or "").split())
+    assert "hostname=<host>" in metric_doc
+    assert "not a breakout filter" in metric_doc
+    assert "value-filtered breakouts" in compare_doc
+
+
+def test_crucible_review_teaches_perf_record_value_filtered_queries_and_redactor_trap():
+    prompt = crucible_review_skill()
+
+    assert '["hostname=<server>", "function", "cpu=192"]' in prompt
+    assert "bpf_fd_pass" in prompt
+    assert "do NOT report the profile as" in prompt
+    assert "[redacted]" in prompt
+    assert "0x…" in prompt
+
+
+def test_crucible_review_teaches_exact_name_redactor_bypass_and_normalization():
+    prompt = crucible_review_skill()
+
+    assert "function=<exact-name>" in prompt
+    assert "result_query_failed" in prompt
+    assert ".values | keys" in prompt
+    assert "Normalize rate-like second-order metrics" in prompt
+    assert "per-packet" in prompt
+
+
+def test_review_prompt_teaches_primary_metric_chart_and_charts_section():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+
+    assert "The single attached chart is the primary-metric chart." in prompt
+    assert "as a function of the swept parameter" in prompt
+    assert "Never attach a diagnostic or secondary chart" in prompt
+    assert "## Charts` section" in prompt
+    assert "one-line interpretation" in prompt
+    assert "never fabricate points" in prompt
+    assert "honestly-reported" in prompt
+
+
+def test_crucible_review_methodology_is_crucible_scoped_in_manifest():
+    import json as _json
+
+    manifest = _json.loads(CONTEXT_MANIFEST.read_text())
+    entries = [
+        e
+        for e in manifest["entries"]
+        if e["path"] == "skills/crucible/review-methodology.md"
+    ]
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["harness"] == "crucible"
+    agents = entry.get("agents", entry.get("agent"))
+    assert agents in ("review-agent", ["review-agent"])
+    assert entry.get("phase") == "review" or "review" in entry.get("phases", [])
+    assert entry.get("entrypoint") is True
+
+
+def test_network_perf_investigation_skill_is_crucible_scoped():
+    import json as _json
+
+    manifest = _json.loads(CONTEXT_MANIFEST.read_text())
+    entries = [
+        e
+        for e in manifest["entries"]
+        if e["path"] == "skills/crucible/network-perf-investigation.md"
+    ]
+    assert len(entries) == 1
+    assert entries[0]["harness"] == "crucible"
+    assert entries[0].get("phase") == "review"
+    assert (REPO_ROOT / entries[0]["path"]).is_file()
+
+
+def test_global_review_prompt_contains_no_crucible_only_tool_names():
+    prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
+    for tool in (
+        "get_cdm_metric",
+        "get_run_summary",
+        "list_cdm_periods",
+        "compare_results",
+        "get_run_metric_by_period",
+        "get_indexed_metric",
+    ):
+        assert tool not in prompt, f"global prompt leaks Crucible-only tool {tool}"
+
+
+def test_mpstat_breakout_uses_num_not_cpu():
+    prompt = crucible_review_skill()
+    assert "`num` for mpstat" in prompt
+    assert "num=192" in prompt
+    # The mpstat guidance must never instruct requesting `cpu` for mpstat
+    assert "mpstat silently aggregates" in prompt

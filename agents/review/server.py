@@ -59,6 +59,49 @@ logger = logging.getLogger(__name__)
 mcp = create_ticket_mcp("review-agent")
 
 
+def _registry_controller(ticket: dict[str, Any]) -> str | None:
+    """Return the unique app-registered controller host for a ticket.
+
+    Data-only tickets never receive a resource-assigned controller, but the
+    app-owned host registry can still name exactly one controller binding
+    (operator-anchored). When no assignment fields exist, use that registry
+    entry to identify the archived-CDM controller. Ambiguous, malformed, or
+    absent controller bindings yield ``None`` so resolution still fails
+    closed.
+    """
+    fields = ticket.get("custom_fields", {}) if isinstance(ticket, dict) else {}
+    if not isinstance(fields, dict):
+        return None
+    bindings = fields.get("host_bindings")
+    if not isinstance(bindings, dict):
+        return None
+    candidates: list[str] = []
+    for record in bindings.values():
+        if not isinstance(record, dict):
+            continue
+        roles = record.get("roles")
+        role_values = (
+            [str(role).casefold() for role in roles] if isinstance(roles, list) else []
+        )
+        single_role = record.get("role")
+        if isinstance(single_role, str):
+            role_values.append(single_role.casefold())
+        if "controller" not in role_values:
+            continue
+        host = record.get("ssh_host") or record.get("host")
+        if isinstance(host, str) and host.strip():
+            candidates.append(host.strip().rstrip("."))
+    unique = {candidate.casefold() for candidate in candidates}
+    if len(unique) != 1:
+        return None
+    return candidates[0]
+
+
+def _review_assigned_controller(ticket: dict[str, Any]) -> str | None:
+    """Assigned controller from allocation fields, else the registry entry."""
+    return ticket_controller_host(ticket) or _registry_controller(ticket)
+
+
 SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
 
 # Module-level globals — lazily initialized by _ensure_init()
@@ -102,7 +145,7 @@ async def _ensure_init():
             context,
             repo_cache,
         )
-        controller = ticket_controller_host(ticket)
+        controller = _review_assigned_controller(ticket)
         ticket_id = str(ticket.get("id") or os.environ.get("TICKET_ID", ""))
         if controller and ticket_id:
             _crucible_mcp = CrucibleMCPAdapter.from_config(
@@ -135,7 +178,7 @@ async def _ensure_cdm_init():
         provider = await build_skill_provider_async(skill_phase="review")
         _ticket = ticket
         _skill_provider = provider
-        controller = ticket_controller_host(ticket)
+        controller = _review_assigned_controller(ticket)
         ticket_id = str(ticket.get("id") or os.environ.get("TICKET_ID", ""))
         if controller and ticket_id:
             _crucible_mcp = CrucibleMCPAdapter.from_config(
@@ -171,7 +214,7 @@ async def get_skill_context(
         agent_name="review-agent",
         phase="review",
         ssh=_ssh,
-        controller_host=ticket_controller_host(_ticket),
+        controller_host=_review_assigned_controller(_ticket),
         mcp_adapter=_crucible_mcp,
         subject=subject,
         operation=operation,
@@ -244,7 +287,7 @@ async def _get_crucible_benchmark_context_tool(
         )
     return await controller_context_gateway(
         ssh=_ssh,
-        controller_host=ticket_controller_host(_ticket),
+        controller_host=_review_assigned_controller(_ticket),
         mcp_adapter=_crucible_mcp,
         install_root=crucible_controller_root(),
         ticket_id=os.environ.get("TICKET_ID", ""),
@@ -277,7 +320,7 @@ async def _legacy_get_crucible_benchmark_context(
         gateway_operation = "manifest" if operation == "list" else operation
         return await controller_context_gateway(
             ssh=_ssh,
-            controller_host=ticket_controller_host(_ticket),
+            controller_host=_review_assigned_controller(_ticket),
             mcp_adapter=_crucible_mcp,
             install_root=crucible_controller_root(),
             ticket_id=os.environ.get("TICKET_ID", ""),
@@ -550,7 +593,7 @@ async def _review_adapter(
                 "Current ticket state is unavailable; controller resolution failed closed.",
             )
 
-    assigned_controller = ticket_controller_host(_ticket)
+    assigned_controller = _review_assigned_controller(_ticket)
     if not ticket_id and not (_ticket or {}).get("id"):
         # Preserve direct in-process callers that have no ticket identity.
         # Authenticated agent sessions always carry a ticket ID and must use
@@ -995,7 +1038,7 @@ async def get_run_summary(
     wants_summary = "summary" in details
     wants_runfile = "runfile" in details
     ticket_id = str((_ticket or {}).get("id") or os.environ.get("TICKET_ID", ""))
-    runfile_controller = ticket_controller_host(_ticket) or controller
+    runfile_controller = _review_assigned_controller(_ticket) or controller
     result: dict[str, Any] = {"run_id": run_id}
     run_record: dict[str, Any] | None = None
     mcp_summary_error: BaseException | None = None
@@ -1243,7 +1286,22 @@ async def get_cdm_metric(
     filter: str = "",
     resolution: int = 1,
 ) -> str:
-    """Query one structured CDM metric after period discovery."""
+    """Query one structured CDM metric after period discovery.
+
+    Refine progressively instead of pulling everything at once: start with
+    no breakout to establish the headline value, then breakout by
+    ``hostname`` to isolate the bottleneck host (for a receive-side
+    bottleneck, the server), then the per-CPU dimension for that source
+    (``num`` for mpstat, ``cpu`` for procstat) to isolate the hot CPU on
+    that host. To pull one series, use the value-filtered breakout syntax
+    (for example ``["hostname=<host>", "num=192"]`` for mpstat); the
+    ``filter`` argument is not a breakout filter. Each response lists
+    ``remainingBreakouts``, the dimensions still available for
+    disaggregation; use it to choose the next refinement instead of
+    guessing. Keep source, type, aggregation, breakout, filter, and
+    period identical across runs you compare —
+    deltas between unlike queries are meaningless.
+    """
     await _ensure_cdm_init()
     adapter, error = await _review_adapter(controller, run_ids=run_id)
     if adapter is None or error is not None:
@@ -1336,7 +1394,18 @@ async def compare_results(
     breakout: list[str] | None = None,
     filter: str = "",
 ) -> str:
-    """Compare a period-scoped CDM metric across two or more historical runs."""
+    """Compare a period-scoped CDM metric across two or more historical runs.
+
+    Keep breakout, aggregation, and filter identical across runs — deltas
+    between unlike queries are meaningless. Refine breakouts the same way
+    as ``get_cdm_metric``: establish whole-run values first, then breakout
+    by ``hostname`` to scope to the bottleneck host (for a receive-side
+    bottleneck, the server), then by ``cpu`` to pin the hot CPU. Use
+    value-filtered breakouts (``["hostname=<host>", "cpu=192"]``) to
+    retrieve a single series. When the runs' period IDs differ, pass
+    ``periods`` mapping each run ID to its discovered period instead of
+    ``period``.
+    """
     await _ensure_cdm_init()
     adapter, error = await _review_adapter(controller, run_ids=run_ids)
     if adapter is None or error is not None:
@@ -1646,6 +1715,12 @@ async def get_run_metric_by_period(
     The caller supplies only source/type (e.g. source='mpstat',
     type='Busy-CPU') and an optional breakout (e.g. ['cpu']); the tool does all
     period time math. Crucible only.
+
+    Refine breakouts to the part of the system under investigation: query
+    without a breakout first, then breakout ['hostname'] to scope to the
+    bottleneck host (for a receive-side bottleneck, the server), then
+    ['hostname', 'cpu'] or ['cpu'] to isolate the hot CPU once identified.
+    Keep breakout and filter identical across runs you compare.
     """
     if not run_id or not source or not type:
         return json.dumps(

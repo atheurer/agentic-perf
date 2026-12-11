@@ -255,3 +255,48 @@ class TestExtractTicketReferences:
     def test_embedded_in_url(self):
         text = "See https://example.com/tickets/PERF-0D71DDDE for details"
         assert extract_ticket_references(text) == ["PERF-0D71DDDE"]
+
+
+def test_triage_prefers_data_only_plan_over_benchmark_first_for_cross_ticket():
+    """Cross-ticket comparison with no external tools: analyze+review plan."""
+    from unittest.mock import MagicMock
+
+    from agents.triage.agent import TriageAgent
+
+    agent = TriageAgent.__new__(TriageAgent)
+    agent.llm_provider = MagicMock(spec=LLMProvider)
+    agent.state_store_url = "http://state-store.test"
+    agent.skill_provider = None
+    agent._event_bus = None
+    agent._has_external_data_tools = lambda: False
+
+    ticket = {
+        "id": "PERF-00000001",
+        "summary": "Compare results from PERF-11111111 and PERF-22222222",
+        "description": "Compare the archived runs.",
+        "custom_fields": {
+            "reference_tickets": ["PERF-11111111", "PERF-22222222"],
+            "directives": {"harness": "crucible"},
+        },
+    }
+    content = agent._build_messages(ticket)[0]["content"]
+    assert "cross-ticket comparison with archived" in content
+    assert "Emit the data-only plan (analyze + " in content
+    assert "Do not add resource, " in content
+    assert "benchmark-first plan.\n" not in content
+
+    ticket_without_refs = dict(ticket)
+    ticket_without_refs["custom_fields"] = {}
+    content = agent._build_messages(ticket_without_refs)[0]["content"]
+    assert "Do NOT " in content
+    assert "benchmark-first plan." in content
+
+    # Non-Crucible tickets: reference_tickets are context, not a plan directive.
+    ticket_non_crucible = dict(ticket)
+    ticket_non_crucible["custom_fields"] = {
+        "reference_tickets": ["PERF-11111111", "PERF-22222222"],
+        "directives": {"harness": "boot-time"},
+    }
+    content = agent._build_messages(ticket_non_crucible)[0]["content"]
+    assert "context only" in content
+    assert "Emit the data-only plan" not in content
