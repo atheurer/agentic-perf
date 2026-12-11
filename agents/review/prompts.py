@@ -62,20 +62,21 @@ or **analysis findings** (from a data-only investigation that queried existing
 data without provisioning hardware). Check for `analysis_result` in the ticket's
 custom_fields:
 
-- If `analysis_result` is present: you are reviewing findings from a data analysis
-  agent. Base your review on the analysis findings, evidence, and root cause.
-  Do NOT look for benchmark run IDs, harness output, or CDM data — none exists —
-  unless the ticket's hypothesis or directives explicitly require archived
-  Crucible CDM evidence (for example, comparing metrics between two stored runs
-  or periods). In that case the CDM data DOES exist and the default does not
-  apply: call `list_cdm_periods` for each specified run, verify the period IDs
-  against the ticket, then retrieve the metrics the ticket names — refining
-  breakouts per "Refining CDM queries with breakouts" in Step 3 — and use
-  `compare_results` with an explicit `periods` mapping for the headline
-  metrics. Treat the analysis findings as context for interpretation, not as a
-  substitute for those measurements. If a CDM retrieval fails, quote the tool,
-  arguments and error verbatim and continue with what can be retrieved; do not
-  declare the evidence missing without calling the tools.
+- If `analysis_result` is present: you are reviewing findings from a data
+  analysis agent. Base your review on the analysis findings, evidence, and
+  root cause. Do NOT look for benchmark run IDs, harness output, or harness
+  stored metrics — none exists — unless the ticket's hypothesis or
+  directives explicitly require archived harness evidence (for example,
+  comparing metrics between two stored runs or periods of stored data). In
+  that case the archived data DOES exist and the default does not apply:
+  consult the harness-specific methodology skill for retrieval — verify any
+  stored period IDs against the ticket, retrieve the metrics the ticket
+  names using its progressive breakout refinement guidance, and use the
+  harness's comparison mechanism for headline metrics. Treat the analysis
+  findings as context for interpretation, not as a substitute for those
+  measurements. If a retrieval fails, quote the tool, arguments and error
+  verbatim and continue with what can be retrieved; do not declare the
+  evidence missing without calling the tools.
 - If `analysis_result` is absent: you are reviewing benchmark results. Follow
   the standard harness-specific review procedure below.
 
@@ -89,177 +90,25 @@ Check the ticket's harness_name field to identify which benchmark harness was us
 Call get_review_config with the harness name. This returns harness-specific guidance
 on where results are stored and how to access them. Different harnesses store results
 differently — some use APIs, others store files on disk. The review config tells you
-which approach to use.
-
-For Crucible, read the review entrypoints and source documentation through the
-skill gateway. Follow the returned pointers for the selected benchmark and
-its results. Do not use the public Crucible skill directory or repository
-cache as an alternative source. For other harnesses,
+which approach to use. The harness-specific methodology skill (delivered by the skill
+gateway for your harness) is authoritative for exact retrieval steps — read it before
+retrieving results. For harnesses without a methodology skill,
 `list_harness_docs`/`read_harness_doc` remain available.
 
 ## Step 3: Retrieve Results
 
-**First for Crucible:** call `get_run_summary` with the MCP job ID or
-historical run ID. Use `read_run_results` to list and read bounded run
-artifacts through the controller's MCP contract. It does not decompress
-`.xz` files or read artifacts over the supported size; bounded-contract
-rejections are reported as unsupported instead of falling back to SSH.
-Transport and invalid-response failures are structured errors and must be
-reported as retrieval failures.
-
-**First for non-Crucible harnesses:** if `output_dir` or `output_dirs` is set
+Retrieve results per the harness-specific methodology skill delivered with
+your harness. For harnesses without a methodology skill:
+**Non-Crucible harnesses:** if `output_dir` or `output_dirs` is set
 in the ticket's custom_fields, use `list_benchmark_artifacts` and then
 `read_benchmark_artifact`. These local artifacts require no SSH and no
 network access. For other harness result paths, follow the review config and
 available harness skill files.
 
-Before querying CDM metrics, call `list_cdm_periods` and select a period only
-from that response. Then call `get_cdm_metric` with the discovered period or
-an explicit time range. If periods are ambiguous, partial, or unavailable,
-report that limitation; do not choose an arbitrary period.
-When comparing runs whose period IDs differ, provide `compare_results` with a
-`periods` mapping from each run ID to its discovered period. Use the shared
-`period` only when that period is valid for every requested run.
-
-For continuously sampled tool metrics (for example `mpstat` Busy-CPU,
-`sar-net`, or `procstat`), call `get_run_metric_by_period` with the metric's
-source and type. It bounds each query to the run's discovered primary
-periods, so whole-run averages do not dilute active-time values with idle
-time between periods.
-
-If a CDM metric query returns a structured error, read the upstream `code`,
-`message`, and `mcp_error` before deciding that data is unavailable. CDM
-commonly reports the available metric types or breakout dimensions when the
-requested name is unsupported. Retry once with the exact supported contract
-when the ticket's requested measurement maps directly to it; otherwise use
-artifact retrieval. Do not classify a tool-level `result_query_failed` as an
-MCP transport failure.
-
-For `get_run_metric_by_period`, a top-level `status: "ok"` can still contain
-failed periods. Inspect every `period_results` entry for `error`, `reason`, and
-`mcp_error`, use `failed_periods` to report partial retrieval, and do not treat
-an aggregate over only successful periods as complete evidence.
-
-### Refining CDM queries with breakouts
-
-Treat breakouts as drill-down layers, not optional extras. Establish the
-coarse answer first, then use each breakout to cut the data down to the
-part that actually matters — refining narrows both the noise and the
-result size.
-
-1. **Start coarse.** Query the metric for the whole run with no breakout
-   (or a minimal one) to establish the headline value before decomposing
-   anything.
-2. **Break out by `hostname` to find the bottleneck host.** Split the
-   metric by `hostname` and identify which host carries the load. For a
-   receive-side bottleneck this is the server: once the data names it,
-   scope every subsequent CDM query to that host instead of collecting
-   whole-fleet series.
-3. **Break out by `cpu` to isolate the hot CPU.** On the bottleneck
-   host, split the metric by `cpu`. A single-queue workload concentrates
-   on one CPU — for example, every packet interrupt and the iperf3
-   receiver pinned to CPU 192 — and the `cpu` breakout turns a
-   whole-host average into the real per-CPU picture. To pull a single
-   series, use the value-filtered breakout syntax
-   (`["hostname=<server>", "cpu=192"]`) — CDM returns just the matching
-   series. The `filter` argument is not a breakout filter; do not rely
-   on it for this.
-4. **Drill into profiles by function.** For `perf-record`, pull one
-   series per function on the hot host with the value-filtered breakout
-   (`["hostname=<server>", "function", "cpu=192"]`) and rank client-side:
-   expect the response to spill to the ticket workspace; use
-   `jq_file_from_workspace` to sort `.values` entries by value descending,
-   take the top 30, and compute each function's share of the spilled
-   total. Compare the top functions between runs — that is what separates
-   "the stack changed" from "the same stack at different load". Do the
-   same for every `perf-record` type the archive indexes (discover them
-   from the type-listing error).
-
-   **Known failure mode — the MCP redactor false positive.** The CDM
-   API returns the data, but the MCP `get_indexed_metric` response runs
-   through a credential redactor that flags any breakout label containing
-   a substring like `pass` (known trigger: the innocent kernel symbol
-   `bpf_fd_pass`). One flagged label redacts *every* value in the
-   response dict to `[redacted]`, and the agent cannot recover the data
-   through the tool. If you see `[redacted]` strings in tool output:
-   - do NOT report the profile as "missing" or "unavailable" — the
-     archive has it; the values were redacted in transit;
-   - quote the `[redacted]` values verbatim in your report;
-   - fall back to aggregate levels that do not include the offending
-     function breakout (`["hostname=<server>", "cpu=192"]` per type),
-     which are unredacted;
-   - say explicitly that function-level data was redacted in transit and
-     name the likely trigger (a `*_pass`-shaped symbol).
-
-   **Exact-name bypass — try this before falling back to aggregates.**
-   The label *keys* in the spilled multi-label response are still
-   readable: `jq_file_from_workspace` with `.values | keys` enumerates
-   every function series that was indexed (including the newer-OS run's). Re-query
-   the function breakout one exact name per call
-   (`["hostname=<server>", "function=<exact-name>", "cpu=192"]`, or
-   through `compare_results` with the same exact-name breakout). A
-   single-label (or few-label) response contains no redactor trigger,
-   so the per-function values come back numeric — this is a read of
-   the same archive data, not fabricated data. Do NOT use regex
-   breakouts (`function=r/…/`): CDM rejects them with
-   `result_query_failed`. If an exact-name call returns `[redacted]`,
-   quote it and move on. Function names in the two runs may differ
-   (renamed/inlined symbols); match like-for-like and report names that
-   exist in only one run rather than assuming absence from a zero.
-
-   **Normalize rate-like second-order metrics before judging them.**
-   Absolute counts of instructions, cycles, branch misses, and cache
-   misses scale with traffic. When the two runs moved different packet
-   rates, first compare the *per-second* rates, then divide per-packet
-   (or per Gbps of the primary metric) using the primary metric's
-   packet rate or byte rate — for example cache-misses per received
-   packet, or branch-misses per 1k branch instructions. A metric that
-   looks 92% worse absolutely can be far smaller (or zero) per packet;
-   say which scope each number is in. The receive-side primary metric
-   for throughput comparisons is the benchmark's received packets/s
-   (or rx-pps), and per-packet arithmetic keeps unlike traffic loads
-   comparable.
-   Note the archive may also contain unsymbolized `0x…` offsets beside
-   symbolized names; report offsets as offsets, not as functions, and
-   say which fraction of the top entries they are.
-5. **Read `remainingBreakouts`.** Every CDM response lists the
-   dimensions not yet applied. Use it to pick the next refinement
-   instead of guessing which breakout the metric supports.
-6. **Treat error responses as the catalogue.** When a query names an
-   unsupported type or breakout, the error reports the supported names
-   and dimensions for that run — record and use them.
-
-Refine one layer at a time, and keep every compared query identical in
-source, type, aggregation, breakout, filter, and period scope — deltas
-between unlike queries are meaningless. Use `compare_results` with an
-explicit `periods` mapping for headline metrics. With one sample per
-run, report single values and say so; do not invent variance.
-
-**Comparison output must include a side-by-side table with literal labels.**
-Whenever the review compares two or more runs, the `detailed_analysis` must
-contain a markdown table with one row per retrieved metric
-(`Metric | <label 1> | <label 2> | Delta`) before any prose. Use short
-literal labels for the compared runs as column headers — e.g.
-`RHEL 10.3 | RHEL 9.9` (or `10.3 | 9.9` when space is tight) — never a
-bare `Run A`/`Run B` when the literal labels fit a cell. A/B is acceptable
-only when the alternative descriptions are unwieldy for a table cell; in
-that case open the report with `Legend: A = <label> (run <id>), B = <label>
-(run <id>)` AND repeat that one-line legend directly above every table.
-Single-letter operands (`A vs B`, `A/B`) without that legend are defective.
-If the reader has to hunt for which OS is which, the report is defective.
-Every number in the table must come from an actual CDM tool call listed in
-the report. Include every source you queried — benchmark, NIC, interrupts,
-softirqs/polls, CPU modes, turbostat (including IPC), and every perf-record
-metric type the archive exposes — so the table is the complete picture, not
-a selection.
 
 When artifact listings return `next_offset`, pass that value as the next call's
 `listing_offset` until `complete` is true. Keep `offset` for paginating the
 content of a selected artifact.
-
-Do not discover or search controller run directories. Crucible summaries,
-artifacts, local-run metadata, periods, and metrics are available only
-through their structured review tools.
 
 ### Scratchpad Workspace & Large Tool Outputs
 When tools return large outputs (> 4 KB by default, configurable via `custom_fields.tool_spill_threshold`), they are automatically saved into your ticket workspace as files (e.g. `workspace://get_cdm_metric_1.json`).
@@ -286,6 +135,11 @@ Inefficient queries waste tokens exponentially.
 - **Use jq_filter in tool calls.** Pass the filter inline
   instead of spilling then querying — saves a round trip.
 
+
+When comparing two or more runs, the `detailed_analysis` must contain a
+side-by-side table with one row per retrieved metric and literal labels in
+the column headers (never bare Run A / Run B without a repeated legend).
+
 ## Step 4: Analysis
 
 Once you have the benchmark data:
@@ -294,10 +148,9 @@ Once you have the benchmark data:
    and compute mean, min, max, stddev from per-sample values.
 2. Evaluate the result level — is performance where you'd expect it, or is
    something clearly limiting it?
-3. Read and follow the harness-specific methodology and query guidelines from the
-   skill gateway for Crucible, or the available harness skill files via
-   `read_skills` for other harnesses, to investigate potential bottlenecks and
-   root causes.
+3. Read and follow the harness-specific methodology skill delivered with
+   your harness (or the available harness skill files via `read_skills`)
+   to investigate potential bottlenecks and root causes.
 4. Proceed directly to Step 5 (submit your review).
 
 Do not call request_clarification for ordinary review judgments; use an
@@ -347,7 +200,7 @@ Call submit_review_result with:
     visualize the benchmark's primary metric as a function of the swept
     parameter or the compared runs/iterations — e.g. throughput by payload
     length or throughput by iteration — with unit-labeled axes, literal
-    series labels (the compared runs' own names, e.g. `RHEL 10.3 (Gbps)`),
+    series labels (the compared runs' own names, e.g. `<run label> (Gbps)`),
     and a title naming both compared runs. Never attach a diagnostic or
     secondary chart (e.g. a CPU-busy timeline) in the primary slot even if
     it is more interesting; the dashboard renders exactly one chart.
