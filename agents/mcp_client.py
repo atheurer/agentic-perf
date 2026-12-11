@@ -1274,6 +1274,11 @@ class AgentMCPClient:
                 continue
             result = await session.list_tools()
             for t in result.tools:
+                # Skip tools this connection did not register (duplicates
+                # already provided by an earlier server); they must not be
+                # advertised twice or mutate ownership metadata.
+                if self._tool_routing.get(t.name) != conn.name:
+                    continue
                 owner_harness = self._tool_owner(conn.name, t)
                 if (
                     owner_harness is None

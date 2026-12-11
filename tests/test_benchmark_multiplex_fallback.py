@@ -286,6 +286,59 @@ async def test_get_benchmark_params_flattens_validations(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_get_benchmark_params_flatten_edge_cases(monkeypatch):
+    """Edge cases in the validation->parameter inversion."""
+    multiplex = {
+        "presets": {
+            "basic": [{"arg": "time", "vals": ["60"]}],
+            "odd": [{"arg": "threads"}],
+            "dictform": {"bitrate": "1G", "length": 16},
+        },
+        "validations": {
+            # string args (not list) are accepted
+            "scalar": {"args": "time", "vals": "^60$"},
+            # array vals are preserved as alternatives
+            "arr": {"args": ["length"], "vals": ["^16$", "^64$"]},
+            # first validator wins on duplicate args (document order)
+            "first": {"args": ["gso"], "vals": "^true$"},
+            "second": {"args": ["gso"], "vals": "^(true|false)$"},
+            # args entries that are not strings are skipped
+            "junk": {"args": [123, None], "vals": "^x$"},
+            # missing vals is fine
+            "novals": {"args": ["fanout"]},
+        },
+    }
+    ssh = _ssh_for(
+        {
+            "subprojects/benchmarks/iperf/multiplex.json": SSHResult(
+                exit_code=0, stdout=json.dumps(multiplex), stderr=""
+            )
+        }
+    )
+    _wire(monkeypatch, ssh)
+    result = json.loads(
+        await srv.get_benchmark_params(benchmark="iperf", harness="crucible")
+    )
+    params = result["parameters"]
+    assert params["time"] == {"validator": "scalar", "vals": "^60$"}
+    assert params["length"]["vals"] == ["^16$", "^64$"]
+    # first-wins on duplicate arg across validators
+    assert params["gso"]["validator"] == "first"
+    assert params["gso"]["vals"] == "^true$"
+    # junk args skipped, no crash
+    assert "123" not in params
+    # missing vals -> no vals key, still present
+    assert params["fanout"]["validator"] == "novals"
+    assert "vals" not in params["fanout"]
+    # presets: list form with missing vals -> None; dict form preserved
+    assert result["presets"]["odd"] == {"threads": None}
+    assert result["presets"]["dictform"] == {"bitrate": "1G", "length": 16}
+    # message documents the alternatives-array and first-wins contract
+    assert "alternative regex" in result["message"]
+    assert "first validator wins" in result["message"]
+
+
+@pytest.mark.asyncio
 async def test_get_benchmark_params_rejects_traversal_name(monkeypatch):
     ssh = _ssh_for({})
     _wire(monkeypatch, ssh)

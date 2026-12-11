@@ -165,7 +165,42 @@ def _default_connect_params() -> _ConnectParams:
     )
 
 
-def test_connect_params_repr_hides_argument_values():
+@pytest.mark.asyncio
+async def test_list_tools_drops_skipped_duplicates_and_preserves_owner_metadata():
+    """Duplicate tool from a second server is not advertised twice and
+    cannot overwrite routing/ownership of the winning registration."""
+    client, conn_a = _make_connected_client("server-a", tools=["dup", "novel-a"])
+    session_b = _FakeSession(tools=[_make_tool("dup"), _make_tool("novel-b")])
+    conn_b = _ServerConnection(
+        name="server-b",
+        session=session_b,
+        transport="stdio",
+        endpoint="test-cmd-b",
+        ticket_id="PERF-TEST",
+        agent_id="test-agent",
+        connected=True,
+        _connect_params=None,
+    )
+    client._servers["server-b"] = conn_b
+    # first-wins routing established at connect time
+    client._tool_routing = {
+        "dup": "server-a",
+        "novel-a": "server-a",
+        "novel-b": "server-b",
+    }
+
+    tools = await client.list_tools()
+    names = [t.name for t in tools]
+    assert sorted(names) == ["dup", "novel-a", "novel-b"]
+    assert names.count("dup") == 1
+    # ownership metadata still reflects the winning registration
+    assert client._tool_routing["dup"] == "server-a"
+
+    # calls route to the winning server
+    await client.call_tool("dup", {}, trace_context=None)
+    assert conn_a.session.call_count == 1
+    assert session_b.call_count == 0
+
     params = _ConnectParams(
         command="mcp-server",
         args=["--api-token", "credential-value"],

@@ -3673,6 +3673,7 @@ def _flatten_multiplex_parameters(payload: dict) -> dict[str, dict[str, object]]
                 entry.setdefault("vals", spec["vals"])
             if spec.get("description"):
                 entry.setdefault("description", spec["description"])
+
     return dict(sorted(parameters.items()))
 
 
@@ -3710,11 +3711,13 @@ def _multiplex_found_response(key: str, name: str, payload: dict) -> str:
             "message": (
                 "Parameter validations read from the controller's installed "
                 "multiplex.json and inverted into 'parameters': each entry maps "
-                "an allowed arg to its validator, 'vals' regex, and description. "
-                "Emit only args present in 'parameters', with values matching "
-                "their 'vals' regex; an arg that is absent is not a valid "
-                "parameter. Omitting an arg keeps that preset's default from "
-                "'presets'."
+                "an allowed arg to its validator, 'vals', and description. "
+                "'vals' is either a regex string or an array of alternative "
+                "regex strings (any one must match). An arg that is absent "
+                "from 'parameters' is not a valid parameter. Omitting an arg "
+                "keeps that preset's default from 'presets'. When two "
+                "validators both list the same arg, the first validator wins "
+                "(deterministic first-wins by document order)."
             ),
         }
     )

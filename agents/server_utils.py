@@ -1308,8 +1308,9 @@ async def _search_controller_files_ssh(
     )
     body = (
         '[ -d "$candidate" ] || exit 23\n'
-        "LC_ALL=C grep -rIl --exclude-dir=.git --binary-files=without-match -e "
-        f'{shlex.quote(query)} -- "$candidate" | head -n {int(max_matches)}'
+        'cd "$candidate" && LC_ALL=C grep -rIl --exclude-dir=.git '
+        "--binary-files=without-match -e "
+        f"{shlex.quote(query)} -- . | head -n {int(max_matches)}"
     )
     result = await ssh.run(
         host, _controller_ssh_script(install_root, target, body), timeout=60
@@ -2069,6 +2070,12 @@ async def controller_context_gateway(
                         resolved_relative = candidate
                     break
         content = result.stdout
+        try:
+            from providers.redaction import get_shared_redactor
+
+            content = get_shared_redactor().redact_string(ticket_id, content)
+        except Exception:
+            content = "[REDACTED:redaction_unavailable]"
         provenance = {**base_provenance, "resolved_path": resolved_relative}
         saved = manager.save_source_snapshot(
             "controller", provenance, {relative: content}
@@ -2311,11 +2318,17 @@ async def controller_context_gateway(
                         )
                 else:
                     entries = []
-                    root_prefix = install_root.rstrip("/") + "/"
+                    scope = (checked_scope or "").strip("/")
+                    raw_hits = 0
                     for line in (searched.stdout or "").splitlines():
                         match_path = line.strip()
-                        if match_path.startswith(root_prefix):
-                            match_path = match_path[len(root_prefix) :]
+                        if match_path.startswith("./"):
+                            match_path = match_path[2:]
+                        if not match_path:
+                            continue
+                        raw_hits += 1
+                        if scope:
+                            match_path = f"{scope}/{match_path}"
                         match_ref = _controller_relative_path(match_path)
                         if not match_ref:
                             continue
@@ -2327,6 +2340,19 @@ async def controller_context_gateway(
                                 "type": "file",
                                 "size_bytes": None,
                             }
+                        )
+                    if raw_hits and not entries:
+                        return failure(
+                            "search_result_unusable",
+                            "The controller returned search matches that could not be "
+                            "validated as in-root relative paths; refusing to report "
+                            "absence.",
+                            requested_ref=checked_scope or ".",
+                            path_type="unknown",
+                            next_action=(
+                                "Retry the search with a narrower in-root path scope, "
+                                "or use list/read on the resolved directory."
+                            ),
                         )
                     return finish(
                         {
