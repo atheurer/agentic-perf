@@ -857,8 +857,6 @@ class AgentMCPClient:
         self._record_boundary(conn, LifecycleState.CONNECTING)
         startup_terminal_recorded = False
         startup_cancellation_state = LifecycleState.CANCELLED
-        conflicting_tool: str | None = None
-        conflicting_server: str | None = None
         previous_task: asyncio.Task[None] | None = None
 
         def _cancellation_state(exc: asyncio.CancelledError) -> LifecycleState:
@@ -1139,36 +1137,35 @@ class AgentMCPClient:
                             for tool_name, server in skipped_tools
                         ),
                     )
-                if conflicting_tool is None:
-                    if previous is not None:
-                        if previous.connected:
-                            self._record_boundary(previous, LifecycleState.DISCONNECTED)
-                        previous.connected = False
-                        previous._shutdown.set()
-                        previous_task = previous._task
-                        if previous_task is not None and not previous_task.done():
-                            self._retiring_connection_tasks.add(previous_task)
-                            previous_task.add_done_callback(
-                                self._retiring_connection_tasks.discard
-                            )
-                            previous_task.cancel()
-                    self._servers[name] = conn
-                    self._tool_routing = {
-                        tool_name: server
-                        for tool_name, server in self._tool_routing.items()
-                        if server != name
-                    }
-                    self._tool_owners = {
-                        tool_name: owner
-                        for tool_name, owner in self._tool_owners.items()
-                        if self._tool_routing.get(tool_name) is not None
-                    }
-                    for tool in accepted_tools:
-                        self._tool_routing[tool.name] = name
-                        owner = self._tool_owner(name, tool)
-                        if owner is not None:
-                            self._tool_owners[tool.name] = owner
-                    conn._task = task
+                if previous is not None:
+                    if previous.connected:
+                        self._record_boundary(previous, LifecycleState.DISCONNECTED)
+                    previous.connected = False
+                    previous._shutdown.set()
+                    previous_task = previous._task
+                    if previous_task is not None and not previous_task.done():
+                        self._retiring_connection_tasks.add(previous_task)
+                        previous_task.add_done_callback(
+                            self._retiring_connection_tasks.discard
+                        )
+                        previous_task.cancel()
+                self._servers[name] = conn
+                self._tool_routing = {
+                    tool_name: server
+                    for tool_name, server in self._tool_routing.items()
+                    if server != name
+                }
+                self._tool_owners = {
+                    tool_name: owner
+                    for tool_name, owner in self._tool_owners.items()
+                    if self._tool_routing.get(tool_name) is not None
+                }
+                for tool in accepted_tools:
+                    self._tool_routing[tool.name] = name
+                    owner = self._tool_owner(name, tool)
+                    if owner is not None:
+                        self._tool_owners[tool.name] = owner
+                conn._task = task
         except asyncio.CancelledError as exc:
             cancellation_state = _cancellation_state(exc)
             self._record_boundary(
@@ -1249,14 +1246,6 @@ class AgentMCPClient:
             )
             await _cleanup_connection()
             raise
-        if conflicting_tool is not None:
-            await _cleanup_connection()
-            raise ValueError(
-                f"Tool {conflicting_tool!r} from server "
-                f"{name!r} conflicts with server "
-                f"{conflicting_server!r}"
-            )
-
         if previous_task is not None:
             await asyncio.shield(asyncio.gather(previous_task, return_exceptions=True))
         logger.info(

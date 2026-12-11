@@ -790,6 +790,9 @@ def _controller_relative_path(path: str) -> str | None:
     credential or VCS internals.
     """
     value = str(path or "").strip().removeprefix("crucible://")
+    root = crucible_controller_root().rstrip("/")
+    if root and value.startswith(root + "/"):
+        value = value[len(root) + 1 :]
     value = value.removeprefix("/opt/crucible/")
     if (
         not value
