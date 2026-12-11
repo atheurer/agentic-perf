@@ -85,6 +85,15 @@ def _ssh(controller_tree, tmp_path):
     return ShimSSH(controller_tree, tmp_path)
 
 
+def _force_controller_present(monkeypatch):
+    """Make the crucible-install probe deterministic regardless of host."""
+
+    async def _present(*_args, **_kwargs):
+        return "present"
+
+    monkeypatch.setattr("agents.skill_gateway._controller_install_state", _present)
+
+
 @pytest.mark.asyncio
 async def test_read_with_mcp_disabled(controller_tree, tmp_path):
     """The incident: AGENTS.md exists on the controller but is not among
@@ -547,6 +556,7 @@ async def test_gateway_read_redacts_registered_secret(controller_tree, tmp_path)
 
 @pytest.mark.asyncio
 async def test_gateway_searches_with_symlinked_install_root(tmp_path, monkeypatch):
+    _force_controller_present(monkeypatch)
     """A symlinked CRUCIBLE_HOME still yields correct relative refs."""
     real = tmp_path / "realroot"
     real.mkdir()
@@ -588,6 +598,7 @@ async def test_gateway_searches_with_symlinked_install_root(tmp_path, monkeypatc
 
 @pytest.mark.asyncio
 async def test_gateway_searches_with_relative_install_root(tmp_path, monkeypatch):
+    _force_controller_present(monkeypatch)
     """A relative CRUCIBLE_HOME still yields correct relative refs."""
     real = tmp_path / "relroot"
     real.mkdir()
@@ -624,6 +635,7 @@ async def test_gateway_searches_with_relative_install_root(tmp_path, monkeypatch
 async def test_gateway_searches_with_absolute_path_under_custom_root(
     tmp_path, monkeypatch
 ):
+    _force_controller_present(monkeypatch)
     """In-root absolute search scope works with a non-default CRUCIBLE_HOME."""
     real = tmp_path / "customroot"
     real.mkdir()
@@ -691,6 +703,7 @@ async def test_skill_gateway_lists_bare_controller_directory(
 async def test_skill_gateway_searches_bare_controller_directory(
     controller_tree, tmp_path, monkeypatch
 ):
+    _force_controller_present(monkeypatch)
     """#1591: search runs over the controller tree, not only MCP resources."""
     monkeypatch.setenv("CRUCIBLE_HOME", str(controller_tree))
 

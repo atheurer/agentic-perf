@@ -202,8 +202,10 @@ class TestMixedTransports:
         ):
             client = AgentMCPClient()
             await client.connect_command(command="echo", name="srv-1")
-            with pytest.raises(ValueError, match="conflicts"):
-                await client.connect_sse(url="http://test/sse", name="srv-2")
+            # Duplicate tool names are skipped (first registration wins)
+            # instead of aborting the connection.
+            await client.connect_sse(url="http://test/sse", name="srv-2")
+            assert client._tool_routing["conflict_tool"] == "srv-1"
 
 
 class TestConnectExternalServers:

@@ -360,8 +360,8 @@ class AgentMCPClient:
 
     Call any connect method once per server. list_tools() merges
     tools from all servers. call_tool() routes to the server that
-    provides the tool. Tool name conflicts across servers raise
-    ValueError at connect time.
+    provides the tool. Tool name conflicts across servers keep the
+    first registration and skip the duplicates with a warning.
     """
 
     def __init__(
