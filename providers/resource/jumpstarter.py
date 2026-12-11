@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import timedelta
+import traceback
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,17 @@ _POOL_KEY = "pool"
 _NAME_SELECTOR_KEY = "name"
 # Legacy selector key — auto-translated to name=.
 _DEVICE_SELECTOR_KEY = "device"
+
+
+def _call_site(depth: int = 6) -> str:
+    """Render the calling frames that led to a lease deletion.
+
+    A lease release is destructive and easy to trigger from an unexpected
+    caller, so the audit line carries the stack instead of only the lease
+    name.
+    """
+    frames = traceback.extract_stack()[:-2][-depth:]
+    return " <- ".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in frames)
 
 
 def _lease_already_released(exc: BaseException) -> bool:
@@ -219,6 +231,132 @@ def strip_board_selector_hosts(
             entry.pop("host", None)
             entry.pop("host_ref", None)
             entry.pop("host_provenance", None)
+
+
+# Controller condition reasons that mean the lease is over. Matched
+# case-insensitively: only "Released" has been observed live, but the
+# controller vocabulary includes expiry and cancellation, and a lease in
+# any of those states must never read as live (it would be reused forever
+# and never replaced).
+_TERMINAL_LEASE_REASONS = {"released", "expired", "cancelled", "canceled"}
+
+
+def lease_has_ended(lease: Any) -> bool:
+    """True when the controller reports the lease as ended.
+
+    ``ClientService.GetLease`` returns the gRPC ``Lease`` model, which has
+    no ``ended`` attribute. The server-side signals are ``effective_end_time``
+    (set once the lease ends) and the ``Ready`` condition flipping to
+    ``False`` with a terminal reason.
+    """
+    if getattr(lease, "effective_end_time", None) is not None:
+        return True
+    for cond in getattr(lease, "conditions", None) or []:
+        if (
+            getattr(cond, "type", "") == "Ready"
+            and getattr(cond, "status", "") == "False"
+            and str(getattr(cond, "reason", "")).lower() in _TERMINAL_LEASE_REASONS
+        ):
+            return True
+    return False
+
+
+def _normalized_selector(selector: str) -> str:
+    """Canonical form for comparing label selectors.
+
+    The controller and our reservation selections may order terms
+    differently; sort them so "a=1,b=2" equals "b=2,a=1".
+    """
+    return ",".join(sorted(t.strip() for t in selector.split(",") if t.strip()))
+
+
+def _remaining_lease_seconds(lease: Any, now: datetime) -> float | None:
+    """Seconds left before the lease ends, or None when unknowable.
+
+    A live lease has no ``effective_end_time``; its remaining time is the
+    requested duration minus elapsed time since ``effective_begin_time``
+    (falling back to ``begin_time``). Returns None when the fields are
+    missing or unparseable so callers treat it as unverifiable.
+    """
+    begin = getattr(lease, "effective_begin_time", None) or getattr(
+        lease, "begin_time", None
+    )
+    duration = getattr(lease, "duration", None)
+    if begin is None or not duration:
+        return None
+    try:
+        begin_dt = (
+            begin
+            if isinstance(begin, datetime)
+            else datetime.fromisoformat(str(begin).replace("Z", "+00:00"))
+        )
+    except ValueError:
+        return None
+    if begin_dt.tzinfo is None:
+        begin_dt = begin_dt.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    try:
+        d = float(duration)
+    except (TypeError, ValueError):
+        return None
+    if d != d or d == float("inf") or d == float("-inf") or d <= 0:
+        return None
+    return d - (now - begin_dt).total_seconds()
+
+
+def existing_lease_is_reusable(
+    existing: Any,
+    target_exporter: str,
+    selector: str = "",
+    requested_duration_seconds: int = 0,
+    now: datetime | None = None,
+) -> bool:
+    """Whether a lease found on a name collision can be kept.
+
+    The lease name is derived from the ticket id, so a collision usually means
+    this ticket already holds a lease from another dispatch. Reuse only when
+    every dimension of the request is positively satisfied: the lease has not
+    ended, it is bound (or requested) for the requested exporter, its selector
+    matches when no exporter is pinned, and it has enough remaining lifetime
+    for the requested duration. Anything unverifiable is not reusable — the
+    caller falls back to a fresh suffixed lease rather than guessing.
+    """
+    if existing is None or lease_has_ended(existing):
+        return False
+    # ``exporter`` is the assigned exporter; ``exporter_name`` is the
+    # requested one. Prefer the assignment when the controller has made one.
+    assigned = getattr(existing, "exporter", None) or ""
+    requested_name = getattr(existing, "exporter_name", None) or ""
+    bound = assigned or requested_name
+    if target_exporter and bound and bound != target_exporter:
+        return False
+    # Pending lease (no assignment): it must have been requested for
+    # this exporter, otherwise the controller may bind it to a different
+    # board than the one the caller asked for. An empty requested_name
+    # (selector-only collision) is unverifiable — treat it as not reusable.
+    if target_exporter and not assigned:
+        if not requested_name or requested_name != target_exporter:
+            return False
+    # Label-selector request (no pinned exporter): the lease must have been
+    # created for the same selector, otherwise it may hold a different pool
+    # or board type. An empty lease selector is unverifiable.
+    if not target_exporter and selector:
+        lease_selector = getattr(existing, "selector", None) or ""
+        if not lease_selector:
+            return False
+        if _normalized_selector(lease_selector) != _normalized_selector(selector):
+            return False
+    # Remaining lifetime: a lease that expires mid-work is knowingly picking
+    # a failure. Require the lease to retain essentially all of the newly
+    # requested duration (a duplicate dispatch collides within seconds and
+    # retains ~100%; an aged lease gets a fresh suffixed lease instead).
+    if requested_duration_seconds:
+        now = now or datetime.now(timezone.utc)
+        remaining = _remaining_lease_seconds(existing, now)
+        if remaining is None or remaining < requested_duration_seconds * 0.9:
+            return False
+    return True
 
 
 class JumpstarterResourceProvider(ResourceProvider):
@@ -774,6 +912,7 @@ class JumpstarterResourceProvider(ResourceProvider):
         if lease_id:
             base_id = lease_id
             suffix = 2
+            deleted_names: set[str] = set()
             while True:
                 try:
                     lease = await self._service.CreateLease(
@@ -785,17 +924,102 @@ class JumpstarterResourceProvider(ResourceProvider):
                     break
                 except Exception as exc:
                     if "already exists" in str(exc):
+                        # The lease name is derived from the ticket id, so a
+                        # collision means this ticket already has a lease —
+                        # typically a second dispatch of the same ticket (or a
+                        # retry) rather than a stale reservation. Deleting it
+                        # would cancel an allocation another dispatch may
+                        # already be provisioning against, and the controller
+                        # would report it as released.
+                        #
+                        # Reuse the existing lease when it still satisfies the
+                        # request; only a lease that has ended, or that is
+                        # bound to a different exporter, is treated as stale.
+                        lookup_failed = False
+                        try:
+                            existing = await self._service.GetLease(name=lease_id)
+                        except Exception:
+                            # A lookup failure is not evidence the lease is
+                            # stale. Deleting on uncertain evidence cancels
+                            # live allocations; fall through to a suffixed
+                            # lease name instead of replacing it.
+                            lookup_failed = True
+                            logger.warning(
+                                "[jumpstarter] Could not inspect existing "
+                                "lease %s; allocating under a different "
+                                "name instead of deleting it",
+                                lease_id,
+                                exc_info=True,
+                            )
+                            existing = None
+                        if existing_lease_is_reusable(
+                            existing,
+                            target_exporter,
+                            selector=selector,
+                            requested_duration_seconds=duration_sec,
+                        ):
+                            logger.warning(
+                                "[jumpstarter] Reusing existing lease %s "
+                                "(exporter=%s) instead of deleting it",
+                                lease_id,
+                                getattr(existing, "exporter", None)
+                                or getattr(existing, "exporter_name", "")
+                                or "pending",
+                            )
+                            lease = existing
+                            break
+                        # Only a lease the controller positively reports
+                        # as ended is safe to replace. A live lease that
+                        # fails the reuse check may be another dispatch's
+                        # in-flight allocation for this ticket (selection
+                        # changed between dispatches): deleting it would
+                        # cancel live work, which is the failure this code
+                        # exists to prevent. Fall back to a suffixed name;
+                        # the old lease is reclaimed by its duration, the
+                        # pre-dispatch cleanup, or the sweep.
+                        if (
+                            lookup_failed
+                            or existing is None
+                            or not lease_has_ended(existing)
+                        ):
+                            lease_id = f"{base_id}-{suffix}"
+                            suffix += 1
+                            if suffix > 100:
+                                raise
+                            continue
+                        logger.warning(
+                            "[jumpstarter] Existing lease %s is ended "
+                            "(reason in conditions; exporter=%s); "
+                            "replacing it",
+                            lease_id,
+                            getattr(existing, "exporter", None)
+                            or getattr(existing, "exporter_name", ""),
+                        )
                         # Release the stale lease before
                         # creating a new one. This is the
                         # natural cleanup point — we have
                         # a live gRPC connection and know
                         # exactly which lease to release.
+                        if lease_id in deleted_names:
+                            # Already deleted once on this pass but the
+                            # controller still reports the name as taken
+                            # (finalization lag): retrying the delete is
+                            # not provably terminating, so move to a new
+                            # name instead of looping.
+                            lease_id = f"{base_id}-{suffix}"
+                            suffix += 1
+                            if suffix > 100:
+                                raise
+                            continue
                         try:
                             await self._service.DeleteLease(
                                 name=lease_id,
                             )
-                            logger.info(
-                                f"[jumpstarter] Released stale lease {lease_id}"
+                            deleted_names.add(lease_id)
+                            logger.warning(
+                                "[lease-audit] released stale lease=%s caller=%s",
+                                lease_id,
+                                _call_site(),
                             )
                             # Retry with the same name
                             continue
@@ -830,7 +1054,12 @@ class JumpstarterResourceProvider(ResourceProvider):
 
         # Extract device info from lease
         exporter_name = ""
-        if hasattr(lease, "exporter_name"):
+        # ``exporter`` is the assigned exporter; ``exporter_name`` is only
+        # the requested one and is empty for selector-created leases.
+        # Prefer the assignment so a reused lease reports the real board.
+        if getattr(lease, "exporter", None):
+            exporter_name = lease.exporter
+        elif hasattr(lease, "exporter_name"):
             exporter_name = lease.exporter_name
         elif hasattr(lease, "status") and hasattr(lease.status, "exporter_name"):
             exporter_name = lease.status.exporter_name
@@ -940,7 +1169,17 @@ class JumpstarterResourceProvider(ResourceProvider):
         try:
             await self._service.DeleteLease(name=reservation_id)
             self._active_leases.pop(reservation_id, None)
-            logger.info(f"[jumpstarter] Lease deleted: {reservation_id}")
+            # Deleting a lease ends the board allocation and cannot be
+            # undone. The audit line is an outcome record with the calling
+            # frames, so a release that no agent reports intent for can be
+            # traced back to its caller. Outcome level (not attempt level)
+            # keeps the audit self-contained: deleted, already-released, or
+            # failed — each visible at the package's WARNING root.
+            logger.warning(
+                "[lease-audit] deleted lease=%s caller=%s",
+                reservation_id,
+                _call_site(),
+            )
             return {
                 "provider": "jumpstarter",
                 "lease_id": reservation_id,
@@ -953,10 +1192,18 @@ class JumpstarterResourceProvider(ResourceProvider):
             # structured flag instead of making callers parse provider text.
             already_released = _lease_already_released(e)
             if already_released:
-                logger.info(f"[jumpstarter] Lease already released: {reservation_id}")
+                logger.warning(
+                    "[lease-audit] already released lease=%s caller=%s",
+                    reservation_id,
+                    _call_site(),
+                )
             else:
-                logger.exception(
-                    f"[jumpstarter] Failed to delete lease {reservation_id}"
+                logger.warning(
+                    "[lease-audit] delete failed lease=%s caller=%s error=%s",
+                    reservation_id,
+                    _call_site(),
+                    err[:200],
+                    exc_info=True,
                 )
             return {
                 "provider": "jumpstarter",

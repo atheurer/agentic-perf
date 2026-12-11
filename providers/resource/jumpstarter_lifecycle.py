@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,54 @@ async def release_lease_for_ticket(
             f"[lease-cleanup] Failed to release {lease_id}",
             exc_info=True,
         )
+
+
+# Leases whose unknown-ticket skip has already been reported, keyed by
+# (store_url, lease_name): a foreign deployment's lease persists across
+# sweep cycles, so logging every cycle would be spam; one WARNING per
+# lease per store keeps the skip observable without noise.
+_reported_unknown_skips: set[tuple[str, str]] = set()
+
+# A live lease cannot outlive its requested duration (the controller ends
+# it at expiry), so an unknown-ticket lease older than its duration plus
+# this margin is reclaimable: it is either already ended (CR clutter) or
+# anomalous. The margin absorbs clock skew and controller lag.
+_SWEEP_AGE_MARGIN_SECONDS = 3600.0
+
+
+def _lease_is_reclaimable(lease: dict[str, Any], now: datetime) -> bool:
+    """Whether an unknown-ticket lease is safe to reclaim despite the 404.
+
+    Ended leases (effective_end_time set) hold no board and are pure CR
+    clutter. A live lease past its requested duration (plus margin) cannot
+    still be in legitimate use, because the controller ends leases at
+    expiry; our provider never extends them. Anything else — live and
+    within its lifetime — may belong to another deployment and is skipped.
+    Unparseable or missing timestamps are treated as not reclaimable.
+    """
+    if lease.get("effective_end_time"):
+        return True
+    begin = lease.get("effective_begin_time") or lease.get("begin_time")
+    duration = lease.get("duration")
+    if not begin or not duration:
+        return False
+    try:
+        begin_dt = datetime.fromisoformat(str(begin).replace("Z", "+00:00"))
+        age = (now - begin_dt).total_seconds()
+    except (ValueError, TypeError, OverflowError):
+        return False
+    # Treat offsetless timestamps as UTC (the controller writes Z/aware,
+    # but a future SDK or JSON-serialized value could be naive) and reject
+    # duration strings/NaN/inf.
+    try:
+        d = float(duration)
+    except (TypeError, ValueError):
+        return False
+    if d != d or d == float("inf") or d == float("-inf") or d <= 0:
+        return False
+    # now and begin_dt are both aware UTC (now is, begin_dt normalized in
+    # the try above); subtract directly — no naive/aware TypeError.
+    return age > d + _SWEEP_AGE_MARGIN_SECONDS
 
 
 async def sweep_orphaned_leases(
@@ -132,9 +181,24 @@ async def sweep_orphaned_leases(
             to_release.append((name, ticket_id))
 
         if not to_release:
+            # Even an empty inventory prunes: recycled names after an empty
+            # cycle would otherwise stay suppressed.
+            _reported_unknown_skips.intersection_update(
+                {(store_url, name) for name, _ in to_release}
+            )
             return
 
+        # Foreign leases come and go; prune the skip-report set so it
+        # tracks only names still present (bounded memory, and a recycled
+        # name gets reported again rather than being silenced forever).
+        _reported_unknown_skips.intersection_update(
+            {(store_url, name) for name, _ in to_release}
+        )
+
         failures: list[str] = []
+        # Unknown-ticket leases that are provably safe to reclaim
+        # (ended, or aged past their requested duration).
+        reclaimable: list[str] = []
         # Check ticket statuses in batch.
         async with AuditedAsyncHTTPClient(
             timeout=10.0, headers=auth_headers or {}
@@ -143,7 +207,44 @@ async def sweep_orphaned_leases(
                 try:
                     r = await client.get(f"{store_url}/api/v1/tickets/{ticket_id}")
                     if r.status_code == 404:
-                        status = "closed"
+                        # Staging and production serve the same
+                        # Jumpstarter leases (one client identity, two
+                        # ticket stores) and sweep on the same host.
+                        # A lease whose ticket is unknown to this store
+                        # usually belongs to the other deployment and
+                        # must not be deleted as an orphan here. Two
+                        # exceptions make the skip bounded rather than
+                        # forever: an ended lease holds no board (CR
+                        # clutter), and a live lease cannot outlive its
+                        # requested duration — so a lease aged past its
+                        # duration is reclaimable even though its ticket
+                        # 404s (e.g. archived locally after a teardown
+                        # leak). Report skips once per lease per store.
+                        lease_record = next(
+                            (
+                                item
+                                for item in leases
+                                if isinstance(item, dict)
+                                and item.get("name") == lease_name
+                            ),
+                            {},
+                        )
+                        if _lease_is_reclaimable(
+                            lease_record, datetime.now(timezone.utc)
+                        ):
+                            reclaimable.append(lease_name)
+                            continue
+                        if (store_url, lease_name) not in _reported_unknown_skips:
+                            _reported_unknown_skips.add((store_url, lease_name))
+                            logger.warning(
+                                "[lease-sweep] Skipping %s: ticket %s is "
+                                "unknown to this store (another "
+                                "deployment's lease, or not yet aged out); "
+                                "not releasing",
+                                lease_name,
+                                ticket_id,
+                            )
+                        continue
                     elif r.status_code == 200:
                         status = r.json().get("status", "")
                     else:
@@ -187,6 +288,34 @@ async def sweep_orphaned_leases(
                         failures.append(
                             f"lease {lease_name} release failed ({type(exc).__name__})"
                         )
+        # Release unknown-ticket leases that are provably safe to
+        # reclaim: ended (no board held) or aged past their requested
+        # duration. Same audited path and system context as above.
+        for lease_name in reclaimable:
+            try:
+                _dr = await AuditedSubprocessRunner().run(
+                    ["jmp", "delete", "leases", lease_name],
+                    timeout=15,
+                    mutating=True,
+                    system_context=True,
+                )
+                if _dr.returncode == 0:
+                    logger.warning(
+                        "[lease-sweep] Reclaimed unknown-ticket lease %s "
+                        "(ended or aged past its duration)",
+                        lease_name,
+                    )
+                else:
+                    stderr = _dr.stderr.decode(errors="replace").strip()
+                    failures.append(
+                        f"lease {lease_name} reclaim exited "
+                        f"{_dr.returncode}: "
+                        f"{stderr[:250] or 'no error output'}"
+                    )
+            except Exception as exc:
+                failures.append(
+                    f"lease {lease_name} reclaim failed ({type(exc).__name__})"
+                )
 
         if failures:
             summary = "; ".join(failures[:10])
