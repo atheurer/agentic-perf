@@ -3721,7 +3721,7 @@ def _multiplex_found_response(key: str, name: str, payload: dict) -> str:
 
 
 @mcp.tool(name="read_controller_file", meta=ownership_metadata(_CRUCIBLE_TOOL_OWNER))
-async def read_remote_file(
+async def read_controller_file(
     host: str,
     remote_path: str,
     max_bytes: int = _REMOTE_READ_DEFAULT_BYTES,

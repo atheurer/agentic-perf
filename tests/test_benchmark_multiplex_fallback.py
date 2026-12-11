@@ -320,7 +320,7 @@ async def test_get_benchmark_params_redirects_when_unreadable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_ok(monkeypatch):
+async def test_read_controller_file_ok(monkeypatch):
     ssh = _ssh_for(
         {
             "subprojects/tools/kernel/multiplex.json": SSHResult(
@@ -330,7 +330,7 @@ async def test_read_remote_file_ok(monkeypatch):
     )
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="subprojects/tools/kernel/multiplex.json",
         )
@@ -341,7 +341,7 @@ async def test_read_remote_file_ok(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_absolute_path_under_root(monkeypatch):
+async def test_read_controller_file_absolute_path_under_root(monkeypatch):
     ssh = _ssh_for(
         {
             "subprojects/tools/kernel/multiplex.json": SSHResult(
@@ -351,7 +351,7 @@ async def test_read_remote_file_absolute_path_under_root(monkeypatch):
     )
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="/opt/crucible/subprojects/tools/kernel/multiplex.json",
         )
@@ -371,11 +371,11 @@ async def test_read_remote_file_absolute_path_under_root(monkeypatch):
         "",
     ],
 )
-async def test_read_remote_file_rejects_escapes(monkeypatch, path):
+async def test_read_controller_file_rejects_escapes(monkeypatch, path):
     ssh = _ssh_for({})
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(host="10.26.9.243", remote_path=path)
+        await srv.read_controller_file(host="10.26.9.243", remote_path=path)
     )
     assert result["status"] == "rejected"
     assert result["reason_code"] == "path_outside_controller_root"
@@ -383,11 +383,11 @@ async def test_read_remote_file_rejects_escapes(monkeypatch, path):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_host_mismatch(monkeypatch):
+async def test_read_controller_file_host_mismatch(monkeypatch):
     ssh = _ssh_for({})
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.0.0.1",
             remote_path="subprojects/tools/kernel/multiplex.json",
         )
@@ -398,7 +398,7 @@ async def test_read_remote_file_host_mismatch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_reports_missing_file(monkeypatch):
+async def test_read_controller_file_reports_missing_file(monkeypatch):
     ssh = _ssh_for(
         {
             "multiplex.json": SSHResult(
@@ -408,7 +408,7 @@ async def test_read_remote_file_reports_missing_file(monkeypatch):
     )
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="subprojects/tools/nonexistent/multiplex.json",
         )
@@ -601,13 +601,13 @@ async def test_confined_read_symlink_escape(controller_tree, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_truncates_at_max_bytes(monkeypatch):
+async def test_read_controller_file_truncates_at_max_bytes(monkeypatch):
     ssh = _ssh_for(
         {"multiplex.json": SSHResult(exit_code=0, stdout="x" * 5000, stderr="")}
     )
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="subprojects/tools/kernel/multiplex.json",
             max_bytes=100,
@@ -622,11 +622,11 @@ async def test_read_remote_file_truncates_at_max_bytes(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_max_bytes_clamped(monkeypatch):
+async def test_read_controller_file_max_bytes_clamped(monkeypatch):
     ssh = _ssh_for({"multiplex.json": SSHResult(exit_code=0, stdout="{}", stderr="")})
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="subprojects/tools/kernel/multiplex.json",
             max_bytes=10**9,
@@ -637,7 +637,7 @@ async def test_read_remote_file_max_bytes_clamped(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_redacts_registered_secret(monkeypatch):
+async def test_read_controller_file_redacts_registered_secret(monkeypatch):
     # Use a unique ticket id and secret value: the shared redactor registry
     # is process-global and has no unregister API.
     from providers.redaction import get_shared_redactor
@@ -668,7 +668,7 @@ async def test_read_remote_file_redacts_registered_secret(monkeypatch):
         },
     )
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="subprojects/tools/kernel/multiplex.json",
         )
@@ -680,12 +680,12 @@ async def test_read_remote_file_redacts_registered_secret(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_empty_root_rejected(monkeypatch):
+async def test_read_controller_file_empty_root_rejected(monkeypatch):
     monkeypatch.setenv("CRUCIBLE_HOME", "/")
     ssh = _ssh_for({})
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(host="10.26.9.243", remote_path="/etc/passwd")
+        await srv.read_controller_file(host="10.26.9.243", remote_path="/etc/passwd")
     )
     assert result["status"] == "rejected"
     assert result["reason_code"] == "path_outside_controller_root"
@@ -740,7 +740,7 @@ async def test_multiplex_oversized_file_reports_too_large(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_exact_max_bytes_not_truncated(monkeypatch):
+async def test_read_controller_file_exact_max_bytes_not_truncated(monkeypatch):
     # The reader asks for max_bytes + 1; a remote returning exactly
     # max_bytes must report truncated=False.
     ssh = _ssh_for(
@@ -748,7 +748,7 @@ async def test_read_remote_file_exact_max_bytes_not_truncated(monkeypatch):
     )
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="subprojects/tools/kernel/multiplex.json",
             max_bytes=100,
@@ -778,7 +778,7 @@ async def test_read_remote_file_exact_max_bytes_not_truncated(monkeypatch):
         (27, "controller_path_excluded"),
     ],
 )
-async def test_read_remote_file_maps_reader_exit_codes(
+async def test_read_controller_file_maps_reader_exit_codes(
     monkeypatch, exit_code, reason_code
 ):
     ssh = _ssh_for(
@@ -786,7 +786,7 @@ async def test_read_remote_file_maps_reader_exit_codes(
     )
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="subprojects/tools/kernel/multiplex.json",
         )
@@ -863,14 +863,14 @@ def test_redact_payload_strings_redacts_dict_keys(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_read_remote_file_empty_root_rejects_relative_path(monkeypatch):
+async def test_read_controller_file_empty_root_rejects_relative_path(monkeypatch):
     # CRUCIBLE_HOME="/" would confine nothing; relative paths must be
     # rejected too, not just absolute ones.
     monkeypatch.setenv("CRUCIBLE_HOME", "/")
     ssh = _ssh_for({})
     _wire(monkeypatch, ssh)
     result = json.loads(
-        await srv.read_remote_file(
+        await srv.read_controller_file(
             host="10.26.9.243",
             remote_path="subprojects/tools/kernel/multiplex.json",
         )
