@@ -6,12 +6,14 @@ from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
     StrictBool,
     StrictInt,
     StrictStr,
+    field_validator,
     model_validator,
 )
 
@@ -398,7 +400,7 @@ class ApprovalRequest(BaseModel):
     # recognized as idempotent instead of surfacing a raw 409 (#1386).
     resolution_request_hash: str | None = None
     consumed_at: datetime | None = None
-    expires_at: datetime | None = None
+    expires_at: AwareDatetime | None = None
     ticket_attempt: str | None = None
     claim_id: str | None = None
     # Server-derived evidence (#1385): the multiplex role map of the
@@ -407,6 +409,13 @@ class ApprovalRequest(BaseModel):
     # summary. Clients never supply it.
     mv_params_roles: dict[str, list[str]] | None = None
     record_version: int = 1
+
+    @field_validator("ticket_id")
+    @classmethod
+    def require_ticket_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("ticket_id must be nonblank")
+        return value
 
 
 class CreateApprovalRequest(BaseModel):
@@ -423,7 +432,7 @@ class CreateApprovalRequest(BaseModel):
     waiter_owner: str | None = None
     ticket_attempt: str | None = None
     claim_id: str | None = None
-    expires_at: datetime | None = None
+    expires_at: AwareDatetime | None = None
 
 
 class ResolveApprovalRequest(BaseModel):

@@ -214,8 +214,7 @@ def test_no_plan_at_all_skips_group_check(monkeypatch):
     """External/legacy runs without an execution plan are out of scope
     for group enforcement (the group marker itself comes from the plan)."""
     ticket, _ = _ticket_with_plan(monkeypatch, steps_results={})
-    ticket["custom_fields"]["execution_plan"]["steps"] = []
-    ticket["custom_fields"]["execution_plan"].pop("current_step", None)
+    del ticket["custom_fields"]["execution_plan"]
     assert benchmark_server._check_workload_group_drift(ticket, "val-788") == ""
 
 

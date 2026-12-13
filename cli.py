@@ -873,7 +873,7 @@ def cmd_stop(args):
     print(f"{label} requested for ticket {args.ticket_id}.")
 
 
-def cmd_stop_all(args):
+def cmd_stop_all(args: argparse.Namespace) -> None:
     client, url = get_client(args)
 
     mode = "hard" if args.hard else "graceful"
@@ -884,7 +884,7 @@ def cmd_stop_all(args):
         total = r.json().get("total", 0)
         label = "hard-stop" if args.hard else "stop"
         confirm = input(
-            f"This will {label} all active tickets ({total} total). Continue? [y/N] "
+            f"Request a {label} for dispatchable tickets ({total} tickets in store). Continue? [y/N] "
         )
         if confirm.lower() not in ("y", "yes"):
             print("Cancelled.")
@@ -897,7 +897,15 @@ def cmd_stop_all(args):
     data = r.json()
     count = data.get("count", 0)
     label = "Hard stop" if args.hard else "Graceful stop"
-    print(f"{label} requested for {count} active ticket(s).")
+    print(f"{label} requested for {count} dispatchable ticket(s).")
+    skipped = data.get("skipped", [])
+    if skipped:
+        print("Warning: the following tickets were NOT stopped:")
+        for entry in skipped:
+            reason = entry["reason"]
+            if "approval_request_id" in entry:
+                reason += f", approval_request_id={entry['approval_request_id']}"
+            print(f"  {entry['id']} ({reason})")
 
 
 def _load_aws_config() -> dict:
@@ -1667,7 +1675,7 @@ def main():
 
     p_stop_all = sub.add_parser(
         "stop-all",
-        help="Stop all running agents across all active tickets",
+        help="Request a stop for all dispatchable nonterminal tickets",
     )
     p_stop_all.add_argument(
         "--hard",

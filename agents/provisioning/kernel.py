@@ -27,6 +27,7 @@ from agents.server_utils import (
     ticket_controller_host,
     ticket_state_headers,
 )
+from providers.benchmark_identity import normalize_comparison_steps
 from providers.execution import AuditedAsyncHTTPClient
 from providers.rhel_kernel import (
     KernelSpec,
@@ -249,38 +250,28 @@ def require_full_coverage(
 
 def current_kernel_step(
     ticket: dict[str, Any],
-) -> tuple[int, KernelSpec] | None:
+) -> tuple[int | str, KernelSpec] | None:
     """Return (step_id, KernelSpec) if the current plan step is a kernel step."""
-    cf = ticket.get("custom_fields", {})
-    plan = cf.get("execution_plan", {})
-    current = plan.get("current_step")
-    if current is None:
+    step = normalize_comparison_steps(
+        ticket.get("custom_fields", {}).get("execution_plan")
+    ).current_step
+    kernel = (step.get("params") or {}).get("kernel") if step else None
+    if not kernel:
         return None
-    for step in plan.get("steps", []):
-        if step.get("id") == current:
-            kernel = step.get("params", {}).get("kernel")
-            if not kernel:
-                return None
-            try:
-                return (current, KernelSpec.parse(kernel))
-            except ValueError:
-                return None
-    return None
+    try:
+        return step["id"], KernelSpec.parse(kernel)
+    except ValueError:
+        return None
 
 
 def step_kernel_hosts(ticket: dict[str, Any]) -> list[str] | None:
-    """Return the plan step's explicit ``kernel.hosts`` list, or None."""
-    cf = ticket.get("custom_fields", {})
-    plan = cf.get("execution_plan", {})
-    current = plan.get("current_step")
-    for step in plan.get("steps", []):
-        if step.get("id") == current:
-            kernel = step.get("params", {}).get("kernel")
-            if isinstance(kernel, dict):
-                hosts = kernel.get("hosts")
-                if isinstance(hosts, list):
-                    return [str(h) for h in hosts]
-            return None
+    """Return the plan step's explicit kernel.hosts list, or None."""
+    step = normalize_comparison_steps(
+        ticket.get("custom_fields", {}).get("execution_plan")
+    ).current_step
+    kernel = (step.get("params") or {}).get("kernel") if step else None
+    if isinstance(kernel, dict) and isinstance(hosts := kernel.get("hosts"), list):
+        return [str(host) for host in hosts]
     return None
 
 

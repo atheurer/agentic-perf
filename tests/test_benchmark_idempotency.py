@@ -1278,7 +1278,7 @@ async def test_successor_classifies_predecessor(
     tmp_path, monkeypatch, state, outcome, status, retry, reason
 ) -> None:
     record, _ = _crucible_fixture(tmp_path, monkeypatch)
-    previous = {"approval_request_id": "apr-1"}
+    previous = {"ticket_id": "T-788", "approval_request_id": "apr-1"}
 
     async def lookup(self) -> dict | None:
         if state is None:
@@ -2007,6 +2007,19 @@ async def test_active_scoped_attempt_blocks_legacy_replay_and_retry(
     assert len(case.calls) == 2
 
 
+def _use_persisted_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ticket_id: str
+) -> dict:
+    """Exercise the consumer guard even when a fresh store lookup rejects the ticket."""
+    snapshot = json.loads((tmp_path / "tickets" / f"{ticket_id}.json").read_text())
+
+    async def active_snapshot(**kwargs: object) -> dict:
+        return snapshot
+
+    monkeypatch.setattr(server_utils, "assert_ticket_active", active_snapshot)
+    return snapshot
+
+
 async def test_alias_without_approval_id_rejects_reconnect(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2016,6 +2029,7 @@ async def test_alias_without_approval_id_rejects_reconnect(
     ticket = case.store.get_ticket(case.ticket.id)
     del ticket.custom_fields["approval_requests"][second_id]["approval_request_id"]
     case.store._persist_ticket(ticket)
+    _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)
     result = await case.execute()
     assert result == {"status": "rejected", "reason_code": "malformed_approval"}
     assert len(case.calls) == 1
@@ -2291,9 +2305,8 @@ async def test_malformed_persisted_approval_rejected_before_lookup(
         else:
             approval[field] = value
     case.store._persist_ticket(ticket)
-    stored = case.store.get_ticket(ticket.id).custom_fields["approval_requests"][
-        approval_id
-    ]
+    snapshot = _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)
+    stored = snapshot["custom_fields"]["approval_requests"][approval_id]
     assert stored == approval
     _, operation, rejection = await benchmark_server._lookup_attempt_operation(
         case.record, stored, "controller", "crucible", replay=True
@@ -2335,9 +2348,13 @@ async def test_retry_rejects_malformed_predecessor_before_lookup(
     monkeypatch.setattr(
         benchmark_server, "_lookup_attempt_operation", unexpected_lookup
     )
+
+    _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)
     assert await case.execute(retry_after_approval_id=first_id) == {
         "status": "rejected",
-        "reason_code": "malformed_approval",
+        "reason_code": "malformed_approval"
+        if invalid_id is None
+        else "approval_envelope_binding_mismatch",
     }
     assert len(case.calls) == 1
 
@@ -2359,6 +2376,7 @@ async def test_legacy_timestamp_rejects_execution_and_comparison(
     timestamp_fields: dict,
     consumed: bool,
 ) -> None:
+    from providers.benchmark_identity import MalformedApprovalEnvelopeError
     from state_store.trace_store import TraceStore
     from tests.test_benchmark_comparison_identity import _advance
 
@@ -2403,15 +2421,25 @@ async def test_legacy_timestamp_rejects_execution_and_comparison(
     )
     case.store._persist_ticket(ticket)
 
-    fields = case.store.get_ticket(ticket.id).custom_fields
-    approvals = fields["approval_requests"]
+    if timestamp_fields.get("created_at") == "not-a-date":
+        with pytest.raises(MalformedApprovalEnvelopeError):
+            case.store.get_ticket(ticket.id)
+        fields = _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)[
+            "custom_fields"
+        ]
+        approvals = fields["approval_requests"]
+        assert "attempt_no" not in approvals[first_id]
+        assert "attempt_no" not in approvals[second_id]
+    else:
+        fields = case.store.get_ticket(ticket.id).custom_fields
+        approvals = fields["approval_requests"]
+        assert approvals[first_id]["attempt_no"] == 1
+        assert approvals[second_id]["attempt_no"] == 2
+        assert (
+            approvals[second_id]["previous_execution_intent_id"]
+            == approvals[first_id]["execution_intent_id"]
+        )
     assert approvals[bad_id] == bad
-    assert approvals[first_id]["attempt_no"] == 1
-    assert approvals[second_id]["attempt_no"] == 2
-    assert (
-        approvals[second_id]["previous_execution_intent_id"]
-        == approvals[first_id]["execution_intent_id"]
-    )
     _, operation, rejection = await benchmark_server._lookup_attempt_operation(
         case.record, approvals[bad_id], "controller", "crucible", replay=True
     )
@@ -2468,6 +2496,8 @@ async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
     ticket.custom_fields["approval_requests"] = {approval_id: entry}
     case.store._persist_ticket(ticket)
 
+    _use_persisted_snapshot(tmp_path, monkeypatch, ticket.id)
+
     def unexpected_operation(*args, **kwargs) -> None:
         pytest.fail("corrupt approval reached the operation registry")
 
@@ -2476,7 +2506,8 @@ async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
         "status": "rejected",
         "reason_code": "malformed_approval",
     }
-    stored = case.store.get_ticket(ticket.id).custom_fields["approval_requests"]
+    persisted = json.loads((tmp_path / "tickets" / f"{ticket.id}.json").read_text())
+    stored = persisted["custom_fields"]["approval_requests"]
     assert stored == {approval_id: entry}
     if entry is not None:  # None is also the direct lookup's legacy replay sentinel.
         _, operation, rejection = await benchmark_server._lookup_attempt_operation(
@@ -2485,6 +2516,105 @@ async def test_retry_rejects_corrupt_approval_state_before_operation_lookup(
         assert operation is None
         assert json.loads(rejection)["reason_code"] == "malformed_approval"
     assert len(case.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("bound_ticket", "bound_approval", "reason"),
+    [
+        ("T-788", "  ", "malformed_approval"),
+        ("other-ticket", None, "approval_envelope_binding_mismatch"),
+        (None, None, "malformed_approval"),
+        (13, None, "malformed_approval"),
+        ("   ", None, "malformed_approval"),
+        ("T-788", "other-approval", "approval_envelope_binding_mismatch"),
+        ("other-ticket", "approval-1", "approval_envelope_binding_mismatch"),
+    ],
+)
+async def test_approval_identity_blocks_execution_and_comparison(
+    tmp_path, monkeypatch, bound_ticket, bound_approval, reason
+) -> None:
+    from providers.event_projection import audit_to_trace
+    from tests.test_benchmark_comparison_identity import _advance, _example
+
+    record, calls = _crucible_fixture(tmp_path, monkeypatch)
+    entry = {
+        "approval_request_id": "approval-1",
+        "validation_id": record["validation_id"],
+        "status": "approved",
+        "consumed_at": "today",
+    }
+    if bound_ticket is not None:
+        entry["ticket_id"] = bound_ticket if bound_approval is None else "T-788"
+    if bound_approval is not None:
+        envelope = audit_to_trace(
+            bound_ticket,
+            "approval_requested",
+            "deployment",
+            {"approval_request_id": bound_approval},
+        )
+        entry["audit_pending"] = {"audit": envelope.model_dump(mode="json")}
+    benchmark_server._ticket["custom_fields"]["approval_requests"] = {
+        "approval-1": entry
+    }
+
+    def unexpected_operation(*args, **kwargs) -> None:
+        pytest.fail("invalid envelope reached the operation registry")
+
+    monkeypatch.setattr(benchmark_server, "_BenchmarkOperation", unexpected_operation)
+    assert await _execute() == {"status": "rejected", "reason_code": reason}
+    _, operation, rejection = await benchmark_server._lookup_attempt_operation(
+        record, entry, "controller", "crucible", replay=True
+    )
+    assert operation is None
+    assert json.loads(rejection)["reason_code"] == reason
+    assert not calls
+
+    fields, validation, older = _example()
+    fields["approval_requests"] = {
+        "approval-1": {**entry, "validation_id": validation["validation_id"]}
+    }
+    client = await _advance(monkeypatch, fields, older, ticket_id="T-788")
+    assert client.operation_reads == 0
+    assert not client.patch_attempts
+    pause = client.posts[0][1]["json"]
+    assert pause["status"] == "awaiting_customer_guidance"
+    assert reason in pause["comment"]
+
+
+async def test_automatically_minted_misbound_approval_rejected_before_acquire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from providers.event_projection import audit_to_trace
+
+    case = await _setup_retry_ticket(
+        tmp_path, monkeypatch, automatic=True, legacy=False
+    )
+    mint = benchmark_server._autoconsume_runfile_approval
+
+    async def mint_with_misbound_marker(*args, **kwargs) -> dict:
+        result = await mint(*args, **kwargs)
+        approval = result["approval"]
+        event = audit_to_trace(
+            "other-ticket",
+            "approval_requested",
+            "deployment",
+            {"approval_request_id": approval["approval_request_id"]},
+        )
+        approval["audit_pending"] = {"audit": event.model_dump(mode="json")}
+        return result
+
+    def unexpected_acquire(*args, **kwargs) -> None:
+        pytest.fail("misbound minted approval reached operation acquisition")
+
+    monkeypatch.setattr(
+        benchmark_server, "_autoconsume_runfile_approval", mint_with_misbound_marker
+    )
+    monkeypatch.setattr(benchmark_server, "_validation_operation", unexpected_acquire)
+    assert await case.execute() == {
+        "status": "rejected",
+        "reason_code": "approval_envelope_binding_mismatch",
+    }
+    assert not case.calls
 
 
 async def test_execute_uses_typed_approval_rejection(
@@ -2498,7 +2628,7 @@ async def test_execute_uses_typed_approval_rejection(
     error = MalformedApprovalEnvelopeError()
     error.args = ("internal decoder detail",)
 
-    def fail_validation(fields: dict, validation_id: str) -> dict:
+    def fail_validation(fields: dict, validation_id: str, ticket_id: str) -> dict:
         raise error
 
     monkeypatch.setattr(benchmark_server, "validation_approvals", fail_validation)
@@ -2509,3 +2639,17 @@ async def test_execute_uses_typed_approval_rejection(
     error = ValueError("unrelated validation failure")
     with pytest.raises(ValueError, match="unrelated validation failure"):
         await case.execute()
+
+
+async def test_malformed_steps_block_terminal_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, calls = _crucible_fixture(tmp_path, monkeypatch)
+    await _execute()
+    assert len(calls) == 1
+    benchmark_server._ticket["custom_fields"]["execution_plan"] = {
+        "steps": {"0": "broken"},
+        "current_step": 0,
+    }
+    assert (await _execute())["reason_code"] == "workload_group_step_missing"
+    assert len(calls) == 1

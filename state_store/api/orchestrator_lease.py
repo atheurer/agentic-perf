@@ -48,6 +48,7 @@ async def acquire_lease(body: AcquireOrchestratorLeaseRequest, request: Request)
             status_code=409,
             detail={
                 "error": "lease_held",
+                "reason": "lease_held",
                 "holder": holder,
                 "remaining_seconds": exc.remaining_seconds,
             },

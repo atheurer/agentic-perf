@@ -7,18 +7,26 @@ import os
 import threading
 import uuid
 from bisect import bisect_left, bisect_right, insort
+from collections import OrderedDict
+from collections.abc import Collection
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from pydantic import ValidationError
+
 from paths import TICKET_DIR as DEFAULT_PERSIST_DIR
 from providers import package_policy
 from providers.benchmark_identity import (
+    ApprovalEnvelopeBindingError,
+    MalformedApprovalEntryError,
     MalformedApprovalEnvelopeError,
+    MalformedApprovalIdentityError,
     approval_audit_envelopes,
     approval_creation_time,
     needs_automatic_approval_upgrade,
+    normalize_comparison_steps,
 )
 from providers.execution import (
     AuditedFilesystem,
@@ -106,6 +114,10 @@ class ClaimFenceError(Exception):
         super().__init__(detail or reason)
 
 
+class UnverifiedIterationWrite(OSError):
+    """The durable outcome of an ambiguous ticket write cannot be verified."""
+
+
 class OrchestratorLeaseHeld(Exception):
     """Raised when a different live orchestrator owns the control lease."""
 
@@ -119,6 +131,17 @@ class TicketDispatchBlocked(Exception):
     """A ticket is intentionally prevented from entering agent execution."""
 
     pass
+
+
+def _parse_approval_entry(
+    ticket_id: str, approval_id: str, entry: dict
+) -> ApprovalRequest:
+    try:
+        return ApprovalRequest.model_validate(entry)
+    except ValidationError as exc:
+        raise MalformedApprovalEntryError(
+            ticket_id, approval_id, "approval body"
+        ) from exc
 
 
 def _updated_approval_entry(previous: dict, approval: ApprovalRequest) -> dict:
@@ -160,6 +183,7 @@ def _derive_mv_params_roles(run_file: object) -> dict[str, list[str]]:
 
 
 class TicketStore:
+    MAX_DEFERRED_PROJECTIONS = 128
     MAX_CLAIM_RECONCILIATION_RECORD_BYTES = 8 * 1024 * 1024
     MAX_CLAIM_RECONCILIATION_SCAN_BYTES = 16 * 1024 * 1024
     MAX_CLAIM_RECONCILIATION_FIELD_CHARS = 4096
@@ -177,9 +201,12 @@ class TicketStore:
         self._pending_iteration_writes: dict[
             str, tuple[Ticket, Callable[[], None] | None]
         ] = {}
+        self._warned_misbound: dict[str, tuple[str, str, str, str]] = {}
+        self._deferred_projections: OrderedDict[str, Ticket] = OrderedDict()
         # Deferred ticket paths: closed tickets not yet loaded
         # into memory.  Loaded on demand by get_ticket().
         self._deferred_paths: dict[str, Path] = {}
+        self._deferred_approval_ids: set[str] = set()
         self._deferred_transition_seqs: dict[str, int] = {}
         self._unreadable_ticket_paths: dict[str, Path] = {}
         self._ticket_ids: list[str] = []
@@ -311,8 +338,9 @@ class TicketStore:
         with self._lock:
             lease = self._read_orchestrator_lease()
             if lease is not None and lease.expires_at <= self._lease_now():
+                pending = self._preflight_lease_approvals()
                 self._write_orchestrator_lease(None)
-                self._expire_all_pending_approvals_unlocked()
+                self._expire_all_pending_approvals_unlocked(pending)
                 self._audit_log(
                     "orchestrator_lease_expire", "-", {"epoch": lease.epoch}
                 )
@@ -349,12 +377,8 @@ class TicketStore:
                 )
             epoch = (current.epoch + 1) if current is not None else 1
             if current is not None:
-                if self._audit is not None:
-                    self._audit.log_required(
-                        "orchestrator_lease_expire", "-", {"epoch": current.epoch}
-                    )
                 self._cancel_pending_approvals_unlocked_all(
-                    reason="orchestrator lease takeover"
+                    reason="orchestrator lease takeover", expired_epoch=current.epoch
                 )
             lease = OrchestratorLease(
                 session_id=request.session_id,
@@ -388,7 +412,7 @@ class TicketStore:
         for approval_id, value in list(raw.items()):
             if not isinstance(value, dict):
                 continue
-            current = ApprovalRequest.model_validate(value)
+            current = _parse_approval_entry(ticket.id, approval_id, value)
             if (
                 current.status == "pending"
                 and current.expires_at is not None
@@ -425,15 +449,58 @@ class TicketStore:
             ticket.updated_at = now
             self._persist_ticket(ticket)
 
-    def _expire_all_pending_approvals_unlocked(self) -> None:
-        for ticket_id in list(self._tickets):
+    def _expire_all_pending_approvals_unlocked(
+        self, pending: list[str] | None = None
+    ) -> None:
+        if pending is None:
+            pending = self._preflight_lease_approvals()
+        for ticket_id in pending:
             self._expire_pending_approvals_unlocked(self._resolve(ticket_id))
 
-    def _cancel_pending_approvals_unlocked_all(self, *, reason: str) -> None:
-        for ticket_id in list(self._tickets):
-            self._cancel_pending_approvals_unlocked(
-                self._resolve(ticket_id), reason=reason
+    def _cancel_pending_approvals_unlocked_all(
+        self, *, reason: str, expired_epoch: int | None = None
+    ) -> None:
+        pending = self._preflight_lease_approvals()
+        if expired_epoch is not None and self._audit is not None:
+            self._audit.log_required(
+                "orchestrator_lease_expire", "-", {"epoch": expired_epoch}
             )
+        for ticket_id in pending:
+            self._cancel_pending_approvals_unlocked(
+                self._resolve(ticket_id), reason=reason, persist=True
+            )
+
+    def _preflight_lease_approvals(self) -> list[str]:
+        """Inspect the entire batch under the lease lock before any side effects."""
+        pending = []
+        for ticket_id in sorted(self._tickets.keys() | self._deferred_approval_ids):
+            try:
+                if ticket_id in self._pending_iteration_writes:
+                    ticket = self._verified_iteration_write(ticket_id)
+                elif ticket_id in self._deferred_paths:
+                    ticket = self._read_deferred(
+                        ticket_id, self._deferred_paths[ticket_id]
+                    )
+                    if ticket is None:
+                        continue
+                else:
+                    ticket = self._tickets[ticket_id]
+                self._check_approval_envelopes(ticket, strict_pending=True)
+            except (
+                ApprovalEnvelopeBindingError,
+                MalformedApprovalEntryError,
+                UnverifiedIterationWrite,
+            ) as exc:
+                logger.warning(
+                    "Skipping %s during lease maintenance: %s", ticket_id, exc
+                )
+                continue
+            if any(
+                entry.get("status", "pending") == "pending"
+                for entry in ticket.custom_fields.get("approval_requests", {}).values()
+            ):
+                pending.append(ticket_id)
+        return pending
 
     def _pending_approval_requests_unlocked(
         self, ticket: Ticket
@@ -709,7 +776,7 @@ class TicketStore:
                 from providers.kernel_plan import preceding_kernel_step
 
                 plan = ticket.custom_fields.get("execution_plan") or {}
-                step = preceding_kernel_step(plan, plan.get("current_step", 0))
+                step = preceding_kernel_step(plan)
                 if (
                     ticket.status.value != "executing_benchmark"
                     or not step
@@ -984,7 +1051,8 @@ class TicketStore:
             ticket = self._load_deferred(ticket_id)
         if ticket is None:
             raise TicketNotFound(f"Ticket {ticket_id} not found")
-        if isinstance(ticket.custom_fields.get("approval_requests"), dict):
+        if "approval_requests" in ticket.custom_fields:
+            self._validate_pending_approval_envelopes(ticket)
             for key, entry in ticket.custom_fields["approval_requests"].items():
                 if isinstance(entry, dict) and "audit_pending" in entry:
                     try:
@@ -1016,21 +1084,74 @@ class TicketStore:
                 )
             return counts
 
-    def list_tickets(self, status: TicketStatus | None = None) -> list[Ticket]:
+    def list_tickets(
+        self,
+        status: TicketStatus | None = None,
+        *,
+        exclude_status: Collection[TicketStatus] = (),
+        skip_misbound: bool = False,
+        skipped: list[dict[str, str]] | None = None,
+    ) -> list[Ticket]:
+        """List tickets with pending approval audit markers validated.
+
+        Read paths never repair or clear a pending marker.  A marker bound to
+        another ticket or approval raises ApprovalEnvelopeBindingError unless
+        ``skip_misbound`` is set, in which case that ticket is excluded from
+        the result and a warning is logged so aggregate views do not fail.
+        """
         with self._lock:
+            selected = set(TicketStatus) if status is None else {status}
+            selected.difference_update(exclude_status)
             tickets = list(self._tickets.values())
-            # Load deferred tickets when the caller needs them.
-            # For status=None (dashboard list view) or terminal
-            # status filters, load all deferred tickets so the
-            # dashboard shows the complete ticket list.
-            if self._deferred_paths and (status is None or status in TERMINAL_STATUSES):
+            if selected & TERMINAL_STATUSES:
                 for tid in list(self._deferred_paths):
-                    t = self._load_deferred(tid)
-                    if t is not None:
-                        tickets.append(t)
-            if status is not None:
-                tickets = [t for t in tickets if t.status == status]
-            return [t.model_copy() for t in tickets]
+                    deferred = self._load_deferred(tid, read_only=True)
+                    if deferred is not None:
+                        tickets.append(deferred)
+            readable: list[Ticket] = []
+            for ticket in tickets:
+                if ticket.status not in selected:
+                    continue
+                try:
+                    self._validate_pending_approval_envelopes(
+                        ticket, strict_pending=skip_misbound
+                    )
+                except (
+                    ApprovalEnvelopeBindingError,
+                    MalformedApprovalEntryError,
+                ) as exc:
+                    if not skip_misbound:
+                        raise
+                    if skipped is not None:
+                        skipped.append(
+                            {
+                                "id": ticket.id,
+                                "approval_request_id": exc.approval_id,
+                                "reason": exc.reason_code,
+                            }
+                        )
+                    signature = (exc.approval_id, exc.kind, exc.field, exc.reason_code)
+                    if self._warned_misbound.get(ticket.id) != signature:
+                        logger.warning("Excluding %s from listing: %s", ticket.id, exc)
+                        self._warned_misbound[ticket.id] = signature
+                    continue
+                readable.append(ticket)
+            return [t.model_copy() for t in readable]
+
+    def find_open_webhook_dedup(self, trigger_source: str, key: str) -> str | None:
+        # Only closed tickets can be deferred. Dedup ownership survives a
+        # damaged approval on the same open ticket.
+        with self._lock:
+            for ticket in self._tickets.values():
+                fields = ticket.custom_fields
+                if (
+                    ticket.status != TicketStatus.CLOSED
+                    and fields.get("trigger_source") == trigger_source
+                    and (fields.get("webhook_dedup_key") or fields.get("dedup_key"))
+                    == key
+                ):
+                    return ticket.id
+        return None
 
     def list_ticket_claim_reconciliation_page(
         self,
@@ -1243,17 +1364,11 @@ class TicketStore:
                             timezone.utc,
                         ).isoformat(),
                     }
-                    plan = ticket.custom_fields.get("execution_plan")
-                    if isinstance(plan, dict):
-                        steps = plan.get("steps", [])
-                        idx = plan.get("current_step", 0)
-                        if (
-                            isinstance(steps, list)
-                            and isinstance(idx, int)
-                            and 0 <= idx < len(steps)
-                            and isinstance(steps[idx], dict)
-                        ):
-                            steps[idx]["status"] = "aborted"
+                    view = normalize_comparison_steps(
+                        ticket.custom_fields.get("execution_plan")
+                    )
+                    if view.current_step is not None:
+                        view.current_step["status"] = "aborted"
                 elif ticket.custom_fields.get("imported_fixture"):
                     if not request.reviewed_resume:
                         self._trace_mutation(
@@ -1393,8 +1508,7 @@ class TicketStore:
                 from providers.kernel_plan import preceding_kernel_step
 
                 plan = ticket.custom_fields.get("execution_plan") or {}
-                cursor = plan.get("current_step", 0)
-                step = preceding_kernel_step(plan, cursor)
+                step = preceding_kernel_step(plan)
                 transition = (
                     (ticket.custom_fields.get("kernel_transitions") or {}).get(
                         str(step["id"]), {}
@@ -1411,8 +1525,9 @@ class TicketStore:
                     dispatch_blocked
                     or blocking(gate_for_ticket(ticket.custom_fields, step["id"]))
                 ):
-                    plan["steps"][cursor]["status"] = "pending"
-                    plan["current_step"] = step["id"]
+                    view = normalize_comparison_steps(plan)
+                    view.steps[view.current_index]["status"] = "pending"
+                    plan["current_step"] = view.cursor_for_index(view.steps.index(step))
                     step["status"] = "in_progress"
                     ticket.custom_fields["provisioning_complete"] = False
 
@@ -1563,16 +1678,30 @@ class TicketStore:
                 )
         return fields, budget
 
+    def _verified_iteration_write(self, ticket_id: str) -> Ticket:
+        candidate, _ = self._pending_iteration_writes[ticket_id]
+        try:
+            persisted = Ticket.model_validate_json(
+                (self._persist_dir / f"{ticket_id}.json").read_text(encoding="utf-8")
+            )
+        except ValueError as exc:
+            raise UnverifiedIterationWrite(
+                f"invalid durable ticket {ticket_id}"
+            ) from exc
+        except OSError as exc:
+            raise UnverifiedIterationWrite(str(exc)) from exc
+        if persisted != candidate and persisted != self._tickets[ticket_id]:
+            raise UnverifiedIterationWrite(
+                "cannot verify an ambiguous iteration allowance write"
+            )
+        return persisted
+
     def _reconcile_iteration_write(self, ticket_id: str) -> None:
         """Resolve an ambiguous replacement before any later ticket mutation."""
         candidate, on_commit = self._pending_iteration_writes[ticket_id]
-        persisted = Ticket.model_validate_json(
-            (self._persist_dir / f"{ticket_id}.json").read_text(encoding="utf-8")
-        )
+        persisted = self._verified_iteration_write(ticket_id)
         if persisted == candidate:
             self._tickets[ticket_id] = candidate
-        elif persisted != self._tickets[ticket_id]:
-            raise OSError("cannot verify an ambiguous iteration allowance write")
         del self._pending_iteration_writes[ticket_id]
         if persisted == candidate and on_commit:
             on_commit()
@@ -2228,6 +2357,11 @@ class TicketStore:
             ticket.custom_fields.get("benchmark_validation"), dict
         ):
             return
+        try:
+            self._validate_pending_approval_envelopes(ticket)
+        except (MalformedApprovalEntryError, ApprovalEnvelopeBindingError):
+            # Keep the original bytes available for diagnosis and manual repair.
+            return
         self._validation_manifest(ticket)
         self._persist_ticket(ticket)
         self._audit_log("migrate_benchmark_validation", ticket.id, {"version": 0})
@@ -2356,17 +2490,12 @@ class TicketStore:
             ).hexdigest()
             if record.get("runfile_fingerprint") != runfile_digest:
                 raise ValueError("runfile fingerprint does not match")
-            plan = ticket.custom_fields.get("execution_plan", {})
-            steps = plan.get("steps", []) if isinstance(plan, dict) else []
-            index = plan.get("current_step", 0) if isinstance(plan, dict) else 0
-            params = (
-                steps[index].get("params", {})
-                if isinstance(index, int) and index < len(steps)
-                else {}
+            view = normalize_comparison_steps(
+                ticket.custom_fields.get("execution_plan")
             )
-            plan_digest = hashlib.sha256(
-                json.dumps(params, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
+            if view.error:
+                raise ValueError(view.error)
+            plan_digest = view.params_fingerprint()
             if record.get("execution_plan_fingerprint") != plan_digest:
                 raise ValueError("execution plan fingerprint does not match")
             intent = {
@@ -2686,10 +2815,6 @@ class TicketStore:
                 # claim role semantics the JSON does not encode.
                 derived_roles = _derive_mv_params_roles(validation.get("run_file"))
             raw = ticket.custom_fields.setdefault("approval_requests", {})
-            if not isinstance(raw, dict) or any(
-                not isinstance(item, dict) for item in raw.values()
-            ):
-                raise ValueError("approval request state is malformed")
             self._expire_pending_approvals_unlocked(ticket)
             request_hash = hashlib.sha256(
                 json.dumps(
@@ -2698,8 +2823,8 @@ class TicketStore:
                     separators=(",", ":"),
                 ).encode()
             ).hexdigest()
-            for value in raw.values():
-                existing = ApprovalRequest.model_validate(value)
+            for approval_id, value in raw.items():
+                existing = _parse_approval_entry(ticket_id, approval_id, value)
                 if (
                     existing.creation_request_hash
                     and request.invocation_id
@@ -2883,27 +3008,61 @@ class TicketStore:
             )
             return approval
 
+    def _approval_envelope_events(
+        self, ticket: Ticket, approval_id: str
+    ) -> dict[str, TraceEventV1]:
+        """Validate a pending approval audit marker without writing.
+
+        Returns the committed envelopes keyed by kind.  Structural defects
+        raise MalformedApprovalEnvelopeError; an envelope bound to another
+        ticket or approval raises ApprovalEnvelopeBindingError.  The marker is
+        never repaired or cleared here.
+        """
+        entry = ticket.custom_fields["approval_requests"][approval_id]
+        events = approval_audit_envelopes(entry, approval_id, ticket.id)
+        _parse_approval_entry(ticket.id, approval_id, entry)
+        return events
+
+    def _validate_pending_approval_envelopes(
+        self, ticket: Ticket, *, strict_pending: bool = False
+    ) -> None:
+        self._check_approval_envelopes(ticket, strict_pending=strict_pending)
+        self._warned_misbound.pop(ticket.id, None)
+
+    def _check_approval_envelopes(
+        self, ticket: Ticket, *, strict_pending: bool
+    ) -> None:
+        """Validate persisted approvals before reading or mutating the ticket.
+
+        Structurally malformed markers stay readable (and are rejected by
+        consumers) if the outer identity resolves. An unusable outer identity
+        or a schema-invalid body under a valid envelope fails closed. Aggregate
+        operations also exclude unreadable pending envelopes before selecting
+        tickets. Misbound markers always raise ApprovalEnvelopeBindingError.
+        """
+        raw = ticket.custom_fields.get("approval_requests", {})
+        if not isinstance(raw, dict):
+            raise MalformedApprovalEntryError(ticket.id, "-", "approval_requests")
+        for key, entry in raw.items():
+            if not isinstance(entry, dict):
+                raise MalformedApprovalIdentityError(ticket.id, key, "approval entry")
+            try:
+                self._approval_envelope_events(ticket, key)
+            except MalformedApprovalEntryError:
+                raise
+            except MalformedApprovalEnvelopeError as exc:
+                # Only pending markers have a read-only inspection exception.
+                if strict_pending or "audit_pending" not in entry:
+                    raise MalformedApprovalEntryError(
+                        ticket.id, key, "audit_pending"
+                    ) from exc
+
     def _record_approval_requested(self, ticket: Ticket, approval_id: str) -> None:
         # Resubmit the exact committed envelopes. Either insert and the final
         # ticket replacement may have succeeded before reporting an error.
-        events = approval_audit_envelopes(
-            ticket.custom_fields["approval_requests"][approval_id]
-        )
+        events = self._approval_envelope_events(ticket, approval_id)
         if not events:
             return
-        for kind, event in events.items():
-            attributes = event.attributes or {}
-            if kind == "audit":
-                audit = attributes.get("legacy_audit")
-                attributes = audit.get("data") if isinstance(audit, dict) else None
-            if (
-                event.ticket_id != ticket.id
-                or not isinstance(attributes, dict)
-                or attributes.get("approval_request_id") != approval_id
-            ):
-                raise RuntimeError(
-                    f"Cannot repair approval {approval_id} on {ticket.id}: pending {kind} envelope identity mismatch"
-                )
         if "audit" in events:
             if self._audit is None:
                 raise RuntimeError("Approval audit store is unavailable")
@@ -2917,14 +3076,25 @@ class TicketStore:
         self._persist_iteration_ticket(cleared)
 
     def _cancel_pending_approvals_unlocked(
-        self, ticket: Ticket, *, reason: str, validation_id: str | None = None
+        self,
+        ticket: Ticket,
+        *,
+        reason: str,
+        validation_id: str | None = None,
+        persist: bool = False,
     ) -> None:
+        if persist:
+            ticket = ticket.model_copy(deep=True)
         raw = ticket.custom_fields.get("approval_requests", {})
         if not isinstance(raw, dict):
             return
         now = datetime.now(timezone.utc)
+        cancellations: list[ApprovalRequest] = []
         for approval_id, value in list(raw.items()):
-            if not isinstance(value, dict) or value.get("status") != "pending":
+            if (
+                not isinstance(value, dict)
+                or value.get("status", "pending") != "pending"
+            ):
                 continue
             current = ApprovalRequest.model_validate(value)
             if validation_id is not None and current.validation_id != validation_id:
@@ -2939,24 +3109,33 @@ class TicketStore:
                 }
             )
             raw[approval_id] = _updated_approval_entry(value, cancelled)
-            # Keep cancellation causal and durable; approval data remains
-            # queryable without relying on comment ordering.
-            self._audit_log(
-                "approval_cancelled",
-                ticket.id,
-                {
-                    "approval_request_id": approval_id,
-                    "validation_id": current.validation_id,
-                    "execution_intent_digest": current.execution_intent_digest,
-                    "reason": reason,
-                    "actor": "system",
-                },
-            )
-            self._trace_mutation(
-                ticket.id,
-                "approval_cancelled",
-                attributes={"approval_request_id": approval_id, "reason": reason},
-            )
+            cancellations.append(cancelled)
+
+        def record_cancellations() -> None:
+            for current in cancellations:
+                approval_id = current.approval_request_id
+                self._audit_log(
+                    "approval_cancelled",
+                    ticket.id,
+                    {
+                        "approval_request_id": approval_id,
+                        "validation_id": current.validation_id,
+                        "execution_intent_digest": current.execution_intent_digest,
+                        "reason": reason,
+                        "actor": "system",
+                    },
+                )
+                self._trace_mutation(
+                    ticket.id,
+                    "approval_cancelled",
+                    attributes={"approval_request_id": approval_id, "reason": reason},
+                )
+
+        if persist and cancellations:
+            ticket.updated_at = now
+            self._persist_iteration_ticket(ticket, on_commit=record_cancellations)
+        else:
+            record_cancellations()
 
     def consume_approval_request(
         self,
@@ -2976,11 +3155,11 @@ class TicketStore:
             value = raw.get(approval_request_id) if isinstance(raw, dict) else None
             if not isinstance(value, dict):
                 raise TicketNotFound("approval request not found")
-            current = ApprovalRequest.model_validate(value)
+            current = _parse_approval_entry(ticket_id, approval_request_id, value)
             self._expire_pending_approvals_unlocked(ticket)
             value = raw.get(approval_request_id) if isinstance(raw, dict) else None
             if isinstance(value, dict):
-                current = ApprovalRequest.model_validate(value)
+                current = _parse_approval_entry(ticket_id, approval_request_id, value)
             if current.status != "approved":
                 raise ValueError("approval request is not approved")
             kernel_action = request.kernel_action
@@ -3173,8 +3352,8 @@ class TicketStore:
             if not isinstance(raw, dict):
                 return []
             return [
-                ApprovalRequest.model_validate(value)
-                for value in raw.values()
+                _parse_approval_entry(ticket.id, key, value)
+                for key, value in raw.items()
                 if isinstance(value, dict)
             ]
 
@@ -3227,13 +3406,15 @@ class TicketStore:
             )
             if not isinstance(current_raw, dict):
                 raise TicketNotFound("approval request not found")
-            current = ApprovalRequest.model_validate(current_raw)
+            current = _parse_approval_entry(ticket_id, approval_request_id, current_raw)
             self._expire_pending_approvals_unlocked(ticket)
             current_raw = (
                 raw.get(approval_request_id) if isinstance(raw, dict) else None
             )
             if isinstance(current_raw, dict):
-                current = ApprovalRequest.model_validate(current_raw)
+                current = _parse_approval_entry(
+                    ticket_id, approval_request_id, current_raw
+                )
             if current.status != "pending":
                 # Idempotent replay (#1386): a client that lost the response
                 # retries the identical resolution. Accept it only when the
@@ -3302,11 +3483,10 @@ class TicketStore:
             return resolved
 
     def get_tickets_since(self, since_seq: int) -> list[Ticket]:
+        """Return tickets changed after ``since_seq`` with markers validated."""
         with self._lock:
             tickets = [
-                t.model_copy()
-                for t in self._tickets.values()
-                if t.transition_seq > since_seq
+                t for t in self._tickets.values() if t.transition_seq > since_seq
             ]
             deferred_ids = [
                 ticket_id
@@ -3314,10 +3494,12 @@ class TicketStore:
                 if seq > since_seq
             ]
             for ticket_id in deferred_ids:
-                ticket = self._load_deferred(ticket_id)
+                ticket = self._load_deferred(ticket_id, read_only=True)
                 if ticket is not None and ticket.transition_seq > since_seq:
-                    tickets.append(ticket.model_copy())
-            return tickets
+                    tickets.append(ticket)
+            for ticket in tickets:
+                self._validate_pending_approval_envelopes(ticket)
+            return [ticket.model_copy() for ticket in tickets]
 
     def claim_ticket(
         self,
@@ -3841,6 +4023,7 @@ class TicketStore:
         with self._lock:
             self._tickets.pop(ticket_id, None)
             self._unregister_ticket_id(ticket_id)
+            self._warned_misbound.pop(ticket_id, None)
 
         logger.info(f"Archived ticket {ticket_id}: {archived}")
         return {"ticket_id": ticket_id, "archived_files": archived}
@@ -3856,27 +4039,63 @@ class TicketStore:
             if require_durable:
                 raise
 
-    def _load_deferred(self, ticket_id: str) -> Ticket | None:
-        """Load a deferred (closed) ticket from disk into memory.
-
-        Called under self._lock when get_ticket finds a ticket_id
-        in _deferred_paths but not in _tickets.
-        """
-        path = self._deferred_paths.pop(ticket_id, None)
-        self._deferred_transition_seqs.pop(ticket_id, None)
-        if path is None or not path.exists():
-            return None
+    def _read_deferred(self, ticket_id: str, path: Path) -> Ticket | None:
         try:
             ticket = Ticket.model_validate_json(path.read_text(encoding="utf-8"))
             if ticket.id != ticket_id:
                 raise ValueError(
                     f"deferred ticket ID {ticket.id!r} does not match {ticket_id!r}"
                 )
+            return ticket
+        except (ValueError, OSError):
+            self._unreadable_ticket_paths[ticket_id] = path
+            self._deferred_paths.pop(ticket_id, None)
+            self._deferred_projections.pop(ticket_id, None)
+            self._deferred_transition_seqs.pop(ticket_id, None)
+            self._deferred_approval_ids.discard(ticket_id)
+            logger.exception("Failed to load deferred ticket from %s", path)
+            return None
+
+    def _load_deferred(
+        self, ticket_id: str, *, read_only: bool = False
+    ) -> Ticket | None:
+        """Load a deferred (closed) ticket from disk into memory.
+
+        Called under self._lock when get_ticket finds a ticket_id
+        in _deferred_paths but not in _tickets.
+        """
+        cached = self._deferred_projections.pop(ticket_id, None)
+        if read_only and cached is not None:
+            self._deferred_projections[ticket_id] = cached
+            return cached.model_copy(deep=True)
+        path = self._deferred_paths.pop(ticket_id, None)
+        self._deferred_transition_seqs.pop(ticket_id, None)
+        if path is None:
+            return None
+        ticket = self._read_deferred(ticket_id, path)
+        if ticket is None:
+            return None
+        try:
+            if (
+                read_only
+                and "benchmark_validations" not in ticket.custom_fields
+                and isinstance(ticket.custom_fields.get("benchmark_validation"), dict)
+            ):
+                # Project the legacy manifest without committing a migration on GET.
+                self._validation_manifest(ticket)
+                self._deferred_projections[ticket_id] = ticket.model_copy(deep=True)
+                if len(self._deferred_projections) > self.MAX_DEFERRED_PROJECTIONS:
+                    self._deferred_projections.popitem(last=False)
+                self._deferred_paths[ticket_id] = path
+                self._deferred_transition_seqs[ticket_id] = ticket.transition_seq
+                return ticket
             self._migrate_legacy_validation(ticket)
             self._tickets[ticket.id] = ticket
+            self._deferred_approval_ids.discard(ticket_id)
             self._unreadable_ticket_paths.pop(ticket_id, None)
             return ticket
         except Exception:
+            self._deferred_approval_ids.discard(ticket_id)
             self._unreadable_ticket_paths[ticket_id] = path
             logger.exception(f"Failed to load deferred ticket from {path}")
             return None
@@ -3911,6 +4130,15 @@ class TicketStore:
                 # model_validate_json on startup.
                 status, seq = self._extract_ticket_metadata(raw)
                 if status in terminal_values:
+                    # Index approval-bearing files while the bytes are already in
+                    # hand. Unicode escapes can encode JSON property names.
+                    if '"approval_requests"' in raw or r"\u" in raw:
+                        fields = json.loads(raw).get("custom_fields")
+                        if (
+                            isinstance(fields, dict)
+                            and fields.get("approval_requests", {}) != {}
+                        ):
+                            self._deferred_approval_ids.add(ticket_id)
                     self._deferred_paths[ticket_id] = path
                     self._deferred_transition_seqs[ticket_id] = seq
                     self._register_ticket_id(ticket_id)
