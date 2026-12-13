@@ -30,9 +30,12 @@
 #
 # The marker lives in the git directory (per worktree, untracked). The
 # commit-msg hook adds it to the final message as AI-assisted-by trailers and
-# checks every trailer; the post-commit hook consumes the marker. A commit
-# without a marker is never treated as AI-assisted, and nothing is added during
-# a merge, cherry-pick, revert, or rebase, or to an abandoned message. The
+# checks every trailer; the post-commit hook consumes the marker. Without a
+# marker the commit-msg hook attributes the commit from a resolver that can
+# prove a live harness session (AGENTIC_PERF_AI_AUTO_ONLY evidence), for that
+# commit only -- never from durable recorded state, so a human committing
+# hours after a session ends stays unattributed. Nothing is added during a
+# merge, cherry-pick, revert, or rebase, or to an abandoned message. The
 # adapter contract and per-harness setup are in docs/development.md.
 #
 # Environment (numbers are seconds unless noted; a bad value falls back to the
@@ -228,28 +231,43 @@ in_special_commit() {
 # since `mark`), the live value is used; otherwise the marker is the fallback
 # so a commit without live harness state still succeeds.
 cmd_apply_marker() {
-    local msg_file="${1:-}" marker created ttl model live_models=""
+    local msg_file="${1:-}" marker created ttl model live_models="" models_text=""
     [[ -n "${msg_file}" && -f "${msg_file}" ]] || return 0
     in_special_commit && return 0
     marker="$(marker_path 2> /dev/null)" || return 0
     # Refresh an existing marker from live harness state, so a model switch
-    # between `mark` and `commit` cannot stamp the wrong model.  Never create
-    # one: without a marker the commit is not treated as AI-assisted, which is
-    # how a human commit stays unattributed even when a harness hook has
-    # recorded a model.
+    # between `mark` and `commit` cannot stamp the wrong model.
     if [[ -f "${marker}" ]] && live_models="$(resolve 2>/dev/null)" && [[ -n "${live_models}" ]]; then
         local tmp="${marker}.$$"
         { printf 'created=%s\n' "$(date +%s)"; printf '%s\n' "${live_models}"; } > "${tmp}" 2>/dev/null \
             && mv "${tmp}" "${marker}" 2>/dev/null || rm -f "${tmp}" 2>/dev/null || true
     fi
-    [[ -f "${marker}" ]] || return 0
-    created="$(sed -n 's/^created=//p' "${marker}" | head -n1)"
-    [[ "${created}" =~ ^[0-9]+$ ]] || return 0
-    ttl="$(numeric_or "${AGENTIC_PERF_AI_MARKER_TTL:-}" 3600)"
-    if (( $(date +%s) - created > ttl )); then
-        echo "ai-attribution: ignoring a stale attribution marker" >&2
-        return 0
+    if [[ -f "${marker}" ]]; then
+        created="$(sed -n 's/^created=//p' "${marker}" | head -n1)"
+        [[ "${created}" =~ ^[0-9]+$ ]] || return 0
+        ttl="$(numeric_or "${AGENTIC_PERF_AI_MARKER_TTL:-}" 3600)"
+        if (( $(date +%s) - created > ttl )); then
+            echo "ai-attribution: ignoring a stale attribution marker" >&2
+            return 0
+        fi
+        models_text="$(sed -n 's/^model=//p' "${marker}")"
+    else
+        # No marker. A resolver that can prove a live session is proof this
+        # commit is being made inside a harness -- exactly the case `mark`
+        # exists for -- and an agent that forgets `mark` must not slip an
+        # unattributed commit through (issue #1564). Borrow the resolved
+        # models for THIS COMMIT ONLY: never persist a marker, so nothing
+        # stamps the next commit. AGENTIC_PERF_AI_AUTO_ONLY restricts the
+        # evidence to adapters that themselves prove liveness: durable
+        # recorded state (90-hook-recorded) is excluded, because a human
+        # committing hours after a session ends must not inherit its models.
+        # Outside a harness session resolution fails and a human commit
+        # stays unattributed, unchanged.
+        live_models="$(AGENTIC_PERF_AI_AUTO_ONLY=1 resolve 2> /dev/null)" \
+            || live_models=""
+        models_text="$(printf '%s\n' "${live_models}" | sed -n 's/^model=//p')"
     fi
+    [[ -n "${models_text//[$' \t\r']/}" ]] || return 0
     # An abandoned editor leaves only comments; decorating that would turn an
     # aborted commit into a real one whose subject is the trailer.  When
     # commit.verbose is set git inserts a scissors line and the diff below
@@ -276,7 +294,7 @@ cmd_apply_marker() {
         valid_model "${model}" || continue
         git interpret-trailers --in-place --if-exists addIfDifferent \
             --trailer "AI-assisted-by: ${model}" "${msg_file}"
-    done < <(sed -n 's/^model=//p' "${marker}")
+    done <<< "${models_text}"
 }
 
 # Reject a commit whose AI-assisted-by trailer, any of them, is not a real
