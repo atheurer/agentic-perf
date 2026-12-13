@@ -135,10 +135,11 @@ rules as `{"includes": [...]}` and permits other rules in the table.
 Append mode requires at least one rule. In replacement mode, an empty list
 clears the table and verification requires a parsed `Total 0 rules`.
 
-Replacement retains omitted interfaces with passing evidence on a recorded
-target boot. A failed missing-device readback alone leaves a typo eligible
+Replacement retains omitted interfaces with pending verification or passing
+evidence on a recorded target boot. A failed missing-device readback alone leaves a typo eligible
 for removal. Merge mode (`replace=false` or `replace_contract=false`) also
-retains unverified omitted interfaces. Explicit removals override retention.
+retains unverified omitted interfaces. Explicit removals override retention once the apply has finished or been
+recovered. Removing an interface awaiting proof records a warning.
 Retiring a verified interface or dropping a verified element records a warning.
 The warning persists across replacements and merges until the exact interface
 or element is re-declared. A replacement clears other warnings, such as a

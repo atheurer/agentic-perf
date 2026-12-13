@@ -616,34 +616,109 @@ def parse_ethtool_flow_rules(output: str) -> list[dict[str, Any]]:
 _CHANNEL_KEYS = ("rx", "tx", "other", "combined")
 
 
-def parse_ethtool_channels(output: str) -> dict[str, dict[str, int | None]]:
-    """Parse ``ethtool -l`` text into per-type current and maximum values."""
+def parse_ethtool_channels(
+    output: str, *, strict: bool = False
+) -> dict[str, dict[str, int | None]]:
+    """Parse ``ethtool -l`` text into per-type current and maximum values.
+
+    Real drivers report an unsupported direction as the ``n/a`` sentinel (for
+    example ``RX: n/a`` on mlx5 or virtio), so strict mode maps that token to
+    ``None`` instead of treating it as malformed (#1536). Plausibility of the
+    resulting counts is decided by the caller's channel-table check, not here.
+
+    In *strict* mode (used for the reads that authorize ``ethtool -L`` and for
+    verification), any nonblank line outside the recognized grammar, a
+    duplicate key within a section, a repeated section header, a repeated or
+    arbitrary preamble line, a setting outside a section, or a malformed number
+    fails closed with ``ValueError``. One standard ``Channel parameters for
+    <dev>:`` preamble must precede the sections. Pass stdout separately from stderr
+    so driver warnings cannot invalidate a successful table. Mixed combined-vs-rx/tx
+    forms are accepted here; their consistency is validated by the caller's
+    channel-table check.
+    """
     result: dict[str, dict[str, int | None]] = {}
     section: str | None = None
+    seen_sections: set[str] = set()
+    seen_keys: dict[str, set[str]] = {}
+    preamble_seen = False
     for raw in output.splitlines():
         line = raw.strip()
         if not line:
             continue
+        if (
+            strict
+            and not preamble_seen
+            and not line.startswith("Channel parameters for ")
+        ):
+            raise ValueError("missing channel parameters preamble before table")
         if line.startswith("Pre-set maximums:"):
+            if strict:
+                if line != "Pre-set maximums:":
+                    raise ValueError(f"unrecognized ethtool channel line: {line}")
+                if "max" in seen_sections:
+                    raise ValueError("duplicate Pre-set maximums section")
+            seen_sections.add("max")
             section = "max"
             continue
         if line.startswith("Current hardware settings:"):
+            if strict:
+                if line != "Current hardware settings:":
+                    raise ValueError(f"unrecognized ethtool channel line: {line}")
+                if "current" in seen_sections:
+                    raise ValueError("duplicate Current hardware settings section")
+            seen_sections.add("current")
             section = "current"
             continue
+        if line.startswith("Channel parameters for "):
+            if strict:
+                if re.fullmatch(r"Channel parameters for \S+:", line) is None:
+                    raise ValueError(f"unrecognized ethtool channel line: {line}")
+                if preamble_seen:
+                    raise ValueError("duplicate channel parameters preamble")
+                preamble_seen = True
+            continue
         if ":" not in line:
+            if strict:
+                raise ValueError(f"unrecognized ethtool channel line: {line}")
             continue
         key, val = line.split(":", 1)
         key = key.strip().lower()
+        text = val.strip()
         if key not in _CHANNEL_KEYS:
+            if strict:
+                raise ValueError(f"unrecognized ethtool channel line: {line}")
             continue
-        try:
-            number: int | None = int(val.strip())
-        except ValueError:
-            number = None
+        if strict:
+            if section is None:
+                raise ValueError(f"channel setting {key!r} outside a section")
+            if key in seen_keys.setdefault(section, set()):
+                raise ValueError(f"duplicate {key} {section} setting")
+            seen_keys[section].add(key)
+            if text.lower() == "n/a":
+                number: int | None = None
+            elif re.fullmatch(r"-?[0-9]+", text):
+                number = int(text)
+            else:
+                raise ValueError(f"invalid {key} {section} value")
+        else:
+            try:
+                number = int(text)
+            except ValueError:
+                number = None
         entry = result.setdefault(key, {"current": None, "max": None})
         if section is not None:
             entry[section] = number
+    if strict and not preamble_seen:
+        raise ValueError("missing channel parameters preamble")
     return result
+
+
+def normalize_coalesce_key(key: str) -> str:
+    name = re.sub("-", "_", key.strip().casefold())
+    # Some ethtool readbacks and older declarations use singular frame.
+    if name in {"rx_frame_low", "tx_frame_low", "rx_frame_high", "tx_frame_high"}:
+        return re.sub("_frame_", "_frames_", name)
+    return name
 
 
 def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
@@ -675,7 +750,7 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
         if ":" not in line:
             continue
         key, val = line.split(":", 1)
-        key = re.sub(r"-", "_", key.strip().lower())
+        key = normalize_coalesce_key(key)
         text = val.strip()
         if text.lower() == "n/a":
             values[key] = "n/a"

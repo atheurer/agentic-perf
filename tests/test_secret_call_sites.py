@@ -34,9 +34,11 @@ class TestSSHStdinData:
     """SSHExecutor.run() stdin_data parameter."""
 
     async def test_stdin_data_piped_to_subprocess(self) -> None:
-        """When stdin_data is provided, it flows to proc.communicate()."""
+        """When stdin_data is provided, the process receives it on its stdin pipe."""
         mock_proc = MagicMock()
-        mock_proc.communicate = AsyncMock(return_value=(b"ok\n", b""))
+        mock_proc.stdout.read = AsyncMock(side_effect=[b"ok\n", b""])
+        mock_proc.stderr.read = AsyncMock(return_value=b"")
+        mock_proc.wait = AsyncMock()
         mock_proc.returncode = 0
         mock_proc.stdin = MagicMock()
         mock_proc.stdin.drain = AsyncMock()
@@ -55,16 +57,16 @@ class TestSSHStdinData:
         assert result.exit_code == 0
         create_call = mock_exec.call_args
         assert create_call.kwargs.get("stdin") is not None
-        mock_proc.communicate.assert_called_once()
-        call_kwargs = mock_proc.communicate.call_args
-        assert call_kwargs.kwargs.get("input") == b"secret-content" or (
-            call_kwargs.args and call_kwargs.args[0] == b"secret-content"
-        )
+        mock_proc.stdin.write.assert_called_once_with(b"secret-content")
+        mock_proc.stdin.drain.assert_awaited_once()
+        mock_proc.stdin.close.assert_called_once()
 
     async def test_no_stdin_when_stdin_data_is_none(self) -> None:
         """When no payload is supplied, SSH cannot inherit an interactive stdin."""
         mock_proc = AsyncMock()
-        mock_proc.communicate.return_value = (b"ok\n", b"")
+        mock_proc.stdin = None
+        mock_proc.stdout.read.side_effect = [b"ok\n", b""]
+        mock_proc.stderr.read.return_value = b""
         mock_proc.returncode = 0
 
         with patch(

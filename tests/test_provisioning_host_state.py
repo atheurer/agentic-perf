@@ -900,12 +900,11 @@ def test_ban_cpu_verification_requires_declared_irq_cpus() -> None:
     values = {"irqbalance_state": "active", "banned_cpus": [2], "config_cpus": [2]}
     record = dict(
         verification(),
-        _parsed_at=VERIFY_AT,
         verified_elements=list(values),
         element_values=values,
     )
     assert (
-        hs._verification_failure(record, BOOT_B, {"irqbalance_mode": "ban_cpu"})
+        hs.verification_failure(record, BOOT_B, {"irqbalance_mode": "ban_cpu"})
         == "ban_cpu requires declared IRQ CPUs"
     )
 
@@ -958,3 +957,229 @@ def test_gate_requires_possible_declared_cpus(
         values["possible_cpus"] = possible
     record = dict(verification(), verified_elements=list(values), element_values=values)
     assert gate([record], {"eno1": required})["action"] == action
+
+
+def test_canonical_value_uses_finite_qdisc_and_cc_domains() -> None:
+    """Issue #1536 G5: casefolding happens only after finite-domain validation."""
+    assert hs.canonical_value("qdisc", "FQ_CODEL") == "fq_codel"
+    assert hs.canonical_value("congestion_control", "BBR") == "bbr"
+    for key in ("qdisc", "congestion_control"):
+        with pytest.raises(ValueError):
+            hs.canonical_value(key, "ZzTopSecret")
+
+
+@pytest.mark.parametrize("key", ["qdisc", "congestion_control"])
+def test_gate_accepts_matching_legacy_driver_token(key: str) -> None:
+    recorded = dict(
+        verification(), verified_elements=[key], element_values={key: "vendor_mode"}
+    )
+    assert gate([recorded], {"eno1": {key: "Vendor_Mode"}})["action"] == hs.OK
+    assert gate([recorded], {"eno1": {key: "different_mode"}})["action"] == hs.HOLD
+    recorded["element_values"][key] = "bad token"
+    assert gate([recorded], {"eno1": {key: "bad token"}})["action"] == hs.HOLD
+    with pytest.raises(ValueError):
+        hs.validated_elements({key: "vendor_mode"})
+
+
+def test_coalesce_aliases_compare_canonical_values() -> None:
+    assert hs.canonical_value(
+        "coalesce", {"rx_frame_low": "1", "rx_frames_low": 1}
+    ) == {"rx_frames_low": 1}
+    with pytest.raises(ValueError, match="conflicting"):
+        hs.canonical_value("coalesce", {"rx_frame_low": 2, "rx_frames_low": 1})
+
+
+def test_pending_verification_survives_store_restart(tmp_path) -> None:
+    from uuid import UUID
+
+    from state_store.store import TicketStore
+    from tests.test_kernel_change_approval import _claimed_store
+
+    store, ticket, session, claim = _claimed_store(tmp_path)
+    key = hs.contract_field(HOST)
+    evidence = hs.evidence_field(HOST, "eno1")
+    entry = {"elements": {"qdisc": "pfifo_fast"}}
+    contract = {
+        "version": 2,
+        "host": HOST,
+        "complete": True,
+        "interfaces": {"eno1": entry},
+    }
+    fence = {"session_id": UUID(session), "epoch": 1, "claim_id": claim}
+    store.update_fields(
+        ticket.id,
+        {key: contract},
+        expected_contract_versions={key: 0},
+        append_evidence={evidence: verification()},
+        **fence,
+    )
+    transition = {"hosts": {HOST: host_record()}}
+    assert (
+        hs.gate_for_transition(
+            transition, [HOST], store.get_ticket(ticket.id).custom_fields
+        )[HOST]["action"]
+        == hs.OK
+    )
+    store.update_fields(
+        ticket.id,
+        {
+            key: {
+                **contract,
+                "interfaces": {
+                    "eno1": {
+                        **entry,
+                        "pending_verification": True,
+                        "apply_state": "applying",
+                        "apply_id": "apply-1",
+                    }
+                },
+            }
+        },
+        expected_contract_versions={key: 1},
+        **fence,
+    )
+    restored = TicketStore(persist_dir=tmp_path).get_ticket(ticket.id).custom_fields
+    assert restored[evidence]["records"][-1]["ok"]
+    active = restored[key]["interfaces"]["eno1"]
+    assert active["apply_id"] == "apply-1" and active["apply_state"] == "applying"
+    decision = hs.gate_for_transition(transition, [HOST], restored)[HOST]
+    assert (
+        decision["action"] == hs.HOLD
+        and "eno1: pending verification" in decision["reason"]
+    )
+
+
+def test_active_apply_transitions_require_matching_owner_and_evidence() -> None:
+    from state_store.models import apply_tuning_updates
+
+    key = hs.contract_field(HOST)
+    evidence = hs.evidence_field(HOST, "eno1")
+    active = {
+        "elements": {"qdisc": "pfifo_fast"},
+        "apply_id": "owner",
+        "apply_state": "applying",
+        "pending_verification": True,
+    }
+    contract = {
+        "version": 2,
+        "host": HOST,
+        "complete": True,
+        "interfaces": {"eno1": active},
+    }
+    current = apply_tuning_updates({}, {key: contract}, {key: 0}, {})
+
+    def update(changes: dict, proof: dict, **fields: object) -> dict:
+        payload = {**contract, "interfaces": {"eno1": {**active, **changes}}, **fields}
+        return apply_tuning_updates(current, {key: payload}, {key: 1}, proof)[key]
+
+    for missing in ("apply_id", "pending_verification"):
+        incomplete = {k: v for k, v in active.items() if k != missing}
+        with pytest.raises(ValueError, match="requires an ID and a verification hold"):
+            apply_tuning_updates(
+                {},
+                {key: {**contract, "interfaces": {"eno1": incomplete}}},
+                {key: 0},
+                {},
+            )
+    with pytest.raises(ValueError, match="recovery requires"):
+        update(
+            {"finish_apply_id": "owner", "recover_apply_id": "owner"},
+            {},
+            reason="stopped",
+        )
+    with pytest.raises(ValueError, match="requires a reason"):
+        update({"recover_apply_id": "owner"}, {}, reason=42)
+    with pytest.raises(ValueError, match="requires a reason"):
+        update({"recover_apply_id": "owner"}, {}, reason="  ")
+    with pytest.raises(ValueError, match="active apply ID changed"):
+        update({"finish_apply_id": "other"}, {evidence: verification()})
+    with pytest.raises(ValueError, match="active apply ID changed"):
+        update({"recover_apply_id": "other"}, {}, reason="stopped")
+    with pytest.raises(ValueError, match="requires evidence"):
+        update({"finish_apply_id": "owner"}, {})
+    with pytest.raises(ValueError, match="requires a reason"):
+        update({"recover_apply_id": "owner"}, {})
+    with pytest.raises(ValueError, match="without evidence"):
+        update(
+            {"recover_apply_id": "owner"}, {evidence: verification()}, reason="stopped"
+        )
+    with pytest.raises(ValueError, match="original settings"):
+        update(
+            {"recover_apply_id": "owner", "elements": {"qdisc": "fq"}},
+            {},
+            reason="stopped",
+        )
+    with pytest.raises(ValueError, match="another apply"):
+        update({"apply_id": "new"}, {})
+    with pytest.raises(ValueError, match="before removal"):
+        update(
+            {},
+            {},
+            interfaces={"eno2": {"elements": {"mtu": 1500}}},
+            remove_interfaces=["eno1"],
+        )
+    held = update(
+        {"pending_verification": False, "apply_state": "awaiting_proof"},
+        {evidence: verification()},
+    )
+    assert held["interfaces"]["eno1"] == active
+    recovered = update({"recover_apply_id": "owner"}, {}, reason="old worker stopped")
+    with pytest.raises(ValueError, match="active apply ID changed"):
+        apply_tuning_updates(
+            {key: recovered},
+            {
+                key: {
+                    **contract,
+                    "interfaces": {"eno1": {**active, "finish_apply_id": "owner"}},
+                }
+            },
+            {key: recovered["revision"]},
+            {evidence: verification()},
+        )
+
+
+@pytest.mark.parametrize("key", ["qdisc", "congestion_control"])
+def test_recover_legacy_apply(key: str) -> None:
+    from state_store.models import apply_tuning_updates
+
+    field = hs.contract_field(HOST)
+    active = {
+        "elements": {key: "vendor_mode"},
+        "apply_id": "owner",
+        "apply_state": "applying",
+        "pending_verification": True,
+    }
+    contract = {
+        "host": HOST,
+        "revision": 1,
+        "version": 2,
+        "complete": True,
+        "interfaces": {"eno1": active},
+    }
+
+    def recover(owner: str | None, token: str) -> dict:
+        item = {**active, "recover_apply_id": owner, "elements": {key: token}}
+        payload = {
+            **contract,
+            "interfaces": {"eno1": item},
+            "replace": False,
+            "reason": "operator confirmed the writer stopped",
+        }
+        return apply_tuning_updates(
+            {field: contract}, {field: payload}, {field: 1}, {}
+        )[field]
+
+    assert recover("owner", "vendor_mode")["interfaces"]["eno1"] == {
+        **active,
+        "apply_state": "awaiting_proof",
+    }
+    with pytest.raises(ValueError, match=f"invalid {key}"):
+        recover("owner", "different_vendor_mode")
+    with pytest.raises(ValueError, match="active apply ID changed"):
+        recover("other", "vendor_mode")
+
+    with pytest.raises(ValueError, match=f"invalid {key}"):
+        recover(None, "vendor_mode")
+    active["apply_state"] = "awaiting_proof"
+    with pytest.raises(ValueError, match=f"invalid {key}"):
+        recover("owner", "vendor_mode")

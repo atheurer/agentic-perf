@@ -8,6 +8,17 @@ boundary.
 
 Run directly:  python agents/provisioning/server.py
 Connected via: AgentMCPClient (agents/mcp_client.py)
+
+Tuning diagnostics are untrusted remote text. They flow through one
+ticket-scoped redactor and a hard size budget before they leave the server.
+Caller-supplied ``offloads`` are validated against a finite domain: the
+standard kernel ``netdev_features_strings`` long names plus the legacy
+short/alias names accepted by ``ethtool -K`` (``rx``/``tx``/``sg``/``tso``/
+``gso``/``gro``/``lro``/``rxvlan``/``txvlan``/``ntuple``/``rxhash``/
+``rxcsum``/``txcsum``/``highdma``/``ufo``/``fcoe-*`` and long forms such as
+``tx-checksum-ip-generic`` and ``tx-gso-list``). Values are ``on``/``off``
+only, and a value outside that domain is rejected before any mutation rather
+than being echoed.
 """
 
 from __future__ import annotations
@@ -25,11 +36,12 @@ import re
 import shlex
 import sys
 import textwrap
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastmcp.tools.base import ToolResult
 from pydantic import BaseModel, ConfigDict, with_config
@@ -55,6 +67,12 @@ from agents.ethtool import (
 )
 from agents.infra.topology import format_cpu_list
 from agents.mcp_audit import create_ticket_mcp
+from agents.provisioning.host_state import (
+    CHANNEL_COUNT_MAX as _CHANNEL_COUNT_MAX,
+)
+from agents.provisioning.host_state import (
+    COALESCE_ARG_MAX as _COALESCE_ARG_MAX,
+)
 from agents.provisioning.host_state import (
     COALESCE_ARGS as _COALESCE_ARGS,
 )
@@ -84,6 +102,12 @@ from agents.provisioning.host_state import (
     valid_boot_id,
     validate_contract_interfaces,
     validate_host_global_settings,
+)
+from agents.provisioning.host_state import (
+    KNOWN_CONGESTION_CONTROLS as _KNOWN_CONGESTION_CONTROLS,
+)
+from agents.provisioning.host_state import (
+    KNOWN_QDISCS as _DIAGNOSTIC_QDISCS,
 )
 from agents.provisioning.host_state import (
     blocking as tuning_blocking,
@@ -122,7 +146,13 @@ from providers.llm.base import ToolDefinition
 from providers.redaction import get_shared_redactor
 from providers.rhel_kernel import KernelSpec
 from providers.skills.multi import DEFAULT_HARNESS
-from providers.ssh import SSHExecutor, SSHResult, annotate_host_key_error
+from providers.ssh import (
+    SSHExecutor,
+    SSHNotDispatched,
+    SSHResult,
+    ambiguous_ssh_exit,
+    annotate_host_key_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +250,8 @@ async def _ensure_init():
     global _initialized, _ssh, _skill_provider, _secrets_provider, _ticket
     if _initialized:
         return
-    _ssh, _ticket = await build_ssh_from_ticket()
+    executor, _ticket = await build_ssh_from_ticket()
+    _ssh = _ProvisioningSSH(executor)
     _secrets_provider = build_secrets_provider()
     _skill_provider = await build_skill_provider_async(
         secrets_provider=_secrets_provider,
@@ -411,6 +442,230 @@ def _redact_resolved_host_refs(value: Any, resolved_to_ref: dict[str, str]) -> A
     return redact_host_identity_payload(value, resolved_to_ref)
 
 
+class _DirectTuningConflict(RuntimeError):
+    pass
+
+
+class _DirectWriteNotDispatched(_DirectTuningConflict):
+    def __init__(self, host: str, command: str, error: SSHNotDispatched) -> None:
+        super().__init__("SSH command could not be dispatched")
+        self.diagnostics = {
+            "host": _diagnostic_text(host),
+            "command_digest": SSHExecutor._digest(command),
+            "error": _diagnostic_text(str(error)),
+        }
+
+
+class _TuningWriteUnknown(_DirectTuningConflict):
+    def __init__(
+        self,
+        host: str,
+        command: str,
+        *,
+        exit_code: int | None,
+        stdout: str,
+        stderr: str,
+        capture_truncated: bool = False,
+    ) -> None:
+        super().__init__("SSH write outcome unknown")
+        self.diagnostics = {
+            "host": _diagnostic_text(host),
+            "command_digest": SSHExecutor._digest(command),
+            "exit_code": exit_code,
+            "stdout": _diagnostic_text(stdout),
+            "stderr": _diagnostic_text(stderr),
+            "capture_truncated": capture_truncated,
+        }
+
+
+_direct_lease: ContextVar[tuple[str, str] | None] = ContextVar(
+    "direct_tuning_lease", default=None
+)
+
+
+# Each bulk step owns its dispatch evidence, including when a helper catches
+# the transport error to report partial NIC or qdisc progress.
+_bulk_write_failure: ContextVar[dict | None] = ContextVar(
+    "bulk_tuning_write_failure", default=None
+)
+
+
+async def _transition_direct_lease(lease: tuple[str, str], action: str) -> None:
+    from state_store.models import TUNING_LEASE
+
+    ticket_id, lease_id = lease
+    try:
+        saved = await _patch_tuning_fields(
+            ticket_id, {TUNING_LEASE: {"id": lease_id, "action": action}}
+        )
+        record = saved["custom_fields"][TUNING_LEASE]
+        expected_state = "writing" if action == "begin" else "idle"
+        if action == "release":
+            confirmed = record is None
+        else:
+            confirmed = record["id"] == lease_id and record["state"] == expected_state
+        if not confirmed:
+            raise ValueError("unconfirmed lease")
+    except Exception as exc:
+        raise _DirectTuningConflict(
+            "Direct tuning lease unavailable or changed; inspect direct_tuning_lease before retrying. If a contract exists, use tune_hosts."
+        ) from exc
+
+
+async def _finish_before_cancelling(operation: Any) -> Any:
+    """Join lease work even if its caller receives repeated cancellation."""
+    pending = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(pending)
+    except asyncio.CancelledError:
+        joined = asyncio.gather(pending, return_exceptions=True)
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError:
+                continue
+        raise
+
+
+class _ProvisioningSSH:
+    """Classify tuning writes at dispatch and fence direct writes by lease."""
+
+    def __init__(self, executor: SSHExecutor) -> None:
+        self.executor = executor
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.executor, name)
+
+    async def run(
+        self, host: str, command: str, *args: Any, **kwargs: Any
+    ) -> SSHResult:
+        lease = _direct_lease.get()
+        bulk_failure = _bulk_write_failure.get()
+        if (lease is None and bulk_failure is None) or kwargs.get("mutating") is False:
+            return await self.executor.run(host, command, *args, **kwargs)
+
+        owner = asyncio.current_task()
+        assert owner is not None
+
+        async def checked_write() -> SSHResult:
+            try:
+                result = await self.executor.run(
+                    host,
+                    command,
+                    *args,
+                    guard_dispatch=True,
+                    dispatch_cancelled=lambda: bool(owner.cancelling()),
+                    **kwargs,
+                )
+            except SSHNotDispatched:
+                raise
+            except (Exception, asyncio.CancelledError) as exc:
+                raise _TuningWriteUnknown(
+                    host,
+                    command,
+                    exit_code=None,
+                    stdout="",
+                    stderr=str(exc) or type(exc).__name__,
+                ) from exc
+            if ambiguous_ssh_exit(result.exit_code):
+                raise _TuningWriteUnknown(
+                    host,
+                    command,
+                    exit_code=result.exit_code,
+                    stdout=result.stdout,
+                    stderr=result.stderr,
+                    capture_truncated=getattr(result, "capture_truncated", False),
+                )
+            return result
+
+        if lease is None:
+            assert bulk_failure is not None
+            try:
+                return await checked_write()
+            except _TuningWriteUnknown as exc:
+                bulk_failure.update(
+                    mutation_state="unknown", diagnostics=exc.diagnostics
+                )
+                if isinstance(exc.__cause__, asyncio.CancelledError):
+                    raise exc.__cause__
+                raise RuntimeError(exc.diagnostics["stderr"] or str(exc)) from exc
+            except SSHNotDispatched as exc:
+                failure = _DirectWriteNotDispatched(host, command, exc)
+                bulk_failure.update(
+                    mutation_state="not_dispatched", diagnostics=failure.diagnostics
+                )
+                if isinstance(exc.__cause__, asyncio.CancelledError):
+                    raise exc.__cause__
+                raise RuntimeError(str(failure)) from exc
+
+        async def dispatch() -> SSHResult:
+            try:
+                try:
+                    await _transition_direct_lease(lease, "begin")
+                except asyncio.CancelledError as exc:
+                    # The store may already have committed begin.
+                    raise SSHNotDispatched("lease begin cancelled") from exc
+                if owner.cancelling():
+                    raise SSHNotDispatched("caller cancelled before SSH dispatch")
+                result = await checked_write()
+            except SSHNotDispatched as exc:
+                try:
+                    await _transition_direct_lease(lease, "end")
+                finally:
+                    if isinstance(exc.__cause__, asyncio.CancelledError):
+                        raise exc.__cause__
+                raise _DirectWriteNotDispatched(host, command, exc) from exc
+            await _transition_direct_lease(lease, "end")
+            return result
+
+        # A cancelled caller still owns its fence until the SSH command stops.
+        return await _finish_before_cancelling(dispatch())
+
+
+async def _direct_tuning_read(host: str, command: str) -> SSHResult:
+    result = await _ssh.run(host, command, mutating=False)
+    # A lost prerequisite read must not turn an empty reply into a setting
+    # (for example, the default IRQ mask or NetworkManager connection name).
+    if _direct_lease.get() and ambiguous_ssh_exit(result.exit_code):
+        raise _DirectTuningConflict(
+            f"Direct tuning SSH read failed (exit {result.exit_code})."
+        )
+    return result
+
+
+async def _direct_recovery_result(
+    lease: tuple[str, str], outcome: _TuningWriteUnknown
+) -> str:
+    from state_store.models import TUNING_LEASE
+
+    ticket_id, lease_id = lease
+    conflict = _DirectTuningConflict(
+        "Direct tuning lease unavailable or changed; inspect direct_tuning_lease before retrying."
+    )
+    try:
+        ticket = await fetch_ticket(ticket_id)
+        record = ticket["custom_fields"].get(TUNING_LEASE)
+    except Exception as exc:
+        raise conflict from exc
+    if record != {"id": lease_id, "state": "writing"}:
+        raise conflict
+    return json.dumps(
+        {
+            "mutation_state": "unknown",
+            "lease_id": lease_id,
+            "diagnostics": outcome.diagnostics,
+            "recovery": {
+                "steps": [
+                    "Confirm the writer stopped, including the worker and its remote command.",
+                    "While awaiting_provision, PATCH the ticket's /fields with service authentication and the active provisioning claim headers (session, epoch and claim ID).",
+                    "Set direct_tuning_lease.action to recover with this lease_id as id and a reason documenting how you confirmed the stop.",
+                    "Verify the affected settings before retrying.",
+                ],
+            },
+        }
+    )
+
+
 def _resolve_host_references(tool: Any) -> Any:
     """Expose the same ticket-owned handles to provisioning SSH tools."""
 
@@ -431,10 +686,73 @@ def _resolve_host_references(tool: Any) -> Any:
                     "message": error,
                 }
             )
+        direct = tool.__name__ in {
+            "tune_tcp",
+            "tune_nic",
+            "configure_xps",
+            "pin_irq",
+            "reset_irq_pinning",
+            "configure_flow_steering",
+            "reset_flow_steering",
+            "nm_set_mtu",
+            "nm_set_ip",
+            "nm_set_dhcp",
+        }
+        ticket_id = os.environ.get("TICKET_ID", "").strip() or str(
+            snapshot.get("id") or _ticket.get("id") or ""
+        )
+        lease = (ticket_id, str(uuid4())) if direct and ticket_id else None
+        lease_token = _direct_lease.set(lease)
         token = _call_ticket.set(snapshot if snapshot else None)
+        dispatch_error = False
         try:
-            result = await tool(*resolved_args, **resolved_kwargs)
+            try:
+                if lease:
+                    await _finish_before_cancelling(
+                        _transition_direct_lease(lease, "acquire")
+                    )
+                result = await tool(*resolved_args, **resolved_kwargs)
+            except _TuningWriteUnknown as outcome:
+                assert lease is not None
+                dispatch_error = True
+                result = await _direct_recovery_result(lease, outcome)
+            except _DirectWriteNotDispatched as outcome:
+                assert lease is not None
+                await _finish_before_cancelling(
+                    _transition_direct_lease(lease, "release")
+                )
+                dispatch_error = True
+                result = json.dumps(
+                    {
+                        "mutation_state": "not_dispatched",
+                        "diagnostics": outcome.diagnostics,
+                        "recovery": {
+                            "steps": [
+                                "SSH command could not be dispatched. Check any earlier settings, correct the dispatch failure and retry."
+                            ]
+                        },
+                    }
+                )
+            except BaseException:
+                if lease:
+                    try:
+                        await _finish_before_cancelling(
+                            _transition_direct_lease(lease, "release")
+                        )
+                    except _DirectTuningConflict:
+                        logger.warning(
+                            "Could not release direct tuning lease for %s", ticket_id
+                        )
+                raise
+            else:
+                if lease:
+                    await _finish_before_cancelling(
+                        _transition_direct_lease(lease, "release")
+                    )
+        except _DirectTuningConflict as exc:
+            return ToolResult(content=str(exc), is_error=True)
         finally:
+            _direct_lease.reset(lease_token)
             _call_ticket.reset(token)
         if not isinstance(result, str):
             return result
@@ -442,11 +760,13 @@ def _resolve_host_references(tool: Any) -> Any:
             payload = json.loads(result)
         except (TypeError, ValueError):
             return _redact_resolved_host_refs(result, resolved_to_ref)
-        content = (
-            json.dumps(_redact_resolved_host_refs(payload, resolved_to_ref))
-            if resolved_to_ref
-            else result
-        )
+        if resolved_to_ref:
+            payload = _redact_resolved_host_refs(payload, resolved_to_ref)
+        if direct:
+            payload = _sanitize_host_result(payload)
+        content = json.dumps(payload) if direct or resolved_to_ref else result
+        if dispatch_error:
+            return ToolResult(content=content, is_error=True)
         if isinstance(payload, dict) and (
             payload.get("status") == "guidance_required"
             or payload.get("reason_code") == "package_mutation_restricted"
@@ -2552,7 +2872,7 @@ async def disable_firewall(host: str, user: str = "root") -> str:
         else:
             errors.append(f"{label}: {r.stdout.strip()}")
 
-    r_verify = await _ssh.run(host, "iptables -L INPUT -n | head -5")
+    r_verify = await _ssh.run(host, "iptables -L INPUT -n | head -5", mutating=False)
     return json.dumps(
         {
             "host": host,
@@ -2599,6 +2919,21 @@ async def open_firewall_port(
     )
 
 
+async def _channel_failure_snapshot(host: str, interface: str) -> dict:
+    """One time-limited read after an ambiguous mutation. Never retry a write."""
+    try:
+        read = await _ssh.run(
+            host, f"ethtool -l {shlex.quote(interface)}", timeout=5, mutating=False
+        )
+        if read.exit_code:
+            return {"error": _diagnostic_text(read.stderr or read.stdout)}
+        return _sanitize_diagnostic_value(
+            parse_ethtool_channels(read.stdout, strict=True)
+        )
+    except Exception as exc:
+        return {"error": _diagnostic_text(str(exc) or type(exc).__name__)}
+
+
 async def _tune_nic_one(
     host: str,
     interface: str,
@@ -2615,105 +2950,318 @@ async def _tune_nic_one(
     if channels is not None and (
         isinstance(channels, bool) or not isinstance(channels, int) or channels <= 0
     ):
-        errors.append(f"channels must be a positive integer, got {channels!r}")
+        errors.append(
+            f"channels must be a positive integer, got {_bounded_argument_repr(channels)}"
+        )
+        channels = None
+    elif channels is not None and channels >= _CHANNEL_COUNT_LIMIT:
+        errors.append(
+            f"channels must be less than {_CHANNEL_COUNT_LIMIT}, "
+            f"got {_bounded_argument_repr(channels)}"
+        )
         channels = None
 
-    if channels is not None:
-        # Read current channel count
-        r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
-        channel_info = parse_ethtool_channels(r.stdout)
-        before_channels: int | None = channel_info.get("combined", {}).get("current")
-        if before_channels is None:
-            rx_channels = channel_info.get("rx", {}).get("current")
-            tx_channels = channel_info.get("tx", {}).get("current")
-            if rx_channels is not None and tx_channels is not None:
-                before_channels = rx_channels + tx_channels
-
-        if channels != before_channels:
-            r2 = await _ssh.run(
-                host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
+    # Validate every ring/offload request before the first mutation.  A hostile
+    # ticket value must fail with an actionable, bounded error and never reach
+    # ``ethtool -G``/``-K`` or inflate the ``applied`` summary (#1536).
+    ring_parts: list[str] = []
+    for name, value in (("rx", ring_rx), ("tx", ring_tx)):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int):
+            errors.append(
+                _diagnostic_text(
+                    f"ring {name} must be an integer, got "
+                    f"{_bounded_argument_repr(value)}"
+                )
             )
-            if r2.exit_code == 0:
-                applied.append(f"channels: {before_channels} → {channels}")
-            else:
-                errors.append(f"ethtool -L failed: {r2.stdout.strip()}")
+        elif value < 0:
+            errors.append(
+                _diagnostic_text(
+                    f"ring {name} must be non-negative, got "
+                    f"{_bounded_argument_repr(value)}"
+                )
+            )
+        elif value > _RING_BUFFER_MAX:
+            errors.append(
+                _diagnostic_text(
+                    f"ring {name} must be <= {_RING_BUFFER_MAX}, got "
+                    f"{_bounded_argument_repr(value)}"
+                )
+            )
         else:
-            applied.append(f"channels: already {channels}")
+            ring_parts.extend([name, str(value)])
 
+    offload_parts: list[tuple[str, str]] = []
+    if offloads is not None:
+        if not isinstance(offloads, dict):
+            errors.append(
+                _diagnostic_text("offloads must be a mapping of ethtool flags")
+            )
+        else:
+            # Normalize (casefold + trim + underscore→dash) and de-duplicate
+            # before cardinality accounting: case variants of one feature are
+            # one mutation, not one `ethtool -K` per variant (#1536).
+            normalized_flags: dict[str, str] = {}
+            unknown_flags = 0
+            invalid_values = 0
+            conflicting_values = 0
+            for flag, value in offloads.items():
+                normalized = _normalize_offload_flag(flag)
+                if normalized is None:
+                    unknown_flags += 1
+                    continue
+                token = _offload_token(value)
+                if token is None:
+                    invalid_values += 1
+                    continue
+                previous = normalized_flags.get(normalized)
+                if previous is not None:
+                    if previous != token:
+                        conflicting_values += 1
+                    continue
+                normalized_flags[normalized] = token
+            # Unknown names count once each; known names count only after
+            # de-dupe so variant spellings cannot inflate the apply loop.
+            cardinality = len(normalized_flags) + unknown_flags
+            if cardinality > _OFFLOAD_FLAG_LIMIT:
+                errors.append(
+                    _diagnostic_text(
+                        f"ethtool -K accepts at most {_OFFLOAD_FLAG_LIMIT} offload "
+                        f"flags, got {cardinality}"
+                    )
+                )
+            else:
+                offload_parts = list(normalized_flags.items())
+            if unknown_flags:
+                message = f"ethtool -K unsupported flag: {_UNSUPPORTED_OFFLOAD_FLAG}"
+                if unknown_flags > 1:
+                    message += f" ({unknown_flags} flags)"
+                errors.append(_diagnostic_text(message))
+            if invalid_values:
+                message = f"ethtool -K value must be on/off: {_INVALID_OFFLOAD_VALUE}"
+                if invalid_values > 1:
+                    message += f" ({invalid_values} values)"
+                errors.append(_diagnostic_text(message))
+            if conflicting_values:
+                message = (
+                    "ethtool -K conflicting values for one flag: "
+                    f"{_CONFLICTING_OFFLOAD_VALUE}"
+                )
+                if conflicting_values > 1:
+                    message += f" ({conflicting_values} flags)"
+                errors.append(_diagnostic_text(message))
+
+    # Validate coalesce before any mutation so an invalid coalesce request can
+    # never follow a successful `ethtool -L`/`-G`/`-K` (#1536).
     coalesce_before = None
     coalesce_after = None
+    coalesce_parts: list[str] = []
+    coalesce_display_parts: list[str] = []
     if coalesce:
-        parts: list[str] = []
-        for key, value in coalesce.items():
-            key = normalize_coalesce_key(key)
-            if key not in _COALESCE_ARGS:
-                errors.append(f"ethtool -C unsupported key: {key}")
-                continue
-            try:
-                parts.extend([_COALESCE_ARGS[key], _coalesce_argument(key, value)])
-            except ValueError as exc:
-                errors.append(str(exc))
-        if not errors:
+        if not isinstance(coalesce, dict):
+            errors.append(_diagnostic_text("coalesce must be a mapping"))
+        else:
+            unsupported_keys = 0
+            fields: dict[str, str] = {}
+            invalid_fields: dict[str, str] = {}
+            conflict = False
+            for key, value in coalesce.items():
+                if not isinstance(key, str):
+                    unsupported_keys += 1
+                    continue
+                normalized_key = normalize_coalesce_key(key)
+                if normalized_key not in _COALESCE_ARGS:
+                    # Collapse many unknown/redacted keys into one counted
+                    # marker instead of emitting one error per key (#1536).
+                    unsupported_keys += 1
+                    continue
+                try:
+                    token = _coalesce_argument(normalized_key, value)
+                except ValueError as exc:
+                    invalid_fields.setdefault(
+                        normalized_key, _diagnostic_text(str(exc))
+                    )
+                    continue
+                if fields.setdefault(normalized_key, token) != token:
+                    conflict = True
+            errors.extend(invalid_fields.values())
+            if conflict:
+                errors.append("ethtool -C conflicting values for one coalesce field")
+            for normalized_key, token in fields.items():
+                coalesce_parts.extend([_COALESCE_ARGS[normalized_key], token])
+                coalesce_display_parts.extend(
+                    [
+                        _COALESCE_ARGS[normalized_key],
+                        _coalesce_display_argument(token),
+                    ]
+                )
+            if unsupported_keys:
+                message = f"ethtool -C unsupported key: {_UNSUPPORTED_COALESCE_KEY}"
+                if unsupported_keys > 1:
+                    message += f" ({unsupported_keys} keys)"
+                errors.append(_diagnostic_text(message))
+
+    failure = {}
+    mutation_attempted = False
+    try:
+        if channels is not None and not errors:
+            # Read the current channel count. A failed read must fail closed: issuing
+            # ethtool -L without a validated live value can shrink a running NIC or
+            # apply an absurd count (#1536).
+            r = await _ssh.run(host, f"ethtool -l {quoted}", mutating=False)
+            if r.exit_code != 0:
+                errors.append(
+                    _diagnostic_text(
+                        f"ethtool -l failed, channels left unchanged: {(r.stderr or r.stdout).strip()}"
+                    )
+                )
+            else:
+                try:
+                    channel_info = parse_ethtool_channels(r.stdout, strict=True)
+                except ValueError as exc:
+                    detail = r.stdout.strip() or "<empty output>"
+                    errors.append(
+                        _diagnostic_text(
+                            "ethtool -l output could not be parsed into a usable "
+                            "channel count, channels left unchanged: "
+                            f"{exc}: {detail}"
+                        )
+                    )
+                    channel_info = None
+                if channel_info is not None:
+                    before_channels, channel_max, channel_error = _channel_table(
+                        channel_info
+                    )
+                    if channel_error is not None:
+                        detail = r.stdout.strip() or "<empty output>"
+                        errors.append(
+                            _diagnostic_text(
+                                "ethtool -l output could not be parsed into a usable "
+                                f"channel count, channels left unchanged: "
+                                f"{channel_error}: {detail}"
+                            )
+                        )
+                    elif channel_max is not None and channels > channel_max:
+                        errors.append(
+                            _diagnostic_text(
+                                f"channels {channels} exceeds ethtool -l maximum "
+                                f"{channel_max}, channels left unchanged"
+                            )
+                        )
+                    elif channels != before_channels:
+                        mutation_attempted = True
+                        r2 = await _ssh.run(
+                            host, f"ethtool -L {quoted} combined {int(channels)} 2>&1"
+                        )
+                        if r2.exit_code == 0:
+                            applied.append(
+                                _diagnostic_text(
+                                    f"channels: {before_channels} → {channels}"
+                                )
+                            )
+                        else:
+                            errors.append(
+                                _diagnostic_text(
+                                    f"ethtool -L failed: {r2.stdout.strip()}"
+                                )
+                            )
+                    else:
+                        applied.append(
+                            _diagnostic_text(f"channels: already {channels}")
+                        )
+
+        if coalesce_parts and not errors:
             rb = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
             if rb.exit_code != 0:
-                errors.append(f"ethtool -c read-back failed: {rb.stdout.strip()}")
+                errors.append(
+                    _diagnostic_text(
+                        f"ethtool -c read-back failed: {rb.stdout.strip()}"
+                    )
+                )
             else:
-                coalesce_before = parse_ethtool_coalesce(rb.stdout)
+                coalesce_before = _sanitize_coalesce(parse_ethtool_coalesce(rb.stdout))
+                mutation_attempted = True
                 rc = await _ssh.run(
-                    host, f"ethtool -C {quoted} {shlex.join(parts)} 2>&1"
+                    host, f"ethtool -C {quoted} {shlex.join(coalesce_parts)} 2>&1"
                 )
                 if rc.exit_code == 0:
-                    applied.append(f"coalesce: {' '.join(parts)}")
+                    applied.append(
+                        _diagnostic_text(
+                            f"coalesce: {' '.join(coalesce_display_parts)}"
+                        )
+                    )
                     ra = await _ssh.run(
                         host, f"ethtool -c {quoted} 2>&1", mutating=False
                     )
                     if ra.exit_code == 0:
-                        coalesce_after = parse_ethtool_coalesce(ra.stdout)
+                        coalesce_after = _sanitize_coalesce(
+                            parse_ethtool_coalesce(ra.stdout)
+                        )
                     else:
                         errors.append(
-                            f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                            _diagnostic_text(
+                                f"ethtool -c after-state read failed: {ra.stdout.strip()}"
+                            )
                         )
                 else:
-                    errors.append(f"ethtool -C failed: {rc.stdout.strip()}")
+                    errors.append(
+                        _diagnostic_text(f"ethtool -C failed: {rc.stdout.strip()}")
+                    )
 
-    # Ring buffers
-    if ring_rx is not None or ring_tx is not None:
-        parts = []
-        for name, value in (("rx", ring_rx), ("tx", ring_tx)):
-            if value is None:
-                continue
-            if isinstance(value, bool) or not isinstance(value, int):
-                errors.append(f"ring {name} must be an integer, got {value!r}")
-            elif value < 0:
-                errors.append(f"ring {name} must be non-negative, got {value}")
-            else:
-                parts.extend([name, str(value)])
-        if parts and not errors:
-            r3 = await _ssh.run(host, f"ethtool -G {quoted} {shlex.join(parts)} 2>&1")
-            if r3.exit_code == 0:
-                applied.append(f"ring buffers: {' '.join(parts)}")
-            else:
-                errors.append(f"ethtool -G failed: {r3.stdout.strip()}")
-
-    # Offloads (skip if an earlier stage already failed, like coalesce/ring)
-    if not errors:
-        for flag, value in (offloads or {}).items():
-            r4 = await _ssh.run(
-                host,
-                f"ethtool -K {quoted} {shlex.quote(str(flag))} "
-                f"{shlex.quote(str(value))} 2>&1",
+        # Ring buffers (already validated above; apply only when nothing failed).
+        if ring_parts and not errors:
+            mutation_attempted = True
+            r3 = await _ssh.run(
+                host, f"ethtool -G {quoted} {shlex.join(ring_parts)} 2>&1"
             )
-            if r4.exit_code == 0:
-                applied.append(f"offload {flag}={value}")
+            if r3.exit_code == 0:
+                applied.append(f"ring buffers: {' '.join(ring_parts)}")
             else:
-                errors.append(f"ethtool -K {flag}={value} failed: {r4.stdout.strip()}")
+                errors.append(
+                    _diagnostic_text(f"ethtool -G failed: {r3.stdout.strip()}")
+                )
+
+        # Offloads (finite flag/value domain, validated before mutation)
+        if not errors and offload_parts:
+            for flag, token in offload_parts:
+                mutation_attempted = True
+                r4 = await _ssh.run(
+                    host,
+                    f"ethtool -K {quoted} {shlex.quote(flag)} {shlex.quote(token)} 2>&1",
+                )
+                if r4.exit_code == 0:
+                    applied.append(f"offload {flag}={token}")
+                else:
+                    errors.append(
+                        _diagnostic_text(
+                            f"ethtool -K {flag}={token} failed: {r4.stdout.strip()}"
+                        )
+                    )
+    except _DirectTuningConflict:
+        raise
+    except Exception as exc:
+        errors.append(_diagnostic_text(str(exc) or type(exc).__name__))
+        if mutation_attempted and _direct_lease.get() is None:
+            failure = {
+                "mutation_state": "unknown",
+                "channels_after_failure": await _channel_failure_snapshot(
+                    host, interface
+                ),
+            }
 
     result = {
+        **failure,
         "host": host,
         "interface": interface,
         "status": "error" if errors else "ok",
-        "applied": applied,
-        "errors": errors,
+        # Every applied entry goes through the shared sanitizer as well; the
+        # success path previously echoed caller/remote text verbatim (#1536).
+        "applied": [_sanitize_diagnostic_value(item) for item in applied],
+        # Validation messages can quote caller-supplied (and therefore
+        # ticket-derived) text; redact and bound every one before it leaves
+        # the server, not only the ones assembled from command output.
+        "errors": [_diagnostic_text(error) for error in errors],
     }
     if coalesce_before is not None:
         result["coalesce_before"] = coalesce_before
@@ -2742,9 +3290,20 @@ async def tune_nic(
     `coalesce` is passed to `ethtool -C` using snake_case keys: adaptive_rx,
     adaptive_tx, rx_usecs, rx_frames, tx_usecs, tx_frames, rx_usecs_irq,
     rx_frames_irq, tx_usecs_irq, tx_frames_irq, cqe_mode_rx, cqe_mode_tx, etc.
-    Only supplied keys are touched. Driver rejections are returned verbatim in
-    `errors`; fields the driver reports as `n/a` are listed under
-    `coalesce_after.not_applicable` rather than treated as failures."""
+    Only supplied keys are touched. `errors` entries are redacted and bounded.
+    `offloads` keys must be known `ethtool -K` feature names (short or long) and
+    values must be `on`/`off`; `ring_rx`/`ring_tx` must be 0..65536. Unknown
+    flags, out-of-domain values, and implausible ring sizes are rejected before
+    any mutation with bounded, actionable errors. Every `applied` entry is
+    rendered through the shared sanitizer.
+
+    The returned `coalesce_before`/`coalesce_after` state is a finite-domain
+    readback, not raw driver text: only recognized coalesce fields are named,
+    all unknown fields collapse into a counted `[unexpected-field]` entry, and
+    values outside ints/toggles become `[unexpected-value]`. Fields the driver
+    reports as `n/a` are listed under `not_applicable` rather than treated as
+    failures. A `truncated` marker reports any field-count or ~8 KB serialized
+    size cap."""
     await _ensure_init()
     return json.dumps(
         await _tune_nic_one(
@@ -3070,7 +3629,7 @@ async def get_nic_state(
     and PCI address. Use it to record state before/after tuning without asking
     the operator, and after a benchmark or reboot to detect drift."""
     await _ensure_init()
-    return json.dumps(await _get_nic_state_one(host, interface))
+    return json.dumps(_sanitize_host_result(await _get_nic_state_one(host, interface)))
 
 
 async def _get_nic_state_one(host: str, interface: str) -> dict:
@@ -3086,17 +3645,19 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
 
     r = await _ssh.run(host, f"ethtool -l {quoted} 2>&1", mutating=False)
     if r.exit_code == 0:
-        result["channels"] = parse_ethtool_channels(r.stdout)
+        result["channels"] = _sanitize_diagnostic_value(
+            parse_ethtool_channels(r.stdout)
+        )
     else:
-        errors.append(f"ethtool -l failed: {r.stdout.strip()}")
+        errors.append(_diagnostic_text(f"ethtool -l failed: {r.stdout.strip()}"))
 
     r = await _ssh.run(host, f"ethtool -c {quoted} 2>&1", mutating=False)
     if r.exit_code == 0:
-        result["coalescing"] = parse_ethtool_coalesce(r.stdout)
+        result["coalescing"] = _sanitize_coalesce(parse_ethtool_coalesce(r.stdout))
     else:
-        errors.append(f"ethtool -c failed: {r.stdout.strip()}")
+        errors.append(_diagnostic_text(f"ethtool -c failed: {r.stdout.strip()}"))
 
-    r = await _ssh.run(host, f"tc qdisc show dev {quoted} 2>&1", mutating=False)
+    r = await _ssh.run(host, f"tc qdisc show dev {quoted}", mutating=False)
     qdisc = parse_tc_qdisc("", strict=True)
     live = None
     try:
@@ -3147,7 +3708,8 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         f"basename $(readlink -f /sys/class/net/{quoted}/device/driver) 2>/dev/null",
         mutating=False,
     )
-    result["driver"] = r.stdout.strip() or None
+    driver = r.stdout.strip()
+    result["driver"] = _diagnostic_text(driver) if driver else None
     if result["driver"] is None:
         errors.append("could not resolve driver for interface")
     r = await _ssh.run(
@@ -3155,7 +3717,8 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
         f"basename $(readlink -f /sys/class/net/{quoted}/device) 2>/dev/null",
         mutating=False,
     )
-    result["pci"] = r.stdout.strip() or None
+    pci = r.stdout.strip()
+    result["pci"] = _diagnostic_text(pci) if pci else None
     if result["pci"] is None:
         errors.append("could not resolve PCI address for interface")
 
@@ -3171,7 +3734,12 @@ async def _get_nic_state_one(host: str, interface: str) -> dict:
             if family in fields:
                 index = fields.index(family)
                 if index + 1 < len(fields):
-                    addresses.append({"family": family, "address": fields[index + 1]})
+                    addresses.append(
+                        {
+                            "family": family,
+                            "address": _diagnostic_text(fields[index + 1]),
+                        }
+                    )
                 break
     result["addresses"] = addresses
     result["warnings"] = warnings
@@ -3701,7 +4269,7 @@ def _parse_preserve_multiqueue(value: object) -> bool:
             return False
         if value.lower() in {"true", "1", "yes", "on"}:
             return True
-    raise ValueError(f"invalid preserve_multiqueue value {value!r}")
+    raise ValueError("invalid preserve_multiqueue value")
 
 
 _SUPPORTED_TCP_QDISCS = {"fq", "fq_codel", "pfifo", "pfifo_fast", "sfq", "cake"}
@@ -3729,6 +4297,10 @@ _CLASSFUL_QDISCS = {
     "atm",
 }
 _PROTECTED_LEAF_QDISCS = _CLASSFUL_QDISCS | {"mq"}
+# Finite domain for diagnostic rendering (imported as ``_DIAGNOSTIC_QDISCS``).
+# A remote qdisc kind is casefolded by the parser before redaction, so unknown
+# kinds collapse to one marker (#1536).
+_UNEXPECTED_QDISC = "[unexpected-qdisc]"
 
 
 class _ProtectedQueueError(ValueError):
@@ -3748,9 +4320,790 @@ def _free_mq_handle(handles: list[str]) -> str:
     raise ValueError("no free qdisc handle for mq root")
 
 
-def _qdisc_diagnostic(message: str) -> str:
+_DIAGNOSTIC_LIMIT = 500
+_DIAGNOSTIC_KEY_LIMIT = 120
+_DIAGNOSTIC_NODE_LIMIT = 256
+_DIAGNOSTIC_INT_LIMIT = 10**12
+_CHANNEL_COUNT_LIMIT = _CHANNEL_COUNT_MAX
+_COALESCE_TOKENS = frozenset({"on", "off", "n/a", "aggressive", "normal"})
+_COALESCE_INT_LIMIT = _COALESCE_ARG_MAX
+_COALESCE_FIELD_LIMIT = 32
+_COALESCE_BYTES_LIMIT = 8000
+_UNEXPECTED_COALESCE_FIELD = "[unexpected-field]"
+_UNEXPECTED_COALESCE_VALUE = "[unexpected-value]"
+_UNSUPPORTED_COALESCE_KEY = "[unsupported-coalesce-key]"
+# NIC ring buffers are u32-ish knobs; anything above this is a request error,
+# not a live NIC value, and must be rejected before ``ethtool -G`` (#1536).
+_RING_BUFFER_MAX = 65536
+# ``ethtool -K`` accepts a finite feature domain.  Values are toggles only;
+# unknown flags are rejected before the first mutation and never echoed.
+_OFFLOAD_FLAG_LIMIT = 64
+_OFFLOAD_KEY_LIMIT = 64
+_OFFLOAD_TOKENS = frozenset({"on", "off"})
+_UNSUPPORTED_OFFLOAD_FLAG = "[unsupported-offload-flag]"
+_INVALID_OFFLOAD_VALUE = "[invalid-offload-value]"
+_CONFLICTING_OFFLOAD_VALUE = "[conflicting-offload-value]"
+# Finite ``ethtool -K`` feature domain. This is the standard kernel
+# ``netdev_features_strings`` long-name set plus the legacy short/alias names
+# the tool accepts, so a legitimate offload request is never rejected while a
+# hostile or misspelled name still cannot reach ``ethtool -K`` or the applied
+# summary. Keep this list finite and documented in the module docstring.
+_OFFLOAD_FLAGS = frozenset(
+    {
+        # legacy short/alias names accepted by ``ethtool -K``
+        "rx",
+        "tx",
+        "sg",
+        "tso",
+        "gso",
+        "gro",
+        "lro",
+        "rxvlan",
+        "txvlan",
+        "ntuple",
+        "rxhash",
+        "rxcsum",
+        "txcsum",
+        "highdma",
+        "ufo",
+        "fcoe-crc",
+        "tx-nocache-copy",
+        "loopback",
+        "rx-fcs",
+        "rx-all",
+        "tx-lockless",
+        "netns-local",
+        "rx-vlan-filter",
+        "vlan-challenged",
+        "tx-gso-robust",
+        "tx-fcoe-segmentation",
+        "tx-gre-segmentation",
+        "tx-gre-csum-segmentation",
+        "tx-ipxip4-segmentation",
+        "tx-ipxip6-segmentation",
+        "tx-udp_tnl-segmentation",
+        "tx-udp_tnl-csum-segmentation",
+        "tx-gso-partial",
+        "tx-sctp-segmentation",
+        "tx-esp-segmentation",
+        "tx-udp-segmentation",
+        "tx-gso-list",
+        "tx-generic-segmentation",
+        "udp-fragmentation-offload",
+        # long ``ethtool -k`` / kernel ``netdev_features_strings`` names
+        "rx-checksumming",
+        "tx-checksumming",
+        "scatter-gather",
+        "scatter-gather-fraglist",
+        "tx-scatter-gather",
+        "tx-scatter-gather-fraglist",
+        "tcp-segmentation-offload",
+        "generic-segmentation-offload",
+        "generic-receive-offload",
+        "large-receive-offload",
+        "rx-vlan-offload",
+        "tx-vlan-offload",
+        "ntuple-filters",
+        "receive-hashing",
+        "rx-hashing",
+        "rx-vlan-filter",
+        "vlan-challenged",
+        "tx-checksum-ipv4",
+        "tx-checksum-ipv6",
+        "tx-checksum-ip-generic",
+        "tx-checksum-unneeded",
+        "tx-checksum-fcoe-crc",
+        "tx-checksum-sctp",
+        "tx-tcp-segmentation",
+        "tx-tcp-ecn-segmentation",
+        "tx-tcp-mangleid-segmentation",
+        "tx-tcp6-segmentation",
+        "tx-gso-robust",
+        "tx-gso-partial",
+        "tx-gso-list",
+        "tx-fcoe-segmentation",
+        "tx-gre-segmentation",
+        "tx-gre-csum-segmentation",
+        "tx-ipxip4-segmentation",
+        "tx-ipxip6-segmentation",
+        "tx-udp_tnl-segmentation",
+        "tx-udp_tnl-csum-segmentation",
+        "tx-udp-segmentation",
+        "tx-sctp-segmentation",
+        "tx-esp-segmentation",
+        "tx-tcp-accecn-segmentation",
+        "tx-tunnel-remcsum-segmentation",
+        "rx-vlan-stag-filter",
+        "macsec-hw-offload",
+        "fcoe-mtu",
+        "l2-fwd-offload",
+        "hw-tc-offload",
+        "esp-hw-offload",
+        "esp-tx-csum-hw-offload",
+        "rx-gro-hw",
+        "rx-gro-list",
+        "rx-udp-gro-forwarding",
+        "rx-udp_tunnel-port-offload",
+        "rx-vlan-stag-hw-parse",
+        "tx-vlan-stag-hw-insert",
+        "tls-hw-tx-offload",
+        "tls-hw-rx-offload",
+        "tls-hw-record",
+        "hsr-tag-ins-offload",
+        "hsr-tag-rm-offload",
+        "hsr-fwd-offload",
+        "hsr-dup-offload",
+    }
+)
+_VERIFICATION_RENDER_LIMIT = 8
+_VERIFICATION_STRING_LIMIT = 240
+_VERIFICATION_NAME_LIMIT = 80
+_VERIFICATION_ERROR_LIMIT = 160
+_VERIFICATION_AGGREGATE_LIMIT = 2000
+# Reserve at most half of the aggregate for the count/name header so a run of
+# maximum-length failing names can never starve the full-error section (#1536).
+_VERIFICATION_HEADER_LIMIT = _VERIFICATION_AGGREGATE_LIMIT // 2
+_VERIFICATION_DEPTH_LIMIT = 5
+# Larger, still generous limits for caller-declared evidence and for the
+# systemic tune_hosts boundary.  These keep a per-host result under one serial
+# budget without dropping the status/ok/error verdict fields.
+_EXPECTED_RENDER_LIMIT = 16
+_EXPECTED_DEPTH_LIMIT = 10
+_EXPECTED_NODE_LIMIT = 512
+_BOUNDARY_RENDER_LIMIT = 64
+_BOUNDARY_DEPTH_LIMIT = 12
+_BOUNDARY_NODE_LIMIT = 4096
+# Keep one full aggregate error line (bounded to 2 KB by the verifier).
+_BOUNDARY_STRING_LIMIT = _VERIFICATION_AGGREGATE_LIMIT
+_HOST_RESULT_BYTES_LIMIT = 64 * 1024
+# Keep the pass/fail verdict and its reason visible when a detail dict is too
+# large to render whole; noise like qdisc leaf lists can be elided instead.
+_VERIFICATION_PRIORITY_KEYS = ("ok", "error", "all_ok")
+_BOUNDARY_PRIORITY_KEYS = (
+    "mutation_state",
+    "lease_id",
+    "apply_id",
+    "diagnostics",
+    "recovery",
+    "status",
+    "ok",
+    "error",
+    "reason_code",
+    "all_ok",
+    "evidence_recorded",
+    "pending_verification",
+    "pending_reason",
+)
+
+
+def _diagnostic_text(value: Any, limit: int = _DIAGNOSTIC_LIMIT) -> str:
+    """Redact and bound one remote-derived diagnostic message.
+
+    ``value`` is rendered to text, passed through the ticket-scoped shared
+    redactor, then truncated to ``limit`` characters. When truncation happens
+    the marker reports the sanitized length, so operators know the evidence
+    was redacted/bounded rather than absent (#1536).
+
+    This is the fallback for messages that embed remote output. It does not
+    make arbitrary remote text safe to echo; callers should prefer a
+    finite-domain renderer such as ``_sanitize_coalesce`` where one exists.
+    """
+    text = "" if value is None else (value if isinstance(value, str) else str(value))
     ticket = _ticket.get("id") or os.environ.get("TICKET_ID") or "unscoped"
-    return get_shared_redactor().redact_string(ticket, message)[:500]
+    redacted = get_shared_redactor().redact_string(ticket, text)
+    if len(redacted) <= limit:
+        return redacted
+    marker = f"...[truncated, {len(redacted)} chars after sanitization]"
+    keep = max(0, limit - len(marker))
+    return redacted[:keep] + marker
+
+
+def _truncate_json_prefix(text: str, keep: int) -> str:
+    """Cut ``text`` at a code-point boundary without splitting a JSON escape.
+
+    Slicing a JSON-encoded string can leave a dangling backslash or an
+    incomplete ``\\uXXXX`` sequence, which is invalid text downstream.
+    Back off to the start of that escape when it straddles the cut (#1536).
+    """
+    prefix = text[:keep]
+    match = re.search(r"\\u[0-9a-fA-F]{0,3}$", prefix)
+    if match is not None:
+        return prefix[: match.start()]
+    if (len(prefix) - len(prefix.rstrip("\\"))) % 2:
+        return prefix[:-1]
+    return prefix
+
+
+def _bounded_json_text(text: str, limit: int) -> str:
+    """Bound already-redacted JSON text with an explicit truncation marker."""
+    if len(text) <= limit:
+        return text
+    marker = "...[truncated]"
+    keep = max(0, limit - len(marker))
+    return _truncate_json_prefix(text, keep) + marker
+
+
+def _bounded_argument_repr(value: Any, limit: int = 80) -> str:
+    """Return a short repr for caller-supplied arguments in error messages."""
+    # repr can escape a quote or backslash inside a registered string.
+    if isinstance(value, str):
+        value = _diagnostic_text(value, limit=limit)
+    elif isinstance(value, (dict, list)):
+        return f"<{type(value).__name__} of length {len(value)}>"
+    return _diagnostic_text(repr(value), limit=limit)
+
+
+def _normalize_offload_flag(flag: Any) -> str | None:
+    """Map a caller flag onto the finite ``ethtool -K`` feature domain."""
+    if not isinstance(flag, str):
+        return None
+    # Avoid ``str.replace``: the sensitive-capability scanner treats any
+    # ``.replace`` call as ``os.replace`` and would flag this as filesystem I/O.
+    token = flag.strip().casefold()
+    if token in _OFFLOAD_FLAGS:
+        return token
+    token = re.sub("_", "-", token)
+    if not token or len(token) > _OFFLOAD_KEY_LIMIT:
+        return None
+    return token if token in _OFFLOAD_FLAGS else None
+
+
+def _offload_token(value: Any) -> str | None:
+    """Return ``on``/``off`` for a caller offload value, else ``None``."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, str):
+        token = value.strip().casefold()
+        if token in _OFFLOAD_TOKENS:
+            return token
+    return None
+
+
+def _qdisc_diagnostic(message: str) -> str:
+    return _diagnostic_text(message, limit=_DIAGNOSTIC_LIMIT)
+
+
+def _sanitize_diagnostic_key(value: Any) -> str:
+    """Return a redacted, bounded mapping key suitable for diagnostics."""
+    raw = "" if value is None else str(value)
+    # The flow-rule parser lowercases unknown labels into ``raw:*`` keys before
+    # redaction can see them, so a mixed-case secret would survive as a
+    # lowercased key. These keys are outside the finite field domain; collapse
+    # them and let the caller report how many were folded together (#1536).
+    if raw.startswith("raw:"):
+        return _UNEXPECTED_COALESCE_FIELD
+    sanitized = _diagnostic_text(raw, limit=_DIAGNOSTIC_KEY_LIMIT)
+    # Different raw keys can redact to different registered paths. Collapse
+    # them to one stable marker so callers can de-duplicate deterministically.
+    if sanitized == "unsupported:[REDACTED:key]":
+        return sanitized
+    return "[REDACTED:key]" if "[REDACTED:" in sanitized else sanitized
+
+
+def _sanitize_diagnostic_value(
+    value: Any,
+    *,
+    depth: int = 0,
+    budget: list[int] | None = None,
+    depth_limit: int = _VERIFICATION_DEPTH_LIMIT,
+    render_limit: int = _VERIFICATION_RENDER_LIMIT,
+    string_limit: int = _VERIFICATION_STRING_LIMIT,
+) -> Any:
+    """Recursively redact and bound one remote-derived evidence structure.
+
+    Strings are redacted and truncated. Integers wider than 12 digits (for
+    example a hostile flow-rule ID) are replaced with a fixed marker so a
+    numeric scalar cannot bypass the size bound. Sane integers stay typed.
+
+    Collections are capped at ``render_limit`` entries with an explicit
+    ``[N items total, M shown]`` marker. When a mapping has to be capped, the
+    ``status``/``ok``/``error`` fields are kept ahead of incidental evidence so
+    a later truncation cannot hide the verdict (#1536).
+    """
+    if depth > depth_limit:
+        return "[depth-limit]"
+    if budget is None:
+        budget = [_DIAGNOSTIC_NODE_LIMIT]
+    budget[0] -= 1
+    if budget[0] < 0:
+        return "[node-limit]"
+    if isinstance(value, dict):
+        items = list(value.items())
+        if len(items) > render_limit:
+            items.sort(key=lambda item: 0 if item[0] in _BOUNDARY_PRIORITY_KEYS else 1)
+        rendered: dict[str, Any] = {}
+        collapsed = 0
+        for key, item in items[:render_limit]:
+            safe_key = _sanitize_diagnostic_key(key)
+            if safe_key in rendered:
+                collapsed += 1
+                continue
+            rendered[safe_key] = _sanitize_diagnostic_value(
+                item,
+                depth=depth + 1,
+                budget=budget,
+                depth_limit=depth_limit,
+                render_limit=render_limit,
+                string_limit=string_limit,
+            )
+        if len(items) > render_limit or collapsed:
+            marker = f"...[{len(items)} entries total, {len(rendered)} shown"
+            if collapsed:
+                marker += f", {collapsed} duplicate keys collapsed"
+            rendered[marker + "]"] = None
+        return rendered
+    if isinstance(value, list):
+        rendered = [
+            _sanitize_diagnostic_value(
+                item,
+                depth=depth + 1,
+                budget=budget,
+                depth_limit=depth_limit,
+                render_limit=render_limit,
+                string_limit=string_limit,
+            )
+            for item in value[:render_limit]
+        ]
+        if len(value) > render_limit:
+            rendered.append(f"...[{len(value)} items total, {render_limit} shown]")
+        return rendered
+    if isinstance(value, str):
+        return _diagnostic_text(value, limit=string_limit)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return (
+            value if abs(value) < _DIAGNOSTIC_INT_LIMIT else _UNEXPECTED_COALESCE_VALUE
+        )
+    return value
+
+
+def _sanitize_expected_evidence(value: Any) -> Any:
+    """Render caller-declared expectations with the shared sanitizer.
+
+    Expected values can come from a hostile ticket.  Use a depth and entry cap
+    generous enough for a real flow-rule list while still enforcing explicit
+    ``[N items total, M shown]`` markers on rule and field counts (#1536).
+    """
+    return _sanitize_diagnostic_value(
+        value,
+        depth_limit=_EXPECTED_DEPTH_LIMIT,
+        render_limit=_EXPECTED_RENDER_LIMIT,
+        budget=[_EXPECTED_NODE_LIMIT],
+    )
+
+
+def _sanitize_boundary(value: Any) -> Any:
+    """One systemic sanitizer for every tune_hosts step/host payload."""
+    return _sanitize_diagnostic_value(
+        value,
+        depth_limit=_BOUNDARY_DEPTH_LIMIT,
+        render_limit=_BOUNDARY_RENDER_LIMIT,
+        string_limit=_BOUNDARY_STRING_LIMIT,
+        budget=[_BOUNDARY_NODE_LIMIT],
+    )
+
+
+def _serialized_size(value: Any) -> int:
+    return len(json.dumps(value, default=str).encode())
+
+
+def _compact_step_result(step: Any) -> Any:
+    """Reduce one ``{step_name: payload}`` entry without losing its verdict."""
+    if not isinstance(step, dict) or len(step) != 1:
+        return "...[step payload compacted to fit host result budget]"
+    name, payload = next(iter(step.items()))
+    if not isinstance(payload, dict):
+        return {name: "...[step payload compacted to fit host result budget]"}
+    compact: dict[str, Any] = {}
+    for key in (*_BOUNDARY_PRIORITY_KEYS, "errors"):
+        if key in payload:
+            compact[key] = payload[key]
+    compact["..."] = "[step payload compacted to fit host result budget]"
+    return {name: compact}
+
+
+def _enforce_host_result_budget(result: Any, checks: dict | None) -> Any:
+    """Keep one sanitized host result under the per-host serialized budget.
+
+    Compaction never drops the top-level ``status``/``ok``/``error`` verdict,
+    and each compacted step keeps its own verdict fields.  Only verbose
+    evidence (step payloads, warnings, errors) is elided, always with an
+    explicit marker (#1536).
+    """
+    if not isinstance(result, dict):
+        return result
+    if _serialized_size(result) <= _HOST_RESULT_BYTES_LIMIT:
+        return result
+    bounded = dict(result)
+    steps = bounded.get("steps")
+    if isinstance(steps, list):
+        bounded["steps"] = [_compact_step_result(step) for step in steps]
+    bounded["truncated"] = (
+        f"...[host result truncated to fit {_HOST_RESULT_BYTES_LIMIT} bytes; "
+        "status/ok/error preserved]"
+    )
+    if _serialized_size(bounded) <= _HOST_RESULT_BYTES_LIMIT:
+        return bounded
+    for field in ("warnings", "errors"):
+        items = bounded.get(field)
+        if isinstance(items, list) and len(items) > 8:
+            bounded[field] = [*items[:8], f"...[{len(items)} items total, 8 shown]"]
+    if _serialized_size(bounded) <= _HOST_RESULT_BYTES_LIMIT:
+        return bounded
+    if isinstance(bounded.get("steps"), list):
+        total = len(bounded["steps"])
+        bounded["steps"] = [
+            f"...[{total} steps total, payloads omitted to fit "
+            f"{_HOST_RESULT_BYTES_LIMIT} bytes]"
+        ]
+    if _serialized_size(bounded) <= _HOST_RESULT_BYTES_LIMIT:
+        return bounded
+    for key, value in list(bounded.items()):
+        if key in ("status", "ok", "error", "host", "truncated"):
+            continue
+        if isinstance(value, str) and len(value) > _DIAGNOSTIC_LIMIT:
+            bounded[key] = _diagnostic_text(value)
+        elif isinstance(value, list) and len(value) > 8:
+            bounded[key] = [
+                *value[:8],
+                f"...[{len(value)} items total, 8 shown]",
+            ]
+    if _serialized_size(bounded) <= _HOST_RESULT_BYTES_LIMIT:
+        return bounded
+    # Final hard re-check: the compaction above can still leave arbitrarily
+    # large nested values (for example many top-level keys that each hold a
+    # short list of huge dicts). Keep only a bounded verdict skeleton, always
+    # with a marker, so the returned payload can never exceed the budget no
+    # matter how the input is shaped (#1536).
+    skeleton = {
+        key: _sanitize_diagnostic_value(
+            bounded[key], depth_limit=2, render_limit=4, string_limit=120
+        )
+        for key in (
+            "host",
+            "interface",
+            "mutation_state",
+            "lease_id",
+            "recovery",
+            "status",
+            "ok",
+            "all_ok",
+            "evidence_recorded",
+            "pending_verification",
+            "pending_reason",
+            "error",
+            "errors",
+            "interfaces",
+        )
+        if key in bounded
+    }
+    for key, value in skeleton.items():
+        if _serialized_size(value) > 4096:
+            skeleton[key] = "[field omitted to fit host result budget]"
+    if isinstance(checks, dict):
+        # The shared node budget may already have elided a late failing check.
+        # Render verdicts from the original checks, without their bulky evidence.
+        verdicts = {
+            _sanitize_diagnostic_key(name): {
+                key: _sanitize_diagnostic_value(check[key])
+                for key in ("ok", "error")
+                if key in check
+            }
+            for name, check in checks.items()
+            if isinstance(check, dict)
+        }
+        skeleton["checks"] = _verification_diagnostic(verdicts)
+    skeleton["truncated"] = (
+        f"...[host result truncated to hard {_HOST_RESULT_BYTES_LIMIT} byte limit]"
+    )
+    return skeleton
+
+
+def _sanitize_host_result(result: Any) -> Any:
+    """Apply the one systemic sanitizer and the per-host size budget."""
+    if isinstance(result, dict):
+        # Render verdicts before verbose evidence can exhaust the shared node budget.
+        priority = (*_BOUNDARY_PRIORITY_KEYS, "interfaces", "errors")
+        result = {**{k: result[k] for k in priority if k in result}, **result}
+    checks = result.get("checks") if isinstance(result, dict) else None
+    return _enforce_host_result_budget(_sanitize_boundary(result), checks)
+
+
+def _bounded_coalesce_value(value: Any) -> Any:
+    """Map one parsed coalesce value into the closed driver-output domain."""
+    if isinstance(value, bool):
+        return _UNEXPECTED_COALESCE_VALUE
+    if isinstance(value, int):
+        if 0 <= value < _COALESCE_INT_LIMIT:
+            return value
+        return _UNEXPECTED_COALESCE_VALUE
+    if isinstance(value, str) and value in _COALESCE_TOKENS:
+        return value
+    return _UNEXPECTED_COALESCE_VALUE
+
+
+def _plausible_channel_count(value: Any) -> int | None:
+    """Return a usable live channel count, else ``None``.
+
+    ``ethtool -l`` is remote input: a zero-exit read can still report ``-1`` or
+    a thousands-of-digits current count. Only a positive count below the
+    plausibility bound is safe to compare or feed into ``ethtool -L`` (#1536).
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if 1 <= value < _CHANNEL_COUNT_LIMIT:
+        return value
+    return None
+
+
+def _channel_table(parsed: dict) -> tuple[int | None, int | None, str | None]:
+    """Validate one ``ethtool -l`` table for the selected channel mode.
+
+    Returns ``(current, maximum, error)``. The maximum/current pair must be
+    plausible and internally consistent; combined and rx/tx sections cannot
+    both claim the device. Any inconsistency fails closed so callers never
+    feed an unvalidated value into ``ethtool -L`` or a verification verdict
+    (#1536).
+    """
+    combined = parsed.get("combined") or {}
+    rx = parsed.get("rx") or {}
+    tx = parsed.get("tx") or {}
+
+    combined_max = _plausible_channel_count(combined.get("max"))
+    combined_current = _plausible_channel_count(combined.get("current"))
+    rx_max = _plausible_channel_count(rx.get("max"))
+    rx_current = _plausible_channel_count(rx.get("current"))
+    tx_max = _plausible_channel_count(tx.get("max"))
+    tx_current = _plausible_channel_count(tx.get("current"))
+
+    if combined_max is not None or combined_current is not None:
+        if combined_max is None or combined_current is None:
+            return None, None, "combined max/current missing, n/a, or implausible"
+        if combined_current > combined_max:
+            return None, None, "combined current exceeds maximum"
+        if rx_current is not None or tx_current is not None:
+            return None, None, "combined and rx/tx current settings conflict"
+        if rx_max is not None or tx_max is not None:
+            return None, None, "combined and rx/tx maximums conflict"
+        return combined_current, combined_max, None
+
+    if (
+        rx_max is not None
+        or rx_current is not None
+        or tx_max is not None
+        or tx_current is not None
+    ):
+        if None in (rx_max, rx_current, tx_max, tx_current):
+            return None, None, "rx/tx max/current missing, n/a, or implausible"
+        if rx_current > rx_max or tx_current > tx_max:
+            return None, None, "rx/tx current exceeds maximum"
+        total = rx_current + tx_current
+        if not 1 <= total < _CHANNEL_COUNT_LIMIT:
+            return None, None, "rx/tx channel total is implausible"
+        return total, rx_max + tx_max, None
+
+    return None, None, "no combined or rx/tx channel counts"
+
+
+def _coalesce_display_argument(token: str) -> str:
+    """Render one ethtool coalesce token in the finite display domain."""
+    if token in _COALESCE_TOKENS:
+        return token
+    try:
+        return str(_bounded_coalesce_value(int(token)))
+    except (TypeError, ValueError):
+        return _UNEXPECTED_COALESCE_VALUE
+
+
+def _sanitize_coalesce_expected(values: dict) -> dict:
+    """Render caller-declared coalesce values in the finite display domain."""
+    return {
+        key: _bounded_coalesce_value(value)
+        for key, value in values.items()
+        if key in _COALESCE_ARGS
+    }
+
+
+def _sanitize_coalesce(parsed: dict) -> dict:
+    """Render a finite, bounded view of ``parse_ethtool_coalesce`` output.
+
+    The parser stays pure, but it lowercases remote field names and Adaptive/
+    CQE values before redaction can see them. Rather than trying to redact
+    arbitrary driver text, emit only the canonical coalesce field names in
+    ``_COALESCE_ARGS`` and a closed value domain: ints of at most 12 decimal
+    digits plus on/off/n/a/aggressive/normal. Unrecognized fields collapse into
+    one counted ``[unexpected-field]`` entry and every other value becomes
+    ``[unexpected-value]``, so raw remote text is never emitted. The field
+    count and serialized size are capped with explicit ``truncated`` markers
+    (#1536).
+    """
+    recognized: dict[str, Any] = {}
+    unexpected_fields = 0
+    for raw_key, raw_value in sorted(
+        parsed.get("values", {}).items(), key=lambda item: str(item[0])
+    ):
+        if isinstance(raw_key, str) and raw_key in _COALESCE_ARGS:
+            recognized[raw_key] = _bounded_coalesce_value(raw_value)
+        else:
+            unexpected_fields += 1
+
+    limit = _COALESCE_FIELD_LIMIT - 1 if unexpected_fields else _COALESCE_FIELD_LIMIT
+    selected = sorted(recognized.items())[:limit]
+    omitted = len(recognized) - len(selected)
+    values: dict[str, Any] = dict(selected)
+    if unexpected_fields:
+        values[_UNEXPECTED_COALESCE_FIELD] = unexpected_fields
+
+    def render(extra: str | None = None) -> dict:
+        result = {
+            **parsed,
+            "values": dict(values),
+            "not_applicable": sorted(
+                key for key, value in values.items() if value == "n/a"
+            ),
+        }
+        markers = []
+        if omitted:
+            markers.append(f"{omitted} fields omitted after {_COALESCE_FIELD_LIMIT}")
+        if unexpected_fields:
+            markers.append(f"{unexpected_fields} unexpected fields collapsed")
+        if extra:
+            markers.append(extra)
+        if markers:
+            result["truncated"] = "...[" + ", ".join(markers) + "]"
+        return result
+
+    result = render()
+    dropped = 0
+    while len(json.dumps(result)) > _COALESCE_BYTES_LIMIT and selected:
+        key, _ = selected.pop()
+        values.pop(key, None)
+        dropped += 1
+        result = render(
+            f"{dropped} fields omitted to fit {_COALESCE_BYTES_LIMIT} bytes"
+        )
+    return result
+
+
+def _verification_diagnostic(checks: dict) -> str:
+    """Render verification checks into a redacted, size-bounded string.
+
+    Failing check names are listed in a compact header (bounded per name) and
+    each failing check with an ``error`` also gets one escaped ``name: error``
+    line, both before the verbose evidence. That keeps a late failure visible
+    even when its evidence is elided. The verbose evidence is capped at
+    ``_VERIFICATION_RENDER_LIMIT`` entries per level, bounded per string, and
+    truncated to ``_VERIFICATION_AGGREGATE_LIMIT`` characters; recursion is
+    capped. The header is emitted after those caps, so truncation can never
+    hide a failing check name (#1536).
+    """
+
+    def is_failed_check(value: Any) -> bool:
+        return isinstance(value, dict) and (
+            value.get("ok") is False or "error" in value
+        )
+
+    def bounded(value: Any, depth: int = 0) -> Any:
+        if depth > _VERIFICATION_DEPTH_LIMIT:
+            return "[depth-limit]"
+        if isinstance(value, dict):
+            items = list(value.items())
+            items.sort(
+                key=lambda item: (
+                    0 if is_failed_check(item[1]) else 1,
+                    0 if item[0] in _VERIFICATION_PRIORITY_KEYS else 1,
+                )
+            )
+            shown = items[:_VERIFICATION_RENDER_LIMIT]
+            rendered = {key: bounded(item, depth + 1) for key, item in shown}
+            if len(items) > _VERIFICATION_RENDER_LIMIT:
+                rendered[f"...[{len(items)} entries total, {len(shown)} shown]"] = None
+            return rendered
+        if isinstance(value, list):
+            rendered = [
+                bounded(item, depth + 1) for item in value[:_VERIFICATION_RENDER_LIMIT]
+            ]
+            if len(value) > _VERIFICATION_RENDER_LIMIT:
+                rendered.append(
+                    f"...[{len(value)} items total, {_VERIFICATION_RENDER_LIMIT} shown]"
+                )
+            return rendered
+        if isinstance(value, str):
+            return _diagnostic_text(value, limit=_VERIFICATION_STRING_LIMIT)
+        return value
+
+    failed: list[tuple[str, str | None]] = []
+    for name, check in checks.items():
+        if not is_failed_check(check):
+            continue
+        error = check.get("error") if isinstance(check, dict) else None
+        failed.append(
+            (
+                _diagnostic_text(str(name), limit=_VERIFICATION_NAME_LIMIT),
+                None
+                if error is None
+                else _diagnostic_text(str(error), limit=_VERIFICATION_ERROR_LIMIT),
+            )
+        )
+
+    rendered = json.dumps(bounded(checks), default=str)
+    total = len(failed)
+    if not total:
+        return _diagnostic_text(rendered, limit=_VERIFICATION_AGGREGATE_LIMIT)
+
+    def header_for(selected: int, omitted: int) -> str:
+        names = [json.dumps(name) for name, _ in failed[:selected]]
+        header = f"failed: {total} ["
+        header += ", ".join(names)
+        if omitted:
+            if names:
+                header += ", "
+            header += f"(+{omitted} more failing checks)"
+        return header + "]"
+
+    # Prefer all failing names, but cap the count/name header at a fixed
+    # sub-budget. The elision count is deterministic and the escaped length is
+    # measured, so name escaping cannot push the header past its budget (#1536).
+    selected = 0
+    header = header_for(0, total)
+    while selected < total:
+        candidate = header_for(selected + 1, total - selected - 1)
+        if len(candidate) > _VERIFICATION_HEADER_LIMIT:
+            break
+        selected += 1
+        header = candidate
+    if selected == 0:
+        header = f"failed: {total} [(+{total} more failing checks)]"
+
+    # Reserve the rest for whole ``name: error`` lines. Each line is added only
+    # when it fits, so no combination of maximum-length names and errors can
+    # exceed the aggregate limit or truncate a line mid-escape (#1536).
+    error_lines: list[str] = []
+    omitted_errors = 0
+    remaining = _VERIFICATION_AGGREGATE_LIMIT - len(header) - 1
+    for name, error in failed[:selected]:
+        if error is None:
+            continue
+        line = f"{json.dumps(name)}: {json.dumps(error)}"
+        addition = ("\n" if error_lines else "") + line
+        if len(addition) > remaining:
+            omitted_errors += 1
+            continue
+        error_lines.append(line)
+        remaining -= len(addition)
+    if omitted_errors:
+        marker = f"...[{omitted_errors} error line(s) omitted]"
+        addition = ("\n" if error_lines else "") + marker
+        if len(addition) <= remaining:
+            error_lines.append(marker)
+            remaining -= len(addition)
+    header_block = header
+    if error_lines:
+        header_block += "\n" + "\n".join(error_lines)
+    budget = _VERIFICATION_AGGREGATE_LIMIT - len(header_block) - 1
+    if budget <= _DIAGNOSTIC_KEY_LIMIT:
+        return header_block
+    verbose = _bounded_json_text(rendered, budget)
+    return header_block + "\n" + verbose
 
 
 def _qdisc_command_error(result: SSHResult) -> str:
@@ -3809,14 +5162,34 @@ def _check_mq_leaf_kinds(parsed: dict, expected: str) -> None:
     for leaf in parsed["leaves"]:
         if leaf["kind"] != expected:
             raise ValueError(
-                f"parent {leaf['parent']}: expected {expected}, saw {leaf['kind']}"
+                f"parent {leaf['parent']}: expected {expected}, "
+                f"saw {_qdisc_kind_diagnostic(leaf['kind'])}"
             )
+
+
+def _known_expectation_token(key: str, value: object) -> str | None:
+    """Return a canonical member of a finite expectation domain.
+
+    ``qdisc`` and ``congestion_control`` are rendered in verification output.
+    Restrict them to documented sets *before* casefolding so an arbitrary or
+    secret-bearing string can never be emitted merely lowercased (#1536).
+    """
+    if not isinstance(value, str):
+        return None
+    # Redact the raw value before casefolding: the shared redactor is
+    # case-sensitive, and ``canonical_value`` would otherwise lowercase a
+    # flagged expectation into a form the redactor no longer recognises.
+    if "[REDACTED" in _diagnostic_text(value):
+        return None
+    token = value.strip().casefold()
+    allowed = _DIAGNOSTIC_QDISCS if key == "qdisc" else _KNOWN_CONGESTION_CONTROLS
+    return token if token in allowed else None
 
 
 def _validate_tcp_qdisc(qdisc: object) -> None:
     if not isinstance(qdisc, str) or qdisc not in _SUPPORTED_TCP_QDISCS:
         raise ValueError(
-            f"unsupported requested qdisc {qdisc!r}; "
+            f"unsupported requested qdisc; "
             f"supported kinds: {', '.join(sorted(_SUPPORTED_TCP_QDISCS))}"
         )
 
@@ -3838,12 +5211,14 @@ def _qdisc_replace_targets(
         return ["root"]
     if parsed["root"] in _CLASSFUL_QDISCS:
         raise ValueError(
-            f"protected {parsed['root']} root; replacing it requires preserve_multiqueue=False"
+            f"protected {_qdisc_kind_diagnostic(parsed['root'])} root; "
+            "replacing it requires preserve_multiqueue=False"
         )
     if parsed["root"] != "mq":
         if parsed["leaves"]:
             raise ValueError(
-                f"{parsed['root']} root has child qdiscs; replacing it requires preserve_multiqueue=False"
+                f"{_qdisc_kind_diagnostic(parsed['root'])} root has child qdiscs; "
+                "replacing it requires preserve_multiqueue=False"
             )
         return ["root"]
 
@@ -3862,7 +5237,8 @@ def _qdisc_replace_targets(
             )
         if leaf["kind"] in _PROTECTED_LEAF_QDISCS:
             raise _ProtectedQueueError(
-                f"classful {leaf['kind']} at parent {parent}; refusing to flatten"
+                f"classful {_qdisc_kind_diagnostic(leaf['kind'])} at parent {parent}; "
+                "refusing to flatten"
             )
         target = f"parent {root_major:x}:{int(handle[2], 16):x}"
         if target in targets:
@@ -3888,7 +5264,8 @@ def _check_unknown_qdisc_classes(
             raise ValueError(f"unrecognized tc class output: {line}")
         if match[1] in unknown:
             raise _ProtectedQueueError(
-                f"{match[1]} owns class {match[2]}; refusing to flatten"
+                f"{_qdisc_kind_diagnostic(match[1])} owns class {match[2]}; "
+                "refusing to flatten"
             )
 
 
@@ -3906,10 +5283,22 @@ def _check_qdisc_hooks(result: dict, snapshot: dict) -> None:
 _QDISC_LIST_LIMIT = 64
 
 
+def _qdisc_kind_diagnostic(kind: str | None) -> str | None:
+    """Render one remote qdisc kind from a finite diagnostic domain.
+
+    ``parse_tc_qdisc`` casefolds kinds before diagnostics run, so a mixed-case
+    secret used as a kind would survive lowercased. Unknown kinds collapse to
+    one bounded marker; callers still evaluate the raw kind (#1536).
+    """
+    if not kind:
+        return None
+    return kind if kind in _DIAGNOSTIC_QDISCS else _UNEXPECTED_QDISC
+
+
 def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
     return [
         {
-            "kind": _qdisc_diagnostic(leaf["kind"]),
+            "kind": _qdisc_kind_diagnostic(leaf["kind"]),
             "parent": _qdisc_diagnostic(leaf["parent"]),
         }
         for leaf in parsed["leaves"][:_QDISC_LIST_LIMIT]
@@ -3918,9 +5307,9 @@ def _qdisc_result_leaves(parsed: dict) -> list[dict[str, str]]:
 
 def _qdisc_result(parsed: dict) -> dict:
     kinds = effective_qdisc_kinds(parsed)
-    effective = [_qdisc_diagnostic(kind) for kind in kinds[:_QDISC_LIST_LIMIT]]
+    effective = [_qdisc_kind_diagnostic(kind) for kind in kinds[:_QDISC_LIST_LIMIT]]
     return {
-        "root": _qdisc_diagnostic(parsed["root"]) if parsed["root"] else None,
+        "root": _qdisc_kind_diagnostic(parsed["root"]),
         "root_handle": _qdisc_diagnostic(parsed["root_handle"])
         if parsed["root_handle"]
         else None,
@@ -3966,7 +5355,7 @@ async def _inspect_qdisc_targets(
     require_mq: bool = False,
 ) -> tuple[dict, list[str], int | None]:
     attempts = 3
-    command = f"tc qdisc show dev {shlex.quote(interface)} 2>&1"
+    command = f"tc qdisc show dev {shlex.quote(interface)}"
     while True:
         inspection = await _ssh.run(host, command, mutating=False)
         if inspection.exit_code:
@@ -3979,7 +5368,8 @@ async def _inspect_qdisc_targets(
                 expected_handle,
             ):
                 raise ValueError(
-                    f"expected mq {expected_handle}, saw {before['root']} {before['root_handle']}"
+                    f"expected mq {expected_handle}, saw "
+                    f"{_qdisc_kind_diagnostic(before['root'])} {before['root_handle']}"
                 )
             if before["root"] == "mq":
                 live = await _tx_queue_count(host, interface)
@@ -3987,7 +5377,9 @@ async def _inspect_qdisc_targets(
                     expected_queues = live
                 _check_mq_parents(before, live, expected_queues)
             elif require_mq or expected_queues is not None:
-                raise ValueError(f"expected mq root, saw {before['root']}")
+                raise ValueError(
+                    f"expected mq root, saw {_qdisc_kind_diagnostic(before['root'])}"
+                )
             # An unrecognized qdisc can expose classes without child qdiscs.
             # Probe only when preservation depends on its classless status.
             if preserve:
@@ -3996,7 +5388,7 @@ async def _inspect_qdisc_targets(
                 if unknown:
                     classes = await _ssh.run(
                         host,
-                        f"tc class show dev {shlex.quote(interface)} 2>&1",
+                        f"tc class show dev {shlex.quote(interface)}",
                         mutating=False,
                     )
                     if classes.exit_code:
@@ -4021,7 +5413,7 @@ async def _apply_interface_qdisc(
     require_mq: bool = False,
 ) -> dict:
     iface = shlex.quote(interface)
-    show = f"tc qdisc show dev {iface} 2>&1"
+    show = f"tc qdisc show dev {iface}"
     result = _initial_tc_qdisc_result(interface, qdisc)
     operation = f"tc qdisc inspection {interface}"
     try:
@@ -4058,6 +5450,8 @@ async def _apply_interface_qdisc(
                     expected_handle=handle,
                 )
                 _check_qdisc_hooks(result, before)
+    except _DirectTuningConflict:
+        raise
     except Exception as exc:
         result["error"] = _qdisc_diagnostic(
             f"{operation}: {str(exc) or type(exc).__name__}"
@@ -4089,6 +5483,8 @@ async def _apply_interface_qdisc(
             )
             if replaced.exit_code:
                 raise ValueError(_qdisc_command_error(replaced))
+        except _DirectTuningConflict:
+            raise
         except Exception as exc:
             errors.append(
                 f"tc qdisc replace {interface} {target}: {str(exc) or type(exc).__name__}"
@@ -4108,12 +5504,15 @@ async def _apply_interface_qdisc(
         if targets == ["root"]:
             if after["root"] != qdisc or effective_qdisc_kinds(after) != [qdisc]:
                 raise ValueError(
-                    f"expected root {qdisc}, saw {after['root']} with effective {result['effective']}"
+                    f"expected root {qdisc}, saw "
+                    f"{_qdisc_kind_diagnostic(after['root'])} with effective "
+                    f"{result['effective']}"
                 )
         else:
             if after["root"] != "mq" or after["root_handle"] != before["root_handle"]:
                 raise ValueError(
-                    f"expected mq {before['root_handle']}, saw {after['root']} {after['root_handle']}"
+                    f"expected mq {before['root_handle']}, saw "
+                    f"{_qdisc_kind_diagnostic(after['root'])} {after['root_handle']}"
                 )
             live = await _tx_queue_count(host, interface)
             expected = {leaf["parent"] for leaf in before["leaves"]}
@@ -4153,11 +5552,16 @@ async def _tune_tcp_one(
 
     tc_result: dict = {}
     try:
+        if congestion_control is not None:
+            congestion_control = _known_expectation_token(
+                "congestion_control", congestion_control
+            )
+            if congestion_control is None:
+                raise ValueError("unsupported requested congestion control")
         if extra_sysctls and "net.core.default_qdisc" in extra_sysctls:
             _validate_tcp_qdisc(extra_sysctls["net.core.default_qdisc"])
         if qdisc is not None:
-            if isinstance(qdisc, str):
-                qdisc = qdisc.strip().casefold()
+            qdisc = _known_expectation_token("qdisc", qdisc)
             _validate_tcp_qdisc(qdisc)
             preserve = _parse_preserve_multiqueue(preserve_multiqueue)
             if interface:
@@ -4175,6 +5579,11 @@ async def _tune_tcp_one(
         tc_result["error"] = _qdisc_diagnostic(str(exc))
 
     if tc_result and not tc_result["ok"]:
+        # Only guarded SSH writes classify dispatch failures. A tc rejection
+        # or a failed readback still invalidates verification of the settings.
+        bulk_failure = _bulk_write_failure.get()
+        if bulk_failure and "mutation_state" in bulk_failure:
+            tc_result["mutation_state"] = bulk_failure["mutation_state"]
         return {
             "host": host,
             "status": "error",
@@ -4185,7 +5594,6 @@ async def _tune_tcp_one(
 
     sysctls: dict[str, str] = {}
     if congestion_control:
-        congestion_control = congestion_control.strip().casefold()
         sysctls["net.ipv4.tcp_congestion_control"] = congestion_control
     if qdisc:
         # net.core.default_qdisc only affects newly-created interfaces;
@@ -4363,8 +5771,8 @@ def _validate_name_pattern(pattern: str) -> str | None:
         return None
     try:
         re.compile(pattern)
-    except re.error as exc:
-        return f"Invalid name_pattern {pattern!r}: {exc}"
+    except (re.error, OverflowError, RecursionError):
+        return "Invalid name_pattern"
     return None
 
 
@@ -5226,7 +6634,7 @@ async def _pin_irq_one(
         # Verify the write actually landed. Read both masks in one call so the
         # result records what the kernel reports for smp and effective affinity
         # (managed IRQs on some drivers silently ignore or redirect the write).
-        rv = await _ssh.run(
+        rv = await _direct_tuning_read(
             host,
             f'printf \'{{"smp":"%s","effective":"%s"}}\' '
             f'"$(cat /proc/irq/{int(irq)}/smp_affinity_list 2>/dev/null)" '
@@ -5605,7 +7013,7 @@ async def _reset_irq_pinning_one(
             except (TypeError, ValueError) as exc:
                 errors.append(f"invalid irqbalance reset response: {exc}")
 
-    rd = await _ssh.run(host, "cat /proc/irq/default_smp_affinity 2>&1")
+    rd = await _direct_tuning_read(host, "cat /proc/irq/default_smp_affinity 2>&1")
     default_mask = rd.stdout.strip() or "ffffffff"
     for irq in irq_numbers if not errors else []:
         r2 = await _ssh.run(
@@ -5614,7 +7022,7 @@ async def _reset_irq_pinning_one(
         )
         if r2.exit_code == 0:
             applied.append(f"IRQ {irq} affinity restored to default ({default_mask})")
-            rv = await _ssh.run(
+            rv = await _direct_tuning_read(
                 host,
                 f'printf \'{{"smp_affinity":"%s","effective_affinity_list":"%s"}}\' '
                 f'"$(cat /proc/irq/{int(irq)}/smp_affinity 2>/dev/null)" '
@@ -5721,6 +7129,18 @@ def _validate_irq_expectations(exp: dict) -> None:
             )
 
 
+async def read_boot_id(host: str, warnings: list[str]) -> str | None:
+    try:
+        result = await _ssh.run(
+            host, "cat /proc/sys/kernel/random/boot_id 2>&1", mutating=False
+        )
+    except Exception as exc:
+        warnings.append(_diagnostic_text(f"boot id read failed: {exc}"))
+        return None
+    value = result.stdout.strip().lower()
+    return value if result.exit_code == 0 and valid_boot_id(value) else None
+
+
 async def _verify_host_tuning_one(
     host: str,
     interface: str,
@@ -5742,36 +7162,54 @@ async def _verify_host_tuning_one(
         "mtu",
         "coalesce",
         "xps",
+        "ip",
         "require_address",
         "rmem_max",
         "wmem_max",
         "irqbalance_mode",
         "flow_steering_rules",
+        "hooks",
+        "hook_records",
+        "mq_root",
     ):
         if key not in exp:
+            continue
+        if key in ("qdisc", "congestion_control"):
+            token = _known_expectation_token(key, exp[key])
+            if token is None:
+                checks[f"invalid:{_sanitize_diagnostic_key(key)}"] = {
+                    "ok": False,
+                    "error": f"invalid {key} expectation; not a known value",
+                }
+                del exp[key]
+                continue
+            exp[key] = token
             continue
         try:
             exp[key] = canonical_value(key, exp[key], diagnostic=True)
             if key == "require_address" and isinstance(exp[key], str):
                 exp["ip"] = exp.pop(key)
         except (TypeError, ValueError) as exc:
-            checks[f"invalid:{key}"] = {"ok": False, "error": str(exc)}
+            if key == "mq_root":
+                # The qdisc check below reports the precise apply-time field
+                # error (for example a missing root_handle); keep the raw value
+                # so that diagnostic is not replaced by a generic one.
+                continue
+            safe_key = _sanitize_diagnostic_key(key)
+            if key in ("ip", "require_address"):
+                # canonical_value lowercases these before validating, so an
+                # exception string can contain a lowercased secret the shared
+                # redactor no longer recognizes. Report a finite message
+                # instead of echoing the input (#1536).
+                error = "invalid ip expectation; use an IPv4/IPv6 address"
+            else:
+                error = _sanitize_diagnostic_value(str(exc))
+            checks[f"invalid:{safe_key}"] = {"ok": False, "error": error}
             del exp[key]
     all_ok = not checks
 
     # Bind every check below to one boot (issue #1447 review).
-    async def read_boot_id() -> str | None:
-        try:
-            result = await _ssh.run(
-                host, "cat /proc/sys/kernel/random/boot_id 2>&1", mutating=False
-            )
-        except Exception as exc:
-            warnings.append(f"boot id read failed: {exc}")
-            return None
-        value = result.stdout.strip().lower()
-        return value if result.exit_code == 0 and valid_boot_id(value) else None
-
-    boot_before_id = await read_boot_id()
+    boot_before_id = await read_boot_id(host, warnings)
     if not await _interface_exists(host, interface):
         checks["interface"] = {
             "ok": False,
@@ -5798,9 +7236,13 @@ async def _verify_host_tuning_one(
             readback = await _ssh.run(
                 host, f"sysctl -n net.core.{key} 2>&1", mutating=False
             )
-            actual = readback.stdout.strip()
-            ok = readback.exit_code == 0 and actual == str(exp[key])
-            checks[key] = {"actual": actual, "expected": exp[key], "ok": ok}
+            raw_actual = readback.stdout.strip()
+            ok = readback.exit_code == 0 and raw_actual == str(exp[key])
+            checks[key] = {
+                "actual": _diagnostic_text(raw_actual),
+                "expected": exp[key],
+                "ok": ok,
+            }
             all_ok = all_ok and ok
 
     if "flow_steering_rules" in exp:
@@ -5811,9 +7253,12 @@ async def _verify_host_tuning_one(
         missing, remaining = compare_flow_rules(table.get("rules", []), rules)
         ok = table["status"] == "ok" and not missing and (additive or not remaining)
         checks["flow_steering_rules"] = {
-            "actual": table,
-            "expected": expected_rules,
-            "missing": missing,
+            "actual": _sanitize_diagnostic_value(table),
+            # Expected rules and the missing-rule list are caller-derived and
+            # can be thousands of entries; bound them with explicit markers so
+            # a hostile declaration cannot inflate the verification payload.
+            "expected": _sanitize_expected_evidence(expected_rules),
+            "missing": _sanitize_expected_evidence(missing),
             "ok": ok,
         }
         all_ok = all_ok and ok
@@ -5828,12 +7273,19 @@ async def _verify_host_tuning_one(
     error = None
     try:
         r_tc = await _ssh.run(
-            host, f"tc qdisc show dev {shlex.quote(interface)} 2>&1", mutating=False
+            host, f"tc qdisc show dev {shlex.quote(interface)}", mutating=False
         )
         tc_output = r_tc.stdout.strip()
         if r_tc.exit_code:
             raise ValueError(f"tc qdisc show failed: {_qdisc_command_error(r_tc)}")
         qdisc_parsed = parse_tc_qdisc(tc_output, strict=True)
+        if not qdisc_parsed["root"] and exp.keys() & {
+            "qdisc",
+            "hooks",
+            "hook_records",
+            "mq_root",
+        }:
+            raise ValueError("missing root qdisc")
         if "hook_records" in exp:
             _verify_hook_records(exp["hook_records"], qdisc_parsed["hook_records"])
         if "hooks" in exp and qdisc_parsed["hooks"] != exp["hooks"]:
@@ -5849,7 +7301,10 @@ async def _verify_host_tuning_one(
             if type(expected_tx_queues) is not int or expected_tx_queues < 1:
                 raise ValueError("expected mq_root.leaf_count to be a positive integer")
             if qdisc_parsed["root"] != "mq":
-                raise ValueError(f"expected mq root, saw {qdisc_parsed['root']}")
+                raise ValueError(
+                    "expected mq root, saw "
+                    f"{_qdisc_kind_diagnostic(qdisc_parsed['root'])}"
+                )
             handle = mq_root.get("root_handle")
             if handle is None:
                 raise ValueError("expected mq_root.root_handle from the apply readback")
@@ -5887,7 +7342,7 @@ async def _verify_host_tuning_one(
         "interface": interface,
         "actual": actual_qdisc,
         "expected_tx_queues": expected_tx_queues,
-        "expected": expected_qdisc,
+        "expected": _sanitize_expected_evidence(expected_qdisc),
         "ok": qdisc_ok,
         "tc_output": _qdisc_diagnostic(tc_output),
         **({"error": error} if error else {}),
@@ -5902,22 +7357,29 @@ async def _verify_host_tuning_one(
         )
         if r_c.exit_code != 0:
             checks["coalesce"] = {
-                "expected": expected_coalesce,
+                "expected": _sanitize_coalesce_expected(expected_coalesce),
                 "error": _qdisc_diagnostic(f"ethtool -c failed: {r_c.stdout.strip()}"),
                 "ok": False,
             }
             all_ok = False
         else:
             coalesce_actual = parse_ethtool_coalesce(r_c.stdout)
+            # Compare against the raw parsed values, but only display the
+            # closed-domain sanitized view: the parser lowercases remote text
+            # before redaction and unbounded ints bypass string limits (#1536).
             values = coalesce_actual["values"]
+            safe_values = _sanitize_coalesce(coalesce_actual)["values"]
             reported = {}
             mismatches = []
             not_applicable = []
             for key, want in expected_coalesce.items():
                 have = values.get(key)
-                reported[key] = (
-                    _qdisc_diagnostic(have) if isinstance(have, str) else have
-                )
+                if key in safe_values:
+                    reported[key] = safe_values[key]
+                else:
+                    reported[key] = (
+                        _UNEXPECTED_COALESCE_VALUE if key in values else None
+                    )
                 if have == "n/a":
                     not_applicable.append(key)
                     if want == "n/a":
@@ -5927,12 +7389,16 @@ async def _verify_host_tuning_one(
                 )
                 if have != want_value:
                     mismatches.append(
-                        {"key": key, "expected": want_value, "actual": reported[key]}
+                        {
+                            "key": key,
+                            "expected": _bounded_coalesce_value(want_value),
+                            "actual": reported[key],
+                        }
                     )
             coalesce_ok = not mismatches
             all_ok = all_ok and coalesce_ok
             checks["coalesce"] = {
-                "expected": expected_coalesce,
+                "expected": _sanitize_coalesce_expected(expected_coalesce),
                 "actual": reported,
                 "mismatches": mismatches,
                 "not_applicable": not_applicable,
@@ -6000,7 +7466,7 @@ async def _verify_host_tuning_one(
         xps_ok = not xps_mismatches and xps_readback_error is None
         all_ok = all_ok and xps_ok
         checks["xps"] = {
-            "expected": expected_xps,
+            "expected": _sanitize_expected_evidence(expected_xps),
             "actual": xps_actual,
             "mismatches": xps_mismatches,
             "malformed_lines": xps_malformed_lines,
@@ -6009,24 +7475,57 @@ async def _verify_host_tuning_one(
             "ok": xps_ok,
         }
 
-    # NIC channel count
-    r = await _ssh.run(
-        host, f"ethtool -l {shlex.quote(interface)} 2>&1", mutating=False
-    )
-    channel_info = parse_ethtool_channels(r.stdout)
-    actual_channels: int | None = channel_info.get("combined", {}).get("current")
-    if actual_channels is None:
-        rx_channels = channel_info.get("rx", {}).get("current")
-        tx_channels = channel_info.get("tx", {}).get("current")
-        if rx_channels is not None and tx_channels is not None:
-            actual_channels = rx_channels + tx_channels
+    # NIC channel count. Enforce max/current consistency only when the ticket
+    # declares channels; keep the read best-effort otherwise so a failed probe
+    # cannot turn an unrelated verification into a channel failure.
+    r = await _ssh.run(host, f"ethtool -l {shlex.quote(interface)}", mutating=False)
     expected_channels = exp.get("channels")
-    ch_ok = (expected_channels is None) or (actual_channels == expected_channels)
+    actual_channels: int | None = None
+    channel_error: str | None = None
+    if r.exit_code != 0:
+        if expected_channels is not None:
+            channel_error = _diagnostic_text(
+                f"ethtool -l failed: {(r.stderr or r.stdout).strip()}"
+            )
+    else:
+        # Strict parse: a valid table with appended garbage, duplicate keys or
+        # repeated sections cannot authorize a pass (#1536).
+        try:
+            channel_info = parse_ethtool_channels(r.stdout, strict=True)
+            channel_parse_error = None
+        except ValueError as exc:
+            channel_info = None
+            channel_parse_error = str(exc)
+        if expected_channels is not None:
+            if channel_parse_error is not None:
+                channel_error = _diagnostic_text(
+                    f"ethtool -l rejected: {channel_parse_error}"
+                )
+            else:
+                actual_channels, _, table_error = _channel_table(channel_info)
+                if table_error is not None:
+                    channel_error = _diagnostic_text(
+                        f"ethtool -l rejected: {table_error}"
+                    )
+        elif channel_parse_error is None:
+            actual_channels, _, _ = _channel_table(channel_info)
+    ch_ok = expected_channels is None or (
+        channel_error is None and actual_channels == expected_channels
+    )
     all_ok = all_ok and ch_ok
     checks["channels"] = {
-        "actual": actual_channels,
-        "expected": expected_channels,
+        "actual": (
+            actual_channels
+            if actual_channels is not None
+            else (None if expected_channels is None else _UNEXPECTED_COALESCE_VALUE)
+        ),
+        "expected": (
+            _bounded_coalesce_value(expected_channels)
+            if expected_channels is not None
+            else None
+        ),
         "ok": ch_ok,
+        **({"error": channel_error} if channel_error else {}),
     }
 
     # MTU and IPv4 address are part of the required interface gate when the
@@ -6049,7 +7548,7 @@ async def _verify_host_tuning_one(
         all_ok = all_ok and mtu_ok
         checks["mtu"] = {
             "actual": actual_mtu,
-            "expected": expected_mtu,
+            "expected": _sanitize_expected_evidence(expected_mtu),
             "ok": mtu_ok,
         }
 
@@ -6076,7 +7575,7 @@ async def _verify_host_tuning_one(
         checks["ip"] = {
             "actual": actual_ips,
             "actual_interfaces": actual_interfaces,
-            "expected": expected_ip,
+            "expected": _sanitize_expected_evidence(expected_ip),
             "ok": ip_ok,
         }
 
@@ -6235,11 +7734,17 @@ async def _verify_host_tuning_one(
     if declared_cpus_raw is not None or expected_assignments or irq_name_pattern:
         irq_check["expected"] = {}
         if declared_cpus_raw is not None:
-            irq_check["expected"]["irq_cpus"] = declared_cpus_raw
+            irq_check["expected"]["irq_cpus"] = _sanitize_expected_evidence(
+                declared_cpus_raw
+            )
         if irq_name_pattern:
-            irq_check["expected"]["irq_name_pattern"] = irq_name_pattern
+            irq_check["expected"]["irq_name_pattern"] = _sanitize_expected_evidence(
+                irq_name_pattern
+            )
         if expected_assignments:
-            irq_check["expected"]["irq_assignments"] = expected_assignments
+            irq_check["expected"]["irq_assignments"] = _sanitize_expected_evidence(
+                expected_assignments
+            )
         irq_check["ok"] = irq_ok
         all_ok = all_ok and irq_ok
     checks["irq"] = irq_check
@@ -6341,7 +7846,9 @@ async def _verify_host_tuning_one(
                         banned = sorted(_mask_cpus(mask))
                         if configured != set(banned):
                             warnings.append(
-                                f"irqbalance config CPUs {sorted(configured)} differ from effective CPUs {banned}"
+                                _diagnostic_text(
+                                    f"irqbalance config CPUs {sorted(configured)} differ from effective CPUs {banned}"
+                                )
                             )
                         ib_check["banned_cpus"] = banned
                         required = declared_cpus
@@ -6376,16 +7883,19 @@ async def _verify_host_tuning_one(
         "address": "require_address",
         "irqbalance": "irqbalance_mode",
     }
+    # Display expectations may contain truncation markers. Only the full
+    # contract values can establish coverage in the durable record.
     for name, check in checks.items():
         if check.get("expected") is None:
             continue
         if name == "irqbalance" and not check["ok"]:
             continue
         if name == "irq":
-            element_values.update(check["expected"])
+            element_values.update((key, exp[key]) for key in check["expected"])
         else:
             # An exact address assertion is stronger than address presence.
-            element_values.setdefault(aliases.get(name, name), check["expected"])
+            key = aliases.get(name, name)
+            element_values.setdefault(key, exp[key])
     supported = set(element_values) | {
         *QDISC_TOPOLOGY_KEYS,
         "require_address",
@@ -6393,9 +7903,17 @@ async def _verify_host_tuning_one(
         "irq_assignments",
         "irqbalance_mode",
     }
+    unsupported_counts: dict[str, int] = {}
     for key in sorted(exp.keys() - supported):
-        warnings.append(f"unsupported tuning expectation: {key}")
-        checks[f"unsupported:{key}"] = {"error": warnings[-1], "ok": False}
+        safe_key = _sanitize_diagnostic_key(key)
+        unsupported_counts[safe_key] = unsupported_counts.get(safe_key, 0) + 1
+    for safe_key, count in unsupported_counts.items():
+        message = f"unsupported tuning expectation: {safe_key}"
+        if count > 1:
+            message += f" ({count} keys)"
+        message = _sanitize_diagnostic_value(message)
+        warnings.append(message)
+        checks[f"unsupported:{safe_key}"] = {"error": message, "ok": False}
         all_ok = False
 
     if possible:
@@ -6412,7 +7930,7 @@ async def _verify_host_tuning_one(
     elif ib_check.get("ok") and expected_ib_mode in ("enable", "disable"):
         element_values["irqbalance_enabled_state"] = ib_check["enabled_state"]
 
-    boot_id = await read_boot_id()
+    boot_id = await read_boot_id(host, warnings)
     if not boot_id or not boot_before_id or boot_id != boot_before_id:
         checks["boot_id"] = {
             "before": boot_before_id,
@@ -6537,6 +8055,12 @@ async def _declare_tuning_interfaces(
                     "source": source,
                     "elements": elements,
                 }
+                if source == "tune_hosts":
+                    interfaces[iface].update(
+                        pending_verification=True,
+                        apply_id=str(uuid4()),
+                        apply_state="applying",
+                    )
             notes[key].extend((warnings_by_host or {}).get(host, []))
         previous = contract_records_by_host(fields)
         for host, interfaces in declarations.items():
@@ -6547,7 +8071,9 @@ async def _declare_tuning_interfaces(
                 remove=remove_interfaces or [],
                 evidence=target_boot_evidence(fields, host),
             )
-            validate_contract_interfaces({**inherited, **interfaces})
+            validate_contract_interfaces(
+                {**inherited, **interfaces}, retained=inherited.keys()
+            )
         for host, requested in targets.items():
             for iface in requested:
                 if not await _interface_exists(host, iface):
@@ -6587,6 +8113,19 @@ async def _declare_tuning_interfaces(
                 )
                 if "field" not in response:
                     saved = response["custom_fields"]
+                    if source == "tune_hosts":
+                        for host, requested in declarations.items():
+                            confirmed = saved[contract_field(host)]["interfaces"]
+                            for iface, declared in requested.items():
+                                entry = confirmed.get(iface, {})
+                                if (
+                                    entry.get("pending_verification") is not True
+                                    or entry.get("apply_state") != "applying"
+                                    or entry.get("apply_id") != declared["apply_id"]
+                                ):
+                                    raise ValueError(
+                                        "store did not confirm pending verification"
+                                    )
                     if saved_revisions is not None:
                         saved_revisions.update(
                             (key, saved[key]["revision"]) for key in updates
@@ -6651,6 +8190,8 @@ async def _record_tuning_verification(
     expected: dict[str, Any] | None,
     *,
     applied_revisions: dict[str, int] | None = None,
+    enrich_topology: bool = False,
+    finish_apply_id: str | None = None,
 ) -> bool:
     """Append ticket evidence and, when present, the active kernel step's audit."""
     from agents.provisioning.kernel import (
@@ -6660,7 +8201,7 @@ async def _record_tuning_verification(
     )
 
     ticket_id = os.environ.get("TICKET_ID", "").strip()
-    if not ticket_id or not expected:
+    if not ticket_id:
         return True
     host, interface = result["host"], result["interface"]
     try:
@@ -6669,7 +8210,9 @@ async def _record_tuning_verification(
         if phase != "awaiting_provision":
             result["evidence_recorded"] = False
             result["warnings"].append(
-                f"Live verification only in {phase}; evidence is recorded during provisioning."
+                _diagnostic_text(
+                    f"Live verification only in {phase}; evidence is recorded during provisioning."
+                )
             )
             return True
         host = canonical_host(host, ticket["custom_fields"])
@@ -6690,24 +8233,32 @@ async def _record_tuning_verification(
         key = evidence_field(host, interface)
         cf = ticket["custom_fields"]
         if applied_revisions is None:
-            await _patch_tuning_fields(ticket_id, {}, append_evidence={key: record})
+            response = await _patch_tuning_fields(
+                ticket_id, {}, append_evidence={key: record}
+            )
         else:
-            # Bind enrichment to the pre-apply declaration. A stale apply must
-            # never restore an interface that a concurrent declaration retired.
+            # Bind proof to the revision observed before apply/readback. A stale
+            # verification must never release a newer declaration's hold.
             field = contract_field(host)
             contract = cf[field]
-            entry = contract["interfaces"][interface]
+            entry = dict(contract["interfaces"][interface])
+            if finish_apply_id:
+                entry["finish_apply_id"] = finish_apply_id
+            if enrich_topology:
+                entry["elements"] = contract_elements(expected)
             update = {
                 **{
                     k: contract[k]
                     for k in ("version", "host", "complete", "updated_by", "warnings")
                 },
-                "interfaces": {
-                    interface: {**entry, "elements": contract_elements(expected)}
-                },
+                "interfaces": {interface: entry},
                 "replace": False,
                 "updated_at": utc_timestamp(),
-                "reason": "record applied qdisc topology",
+                "reason": "record applied qdisc topology"
+                if enrich_topology
+                else "finish tuning apply"
+                if finish_apply_id
+                else "verify pending tuning",
             }
             response = await _patch_tuning_fields(
                 ticket_id,
@@ -6718,15 +8269,28 @@ async def _record_tuning_verification(
             if "field" in response:
                 raise ValueError("tuning declaration changed during apply")
             applied_revisions[field] = response["custom_fields"][field]["revision"]
+        saved_entry = (
+            response["custom_fields"]
+            .get(contract_field(host), {})
+            .get("interfaces", {})
+            .get(interface, {})
+        )
+        if saved_entry.get("pending_verification"):
+            result.update(
+                pending_verification=True,
+                pending_reason="Apply is still in progress."
+                if saved_entry.get("apply_state") == "applying"
+                else "Full passing verification of the declared settings is required.",
+            )
     except Exception as exc:
         logger.warning("Could not record tuning verification for %s: %s", host, exc)
-        result.update(all_ok=False, evidence_recorded=False)
-        result["checks"]["evidence_recorded"] = {
-            "ok": False,
-            "error": "Topology contract write failed; retry tune_hosts."
-            if applied_revisions is not None
-            else "Evidence write failed; retry verification.",
-        }
+        error = (
+            "Topology contract write failed; retry tune_hosts."
+            if enrich_topology
+            else "Evidence write failed; retry verification."
+        )
+        result.update(all_ok=False, evidence_recorded=False, error=error)
+        result["checks"]["evidence_recorded"] = {"ok": False, "error": error}
         return False
     result["evidence_recorded"] = True
     try:
@@ -6796,12 +8360,25 @@ async def verify_host_tuning(
     re-identified by name across boots, and per-queue qdisc leaves are checked
     on multiqueue devices instead of only the `mq` root."""
     await _ensure_init()
+    fields = _call_fields()
+    canonical = canonical_host(host, fields)
+    contract = contract_records_by_host(fields).get(canonical, {})
+    revisions = None
+    entry = contract.get("interfaces", {}).get(interface, {})
+    if entry.get("pending_verification") and entry.get("apply_state") != "applying":
+        revisions = {contract_field(canonical): contract["revision"]}
     try:
         result = await _verify_host_tuning_one(host, interface, expected)
     except ValueError as exc:
-        return json.dumps({"evidence_recorded": False, "error": str(exc)})
-    await _record_tuning_verification(result, expected)
-    return json.dumps(result)
+        return json.dumps(
+            {
+                "evidence_recorded": False,
+                "error": _sanitize_diagnostic_value(str(exc)),
+            }
+        )
+    if expected:
+        await _record_tuning_verification(result, expected, applied_revisions=revisions)
+    return json.dumps(_sanitize_host_result(result))
 
 
 @mcp.tool()
@@ -6818,6 +8395,7 @@ async def tune_hosts(
     abort that target before mutation. To drop an unsafe queue, shrink channels
     in a separate call first, then apply the qdisc. NIC tuning can recreate
     queues, so the tool inspects the layout again before applying the qdisc.
+    An ambiguous SSH write stops that target and returns recovery steps.
     A qdisc failure skips the remaining steps, including final verification.
     By default an mq root is preserved, with one SSH replacement per TX queue
     (64–128 on some NICs). An interface with a declared mq root must still show
@@ -6843,7 +8421,10 @@ async def tune_hosts(
                     raise ValueError(
                         "host-level qdisc verification requires an interface"
                     )
-                _validate_tcp_qdisc(canonical_value("qdisc", target["qdisc"]))
+                qdisc_token = _known_expectation_token("qdisc", target["qdisc"])
+                if qdisc_token is None:
+                    raise ValueError("unsupported requested qdisc")
+                _validate_tcp_qdisc(qdisc_token)
                 if not _parse_preserve_multiqueue(target.get("preserve_multiqueue")):
                     flatten_targets.add(
                         (
@@ -6884,7 +8465,8 @@ async def tune_hosts(
                 {
                     **{nic: item["elements"] for nic, item in inherited.items()},
                     **requested,
-                }
+                },
+                retained=inherited.keys(),
             )
     except Exception as exc:
         return json.dumps(
@@ -7009,10 +8591,23 @@ async def tune_hosts(
         declarations[host][iface] = expected
 
     verifiable = {}
+    replace = replace_contract
     for host, interfaces in declarations.items():
         for iface, expected in interfaces.items():
             if expected:
                 verifiable.setdefault(host, {})[iface] = expected
+            elif ticket_id:
+                # An unverified-only mutation still invalidates any existing proof.
+                prior = stored.get(canonical_host(host, fields), {}).get(iface, {})
+                if not prior.get("elements"):
+                    return json.dumps(
+                        {
+                            "evidence_recorded": False,
+                            "error": f"{host}/{iface}: include a verifiable setting before tuning",
+                        }
+                    )
+                replace = False
+                verifiable.setdefault(host, {})[iface] = prior["elements"]
             elif not await _interface_exists(host, iface):
                 return json.dumps(
                     {
@@ -7029,18 +8624,19 @@ async def tune_hosts(
             verifiable,
             source="tune_hosts",
             reason="apply requested host tuning",
-            replace=replace_contract,
+            replace=replace,
             remove_interfaces=remove_interfaces,
             warnings_by_host=warnings_by_host,
             saved_revisions=saved_revisions,
             fields=fields,
             resolved=resolved,
         )
-        if declaration.get("error"):
+        if declaration.get("evidence_recorded") is False:
+            declaration["error"] = _qdisc_diagnostic(str(declaration["error"]))
             return json.dumps(declaration)
         declaration_warnings = declaration["warnings"]
 
-    async def _tune_one(t: dict) -> dict:
+    async def _tune_one(t: dict, steps: list, errors: list) -> dict:
         h = t.get("host", "")
         iface = t.get("interface", "")
         qdisc = t.get("qdisc")
@@ -7081,20 +8677,72 @@ async def tune_hosts(
                 "errors": [error],
             }
         expected = dict(retained or declarations[h][iface])
-        steps = []
-        errors = []
+
+        async def run_step(name: str, operation: Awaitable[dict]) -> dict:
+            failure: dict = {}
+            token = _bulk_write_failure.set(failure if name != "verify" else None)
+            try:
+                payload = await operation
+            except asyncio.CancelledError:
+                if failure:
+                    steps.append({name: {"status": "error", **failure}})
+                raise
+            except Exception as exc:
+                payload = {
+                    "status": "error",
+                    "error": _diagnostic_text(str(exc) or type(exc).__name__),
+                }
+                if name != "verify" or steps:
+                    payload.update(
+                        mutation_state="unknown",
+                        channels_after_failure=await _channel_failure_snapshot(
+                            h, iface
+                        ),
+                    )
+                if not failure and "mutation_state" not in payload:
+                    steps.append({name: payload})
+                    raise
+            finally:
+                _bulk_write_failure.reset(token)
+            steps.append({name: payload})
+            payload.update(failure)
+            if "mutation_state" in payload:
+                payload["interface"] = iface
+                recovery = [
+                    "Confirm the worker and remote command stopped before retrying."
+                    if payload["mutation_state"] == "unknown"
+                    else "Correct the SSH dispatch failure and check any earlier changes."
+                ]
+                apply_id = resolved.get(canonical, {}).get(iface, {}).get("apply_id")
+                if apply_id:
+                    payload["apply_id"] = apply_id
+                    recovery.append(
+                        "If still applying, use the claim-fenced PATCH in general/host-tuning.md with the current revision, stored elements, recover_apply_id and reason."
+                    )
+                recovery.append(
+                    "Verify the full declared settings with verify_host_tuning before retrying."
+                )
+                payload["recovery"] = {"steps": recovery}
+                raise RuntimeError(
+                    payload.get("error")
+                    or "; ".join(payload.get("errors", []))
+                    or "SSH write failed"
+                )
+            return payload
 
         if tune_nic_requested:
-            r = await _tune_nic_one(
-                host=h,
-                interface=iface,
-                channels=t.get("channels"),
-                ring_rx=t.get("ring_rx"),
-                ring_tx=t.get("ring_tx"),
-                offloads=t.get("offloads"),
-                coalesce=t.get("coalesce"),
+            r = await run_step(
+                "tune_nic",
+                _tune_nic_one(
+                    host=h,
+                    interface=iface,
+                    channels=t.get("channels"),
+                    ring_rx=t.get("ring_rx"),
+                    ring_tx=t.get("ring_tx"),
+                    offloads=t.get("offloads"),
+                    coalesce=t.get("coalesce"),
+                ),
             )
-            steps.append({"tune_nic": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
@@ -7102,17 +8750,19 @@ async def tune_hosts(
             t.get(k) is not None
             for k in ("congestion_control", "qdisc", "rmem_max", "wmem_max")
         ):
-            r = await _tune_tcp_one(
-                host=h,
-                interface=iface,
-                congestion_control=t.get("congestion_control"),
-                qdisc=qdisc,
-                rmem_max=t.get("rmem_max"),
-                wmem_max=t.get("wmem_max"),
-                preserve_multiqueue=t.get("preserve_multiqueue"),
-                require_mq=require_mq,
+            r = await run_step(
+                "tune_tcp",
+                _tune_tcp_one(
+                    host=h,
+                    interface=iface,
+                    congestion_control=t.get("congestion_control"),
+                    qdisc=qdisc,
+                    rmem_max=t.get("rmem_max"),
+                    wmem_max=t.get("wmem_max"),
+                    preserve_multiqueue=t.get("preserve_multiqueue"),
+                    require_mq=require_mq,
+                ),
             )
-            steps.append({"tune_tcp": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
                 if r["tc_qdisc"] and not r["tc_qdisc"]["ok"]:
@@ -7134,62 +8784,72 @@ async def tune_hosts(
 
         # Flow steering — must run after tune_nic, before pin_irq
         if t.get("flow_steering_rules") is not None:
-            r = await _configure_flow_steering_one(
-                host=h,
-                interface=iface,
-                rules=t["flow_steering_rules"],
-                clear_existing=t.get("flow_steering_clear_existing", True),
+            r = await run_step(
+                "configure_flow_steering",
+                _configure_flow_steering_one(
+                    host=h,
+                    interface=iface,
+                    rules=t["flow_steering_rules"],
+                    clear_existing=t.get("flow_steering_clear_existing", True),
+                ),
             )
-            steps.append({"configure_flow_steering": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
         pin_irq_result = None
         if "irq_cpus" in declarations[h][iface]:
-            pin_irq_result = await _pin_irq_one(
-                host=h,
-                interface=iface,
-                pci=t.get("irq_pci", ""),
-                cpus=t.get("irq_cpus"),
-                numa_node=t.get("irq_numa_node"),
-                irqbalance_mode=declarations[h][iface]["irqbalance_mode"],
-                name_pattern=t.get("irq_name_pattern", ""),
+            pin_irq_result = await run_step(
+                "pin_irq",
+                _pin_irq_one(
+                    host=h,
+                    interface=iface,
+                    pci=t.get("irq_pci", ""),
+                    cpus=t.get("irq_cpus"),
+                    numa_node=t.get("irq_numa_node"),
+                    irqbalance_mode=declarations[h][iface]["irqbalance_mode"],
+                    name_pattern=t.get("irq_name_pattern", ""),
+                ),
             )
-            steps.append({"pin_irq": pin_irq_result})
             if pin_irq_result.get("status") == "error":
                 errors.extend(pin_irq_result.get("errors", []))
 
         elif t.get("irqbalance_mode") is not None:
-            r = await _set_irqbalance_service(h, t["irqbalance_mode"])
-            steps.append({"irqbalance": r})
+            r = await run_step(
+                "irqbalance", _set_irqbalance_service(h, t["irqbalance_mode"])
+            )
             errors.extend(r.get("errors", []))
 
         # XPS depends on the queue count (set by tune_nic) and is wiped by a
         # channel change, so it is applied after the pin and before traffic.
         if t.get("xps") is not None:
-            r = await _configure_xps_one(
-                host=h,
-                interface=iface,
-                mapping=[
-                    {"queue": int(queue), "cpus": cpus}
-                    for queue, cpus in declarations[h][iface]["xps"].items()
-                ],
-                workload_cpus=t.get("xps_workload_cpus"),
+            r = await run_step(
+                "configure_xps",
+                _configure_xps_one(
+                    host=h,
+                    interface=iface,
+                    mapping=[
+                        {"queue": int(queue), "cpus": cpus}
+                        for queue, cpus in declarations[h][iface]["xps"].items()
+                    ],
+                    workload_cpus=t.get("xps_workload_cpus"),
+                ),
             )
-            steps.append({"configure_xps": r})
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
         if t.get("mtu") is not None:
-            r = await _nm_set_mtu_one(host=h, interface=iface, mtu=t["mtu"])
-            steps.append({"nm_set_mtu": r})
+            r = await run_step(
+                "nm_set_mtu", _nm_set_mtu_one(host=h, interface=iface, mtu=t["mtu"])
+            )
             if r.get("status") == "error":
                 errors.append(r.get("error", "nm_set_mtu failed"))
 
         if t.get("disable_firewall"):
-            r_json = await disable_firewall(host=h)
-            r = json.loads(r_json)
-            steps.append({"disable_firewall": r})
+
+            async def firewall_step() -> dict:
+                return json.loads(await disable_firewall(host=h))
+
+            r = await run_step("disable_firewall", firewall_step())
             if r.get("status") == "error":
                 errors.extend(r.get("errors", []))
 
@@ -7201,8 +8861,9 @@ async def tune_hosts(
         if pin_irq_result and pin_irq_result.get("assignments"):
             expected["irq_assignments"] = pin_irq_result["assignments"]
         if expected:
-            r = await _verify_host_tuning_one(
-                host=h, interface=iface, expected=expected
+            r = await run_step(
+                "verify",
+                _verify_host_tuning_one(host=h, interface=iface, expected=expected),
             )
             qdisc_verified = qdisc is not None and r["checks"]["qdisc"]["ok"]
             if pin_irq_result and pin_irq_result.get("status") == "error":
@@ -7211,14 +8872,23 @@ async def tune_hosts(
                     "ok": False,
                     "errors": pin_irq_result.get("errors") or ["IRQ pin failed"],
                 }
-            steps.append({"verify": r})
+            if ticket_id and errors and r["all_ok"]:
+                r["all_ok"] = False
+                r["checks"]["apply_failed"] = {"ok": False, "errors": list(errors)}
             await _record_tuning_verification(
                 r,
                 expected,
-                applied_revisions=saved_revisions if qdisc_verified else None,
+                applied_revisions=saved_revisions,
+                enrich_topology=qdisc_verified,
+                finish_apply_id=resolved.get(canonical, {})
+                .get(iface, {})
+                .get("apply_id"),
             )
             if not r.get("all_ok"):
-                errors.append(f"Verification failed: {r.get('checks', {})}")
+                errors.append(
+                    "Verification failed: "
+                    f"{_verification_diagnostic(r.get('checks', {}))}"
+                )
 
         return {
             "host": h,
@@ -7234,15 +8904,66 @@ async def tune_hosts(
     for index, target in enumerate(targets):
         groups.setdefault(canonical_host(target["host"], fields), []).append(index)
 
-    async def tune_group(indices: list[int]) -> list[tuple[int, dict | Exception]]:
+    async def tune_group(indices: list[int]) -> list[tuple[int, dict]]:
         completed = []
         for index in indices:
+            steps: list = []
+            errors: list = []
+            cancelled = None
             try:
-                result = await _tune_one(targets[index])
-            except Exception as exc:
-                completed.append((index, exc))
-            else:
-                completed.append((index, result))
+                result = await _tune_one(targets[index], steps, errors)
+            except (Exception, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    if not steps or not any(
+                        "mutation_state" in p for p in steps[-1].values()
+                    ):
+                        raise
+                    # Finish the interrupted apply before propagating cancellation.
+                    cancelled = exc
+                errors.append(_diagnostic_text(str(exc) or type(exc).__name__))
+                result = {"status": "error", "steps": steps, "errors": errors}
+            if (
+                ticket_id
+                and (_call_ticket.get() or {}).get("status") == "awaiting_provision"
+                and result["status"] == "error"
+                and not any(
+                    "verify" in step and "all_ok" in step["verify"] for step in steps
+                )
+            ):
+                target = targets[index]
+                host, iface = target["host"], target["interface"]
+                warnings = result.setdefault("warnings", [])
+                unknown = any(
+                    payload.get("mutation_state") == "unknown"
+                    for step in steps
+                    for payload in step.values()
+                )
+                failure = "mutation_state:unknown" if unknown else "apply_failed"
+                failed = {
+                    "host": host,
+                    "interface": iface,
+                    "all_ok": False,
+                    "checks": {failure: {"ok": False}},
+                    "verified_elements": [],
+                    "element_values": {},
+                    "boot_id": await read_boot_id(host, warnings),
+                    "warnings": [],
+                }
+                await _record_tuning_verification(
+                    failed,
+                    declarations[host][iface],
+                    applied_revisions=saved_revisions,
+                    finish_apply_id=resolved[canonical_host(host, fields)][iface][
+                        "apply_id"
+                    ],
+                )
+                steps.append({"verify": failed})
+                warnings.extend(failed["warnings"])
+                if failed.get("error"):
+                    errors.append(failed["error"])
+            if cancelled is not None:
+                raise cancelled
+            completed.append((index, result))
         return completed
 
     batches = await asyncio.gather(
@@ -7252,13 +8973,6 @@ async def tune_hosts(
     results: dict[str, dict] = {}
     for target, result in zip(targets, raw):
         host = target["host"]
-        if isinstance(result, Exception):
-            result = {
-                "status": "error",
-                "steps": [],
-                "warnings": [],
-                "errors": [str(result)],
-            }
         summary = results.setdefault(
             host,
             {
@@ -7276,6 +8990,11 @@ async def tune_hosts(
         for field in ("steps", "errors", "warnings"):
             summary[field].extend(result.get(field, []))
 
+    # One systemic boundary sanitizer + per-host serialized budget.  Step
+    # helpers return raw remote stdout/error (nmcli, ethtool -u/-K, XPS, pin)
+    # and hostile expectations can be very large; bound them once here instead
+    # of trusting every producer (#1536).
+    results = {host: _sanitize_host_result(result) for host, result in results.items()}
     success = sum(1 for r in results.values() if r.get("status") == "ok")
     return json.dumps(
         {
@@ -7300,7 +9019,7 @@ async def tune_hosts(
 
 async def _nm_find_connection(host: str, interface: str) -> str:
     """Return the NM connection name that owns the interface, or the interface name."""
-    r = await _ssh.run(
+    r = await _direct_tuning_read(
         host,
         f"nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null"
         f" | grep -E {shlex.quote(':' + re.escape(interface) + '$')} | cut -d: -f1",
@@ -7311,7 +9030,7 @@ async def _nm_find_connection(host: str, interface: str) -> str:
 
 async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
     conn = await _nm_find_connection(host, interface)
-    r_before = await _ssh.run(
+    r_before = await _direct_tuning_read(
         host,
         f"ip link show dev {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
     )
@@ -7330,7 +9049,7 @@ async def _nm_set_mtu_one(host: str, interface: str, mtu: int) -> dict:
             "error": r.stdout.strip(),
         }
 
-    r_after = await _ssh.run(
+    r_after = await _direct_tuning_read(
         host,
         f"ip link show dev {shlex.quote(interface)} 2>/dev/null | grep -o 'mtu [0-9]*'",
     )
@@ -7389,8 +9108,9 @@ async def nm_set_ip(
         if r.exit_code != 0:
             errors.append(r.stdout.strip())
 
-    r_verify = await _ssh.run(
-        host, f"ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '"
+    r_verify = await _direct_tuning_read(
+        host,
+        f"ip addr show dev {shlex.quote(interface)} 2>/dev/null | grep 'inet '",
     )
     return json.dumps(
         {

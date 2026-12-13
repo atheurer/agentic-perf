@@ -325,7 +325,7 @@ def make_provisioning_handlers(
 
     import agents.provisioning.server as srv
 
-    srv._ssh = ssh
+    srv._ssh = srv._ProvisioningSSH(ssh)
     srv._skill_provider = skill_provider or MockSkillProvider()
     srv._secrets_provider = secrets_provider
     srv._initialized = True

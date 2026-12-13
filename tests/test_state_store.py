@@ -335,3 +335,152 @@ def test_harness_installs_api_service_only_and_records(tmp_path):
         ]["harness"]
         == "uperf"
     )
+
+
+def test_direct_tuning_lease_store_cas_and_recovery(tmp_path, monkeypatch) -> None:
+    from uuid import UUID, uuid4
+
+    from state_store import models
+    from state_store.models import TUNING_LEASE, CreateTicketRequest
+    from tests.test_kernel_change_approval import _claimed_store
+
+    store, ticket, session, claim = _claimed_store(tmp_path)
+    auth = {"session_id": UUID(session), "epoch": 1, "claim_id": claim}
+    owner, other = str(uuid4()), str(uuid4())
+
+    def update(action, lease_id=owner, **options):
+        return store.update_fields(
+            ticket.id,
+            {TUNING_LEASE: {"action": action, "id": lease_id, **options}},
+            **auth,
+        ).custom_fields[TUNING_LEASE]
+
+    with pytest.raises(ValueError):
+        CreateTicketRequest(
+            summary="s", description="d", custom_fields={TUNING_LEASE: {}}
+        )
+    with pytest.raises(ValueError, match="active provisioning claim"):
+        store.update_fields(
+            ticket.id, {TUNING_LEASE: {"action": "acquire", "id": owner}}
+        )
+    with pytest.raises(ValueError, match="separate operation"):
+        store.update_fields(
+            ticket.id,
+            {TUNING_LEASE: {"action": "acquire", "id": owner}, "unrelated": True},
+            **auth,
+        )
+    for mixed in (
+        {"append_evidence": {"event": {}}},
+        {"expected_contract_versions": {"nic": 0}},
+    ):
+        with pytest.raises(ValueError, match="separate operation"):
+            store.update_fields(
+                ticket.id,
+                {TUNING_LEASE: {"action": "acquire", "id": owner}},
+                **auth,
+                **mixed,
+            )
+    with pytest.raises(ValueError, match="lease ID"):
+        store.update_fields(ticket.id, {TUNING_LEASE: None}, **auth)
+    with pytest.raises(ValueError):
+        update("acquire", "malformed")
+    idle = update("acquire")
+    with pytest.raises(ValueError, match="holds the lease"):
+        update("acquire", other)
+    with pytest.raises(ValueError, match="changed"):
+        update("begin", other)
+    for action in ("end", []):
+        with pytest.raises(ValueError, match="transition"):
+            update(action)
+    monkeypatch.setattr(models, "time", lambda: idle["expires_at"])
+    with pytest.raises(ValueError, match="changed"):
+        update("begin")
+    update("acquire", other)
+    writing = update("begin", other)
+    assert writing == {"id": other, "state": "writing"}
+    # Reopen the persisted ticket as after a service restart.
+    store = TicketStore(persist_dir=tmp_path)
+    assert store.get_ticket(ticket.id).custom_fields[TUNING_LEASE] == writing
+    for action in ("release", "begin"):
+        with pytest.raises(ValueError, match="transition"):
+            update(action, other)
+    with pytest.raises(ValueError, match="reason"):
+        update("recover", other, reason="   ")
+    with pytest.raises(ValueError, match="changed"):
+        update("recover", reason="confirmed stopped")
+    assert update("recover", other, reason="confirmed stopped") is None
+
+
+@pytest.mark.parametrize("key", ["tuning_contract", "tuning_contract:10.0.0.1"])
+def test_direct_tuning_acquire_rechecks_contract(key: str) -> None:
+    from uuid import uuid4
+
+    from state_store.models import TUNING_LEASE, apply_tuning_updates
+
+    with pytest.raises(ValueError, match="use tune_hosts"):
+        apply_tuning_updates(
+            {key: {}}, {TUNING_LEASE: {"id": str(uuid4()), "action": "acquire"}}, {}, {}
+        )
+
+
+def test_direct_lease_requires_service_and_current_claim(tmp_path) -> None:
+    from uuid import uuid4
+
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+
+    from state_store.api.router import api_router
+    from state_store.auth import make_auth_dependency
+    from state_store.identity import UserStore
+    from state_store.models import TUNING_LEASE
+    from tests.test_kernel_change_approval import _claimed_store
+
+    store, ticket, session, claim = _claimed_store(tmp_path)
+    identities = UserStore(tmp_path / "users.json")
+    _, user_token = identities.create_user("operator", is_admin=True)
+    app = FastAPI()
+    app.state.store = store
+    app.include_router(
+        api_router,
+        dependencies=[
+            Depends(
+                make_auth_dependency("service", multi_user=True, user_store=identities)
+            )
+        ],
+    )
+    claim_headers = {
+        "X-Agentic-Perf-Orchestrator-Session": session,
+        "X-Agentic-Perf-Orchestrator-Epoch": "1",
+        "X-Agentic-Perf-Claim-Id": claim,
+    }
+    lease_id = str(uuid4())
+    with TestClient(app) as client:
+        for action in ("acquire", "begin", "recover"):
+            payload = {
+                "fields": {
+                    TUNING_LEASE: {
+                        "id": lease_id,
+                        "action": action,
+                        "reason": "worker stopped",
+                    }
+                }
+            }
+            path = f"/api/v1/tickets/{ticket.id}/fields"
+            service = {**claim_headers, "Authorization": "Bearer service"}
+            assert (
+                client.patch(
+                    path,
+                    json=payload,
+                    headers={**service, "Authorization": f"Bearer {user_token}"},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.patch(
+                    path,
+                    json=payload,
+                    headers={**service, "X-Agentic-Perf-Claim-Id": str(uuid4())},
+                ).status_code
+                == 409
+            )
+            assert client.patch(path, json=payload, headers=service).status_code == 200

@@ -71,7 +71,9 @@ class TestNmSetMtu:
     async def test_sets_mtu_via_nmcli(self):
         commands = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands.append(command)
             if "ip link show" in command and "grep" in command:
                 # before: 1500, after: 9000
@@ -121,7 +123,9 @@ class TestNmSetIp:
     async def test_sets_static_ip(self):
         commands = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands.append(command)
             if "ip addr show" in command:
                 return SSHResult(
@@ -149,7 +153,9 @@ class TestNmSetIp:
     async def test_sets_gateway_and_dns_when_provided(self):
         commands = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands.append(command)
             if "nmcli connection show --active" in command:
                 return SSHResult(stdout="eno16695np0:eno16695np0")
@@ -179,7 +185,9 @@ class TestNmSetDhcp:
     async def test_switches_to_dhcp(self):
         commands = []
 
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             commands.append(command)
             if "nmcli connection show --active" in command:
                 return SSHResult(stdout="eno16695np0:eno16695np0")
@@ -201,7 +209,9 @@ class TestNmSetDhcp:
 class TestNmShowConnection:
     @pytest.mark.asyncio
     async def test_returns_profile_and_live_state(self):
-        async def tracking_run(host, command, timeout=300):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
             if "--active" in command:
                 return SSHResult(stdout="eno16695np0:eno16695np0")
             if "nmcli connection show" in command:
