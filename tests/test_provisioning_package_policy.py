@@ -69,8 +69,7 @@ async def test_mixed_prerequisites_and_explicit_target_grant(provision):
     )
     assert retried["results"]["host_ref:H2"]["newly_installed"] == ["nmap-ncat"]
     assert any(
-        c["command"].startswith("dnf install") and c["host"] == "sut-ssh"
-        for c in ssh.calls
+        "dnf install" in c["command"] and c["host"] == "sut-ssh" for c in ssh.calls
     )
 
 
@@ -100,7 +99,7 @@ async def test_protected_hosts_cannot_use_alternate_install_tools(provision):
     ] == ["jq"]
     # Empty hosts still injects the controller and must refresh policy.
     assert (await server.ensure_prerequisites([])).is_error
-    assert all(c["command"].startswith(("rpm -q", "which ")) for c in ssh.calls)
+    assert all(c["command"].startswith(("rpm -q", "command -v")) for c in ssh.calls)
 
 
 def test_plan_and_generic_ticket_writes_preserve_protection(tmp_path):
@@ -165,7 +164,7 @@ async def test_allocated_controller_install(
     assert json.loads(result)["results"]["host_ref:H1"]["newly_installed"] == [
         "nmap-ncat"
     ]
-    assert [c["host"] for c in ssh.calls if c["command"].startswith("dnf install")] == [
+    assert [c["host"] for c in ssh.calls if "dnf install" in c["command"]] == [
         "ctrl-ssh"
     ]
 
@@ -218,7 +217,7 @@ async def test_controller_argument_never_grants_permission(
         fields["assigned_hardware_ips"] = {}
     result = await server.ensure_prerequisites(["host_ref:H1"], **kwargs)
     assert result.is_error
-    assert all(c["command"].startswith(("rpm -q", "which ")) for c in ssh.calls)
+    assert all(c["command"].startswith(("rpm -q", "command -v")) for c in ssh.calls)
 
     payload = json.loads(result.content[0].text)
     assert payload["status"] == "guidance_required"
@@ -236,8 +235,13 @@ async def test_controller_argument_never_grants_permission(
 @pytest.mark.parametrize("policy_case", ["malformed", "unknown_role", "read_only"])
 async def test_mixed_prerequisites_with_all_present_target(provision, policy_case):
     fields, ssh = provision
-    # Both hosts have the RPM. Only the controller checks for podman.
-    ssh._results = {"which podman": SSHResult(exit_code=1, stdout="")}
+    # Both hosts have the RPM. Only the controller checks for podman, and
+    # podman is genuinely absent there: the PATH probe must fail too, or
+    # the fallback reports present.
+    ssh._results = {
+        "rpm -q -- podman": SSHResult(exit_code=1, stdout=""),
+        "command -v": SSHResult(exit_code=1, stdout=""),
+    }
     if policy_case == "malformed":
         fields["directives"]["package_mutation"] = {"bad": "allow"}
     elif policy_case == "unknown_role":
@@ -259,7 +263,7 @@ async def test_mixed_prerequisites_with_all_present_target(provision, policy_cas
     target = payload["results"]["host_ref:H2"]
     assert target["already_present"] == ["nmap-ncat"]
     assert target["status"] == ("success" if policy_case == "read_only" else "skipped")
-    installs = [c["host"] for c in ssh.calls if c["command"].startswith("dnf install")]
+    installs = [c["host"] for c in ssh.calls if "dnf install" in c["command"]]
     if policy_case == "malformed":
         assert "Invalid package_mutation" in target["message"]
         assert controller["missing_packages"] == ["podman"]
