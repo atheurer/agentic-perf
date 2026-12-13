@@ -216,6 +216,28 @@ async def test_registered_read_file_rejects_invalid_line_arguments(
     assert f"{field} must be >= 1" in payload["error"]
 
 
+@pytest.mark.parametrize(
+    "tool_name",
+    ["grep_file_from_workspace", "read_file_from_workspace"],
+)
+async def test_registered_tools_reject_boolean_line_arguments(
+    ws_env: WorkspaceManager, tool_name: str
+) -> None:
+    """Pydantic's lax mode coerces true/false to the integers 1/0, so the MCP
+    boundary must validate strictly: a boolean line argument has to be a tool
+    error, not a silently narrowed read (#1541)."""
+    ref, _ = ws_env.save_file("test.txt", "one\ntwo\nthree")
+    tool = await ws_server.mcp.get_tool(tool_name)
+    base = {
+        "grep_file_from_workspace": {"pattern": "t"},
+        "read_file_from_workspace": {},
+    }[tool_name]
+    with pytest.raises(Exception):
+        await tool.run({"file_ref": ref, "max_lines": True, **base})
+    with pytest.raises(Exception):
+        await tool.run({"file_ref": ref, "start_line": True, **base})
+
+
 async def test_mcp_list_files_from_workspace(ws_env):
     ws_env.save_file("file1.json", "{}")
     ws_env.save_file("file2.txt", "abc")

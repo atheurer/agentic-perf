@@ -370,6 +370,74 @@ def test_read_file_slice_rejects_invalid_line_arguments(
     assert f"{field} must be >= 1" in result["error"]
 
 
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({"start_line": True, "max_lines": 1}, "start_line"),
+        ({"max_lines": True}, "max_lines"),
+        ({"max_lines": False}, "max_lines"),
+        ({"start_line": 1.5, "max_lines": 1}, "start_line"),
+        ({"max_lines": 1.5}, "max_lines"),
+    ],
+)
+def test_read_file_slice_rejects_boolean_line_arguments(
+    workspace: WorkspaceManager, arguments: dict[str, object], message: str
+) -> None:
+    """Bool is an int subclass (True read as 1) and floats are not integers;
+    both must fail instead of slicing silently (#1541)."""
+    ref, _ = workspace.save_file("test.txt", "first\nsecond")
+    result = workspace.read_file_slice(ref, **arguments)  # type: ignore[arg-type]
+    assert result["status"] == "error"
+    assert f"{message} must be an integer >= 1, not a boolean" == result["error"]
+
+
+def test_grep_file_rejects_boolean_max_lines(workspace: WorkspaceManager) -> None:
+    workspace.save_file("test.txt", "first\nsecond")
+    result = workspace.grep_file(
+        "workspace://test.txt",
+        "first",
+        max_lines=True,  # type: ignore[arg-type]
+    )
+    assert result["status"] == "error"
+    assert "not a boolean" in result["error"]
+
+
+def test_grep_file_zero_max_lines_counts_only(workspace: WorkspaceManager) -> None:
+    """max_lines=0 predates strict validation and means count-only: preserve
+    it, and also pin that negatives error instead of silently dropping the
+    last match as list slicing with a negative index would."""
+    workspace.save_file("test.txt", "one\ntwo\nthree")
+    count_only = workspace.grep_file("workspace://test.txt", "t", max_lines=0)
+    assert count_only["status"] == "ok"
+    assert count_only["total_matches"] == 2
+    assert count_only["lines"] == []
+    assert count_only["truncated"] is True  # all matches lie beyond the limit
+    negative = workspace.grep_file("workspace://test.txt", "t", max_lines=-1)  # type: ignore[arg-type]
+    assert negative["status"] == "error"
+    assert "max_lines must be >= 0" in negative["error"]
+
+
+@pytest.mark.parametrize(
+    "ref", ["workspace://does-not-exist.txt", "workspace://../outside.txt"]
+)
+def test_line_argument_validation_precedes_file_access(
+    workspace: WorkspaceManager, ref: str
+) -> None:
+    """Argument errors must be visible even when a refactor moves validation
+    after the open/visibility checks: against a nonexistent or traversal ref
+    the argument error is the only acceptable response (#1541)."""
+    assert (
+        workspace.read_file_slice(ref, start_line=0)["error"]
+        == "start_line must be >= 1"
+    )
+    assert (
+        workspace.read_file_slice(ref, max_lines=0)["error"]
+        == "max_lines must be >= 1; omit it for byte pagination"
+    )
+    assert "not a boolean" in workspace.read_file_slice(ref, start_line=True)["error"]
+    assert "not a boolean" in workspace.grep_file(ref, "x", max_lines=True)["error"]
+
+
 @pytest.mark.parametrize("arguments", [{}, {"start_line": None, "max_lines": None}])
 def test_read_file_slice_byte_pages(
     workspace: WorkspaceManager, arguments: dict[str, None]

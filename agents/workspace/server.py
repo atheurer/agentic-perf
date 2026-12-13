@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field
+from pydantic import Field, Strict
 
 _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
@@ -32,7 +32,9 @@ logger = logging.getLogger(__name__)
 mcp = create_ticket_mcp("workspace")
 
 # Publish the bound here and let the manager return the shared workspace error.
-_LineArgument = Annotated[int, Field(json_schema_extra={"minimum": 1})]
+# Strict: pydantic's lax mode coerces true/false to the integers 1/0, so a
+# plain int annotation would accept booleans at the tool boundary (#1541).
+_LineArgument = Annotated[int, Strict(), Field(json_schema_extra={"minimum": 1})]
 
 _manager: WorkspaceManager | None = None
 
@@ -84,8 +86,8 @@ async def jq_file_from_workspace(
 async def grep_file_from_workspace(
     file_ref: str,
     pattern: str,
-    max_lines: int = 50,
-    context_lines: int = 0,
+    max_lines: _LineArgument = 50,
+    context_lines: _LineArgument = 0,
     case_insensitive: bool = True,
     include_alternates: bool = False,
 ) -> str:

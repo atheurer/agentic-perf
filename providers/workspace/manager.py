@@ -943,6 +943,17 @@ class WorkspaceManager:
         include_alternates: bool = False,
     ) -> dict[str, Any]:
         """Search a workspace text file for regex or string matches."""
+        # Bool is an int subclass and floats are not integers: without these
+        # checks True reads as 1 (one match) and 1.5 silently returns success
+        # with fractional line indices. Zero stays valid legacy behavior: a
+        # count-only grep whose response carries total_matches but no lines.
+        if isinstance(max_lines, bool) or not isinstance(max_lines, int):
+            return {
+                "status": "error",
+                "error": "max_lines must be an integer >= 0, not a boolean",
+            }
+        if max_lines < 0:
+            return {"status": "error", "error": "max_lines must be >= 0"}
         self._check_visible(file_ref, include_alternates)
         path = self.resolve_path(file_ref)
         if not path.is_file():
@@ -1063,6 +1074,17 @@ class WorkspaceManager:
         invalid_page_request = self._invalid_page_request(offset_bytes, max_bytes)
         if invalid_page_request:
             return {"status": "error", "error": invalid_page_request}
+        # Bool is an int subclass and floats are not integers: without this
+        # check True passes the >= 1 validation below as the integer 1 (one
+        # line) and 1.5 slips past into fractional line arithmetic.
+        for name, value in (("max_lines", max_lines), ("start_line", start_line)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                return {
+                    "status": "error",
+                    "error": f"{name} must be an integer >= 1, not a boolean",
+                }
         if max_lines is not None and max_lines < 1:
             return {
                 "status": "error",
@@ -1087,16 +1109,27 @@ class WorkspaceManager:
         total_bytes = path.stat().st_size
 
         if max_lines is not None:
-            # Line-oriented reading
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-            total_lines = len(lines)
+            # Line-oriented reading. Stream the file instead of readlines():
+            # the response is byte-bounded, but readlines would hold the
+            # whole file in memory first (issue #1541). Only the requested
+            # window is retained; the prefix byte count still has to walk
+            # the skipped lines, but not keep them.
             start_line = 1 if start_line is None else start_line
             start_idx = start_line - 1
-            end_idx = min(total_lines, start_idx + max_lines)
-            slice_lines = lines[start_idx:end_idx]
+            prefix_bytes = 0
+            slice_lines: list[str] = []
+            total_lines = 0
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for idx, line in enumerate(f):
+                    total_lines = idx + 1
+                    if idx < start_idx:
+                        prefix_bytes += len(line.encode("utf-8"))
+                    elif len(slice_lines) < max_lines:
+                        slice_lines.append(line)
+                    # Lines past the window are counted but never kept: the
+                    # total is part of the response contract, the contents
+                    # are not needed.
             raw_content = "".join(slice_lines).encode("utf-8")
-            prefix_bytes = sum(len(line.encode("utf-8")) for line in lines[:start_idx])
             relative_offset = max(0, offset_bytes - prefix_bytes)
             page = self._slice_text(raw_content, relative_offset, max_bytes)
             if page is None:
@@ -1104,6 +1137,7 @@ class WorkspaceManager:
                     "status": "error",
                     "error": self._invalid_page_request(offset_bytes, max_bytes),
                 }
+            end_idx = min(total_lines, start_idx + max_lines)
             next_start_line = end_idx + 1 if end_idx < total_lines else None
             next_offset = (
                 prefix_bytes + page["next_offset_bytes"]
