@@ -66,10 +66,12 @@ See [the tuning gate](provisioning-tuning-gate.md).
 Agent-specific filtering is assembled when the dispatcher creates the agent
 MCP client. A tool in this table is not evidence that every agent can call it.
 Analyze and Review also receive `list_crucible_tools` / `call_crucible_tool`,
-passthroughs to the ticket's Crucible controller MCP server so they see the
-controller's live tool catalog (currently 40 tools) instead of a curated subset.
-Passthrough choice is governed by the ticket plan/directives and audited by
-MCPAuditMiddleware; the controller remains the authorization boundary.
+passthroughs to the ticket's Crucible controller MCP server, restricted to a
+read-only allowlist (CDM queries, run summaries/logs, artifact slices, docs
+search, run validation/estimation). Tools that start, modify, post-process,
+index, or archive runs are rejected with `tool_not_allowed`; discovery via
+`list_crucible_tools` only shows the callable read-only set. MCPAuditMiddleware
+audits every call and the controller remains the authorization boundary.
 Harness-specific exclusions also apply: Crucible tickets do not receive
 controller-to-endpoint SSH setup or benchmark-side `verify_ssh_path` calls.
 For a live deployment, inspect the tool list in the agent startup event.

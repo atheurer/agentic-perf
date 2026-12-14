@@ -14,12 +14,12 @@ the analyze and review ticket servers the same footing:
   and benchmark agents: a ticket that is rejected or archived mid-run fails
   closed, and an operator re-anchoring the controller binding rebinds the
   adapter (the displaced one is closed).
-- ``list_crucible_tools`` / ``call_crucible_tool`` passthroughs so agents
-  see exactly the controller's live tool catalog instead of a stale,
-  curated subset. Deliberately unscoped at the tool-name level: tool
-  choice is governed by the ticket's plan and directives, audited by
-  MCPAuditMiddleware, and bounded by the controller's own guard-rails.
-  Input validation happens before any controller resolution.
+- ``list_crucible_tools`` / ``call_crucible_tool`` passthroughs, gated to a
+  read-only allowlist (``_READ_ONLY_TOOLS``): investigation agents read
+  controller/CDM state but cannot start, modify, post-process, index, or
+  archive runs. The controller remains the authorization boundary;
+  MCPAuditMiddleware audits every call. Input validation happens before
+  any controller resolution.
 """
 
 from __future__ import annotations
@@ -41,6 +41,49 @@ from providers.redaction import get_shared_redactor
 _ADAPTERS: dict[tuple[str, str, str], CrucibleMCPAdapter] = {}
 _ADAPTER_LOCK = asyncio.Lock()
 _INACTIVE_STATUSES = frozenset({"rejected", "archived"})
+
+# Read-only allowlist for the analyze and review agents. Investigation work
+# reads controller state; it does not change it. Anything that starts,
+# stops, or reconfigures a run; post-processes or indexes results; archives
+# or retags runs; imports credentials; or persists a prepared plan is
+# deliberately excluded. ``prepare_run`` is excluded despite its
+# "side-effect-free" framing because its ``persist`` option writes a plan
+# artifact to the controller. Add tools here only after confirming they
+# cannot mutate controller or CDM state.
+_READ_ONLY_TOOLS = frozenset(
+    {
+        "crucible_info",
+        "list_ssh_identity_profiles",
+        "list_tools",
+        "list_endpoints",
+        "list_active_runs",
+        "list_benchmarks",
+        "list_userenvs",
+        "list_local_runs",
+        "get_local_run_summary",
+        "get_local_run_metadata",
+        "list_run_artifacts",
+        "get_run_artifact",
+        "list_local_archives",
+        "list_indexed_results",
+        "get_indexed_result",
+        "list_indexed_periods",
+        "get_indexed_metric",
+        "list_log_sessions",
+        "get_log_info",
+        "get_log_session",
+        "search_logs",
+        "describe_benchmark",
+        "validate_run",
+        "estimate_run",
+        "render_run",
+        "get_run_status",
+        "get_run_logs",
+        "get_run_summary",
+        "list_local_run_tags",
+        "search_documentation",
+    }
+)
 
 
 def _ticket_id_env() -> str:
@@ -214,6 +257,13 @@ async def call_crucible_tool(
     arguments: dict[str, Any] | None = None,
 ) -> str:
     tool_name, arguments = _validate_tool_arguments(tool_name, arguments)
+    if tool_name not in _READ_ONLY_TOOLS:
+        raise CrucibleMCPError(
+            "tool_not_allowed",
+            f"tool {tool_name!r} is not on the read-only allowlist for "
+            "investigation agents; analysis and review cannot start, "
+            "modify, or index runs.",
+        )
     adapter = await get_crucible_adapter(agent_id)
     try:
         return await adapter.call_tool(tool_name, arguments)
@@ -235,4 +285,5 @@ async def list_crucible_tools(agent_id: str) -> str:
             "crucible_call_failed",
             _redact(f"{type(exc).__name__}: unable to list controller tools"),
         ) from exc
-    return json.dumps(tools)
+    allowed = [t for t in tools if t.get("name") in _READ_ONLY_TOOLS]
+    return json.dumps(allowed)

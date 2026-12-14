@@ -422,13 +422,15 @@ async def submit_analysis_result(
 
 @mcp.tool()
 async def list_crucible_tools() -> str:
-    """List the tools exposed by this ticket's Crucible controller MCP server.
+    """List the read-only tools available on this ticket's Crucible controller.
 
-    Call this first to discover the controller's live tool catalog (names,
-    descriptions, inputSchema). The CDM tools you will usually want are:
-    list_indexed_periods, get_indexed_metric, get_indexed_result,
-    list_indexed_results, get_run_summary, get_run_status,
-    list_run_artifacts, get_run_artifact, get_local_run_summary.
+    Call this first to discover the callable catalog (names, descriptions,
+    inputSchema). Only read-only tools are listed and callable: the CDM
+    tools you will usually want are list_indexed_periods, get_indexed_metric,
+    get_indexed_result, list_indexed_results, get_run_summary,
+    get_run_status, list_run_artifacts, get_run_artifact,
+    get_local_run_summary. Tools that start, modify, post-process, index,
+    or archive runs are not available to investigation agents.
     """
     try:
         return await _list_crucible_tools("analyze-agent")
@@ -442,9 +444,9 @@ async def call_crucible_tool(tool_name: str, arguments: dict | None = None) -> s
 
     arguments must satisfy the tool's inputSchema from list_crucible_tools.
     Controller-scoped: only the ticket's assigned/registered controller is
-    reachable. Scope rules still apply — do not start or modify runs,
-    mutate indexes, or change controller state unless the ticket's plan
-    and directives explicitly authorize it.
+    reachable. A read-only allowlist is enforced — tools that start,
+    modify, post-process, index, or archive runs are rejected with
+    tool_not_allowed, regardless of ticket directives.
     """
     try:
         return await _call_crucible_tool("analyze-agent", tool_name, arguments)

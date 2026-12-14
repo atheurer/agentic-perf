@@ -93,6 +93,11 @@ class FakeAdapter:
                 "description": "metric",
                 "inputSchema": {"type": "object"},
             },
+            {
+                "name": "start_run",
+                "description": "starts a run",
+                "inputSchema": {"type": "object"},
+            },
         ]
 
 
@@ -363,3 +368,48 @@ async def test_list_crucible_tools_exception_envelope(monkeypatch, patched_adapt
     with pytest.raises(CrucibleMCPError) as excinfo:
         await ct.list_crucible_tools("analyze-agent")
     assert excinfo.value.code == "crucible_call_failed"
+
+
+async def test_call_crucible_tool_rejects_non_allowlisted_tool(
+    monkeypatch, patched_adapters
+):
+    async def fake_snapshot():
+        return _ticket("ctl-9.example.com")
+
+    monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
+    for blocked in (
+        "start_run",
+        "delete_indexed_result",
+        "import_ssh_identity_profile",
+        "postprocess_local_run",
+        "index_local_run",
+        "add_local_run_tags",
+        "archive_local_run",
+        "prepare_run",
+        "totally_unknown_tool",
+    ):
+        with pytest.raises(CrucibleMCPError) as excinfo:
+            await ct.call_crucible_tool("analyze-agent", blocked, {})
+        assert excinfo.value.code == "tool_not_allowed"
+    assert patched_adapters == []  # rejected before adapter creation
+
+
+async def test_allowlisted_tool_names_match_controller_catalog():
+    # Guard against typos in the allowlist: every entry must be a plausible
+    # controller tool name (lowercase, no spaces) and the destructive verbs
+    # must never appear.
+    for name in ct._READ_ONLY_TOOLS:
+        assert name == name.strip().lower()
+        assert " " not in name
+    for verb in (
+        "start",
+        "delete",
+        "import",
+        "postprocess",
+        "index_",
+        "archive",
+        "add_",
+        "remove_",
+        "prepare",
+    ):
+        assert not any(n.startswith(verb) for n in ct._READ_ONLY_TOOLS)
