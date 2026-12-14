@@ -187,6 +187,7 @@ class CrucibleMCPAdapter:
         self._secrets_provider = secrets_provider
         self._client = client
         self._connected = False
+        self._connect_lock = asyncio.Lock()
         self.contract_info: dict[str, Any] = {}
 
     @classmethod
@@ -402,15 +403,18 @@ class CrucibleMCPAdapter:
         """Connect on first use and surface transport init as one leaf cause."""
         if self._connected:
             return
-        try:
-            await self.connect()
-        except (CrucibleMCPError, MCPToolCallError):
-            raise
-        except Exception as exc:
-            raise MCPToolCallError(
-                self._redact_error_text(_exception_leaf_text(exc)),
-                self._connect_error_classification(exc),
-            ) from exc
+        async with self._connect_lock:
+            if self._connected:
+                return
+            try:
+                await self.connect()
+            except (CrucibleMCPError, MCPToolCallError):
+                raise
+            except Exception as exc:
+                raise MCPToolCallError(
+                    self._redact_error_text(_exception_leaf_text(exc)),
+                    self._connect_error_classification(exc),
+                ) from exc
 
     async def health_check(self) -> None:
         """Call ``crucible_info`` regardless of cached connection state.

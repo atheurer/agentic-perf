@@ -1,19 +1,25 @@
-"""Shared Crucible MCP passthrough for ticket agents that lack a data path.
+"""Shared Crucible MCP access for ticket agents that lack a data path.
 
 The benchmark agent drives the Crucible controller's MCP server through
-``CrucibleMCPAdapter`` (see ``agents/crucible_mcp.py``); every ticket agent
-is supposed to share that controller-scoping, but only the analyze and
-review ticket servers opt into it. This module centralizes:
+``CrucibleMCPAdapter`` (see ``agents/crucible_mcp.py``). This module gives
+the analyze and review ticket servers the same footing:
 
 - Controller resolution with the data-only-ticket fallback (unique
   ``controller``-role binding in ``host_bindings``), mirroring the review
   agent's registry fallback so analysis tickets (which never get an
   assignment) can still reach the archived-CDM controller that was anchored
   for them by the operator.
-- A per-ticket adapter cache so concurrent tool calls do not reconnect.
+- A per-(agent, controller, ticket) adapter cache. The ticket snapshot is
+  re-fetched on every call, matching the freshness semantics of the review
+  and benchmark agents: a ticket that is rejected or archived mid-run fails
+  closed, and an operator re-anchoring the controller binding rebinds the
+  adapter (the displaced one is closed).
 - ``list_crucible_tools`` / ``call_crucible_tool`` passthroughs so agents
   see exactly the controller's live tool catalog instead of a stale,
-  curated subset.
+  curated subset. Deliberately unscoped at the tool-name level: tool
+  choice is governed by the ticket's plan and directives, audited by
+  MCPAuditMiddleware, and bounded by the controller's own guard-rails.
+  Input validation happens before any controller resolution.
 """
 
 from __future__ import annotations
@@ -24,17 +30,45 @@ import os
 from typing import Any
 
 from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
-from agents.server_utils import ticket_controller_host, ticket_state_headers
+from agents.server_utils import (
+    normalize_controller_host,
+    ticket_controller_host,
+    ticket_state_headers,
+)
 from providers.execution import AuditedAsyncHTTPClient
+from providers.redaction import get_shared_redactor
 
 _ADAPTERS: dict[tuple[str, str, str], CrucibleMCPAdapter] = {}
 _ADAPTER_LOCK = asyncio.Lock()
-_TICKET_SNAPSHOTS: dict[str, dict[str, Any]] = {}
+_INACTIVE_STATUSES = frozenset({"rejected", "archived"})
 
 
-def _normalize_controller_host(value: str) -> str:
-    """Trim whitespace and an FQDN trailing dot from a controller host."""
-    return value.strip().rstrip(".").strip()
+def _ticket_id_env() -> str:
+    return os.environ.get("TICKET_ID", "")
+
+
+def _redact(text: str) -> str:
+    ticket_id = _ticket_id_env() or "unscoped"
+    try:
+        return get_shared_redactor().redact_string(ticket_id, text)
+    except Exception:
+        return "[REDACTED:redaction_unavailable]"
+
+
+def error_json(exc: Exception) -> str:
+    """Uniform, redacted ``{"error", "message"}`` envelope for tool callers.
+
+    CrucibleMCPError messages are operator-authored and safe to surface
+    (after redaction). Everything else is reduced to its type name so raw
+    internals never reach the LLM envelope.
+    """
+    if isinstance(exc, CrucibleMCPError):
+        code = exc.code or "crucible_call_failed"
+        message = _redact(str(exc) or code)
+    else:
+        code = "crucible_call_failed"
+        message = _redact(f"{type(exc).__name__}: operation failed")
+    return json.dumps({"error": code, "message": message})
 
 
 def registry_controller(ticket: dict[str, Any]) -> str | None:
@@ -68,7 +102,7 @@ def registry_controller(ticket: dict[str, Any]) -> str | None:
             continue
         host = record.get("ssh_host") or record.get("host")
         if isinstance(host, str) and host.strip():
-            candidates.append(_normalize_controller_host(host))
+            candidates.append(normalize_controller_host(host))
     unique = {candidate.casefold() for candidate in candidates}
     if len(unique) != 1:
         return None
@@ -81,42 +115,90 @@ def assigned_or_registry_controller(ticket: dict[str, Any]) -> str | None:
 
 
 async def _fetch_ticket_snapshot() -> dict[str, Any]:
-    ticket_id = os.environ.get("TICKET_ID", "")
+    ticket_id = _ticket_id_env()
     if not ticket_id:
         return {}
-    if ticket_id in _TICKET_SNAPSHOTS:
-        return _TICKET_SNAPSHOTS[ticket_id]
     store_url = os.environ.get("STATE_STORE_URL", "http://localhost:8090")
-    async with AuditedAsyncHTTPClient(
-        timeout=15.0, headers=ticket_state_headers()
-    ) as client:
-        response = await client.get(f"{store_url}/api/v1/tickets/{ticket_id}")
-        response.raise_for_status()
-        ticket = response.json()
-    _TICKET_SNAPSHOTS[ticket_id] = ticket
+    try:
+        async with AuditedAsyncHTTPClient(
+            timeout=15.0, headers=ticket_state_headers()
+        ) as client:
+            response = await client.get(f"{store_url}/api/v1/tickets/{ticket_id}")
+            response.raise_for_status()
+            ticket = response.json()
+    except Exception as exc:
+        raise CrucibleMCPError(
+            "ticket_state_unavailable",
+            _redact(f"{type(exc).__name__}: unable to load ticket state"),
+        ) from exc
+    if not isinstance(ticket, dict):
+        raise CrucibleMCPError(
+            "ticket_state_unavailable",
+            "state store returned a non-object ticket",
+        )
+    status = str(ticket.get("status") or "").casefold()
+    if status in _INACTIVE_STATUSES:
+        raise CrucibleMCPError(
+            "ticket_not_active",
+            f"ticket {ticket_id} is {status}; crucible tools are unavailable",
+        )
     return ticket
 
 
-async def get_crucible_adapter(agent_id: str) -> CrucibleMCPAdapter:
-    """Return the per-ticket controller-bound CrucibleMCPAdapter.
+def _validate_tool_arguments(
+    tool_name: Any,
+    arguments: Any,
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise CrucibleMCPError(
+            "invalid_tool_name",
+            "tool_name must be a non-empty string from list_crucible_tools.",
+        )
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise CrucibleMCPError(
+            "invalid_arguments",
+            "arguments must be an object matching the tool's inputSchema.",
+        )
+    return tool_name.strip(), arguments
 
-    Cached per (agent, controller, ticket) so repeated tool calls reuse the
-    connection; a ticket whose controller binding changes rebinds instead of
-    silently reusing a stale adapter.
+
+async def get_crucible_adapter(agent_id: str) -> CrucibleMCPAdapter:
+    """Return the controller-bound CrucibleMCPAdapter for this ticket.
+
+    Resolves the ticket fresh on every call (same freshness semantics as
+    the review and benchmark agents); a controller re-anchor rebinds the
+    adapter and closes the displaced one. Cached per (agent, controller,
+    ticket) otherwise.
     """
+    agent_id = agent_id.strip()
     ticket = await _fetch_ticket_snapshot()
     controller = assigned_or_registry_controller(ticket)
-    ticket_id = str(ticket.get("id") or os.environ.get("TICKET_ID", ""))
+    ticket_id = str(ticket.get("id") or _ticket_id_env())
     if not controller or not ticket_id:
         raise CrucibleMCPError(
             "controller_unresolved",
             "No Crucible controller is assigned or registered for this ticket; "
             "controller-bound Crucible tools are unavailable.",
         )
-    key = (agent_id.strip(), controller, ticket_id)
+    key = (agent_id, controller.casefold(), ticket_id)
     async with _ADAPTER_LOCK:
         adapter = _ADAPTERS.get(key)
         if adapter is None:
+            # Close adapters displaced under the same (agent, ticket) by a
+            # controller re-anchor.
+            for stale_key, stale in list(_ADAPTERS.items()):
+                if (
+                    stale_key[0] == key[0]
+                    and stale_key[2] == key[2]
+                    and stale_key != key
+                ):
+                    try:
+                        await stale.close()
+                    except Exception:
+                        pass
+                    _ADAPTERS.pop(stale_key, None)
             adapter = CrucibleMCPAdapter.from_config(
                 controller=controller,
                 ticket_id=ticket_id,
@@ -131,23 +213,26 @@ async def call_crucible_tool(
     tool_name: str,
     arguments: dict[str, Any] | None = None,
 ) -> str:
+    tool_name, arguments = _validate_tool_arguments(tool_name, arguments)
     adapter = await get_crucible_adapter(agent_id)
-    if not isinstance(tool_name, str) or not tool_name.strip():
+    try:
+        return await adapter.call_tool(tool_name, arguments)
+    except CrucibleMCPError:
+        raise
+    except Exception as exc:
         raise CrucibleMCPError(
-            "invalid_tool_name",
-            "tool_name must be a non-empty string from list_crucible_tools.",
-        )
-    if arguments is None:
-        arguments = {}
-    if not isinstance(arguments, dict):
-        raise CrucibleMCPError(
-            "invalid_arguments",
-            "arguments must be an object matching the tool's inputSchema.",
-        )
-    return await adapter.call_tool(tool_name.strip(), arguments)
+            "crucible_call_failed",
+            _redact(f"{type(exc).__name__}: controller tool call failed"),
+        ) from exc
 
 
 async def list_crucible_tools(agent_id: str) -> str:
     adapter = await get_crucible_adapter(agent_id)
-    tools = await adapter.list_tools()
+    try:
+        tools = await adapter.list_tools()
+    except Exception as exc:
+        raise CrucibleMCPError(
+            "crucible_call_failed",
+            _redact(f"{type(exc).__name__}: unable to list controller tools"),
+        ) from exc
     return json.dumps(tools)

@@ -98,6 +98,7 @@ TOOL_AUDIT_POLICY = (
         "agents/analyze/server.py:search_tickets",
         "agents/analyze/server.py:list_benchmark_artifacts",
         "agents/analyze/server.py:read_benchmark_artifact",
+        "agents/analyze/server.py:list_crucible_tools",
     ),
     *_side_effecting(
         "state_store.ticket_transition",
@@ -137,6 +138,8 @@ TOOL_AUDIT_POLICY = (
         "agents.crucible_mcp.CrucibleMCPAdapter",
         "agents/benchmark/server.py:validate_benchmark",
         "agents/benchmark/server.py:reindex_benchmark_run",
+        "agents/analyze/server.py:call_crucible_tool",
+        "agents/review/server.py:call_crucible_tool",
     ),
     *_side_effecting(
         "state_store.ticket_fields",
@@ -295,6 +298,7 @@ TOOL_AUDIT_POLICY = (
         "agents/review/server.py:get_run_metric_by_period",
         "agents/review/server.py:compare_results",
         "agents/review/server.py:get_review_config",
+        "agents/review/server.py:list_crucible_tools",
         "agents/triage/server.py:get_skill_context",
         "agents/triage/server.py:read_skills",
         "agents/triage/server.py:list_benchmarks",

@@ -78,6 +78,9 @@ class FakeAdapter:
         self.calls.append((name, arguments))
         return json.dumps({"tool": name, "arguments": arguments})
 
+    async def close(self) -> None:
+        self.closed = True
+
     async def list_tools(self) -> list[dict[str, Any]]:
         return [
             {
@@ -108,11 +111,9 @@ def patched_adapters(monkeypatch):
         classmethod(lambda cls, **kw: fake_from_config(**kw)),
     )
     monkeypatch.setenv("TICKET_ID", "PERF-TEST1")
-    ct._TICKET_SNAPSHOTS.clear()
     ct._ADAPTERS.clear()
     yield created
     ct._ADAPTERS.clear()
-    ct._TICKET_SNAPSHOTS.clear()
 
 
 async def test_call_crucible_tool_forwards_and_caches(monkeypatch, patched_adapters):
@@ -240,3 +241,125 @@ async def test_ticket_server_tools_surface_errors_cleanly(monkeypatch):
         "controller_unresolved"
         in json.loads(await analyze.call_crucible_tool("x", {}))["error"]
     )
+
+
+async def test_controller_reanchor_rebinds_and_closes_displaced(
+    monkeypatch, patched_adapters
+):
+    controllers = iter(["ctl-1.example.com", "ctl-2.example.com"])
+
+    async def fake_snapshot():
+        return _ticket(next(controllers))
+
+    monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
+    await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+    await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+    assert [a.controller for a in patched_adapters] == [
+        "ctl-1.example.com",
+        "ctl-2.example.com",
+    ]
+    assert getattr(patched_adapters[0], "closed", False) is True
+    assert len(ct._ADAPTERS) == 1
+    remaining = next(iter(ct._ADAPTERS.values()))
+    assert remaining.controller == "ctl-2.example.com"
+
+
+async def test_inactive_ticket_fails_closed(monkeypatch, patched_adapters):
+    async def fake_snapshot():
+        raise CrucibleMCPError("ticket_not_active", "ticket PERF-TEST1 is archived")
+
+    monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
+    with pytest.raises(CrucibleMCPError) as excinfo:
+        await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+    assert excinfo.value.code == "ticket_not_active"
+    assert patched_adapters == []
+
+
+async def test_fetch_snapshot_http_failure_maps_to_state_unavailable(monkeypatch):
+    class _Boom:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            raise RuntimeError("connection refused")
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(ct, "AuditedAsyncHTTPClient", _Boom)
+    monkeypatch.setenv("TICKET_ID", "PERF-TEST1")
+    with pytest.raises(CrucibleMCPError) as excinfo:
+        await ct._fetch_ticket_snapshot()
+    assert excinfo.value.code == "ticket_state_unavailable"
+
+
+async def test_fetch_snapshot_rejected_ticket_fails_closed(monkeypatch):
+    class _Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"id": "PERF-TEST1", "status": "rejected", "custom_fields": {}}
+
+    class _Client:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, *_args, **_kwargs):
+            return _Response()
+
+    monkeypatch.setattr(ct, "AuditedAsyncHTTPClient", _Client)
+    monkeypatch.setenv("TICKET_ID", "PERF-TEST1")
+    with pytest.raises(CrucibleMCPError) as excinfo:
+        await ct._fetch_ticket_snapshot()
+    assert excinfo.value.code == "ticket_not_active"
+
+
+async def test_call_crucible_tool_tool_exception_envelope(
+    monkeypatch, patched_adapters
+):
+    async def fake_snapshot():
+        return _ticket("ctl-9.example.com")
+
+    async def boom_call(self, *_args, **_kwargs):
+        raise RuntimeError("socket reset by peer")
+
+    monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
+    monkeypatch.setattr(FakeAdapter, "call_tool", boom_call)
+    with pytest.raises(CrucibleMCPError) as excinfo:
+        await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+    assert excinfo.value.code == "crucible_call_failed"
+    raw = ct.error_json(excinfo.value)
+    payload = json.loads(raw)
+    assert payload["error"] == "crucible_call_failed"
+    assert "socket reset" not in payload["message"]  # redacted/typed, not raw
+    assert set(payload) == {"error", "message"}
+
+
+async def test_error_json_redacts_and_shapes():
+    payload = json.loads(ct.error_json(CrucibleMCPError("some_code", "detail here")))
+    assert payload["error"] == "some_code"
+    assert payload["message"] == "detail here"
+    payload = json.loads(ct.error_json(ValueError("plain failure")))
+    assert payload["error"] == "crucible_call_failed"
+    assert "plain failure" not in payload["message"]
+
+
+async def test_list_crucible_tools_exception_envelope(monkeypatch, patched_adapters):
+    async def fake_snapshot():
+        return _ticket("ctl-9.example.com")
+
+    async def boom_list(self):
+        raise RuntimeError("transport exploded")
+
+    monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
+    monkeypatch.setattr(FakeAdapter, "list_tools", boom_list)
+    with pytest.raises(CrucibleMCPError) as excinfo:
+        await ct.list_crucible_tools("analyze-agent")
+    assert excinfo.value.code == "crucible_call_failed"

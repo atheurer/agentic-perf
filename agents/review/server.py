@@ -25,13 +25,13 @@ if _project_root not in sys.path:
 
 from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
 from agents.crucible_tools import (
-    CrucibleMCPError as _CrucibleMCPError,
-)
-from agents.crucible_tools import (
     assigned_or_registry_controller as _assigned_or_registry_controller,
 )
 from agents.crucible_tools import (
     call_crucible_tool as _call_crucible_tool,
+)
+from agents.crucible_tools import (
+    error_json as _error_json,
 )
 from agents.crucible_tools import (
     list_crucible_tools as _list_crucible_tools,
@@ -1958,8 +1958,8 @@ async def list_crucible_tools() -> str:
     """
     try:
         return await _list_crucible_tools("review-agent")
-    except _CrucibleMCPError as exc:
-        return json.dumps({"error": exc.code, "message": str(exc)})
+    except Exception as exc:
+        return _error_json(exc)
 
 
 @mcp.tool()
@@ -1974,8 +1974,8 @@ async def call_crucible_tool(tool_name: str, arguments: dict | None = None) -> s
     """
     try:
         return await _call_crucible_tool("review-agent", tool_name, arguments)
-    except _CrucibleMCPError as exc:
-        return json.dumps({"error": exc.code, "message": str(exc)})
+    except Exception as exc:
+        return _error_json(exc)
 
 
 if __name__ == "__main__":
