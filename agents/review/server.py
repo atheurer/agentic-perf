@@ -24,6 +24,21 @@ if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
 from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
+from agents.crucible_tools import (
+    CrucibleMCPError as _CrucibleMCPError,
+)
+from agents.crucible_tools import (
+    assigned_or_registry_controller as _assigned_or_registry_controller,
+)
+from agents.crucible_tools import (
+    call_crucible_tool as _call_crucible_tool,
+)
+from agents.crucible_tools import (
+    list_crucible_tools as _list_crucible_tools,
+)
+from agents.crucible_tools import (
+    registry_controller as _registry_controller_impl,
+)
 from agents.mcp_audit import create_ticket_mcp
 from agents.mcp_client import MCPToolCallError, _exception_leaves
 from agents.server_utils import (
@@ -60,46 +75,13 @@ mcp = create_ticket_mcp("review-agent")
 
 
 def _registry_controller(ticket: dict[str, Any]) -> str | None:
-    """Return the unique app-registered controller host for a ticket.
-
-    Data-only tickets never receive a resource-assigned controller, but the
-    app-owned host registry can still name exactly one controller binding
-    (operator-anchored). When no assignment fields exist, use that registry
-    entry to identify the archived-CDM controller. Ambiguous, malformed, or
-    absent controller bindings yield ``None`` so resolution still fails
-    closed.
-    """
-    fields = ticket.get("custom_fields", {}) if isinstance(ticket, dict) else {}
-    if not isinstance(fields, dict):
-        return None
-    bindings = fields.get("host_bindings")
-    if not isinstance(bindings, dict):
-        return None
-    candidates: list[str] = []
-    for record in bindings.values():
-        if not isinstance(record, dict):
-            continue
-        roles = record.get("roles")
-        role_values = (
-            [str(role).casefold() for role in roles] if isinstance(roles, list) else []
-        )
-        single_role = record.get("role")
-        if isinstance(single_role, str):
-            role_values.append(single_role.casefold())
-        if "controller" not in role_values:
-            continue
-        host = record.get("ssh_host") or record.get("host")
-        if isinstance(host, str) and host.strip():
-            candidates.append(host.strip().rstrip("."))
-    unique = {candidate.casefold() for candidate in candidates}
-    if len(unique) != 1:
-        return None
-    return candidates[0]
+    """Unique app-registered controller host (see agents.crucible_tools)."""
+    return _registry_controller_impl(ticket)
 
 
 def _review_assigned_controller(ticket: dict[str, Any]) -> str | None:
     """Assigned controller from allocation fields, else the registry entry."""
-    return ticket_controller_host(ticket) or _registry_controller(ticket)
+    return _assigned_or_registry_controller(ticket)
 
 
 SKILLS_DIR = Path(__file__).resolve().parent.parent.parent / "skills"
@@ -1962,6 +1944,38 @@ async def get_registered_tools():
         )
         for t in tools
     ]
+
+
+@mcp.tool()
+async def list_crucible_tools() -> str:
+    """List the tools exposed by this ticket's Crucible controller MCP server.
+
+    Call this first to discover the controller's live tool catalog (names,
+    descriptions, inputSchema). The CDM tools you will usually want are:
+    list_indexed_periods, get_indexed_metric, get_indexed_result,
+    list_indexed_results, get_run_summary, get_run_status,
+    list_run_artifacts, get_run_artifact, get_local_run_summary.
+    """
+    try:
+        return await _list_crucible_tools("review-agent")
+    except _CrucibleMCPError as exc:
+        return json.dumps({"error": exc.code, "message": str(exc)})
+
+
+@mcp.tool()
+async def call_crucible_tool(tool_name: str, arguments: dict | None = None) -> str:
+    """Call a tool on this ticket's Crucible controller MCP server.
+
+    arguments must satisfy the tool's inputSchema from list_crucible_tools.
+    Controller-scoped: only the ticket's assigned/registered controller is
+    reachable. Scope rules still apply — do not start or modify runs,
+    mutate indexes, or change controller state unless the ticket's plan
+    and directives explicitly authorize it.
+    """
+    try:
+        return await _call_crucible_tool("review-agent", tool_name, arguments)
+    except _CrucibleMCPError as exc:
+        return json.dumps({"error": exc.code, "message": str(exc)})
 
 
 if __name__ == "__main__":

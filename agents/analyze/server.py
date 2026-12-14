@@ -16,13 +16,21 @@ _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
+from agents.crucible_tools import (
+    CrucibleMCPError as _CrucibleMCPError,
+)
+from agents.crucible_tools import (
+    call_crucible_tool as _call_crucible_tool,
+)
+from agents.crucible_tools import (
+    list_crucible_tools as _list_crucible_tools,
+)
 from agents.mcp_audit import create_ticket_mcp
 from agents.server_utils import build_skill_provider_async, read_skill_documents
 from agents.skill_gateway import SKILL_GATEWAY_TOOL_DESCRIPTION, skill_context_gateway
 from providers.skills.base import HARNESS_ALIASES
 
 mcp = create_ticket_mcp("analyze-agent")
-
 SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
 
 _STORE_URL = os.environ.get("STATE_STORE_URL", "http://localhost:8090")
@@ -410,6 +418,38 @@ async def submit_analysis_result(
             except (json.JSONDecodeError, TypeError):
                 pass
     return json.dumps(result)
+
+
+@mcp.tool()
+async def list_crucible_tools() -> str:
+    """List the tools exposed by this ticket's Crucible controller MCP server.
+
+    Call this first to discover the controller's live tool catalog (names,
+    descriptions, inputSchema). The CDM tools you will usually want are:
+    list_indexed_periods, get_indexed_metric, get_indexed_result,
+    list_indexed_results, get_run_summary, get_run_status,
+    list_run_artifacts, get_run_artifact, get_local_run_summary.
+    """
+    try:
+        return await _list_crucible_tools("analyze-agent")
+    except _CrucibleMCPError as exc:
+        return json.dumps({"error": exc.code, "message": str(exc)})
+
+
+@mcp.tool()
+async def call_crucible_tool(tool_name: str, arguments: dict | None = None) -> str:
+    """Call a tool on this ticket's Crucible controller MCP server.
+
+    arguments must satisfy the tool's inputSchema from list_crucible_tools.
+    Controller-scoped: only the ticket's assigned/registered controller is
+    reachable. Scope rules still apply — do not start or modify runs,
+    mutate indexes, or change controller state unless the ticket's plan
+    and directives explicitly authorize it.
+    """
+    try:
+        return await _call_crucible_tool("analyze-agent", tool_name, arguments)
+    except _CrucibleMCPError as exc:
+        return json.dumps({"error": exc.code, "message": str(exc)})
 
 
 if __name__ == "__main__":

@@ -486,6 +486,20 @@ class CrucibleMCPAdapter:
             )
         return result
 
+    async def list_tools(self) -> list[dict[str, Any]]:
+        """List Crucible MCP tools through the audited client API."""
+        await self._ensure_connected()
+        client = self._require_client()
+        tools = await client.list_tools()
+        return [
+            {
+                "name": tool.name,
+                "description": tool.description or "",
+                "inputSchema": tool.input_schema,
+            }
+            for tool in tools
+        ]
+
     async def list_resources(self) -> list[dict[str, Any]]:
         """List Crucible MCP resources through the audited client API."""
         await self._ensure_connected()
