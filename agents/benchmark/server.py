@@ -4723,10 +4723,58 @@ def _plan_mv_param_entries(plan_mv_params: Any) -> list[dict[str, Any]]:
     return entries
 
 
+def _valid_explicit_mv_values(value: Any) -> bool:
+    """Reject values that cannot be compared safely as scalar strings."""
+    vals = value if isinstance(value, list) else [value]
+    return bool(vals) and all(
+        isinstance(val, (str, int, float, bool)) and val != "" for val in vals
+    )
+
+
+def _validate_explicit_mv_plan_entries(value: Any) -> str:
+    """Reject ambiguous entries in an explicitly pinned set contract."""
+
+    if isinstance(value, dict):
+        for arg, vals in value.items():
+            if not isinstance(arg, str) or not arg:
+                return "plan mv-params contain an invalid argument name"
+            if isinstance(vals, dict) and (
+                "vals" not in vals
+                or set(vals) - {"vals", "role"}
+                or (
+                    "role" in vals
+                    and (not isinstance(vals["role"], str) or not vals["role"])
+                )
+            ):
+                return f"plan mv-params contain a malformed entry for {arg!r}"
+            if not _valid_explicit_mv_values(
+                vals.get("vals") if isinstance(vals, dict) else vals
+            ):
+                return f"plan mv-params contain invalid values for {arg!r}"
+    elif isinstance(value, list):
+        for entry in value:
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("arg"), str)
+                or not entry["arg"]
+                or "vals" not in entry
+                or set(entry) - {"arg", "vals", "role"}
+                or not _valid_explicit_mv_values(entry["vals"])
+                or (
+                    "role" in entry
+                    and (not isinstance(entry["role"], str) or not entry["role"])
+                )
+            ):
+                return "plan mv-params contain a malformed set entry"
+    else:
+        return "plan mv-params set must be an object or array of parameter entries"
+    return ""
+
+
 def _check_plan_mv_params(
     ticket: dict[str, Any],
     run_file: dict[str, Any] | None,
-    plan_mv_params: dict[str, Any] | None,
+    plan_mv_params: dict[str, Any] | list[dict[str, Any]] | None,
     *,
     enforce_no_extras: bool = False,
 ) -> str:
@@ -4734,7 +4782,8 @@ def _check_plan_mv_params(
 
     The plan step's ``mv_params`` is the deterministic statement of what the
     benchmark must vary; the LLM-built run file must carry them verbatim in
-    its ``mv-params.sets[0].params``. This is the enforcement behind "the
+    each set, or in the corresponding set for an explicit sets plan. This is
+    the enforcement behind "the
     plan is the intent" — it is what catches a dropped ``seconds`` value
     that would otherwise silently run the harness default (600s instead of
     the planned 30s in PERF-E47D0F45).
@@ -4744,29 +4793,102 @@ def _check_plan_mv_params(
     # caller-supplied file for generic adapters). Extract the role-
     # bearing entries BEFORE normalization — normalization collapses to
     # {arg: vals} and would drop the user's role contract (#1385).
-    plan_entries = _plan_mv_param_entries(plan_mv_params)
-    plan_mv_params = _normalize_plan_mv_params(plan_mv_params)
-    if not plan_mv_params and not enforce_no_extras:
+    # A legacy flat parameter can itself be named "sets". A nonempty list
+    # containing set objects or entry lists is the explicit-set vocabulary;
+    # scalar values, lists of scalars, and an empty list remain legacy values.
+    sets_value = (
+        plan_mv_params.get("sets") if isinstance(plan_mv_params, dict) else None
+    )
+    explicit_sets = isinstance(sets_value, list) and any(
+        isinstance(value, (dict, list)) for value in sets_value
+    )
+    plan_sets: list[Any] = []
+    if explicit_sets:
+        plan_sets = sets_value
+        shared = {key: value for key, value in plan_mv_params.items() if key != "sets"}
+        error = _validate_explicit_mv_plan_entries(shared)
+        if error:
+            return error
+        for index, planned_set in enumerate(plan_sets):
+            error = _validate_explicit_mv_plan_entries(planned_set)
+            if error:
+                return f"plan mv-params set {index + 1}: {error}"
+            shared_args = {entry["arg"] for entry in _plan_mv_param_entries(shared)}
+            set_args = {entry["arg"] for entry in _plan_mv_param_entries(planned_set)}
+            if shared_args & set_args:
+                return f"plan mv-params set {index + 1} repeats a shared parameter"
+        plan_entries = _plan_mv_param_entries(shared)
+        plan_mv_params = _normalize_plan_mv_params(shared)
+    else:
+        plan_entries = _plan_mv_param_entries(plan_mv_params)
+        plan_mv_params = _normalize_plan_mv_params(plan_mv_params)
+    if not explicit_sets and not plan_mv_params and not enforce_no_extras:
         return ""
     run_file = run_file or {}
+    if explicit_sets and not isinstance(run_file, dict):
+        return "run file must be an object for planned mv-params sets"
     benchmarks = run_file.get("benchmarks") or []
+    if explicit_sets and (not isinstance(benchmarks, list) or not benchmarks):
+        return "run file contains no benchmarks for the planned mv-params sets"
     for benchmark in benchmarks:
         if not isinstance(benchmark, dict):
             return "run file contains a malformed benchmark entry"
         mv_params = benchmark.get("mv-params") or {}
         if not isinstance(mv_params, dict):
             return "run file contains malformed mv-params"
-        sets = mv_params.get("sets") or [{}]
+        if explicit_sets:
+            if set(mv_params) - {"schema", "global-options", "sets"}:
+                return "run file mv-params uses unsupported fields for planned sets"
+            if mv_params.get("global-options", []) != []:
+                return (
+                    "run file mv-params global-options are unsupported for planned sets"
+                )
+        sets = mv_params.get("sets") if explicit_sets else mv_params.get("sets") or [{}]
         if not isinstance(sets, list):
             return "run file contains malformed mv-params sets"
-        for param_set in sets:
+        if explicit_sets and len(sets) != len(plan_sets):
+            return (
+                f"run file mv-params set count {len(sets)} does not match "
+                f"plan set count {len(plan_sets)}"
+            )
+        for index, param_set in enumerate(sets):
             if not isinstance(param_set, dict):
                 return "run file contains a malformed mv-params set"
-            params = param_set.get("params") or []
+            if explicit_sets and set(param_set) - {"params"}:
+                return "run file mv-params set uses unsupported fields for planned sets"
+            current_entries = plan_entries
+            current_plan = plan_mv_params
+            if explicit_sets:
+                set_entries = _plan_mv_param_entries(plan_sets[index])
+                current_entries = plan_entries + set_entries
+                pairs = [(entry["arg"], entry["role"]) for entry in current_entries]
+                if len(pairs) != len(set(pairs)):
+                    return "plan mv-params contain duplicate entries in a set"
+                current_plan = {
+                    entry["arg"]: entry["vals"] for entry in current_entries
+                }
+            params = (
+                param_set.get("params", [])
+                if explicit_sets
+                else param_set.get("params") or []
+            )
             if not isinstance(params, list) or any(
                 not isinstance(param, dict) or not param.get("arg") for param in params
             ):
                 return "run file contains malformed mv-params"
+            if explicit_sets and any(
+                set(param) - {"arg", "vals", "role"} for param in params
+            ):
+                return (
+                    "run file mv-params entry uses unsupported fields for planned sets"
+                )
+            if explicit_sets and any(
+                not isinstance(param["arg"], str)
+                or "vals" not in param
+                or not _valid_explicit_mv_values(param["vals"])
+                for param in params
+            ):
+                return "run file contains malformed mv-params values"
             # #1385: the same argument may legitimately appear twice
             # with different roles (cpu-pin for the client and again for
             # the server); only duplicate (arg, role) pairs are errors.
@@ -4789,7 +4911,7 @@ def _check_plan_mv_params(
             # duplicate (arg, role) entries and mixed role/roleless entries
             # for one argument are ambiguous contracts, rejected outright.
             plan_roles: dict[str, set[str]] = {}
-            for entry in plan_entries:
+            for entry in current_entries:
                 key = entry["arg"]
                 role = entry.get("role")
                 if role is None:
@@ -4807,7 +4929,7 @@ def _check_plan_mv_params(
                 plan_roles[key].add(role)
                 if any(
                     other.get("arg") == key and other.get("role") is None
-                    for other in plan_entries
+                    for other in current_entries
                 ):
                     return (
                         "plan mv-params mix roleless and role-scoped entries "
@@ -4826,7 +4948,7 @@ def _check_plan_mv_params(
                         f"{sorted(expected_roles)!r}, run file has "
                         f"{sorted(actual_roles)!r}"
                     )
-            for entry in plan_entries:
+            for entry in current_entries:
                 key = entry["arg"]
                 expected_vals = (
                     entry["vals"]
@@ -4850,6 +4972,13 @@ def _check_plan_mv_params(
                     )
                 expected_role = entry.get("role")
                 if expected_role is None:
+                    if explicit_sets and len(matching) != sum(
+                        str(param["arg"]) == key for param in params
+                    ):
+                        return (
+                            f"run file mv-params does not match the plan: "
+                            f"{key} has different values across roles"
+                        )
                     continue
                 # The user's role contract is enforced mechanically: the
                 # run-file param for this arg must carry exactly the
@@ -4871,8 +5000,8 @@ def _check_plan_mv_params(
                         f"plan requires {key} with role={expected_role!r}, run file "
                         f"has role(s) {actual_roles!r} for {key}"
                     )
-            extras = sorted(set(runfile_params) - {str(key) for key in plan_mv_params})
-            if extras and (plan_mv_params or enforce_no_extras):
+            extras = sorted(set(runfile_params) - {str(key) for key in current_plan})
+            if extras and (explicit_sets or current_plan or enforce_no_extras):
                 return (
                     "run file varies parameters the plan does not name: "
                     f"{', '.join(extras)}"

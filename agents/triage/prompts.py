@@ -353,6 +353,14 @@ The execution_plan is a list of steps. Each step has an agent_type and params:
 - **benchmark**: Run a benchmark.
   params: {label, mv_params (run-file parameter overrides)}
 
+  For separately paired parameter sweeps, use an ordered `sets` array inside
+  mv_params, e.g. {"sets": [{"size": [16, 64], "rate": ["low"]},
+  {"size": [256, 1024], "rate": ["high"]}]}. Put shared parameters alongside
+  `sets`; they apply to every set. Each set can also be a list of {arg, vals,
+  role} entries when a parameter needs multiple roles. Do not repeat a shared
+  parameter inside a set. The run file must preserve the number and order of
+  sets and include only the planned parameters in each.
+
   When the user explicitly assigns multiplex roles to parameters ("X and Y are
   the only shared params", "Z is server-only", "W is client-only"), encode the
   contract on the mv_params entries as a `role` field (client, server, or all).

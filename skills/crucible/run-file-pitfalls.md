@@ -13,9 +13,24 @@ for generated run files: rickshaw defaults a roleless parameter to the
 client engine, which is usually right but silently misroutes a
 server-intent parameter. No per-set client/server role coverage is
 required; paired run files with all-client parameters are valid. Every multiplex
-parameter the plan names must appear in the run file's
-`benchmarks[0].mv-params.sets[0].params` with the same values — execute_benchmark
-rejects the run otherwise (`runfile_params_mismatch`). Omitting a parameter is
+parameter the plan names must appear with the same values in every run-file
+set — execute_benchmark rejects the run otherwise (`runfile_params_mismatch`).
+For different paired sweeps, a plan can use `mv_params` such as
+`{"seconds": [30], "sets": [{"length": [16, 64], "rate": ["low"]},
+{"length": [256, 1024], "rate": ["high"]}]}`. Top-level parameters apply
+to every set, and each planned set matches the run-file set at the same index;
+no extra parameters or repeated shared parameters are allowed. A set may be
+a list of `{arg, vals, role}` entries for repeated arguments with different
+roles. In this form write the planned parameters directly into each run-file
+set: global-options, include, include-preset, enabled, id and ids are not
+supported by the plan guard. A dictionary plan's `sets` value is interpreted as
+the set contract only when its list contains an object or list. A scalar, a
+list of scalars, or an empty list represents the literal parameter `sets` for
+compatibility; an empty explicit set contract is therefore not representable.
+Use the list-of-`{arg, vals}` plan form for a literal `sets` parameter whose
+values would otherwise look like a set contract.
+The guard checks run-file entries, not defaults injected by the harness.
+Omitting a parameter is
 not a shortcut: the benchmark's multiplex default applies (the sleep benchmark
 runs 600 seconds when `seconds` is unset, not the 30 the ticket described),
 and benchmark steps in the same `workload_group` must run identical run files

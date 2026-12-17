@@ -635,3 +635,29 @@ def test_extra_mv_params_rejected(monkeypatch):
     assert error
     assert "cpu" in error
     assert "does not name" in error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_execute_enforces_planned_parameter_sets(tmp_path, monkeypatch, changed):
+    plan = {"sets": [{"seconds": ["30"]}, {"seconds": ["60"]}]}
+    run_file = _run_file(30)
+    sets = run_file["benchmarks"][0]["mv-params"]["sets"]
+    sets.append({"params": [{"arg": "seconds", "vals": ["90" if changed else "60"]}]})
+    ticket = _group_plan_ticket(mv_params=plan, mark_prior_complete=False)
+    ticket["custom_fields"]["execution_plan"]["current_step"] = 3
+    step = ticket["custom_fields"]["execution_plan"]["steps"][3]
+    step["status"] = "in_progress"
+    step["params"]["mv_params"] = plan
+    _wire_execute(monkeypatch, tmp_path, plan_ticket=ticket, record_run_file=run_file)
+
+    result = json.loads(
+        await benchmark_server.execute_benchmark(
+            "controller", validation_id="val-788", approval_request_id="apr-1"
+        )
+    )
+    if changed:
+        assert result["status"] == "rejected"
+        assert result["reason_code"] == "runfile_params_mismatch"
+    else:
+        assert result["status"] == "completed", result
