@@ -18,9 +18,11 @@ networking or hardware assumption.
 
 **First for Crucible:** call `get_run_summary` with the MCP job ID or
 historical run ID. Use `read_run_results` to list and read bounded run
-artifacts through the controller's MCP contract. It does not decompress
-`.xz` files or read artifacts over the supported size; bounded-contract
-rejections are reported as unsupported instead of falling back to SSH.
+artifacts through the controller's MCP contract. For retrievable `.xz` text
+on supported controllers, follow `next_offset` in decompressed bytes. The
+stored size describes the compressed file. On `compressed_artifact_not_supported`
+or another bounded read rejection, use another listed artifact or report the
+gap. Keep artifact reads on MCP.
 Transport and invalid-response failures are structured errors and must be
 reported as retrieval failures. Do not use the public Crucible skill
 directory or repository cache as an alternative source for the review
@@ -29,18 +31,17 @@ for the selected benchmark and its results.
 
 ## Archived Crucible CDM evidence for analysis_result reviews
 
-If the ticket's hypothesis or directives explicitly require archived
-Crucible CDM evidence (for example, comparing metrics between two stored
-runs or periods), the "no CDM data exists" default does not apply. Instead:
+When the ticket description, hypothesis or directives request archived
+measurements, or analysis cites a run named on the ticket, verify them.
+For indexed summaries, request `get_run_summary` with `include_metric_types`
+enabled. Inspect `metric_sources` and any `metric_inventory`. Then
 call `list_cdm_periods` for each specified run, verify the period IDs
-against the ticket, then retrieve the metrics the ticket names — refining
-breakouts per "Refining CDM queries with breakouts" below — and use
-`compare_results` with an explicit `periods` mapping for the headline
-metrics. Treat the analysis findings as context for interpretation, not as
-a substitute for those measurements. If a CDM retrieval fails, quote the
-tool, arguments and error verbatim and continue with what can be retrieved;
-do not declare the evidence missing without calling the tools.
-
+against the ticket, and retrieve the requested metrics. Follow “Refining CDM
+queries with breakouts” below and use `compare_results` with an explicit
+`periods` mapping for the headline metrics. Treat the analysis findings as
+context for interpretation, not as a substitute for those measurements. If
+retrieval fails, report the tool, safe query parameters and structured error.
+Continue with what can be retrieved.
 
 Before querying CDM metrics, call `list_cdm_periods` and select a period only
 from that response. Then call `get_cdm_metric` with the discovered period or
@@ -56,13 +57,14 @@ source and type. It bounds each query to the run's discovered primary
 periods, so whole-run averages do not dilute active-time values with idle
 time between periods.
 
-If a CDM metric query returns a structured error, read the upstream `code`,
-`message`, and `mcp_error` before deciding that data is unavailable. CDM
-commonly reports the available metric types or breakout dimensions when the
-requested name is unsupported. Retry once with the exact supported contract
-when the ticket's requested measurement maps directly to it; otherwise use
-artifact retrieval. Do not classify a tool-level `result_query_failed` as an
-MCP transport failure.
+Inspect `reason`, `message`, `mcp_error`, and any recovery guidance.
+For `metric_query_failed` or `invalid_metric_query`, verify the exact
+source, type and aggregation against `metric_inventory` and consult
+`remainingBreakouts` on the last successful query. Retry once with a
+supported correction. A tool-level `result_query_failed` may reflect an
+unavailable index. Do not assume a transport failure or repeat an unchanged
+request. If `result_too_large` occurs, explicitly narrow the breakout or
+resolution on both runs. Use a bounded artifact when needed.
 
 For `get_run_metric_by_period`, a top-level `status: "ok"` can still contain
 failed periods. Inspect every `period_results` entry for `error`, `reason`, and
@@ -76,7 +78,7 @@ coarse answer first, then use each breakout to cut the data down to the
 part that actually matters — refining narrows both the noise and the
 result size.
 
-1. **Start coarse.** Query the metric for the whole run with no breakout
+1. **Start coarse.** Query one active period with no breakout
    (or a minimal one) to establish the headline value before decomposing
    anything.
 2. **Break out by `hostname` to find the bottleneck host.** Split the
@@ -154,12 +156,9 @@ result size.
    Note the archive may also contain unsymbolized `0x…` offsets beside
    symbolized names; report offsets as offsets, not as functions, and
    say which fraction of the top entries they are.
-5. **Read `remainingBreakouts`.** Every CDM response lists the
-   dimensions not yet applied. Use it to pick the next refinement
-   instead of guessing which breakout the metric supports.
-6. **Treat error responses as the catalogue.** When a query names an
-   unsupported type or breakout, the error reports the supported names
-   and dimensions for that run — record and use them.
+5. **Read `remainingBreakouts`** when supplied. Use it to choose the
+   next refinement. Check names against the run inventory and installed
+   documentation. Error messages may omit valid names or dimensions.
 
 Refine one layer at a time, and keep every compared query identical in
 source, type, aggregation, breakout, filter, and period scope — deltas

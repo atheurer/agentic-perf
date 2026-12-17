@@ -1,21 +1,57 @@
 # CDM query workflow for agentic-perf
 
-Use the review agent's `get_run_summary`, `list_cdm_periods`,
-`get_cdm_metric`, and `get_run_metric_by_period` tools for CDM queries. Use the
-run summary's reported metric inventory to check which sources and types are
-available before querying. Read Crucible's current CDM documentation through
-get_skill_context for request fields, filters, aggregation, and breakout
-semantics; these details can vary by installed version and metric.
+Both analysis and review can inspect existing runs. Use the ticket's exact run
+IDs. During review, pass the ticket's controller handle as `controller`.
+Analysis can omit it to use the assigned or uniquely registered controller.
+Never treat an empty workspace as evidence that a run is missing.
+
+1. For indexed data call `get_run_summary` with the exact `run_id` and
+   `include_metric_types=true`. Request any run file separately. Read
+   `metric_sources` and, where provided, `metric_inventory`.
+   With the raw interface, check `list_crucible_tools` first. Call
+   `get_indexed_result` with the named `run` and include `include_metric_types`
+   only when its input schema advertises the option. Older controllers can
+   report sources alone. Missing type inventory does not establish absence.
+2. Use `list_cdm_periods` to identify the primary periods, iterations and
+   samples. Separate search or hunt trials from final measurements. Match
+   workload and trial roles across runs before comparing. An empty period
+   list means no indexed primary periods were found.
+3. Query one matched period with `get_cdm_metric`. For `compare_results`, use
+   `metric_name="source::type"` and a `periods` mapping from each run ID to
+   its own matched primary period ID. Keep the query shape identical. When
+   throughput differs, report the raw throughput and normalize resource costs
+   to equal work where supported by the units, such as CPU seconds per GiB.
+4. In `submit_analysis_result.evidence`, cite run IDs, periods, source/type,
+   dimensions, aggregation, units and any relative artifact paths. State which
+   samples failed or remain ambiguous so review can verify the comparison.
+
+During analysis use this project guide, `list_crucible_tools` input schemas
+and, where advertised, `search_documentation` through `call_crucible_tool`.
+Review can also retrieve installed documentation through `get_skill_context`.
+Request fields, filters, aggregation and breakout semantics vary by version
+and metric.
 
 For each source/type combination, first inspect the available breakouts returned
 by CDM, then request only dimensions needed to answer the ticket. Do not reuse a
-breakout or aggregation assumption from a different metric. If a query reports
-an unsupported metric type or breakout, use the available names in the
-structured CDM error to retry once with the exact contract, or fall back to
-run artifacts when no indexed metric matches the requested measurement. A
-tool-level `result_query_failed` is not evidence of an MCP transport failure.
+breakout or aggregation assumption from a different metric. Start with no
+breakout and inspect `remainingBreakouts`. Refine by hostname, then use
+value-filtered dimensions such as `["hostname=<host>", "num=192"]` for
+mpstat or `["name=<exact-name>"]` when the metric offers `name`. A missing
+series is unknown. Never assign it a zero value.
+
+A `metric_query_failed` response can mean an unknown source, type or
+breakout. Check `metric_inventory`, the selected period and the last
+successful query's `remainingBreakouts`. Errors can omit supported names.
+Retry once with an evidence-backed correction, or use a bounded artifact
+when no indexed metric matches. For `result_query_failed`, inspect the safe
+error code and index availability before concluding that transport failed.
+Stop repeating the same failed request.
+For `result_too_large`, explicitly narrow the breakout to a named host or
+series, query one period or reduce resolution. Record the changed scope and
+apply it consistently to both runs. Do not silently drop periods or mix
+resolutions in a comparison.
 For period-scoped results, inspect every `period_results` entry for `error`,
-`reason`, and `mcp_error`; a top-level `status: "ok"` can still represent a
+`reason`, and `mcp_error`. A top-level `status: "ok"` can still represent a
 partial result when `failed_periods` is nonempty. For multi-pair results, use
 the run file and the returned metric metadata to map values to benchmark IDs
 and hosts. If the API or metric metadata does not establish that mapping,
@@ -36,9 +72,13 @@ time excluded. Supply only `source`/`type` (and an optional `breakout`); the
 tool does the period time math. For a single period, `get_cdm_metric` accepts a
 `period` id or both `begin` and `end` taken from `.../periods/range`.
 
-Use read_run_results only for data that is not indexed in CDM or when CDM
-cannot provide the requested evidence. Prefer bounded queries and cite the
-returned values and period IDs in the review.
+Use `read_run_results` when CDM cannot supply the requested evidence. List
+first, then read an exact retrievable relative path. Use `next_offset` as
+`listing_offset` for lists or `offset` for text, including decoded XZ text.
+Stop when `next_offset` is null. With raw MCP calls, stop on `complete=true`
+even when the server returns a numeric end position.
+If the file is unavailable, report that limitation and cite the accessible
+evidence. A missing artifact alone does not justify rerunning a benchmark.
 
 ## Breakout and aggregation notes
 

@@ -204,7 +204,9 @@ class AnalyzeAgent(AgentBase):
         """Run the analysis agent with MCP tool connections."""
         # Connect the analysis agent's own MCP server
         server_path = str(Path(__file__).with_name("server.py"))
+        ticket = await self._get_ticket(ticket_id)
         mcp = AgentMCPClient()
+        mcp.set_harness_context(self._selected_harness(ticket))
         await mcp.connect_ticket_server(
             server_path,
             name="analyze",
@@ -231,7 +233,6 @@ class AnalyzeAgent(AgentBase):
 
         # Pre-fetch run info for cited run IDs so the LLM
         # has the data without needing to call get_run_info.
-        ticket = await self._get_ticket(ticket_id)
         self._prefetched_run_info = await self._prefetch_cited_runs(
             ticket,
         )
@@ -257,13 +258,15 @@ class AnalyzeAgent(AgentBase):
         """
         import re
 
+        if not any(tool.name == "get_run_info" for tool in self.tools):
+            return {}
         cf = ticket.get("custom_fields", {})
         description = ticket.get("description", "")
         anomaly = cf.get("anomaly_context", {})
 
         cited_ids: list[str] = []
         for match in re.findall(
-            r"(?:Run|run_id|run)[:\s]+?(\d{5,})",
+            r"(?:Run|run_id|run)[:\s]+?(\d{5,})(?![\w-])",
             description,
         ):
             if match not in cited_ids:
@@ -362,7 +365,7 @@ class AnalyzeAgent(AgentBase):
         description = ticket.get("description", "")
         # Match patterns like "Run 234571" or "run_id: 283494"
         for match in re.findall(
-            r"(?:Run|run_id|run)[:\s]+?(\d{5,})",
+            r"(?:Run|run_id|run)[:\s]+?(\d{5,})(?![\w-])",
             description,
         ):
             if match not in cited_run_ids:
@@ -382,7 +385,7 @@ class AnalyzeAgent(AgentBase):
                 parts.append(f"**Run {rid}:**")
                 parts.append(f"```json\n{json.dumps(info, indent=2, default=str)}\n```")
                 parts.append("")
-        elif cited_run_ids:
+        elif cited_run_ids and any(tool.name == "get_run_info" for tool in self.tools):
             parts.append(f"**Cited Run IDs:** {', '.join(cited_run_ids)}")
             parts.append(
                 "Use `get_run_info` to query each run ID "

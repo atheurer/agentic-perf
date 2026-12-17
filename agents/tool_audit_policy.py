@@ -98,6 +98,12 @@ TOOL_AUDIT_POLICY = (
         "agents/analyze/server.py:search_tickets",
         "agents/analyze/server.py:list_benchmark_artifacts",
         "agents/analyze/server.py:read_benchmark_artifact",
+        "agents/analyze/server.py:get_run_summary",
+        "agents/analyze/server.py:list_cdm_periods",
+        "agents/analyze/server.py:get_cdm_metric",
+        "agents/analyze/server.py:compare_results",
+        "agents/analyze/server.py:get_run_metric_by_period",
+        "agents/analyze/server.py:read_run_results",
         "agents/analyze/server.py:list_crucible_tools",
     ),
     *_side_effecting(

@@ -17,7 +17,11 @@ def _ticket(
     fields: dict[str, Any] = {"host_bindings": bindings}
     if controller is not None:
         fields["crucible_controller_context"] = {"host": controller}
-    return {"id": "PERF-TEST1", "custom_fields": fields}
+    return {
+        "id": "PERF-TEST1",
+        "description": "Inspect run j1",
+        "custom_fields": fields,
+    }
 
 
 def test_registry_controller_unique_single_role():
@@ -149,7 +153,9 @@ async def test_agents_do_not_share_adapters(monkeypatch, patched_adapters):
         return _ticket("ctl-9.example.com")
 
     monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
-    await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+    await ct.call_crucible_tool(
+        "analyze-agent", "get_run_summary", {"mcp_job_id": "j1"}
+    )
     await ct.call_crucible_tool("review-agent", "get_run_summary", {})
     assert [a.agent_id for a in patched_adapters] == ["analyze-agent", "review-agent"]
 
@@ -162,7 +168,9 @@ async def test_call_crucible_tool_unresolvable_controller(
 
     monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
     with pytest.raises(CrucibleMCPError) as excinfo:
-        await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+        await ct.call_crucible_tool(
+            "analyze-agent", "get_run_summary", {"mcp_job_id": "j1"}
+        )
     assert excinfo.value.code == "controller_unresolved"
 
 
@@ -257,8 +265,12 @@ async def test_controller_reanchor_rebinds_and_closes_displaced(
         return _ticket(next(controllers))
 
     monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
-    await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
-    await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+    await ct.call_crucible_tool(
+        "analyze-agent", "get_run_summary", {"mcp_job_id": "j1"}
+    )
+    await ct.call_crucible_tool(
+        "analyze-agent", "get_run_summary", {"mcp_job_id": "j1"}
+    )
     assert [a.controller for a in patched_adapters] == [
         "ctl-1.example.com",
         "ctl-2.example.com",
@@ -275,7 +287,9 @@ async def test_inactive_ticket_fails_closed(monkeypatch, patched_adapters):
 
     monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
     with pytest.raises(CrucibleMCPError) as excinfo:
-        await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+        await ct.call_crucible_tool(
+            "analyze-agent", "get_run_summary", {"mcp_job_id": "j1"}
+        )
     assert excinfo.value.code == "ticket_not_active"
     assert patched_adapters == []
 
@@ -338,7 +352,9 @@ async def test_call_crucible_tool_tool_exception_envelope(
     monkeypatch.setattr(ct, "_fetch_ticket_snapshot", fake_snapshot)
     monkeypatch.setattr(FakeAdapter, "call_tool", boom_call)
     with pytest.raises(CrucibleMCPError) as excinfo:
-        await ct.call_crucible_tool("analyze-agent", "get_run_summary", {})
+        await ct.call_crucible_tool(
+            "analyze-agent", "get_run_summary", {"mcp_job_id": "j1"}
+        )
     assert excinfo.value.code == "crucible_call_failed"
     raw = ct.error_json(excinfo.value)
     payload = json.loads(raw)

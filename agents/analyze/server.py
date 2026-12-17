@@ -10,12 +10,16 @@ from __future__ import annotations
 import json
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
+from agents import crucible_evidence as evidence
+from agents.crucible_mcp import CrucibleMCPAdapter
+from agents.crucible_tools import analysis_adapter
 from agents.crucible_tools import (
     call_crucible_tool as _call_crucible_tool,
 )
@@ -28,6 +32,7 @@ from agents.crucible_tools import (
 from agents.mcp_audit import create_ticket_mcp
 from agents.server_utils import build_skill_provider_async, read_skill_documents
 from agents.skill_gateway import SKILL_GATEWAY_TOOL_DESCRIPTION, skill_context_gateway
+from agents.tool_ownership import ownership_metadata
 from providers.skills.base import HARNESS_ALIASES
 
 mcp = create_ticket_mcp("analyze-agent")
@@ -396,6 +401,9 @@ async def submit_analysis_result(
     conclusive=false if new benchmark data is needed (ticket
     advances to hardware provisioning).
 
+    In evidence cite the exact run ID, active period, measurement units,
+    and relative artifact path or query for each finding. Include gaps.
+
     benchmark_needed_params is a JSON string of suggested
     benchmark parameters (e.g. '{"samples": 50, "duration": 60}').
     """
@@ -420,17 +428,153 @@ async def submit_analysis_result(
     return json.dumps(result)
 
 
+async def _analysis_adapter(
+    controller: str, run_ids: str | list[str]
+) -> tuple[CrucibleMCPAdapter | None, str | None]:
+    """Use fresh ticket scope and an analysis-owned audited MCP connection."""
+    try:
+        return await analysis_adapter(controller, run_ids), None
+    except Exception as exc:
+        return None, evidence.mcp_controller_error(
+            exc, "Unable to resolve the analysis controller."
+        )
+
+
+@mcp.tool(meta=ownership_metadata("crucible"))
+async def get_run_summary(
+    run_id: str, controller: str = "", include_metric_types: bool = False
+) -> str:
+    """Get the named indexed run's summary, samples, periods and metric sources.
+
+    Omit controller to use the ticket assignment. Set include_metric_types
+    to request exact metric names on controllers supporting discovery.
+    """
+    adapter, error = await _analysis_adapter(controller, run_id)
+    if error is not None:
+        return error
+    return await evidence.indexed_summary(adapter, run_id, include_metric_types)
+
+
+@mcp.tool(meta=ownership_metadata("crucible"))
+async def list_cdm_periods(
+    run_id: str,
+    controller: str = "",
+) -> str:
+    """Discover indexed primary periods and sample IDs for a named run."""
+    return await evidence.list_cdm_periods(
+        partial(_analysis_adapter, controller, run_id), run_id
+    )
+
+
+@mcp.tool(meta=ownership_metadata("crucible"))
+async def get_cdm_metric(
+    run_id: str,
+    source: str,
+    metric_type: str,
+    period: str = "",
+    begin: int | None = None,
+    end: int | None = None,
+    aggregation: str | None = None,
+    breakout: list[str] | None = None,
+    filter: str = "",
+    resolution: int = 1,
+    controller: str = "",
+) -> str:
+    """Query an exact CDM source and type in a discovered period or bounded time range. Refine breakouts from the returned remainingBreakouts."""
+    return await evidence.get_cdm_metric(
+        partial(_analysis_adapter, controller, run_id),
+        run_id,
+        source,
+        metric_type,
+        period,
+        begin,
+        end,
+        aggregation,
+        breakout,
+        filter,
+        resolution,
+    )
+
+
+@mcp.tool(meta=ownership_metadata("crucible"))
+async def compare_results(
+    run_ids: list[str],
+    metric_name: str,
+    period: str = "",
+    periods: dict[str, str] | None = None,
+    aggregation: str = "avg",
+    breakout: list[str] | None = None,
+    filter: str = "",
+    controller: str = "",
+) -> str:
+    """Compare source::type over matched primary periods. Map each named run ID to its own period in periods."""
+    return await evidence.compare_results(
+        partial(_analysis_adapter, controller, run_ids),
+        run_ids,
+        metric_name,
+        period,
+        periods,
+        aggregation,
+        breakout,
+        filter,
+    )
+
+
+@mcp.tool(meta=ownership_metadata("crucible"))
+async def get_run_metric_by_period(
+    run_id: str,
+    source: str,
+    type: str,
+    breakout: list[str] | None = None,
+    filter: str = "",
+    resolution: int = 1,
+    controller: str = "",
+) -> str:
+    """Compute duration-weighted values for each primary period. Check failed_periods before using the aggregate."""
+    return await evidence.get_run_metric_by_period(
+        partial(_analysis_adapter, controller, run_id),
+        run_id,
+        source,
+        type,
+        breakout,
+        filter,
+        resolution,
+    )
+
+
+@mcp.tool(meta=ownership_metadata("crucible"))
+async def read_run_results(
+    run_id: str,
+    file_path: str = "",
+    max_bytes: int = 4000,
+    offset: int = 0,
+    listing_offset: int = 0,
+    controller: str = "",
+) -> str:
+    """List a named run's artifacts, then read a retrievable relative path.
+
+    Use listing_offset to page the listing and offset to page text. Follow
+    next_offset for decompressed XZ pages. Leave controller blank to use
+    the ticket assignment.
+    """
+    return await evidence.read_run_results(
+        partial(_analysis_adapter, controller, run_id),
+        controller,
+        run_id,
+        file_path,
+        max_bytes,
+        offset,
+        listing_offset,
+    )
+
+
 @mcp.tool()
 async def list_crucible_tools() -> str:
     """List the read-only tools available on this ticket's Crucible controller.
 
-    Call this first to discover the callable catalog (names, descriptions,
-    inputSchema). Only read-only tools are listed and callable: the CDM
-    tools you will usually want are list_indexed_periods, get_indexed_metric,
-    get_indexed_result, list_indexed_results, get_run_summary,
-    get_run_status, list_run_artifacts, get_run_artifact,
-    get_local_run_summary. Tools that start, modify, post-process, index,
-    or archive runs are not available to investigation agents.
+    Inspect inputSchema before calling a raw tool. For analysis and its review
+    handoff, only exact ticket run IDs are allowed. Use get_run_summary for
+    indexed metadata and read_run_results for bounded historical artifacts.
     """
     try:
         return await _list_crucible_tools("analyze-agent")
