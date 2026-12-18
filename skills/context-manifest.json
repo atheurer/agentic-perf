@@ -34,8 +34,14 @@
       "id": "crucible-cdm-query-guide",
       "path": "skills/crucible/cdm-query-guide.md",
       "harness": "crucible",
-      "phase": "review",
-      "agent": "review-agent",
+      "phases": [
+        "analyze",
+        "review"
+      ],
+      "agents": [
+        "analyze-agent",
+        "review-agent"
+      ],
       "subjects": [
         "cdm",
         "results"

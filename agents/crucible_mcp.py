@@ -187,6 +187,7 @@ class CrucibleMCPAdapter:
         self._secrets_provider = secrets_provider
         self._client = client
         self._connected = False
+        self._connect_lock = asyncio.Lock()
         self.contract_info: dict[str, Any] = {}
 
     @classmethod
@@ -402,15 +403,18 @@ class CrucibleMCPAdapter:
         """Connect on first use and surface transport init as one leaf cause."""
         if self._connected:
             return
-        try:
-            await self.connect()
-        except (CrucibleMCPError, MCPToolCallError):
-            raise
-        except Exception as exc:
-            raise MCPToolCallError(
-                self._redact_error_text(_exception_leaf_text(exc)),
-                self._connect_error_classification(exc),
-            ) from exc
+        async with self._connect_lock:
+            if self._connected:
+                return
+            try:
+                await self.connect()
+            except (CrucibleMCPError, MCPToolCallError):
+                raise
+            except Exception as exc:
+                raise MCPToolCallError(
+                    self._redact_error_text(_exception_leaf_text(exc)),
+                    self._connect_error_classification(exc),
+                ) from exc
 
     async def health_check(self) -> None:
         """Call ``crucible_info`` regardless of cached connection state.
@@ -485,6 +489,20 @@ class CrucibleMCPAdapter:
                 "Crucible MCP userenv response is invalid",
             )
         return result
+
+    async def list_tools(self) -> list[dict[str, Any]]:
+        """List Crucible MCP tools through the audited client API."""
+        await self._ensure_connected()
+        client = self._require_client()
+        tools = await client.list_tools()
+        return [
+            {
+                "name": tool.name,
+                "description": tool.description or "",
+                "inputSchema": tool.input_schema,
+            }
+            for tool in tools
+        ]
 
     async def list_resources(self) -> list[dict[str, Any]]:
         """List Crucible MCP resources through the audited client API."""

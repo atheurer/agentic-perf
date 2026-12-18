@@ -50,9 +50,9 @@ tools listed below. Provider-specific tools are attached only when configured.
 | Provisioning | `check_platform_contract` `get_capability_catalog` `check_crucible_coordination_ports` `check_host_prerequisites` `install_packages` `ensure_prerequisites` `install_harness` `verify_harness_install` `check_existing_install` `update_install` `uninstall_harness` `install_k3s` `list_skill_docs` `read_skills` `disable_firewall` `open_firewall_port` `tune_nic` `configure_flow_steering` `get_flow_steering_rules` `reset_flow_steering` `tune_tcp` `pin_irq` `reset_irq_pinning` `declare_tuning_contract` `verify_host_tuning` `tune_hosts` `nm_set_mtu` `nm_set_ip` `nm_set_dhcp` `nm_show_connection` `nm_verify_interface` `ensure_harness_installed` `get_private_config` `get_kernel_inventory` `prepare_kernel_change` `install_kernel` `select_default_kernel` `reboot_hosts_and_verify` `verify_kernel_state` `capture_environment_fingerprint` `present_kernel_change_for_approval`, `resolve_kernel_approval`, `run_repo_cleanup` |
 
 | Benchmark | `read_skills`, `list_harness_docs`, `read_harness_doc`, `get_execution_config`, `get_capability_catalog`, `get_runfile_schema`, `get_benchmark_params`, `get_tool_params`, `get_example_runfile`, `setup_passwordless_ssh`, `execute_benchmark`, `get_run_logs`, `get_controller_diagnostics`, `reindex_benchmark_run`, `execute_boot_time_test`, `read_controller_file`, `crucible_service_probe` |
-| Analyze | `read_skills`, `list_skill_docs`, `get_ticket_results`, `search_tickets`, `list_benchmark_artifacts`, `read_benchmark_artifact`, `submit_analysis_result` |
+| Analyze | `get_skill_context`, `read_skills`, `list_skill_docs`, `get_ticket_results`, `search_tickets`, `list_benchmark_artifacts`, `read_benchmark_artifact`, `get_run_summary`, `list_cdm_periods`, `get_cdm_metric`, `get_run_metric_by_period`, `compare_results`, `read_run_results`, `submit_analysis_result`, `list_crucible_tools`, `call_crucible_tool` |
 | Evaluate | `submit_evaluation_result`, `list_benchmark_artifacts`, `read_benchmark_artifact` |
-| Review | `read_skills`, `get_skill_context`, `list_harness_docs`, `read_harness_doc`, `read_run_results`, `get_run_summary`, `list_cdm_periods`, `get_cdm_metric`, `get_run_metric_by_period`, `compare_results`, `get_review_config` |
+| Review | `read_skills`, `get_skill_context`, `list_harness_docs`, `read_harness_doc`, `read_run_results`, `get_run_summary`, `list_cdm_periods`, `get_cdm_metric`, `get_run_metric_by_period`, `compare_results`, `get_review_config`, `list_crucible_tools`, `call_crucible_tool` |
 | Investigation | `query_investigation_records`, `get_investigation_record`, `create_investigation_record`, `append_build_history`, `link_jira_ticket`, `close_investigation_record` |
 | Gathering context | `submit_gathering_context_result` |
 | Synthesis | `submit_synthesis_result` |
@@ -65,6 +65,21 @@ See [the tuning gate](provisioning-tuning-gate.md).
 
 Agent-specific filtering is assembled when the dispatcher creates the agent
 MCP client. A tool in this table is not evidence that every agent can call it.
+On Crucible tickets, analysis and review can compare indexed runs without
+provisioning hardware. Start with `get_run_summary` and `list_cdm_periods`,
+then query matched periods. Request `include_metric_types` to discover exact
+types on supported controllers. Use `read_run_results` to page retrievable
+artifacts. For XZ text, follow the returned decompressed byte offset until
+`next_offset` is null. Older controllers may only offer uncompressed text.
+Cite run IDs, periods, query parameters and relative paths in
+`submit_analysis_result.evidence` so review can reproduce the measurement.
+
+The controller comes from the current ticket assignment or a unique registered
+controller. Analysis and its review handoff can read only exact run IDs named
+in the ticket or recorded in its run fields. The same scope applies to
+`list_crucible_tools` and `call_crucible_tool`. Caller-supplied run directories,
+controller-wide run listings and mutations are unavailable in this workflow.
+The MCP client audits calls and retains its redaction and response limits.
 Harness-specific exclusions also apply: Crucible tickets do not receive
 controller-to-endpoint SSH setup or benchmark-side `verify_ssh_path` calls.
 For a live deployment, inspect the tool list in the agent startup event.

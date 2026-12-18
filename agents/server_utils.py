@@ -609,9 +609,12 @@ def _emit_context_audit_event(
     )
 
 
-def _normalize_controller_host(value: str) -> str:
+def normalize_controller_host(value: str) -> str:
     """Trim whitespace and an FQDN trailing dot from a controller host."""
     return value.strip().rstrip(".").strip()
+
+
+_normalize_controller_host = normalize_controller_host
 
 
 def ticket_controller_host(ticket: dict[str, Any]) -> str | None:

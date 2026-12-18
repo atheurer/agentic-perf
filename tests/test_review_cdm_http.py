@@ -128,6 +128,20 @@ def review_mcp(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("details", [["runfile"], ["summary", "runfile"]])
+async def test_indexed_summary_rejects_mixed_runfile_request(
+    review_mcp: ReviewMCP, details: list[str]
+) -> None:
+    result = json.loads(
+        await review.get_run_summary(
+            "H1", "job-1", requested_details=details, include_metric_types=True
+        )
+    )
+    assert result["reason"] == "invalid_details"
+    assert not review_mcp.calls
+
+
+@pytest.mark.asyncio
 async def test_summary_uses_direct_mcp_job_and_bounded_historical_lookup(review_mcp):
     direct = json.loads(await review.get_run_summary("H1", "job-1"))
     assert direct["identifier_type"] == "mcp_job"
@@ -467,6 +481,113 @@ async def test_artifacts_use_full_pages_and_bounded_reads(review_mcp):
     )
     assert compressed["status"] == "unsupported"
     assert compressed["reason"] == "compressed_artifact_not_supported"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_artifact_cursors_stop_on_completion_or_stalled_page(
+    review_mcp: ReviewMCP, monkeypatch: pytest.MonkeyPatch, complete: bool
+) -> None:
+    async def call(name: str, arguments: dict[str, Any]) -> str:
+        return json.dumps(
+            {
+                "artifacts": [],
+                "text": "last",
+                "compression": "xz",
+                "complete": complete,
+                "next_offset": arguments["offset"] + (4 if complete else 0),
+            }
+        )
+
+    monkeypatch.setattr(review_mcp, "call_tool", call)
+    listing = json.loads(await review.read_run_results("H1", "job-1", listing_offset=2))
+    page = json.loads(
+        await review.read_run_results("H1", "job-1", "log.txt.xz", offset=16)
+    )
+    if complete:
+        assert page["content"] == "last"
+        assert page["truncated"] is False
+        assert listing["next_offset"] is page["next_offset"] is None
+    else:
+        assert listing["reason"] == page["reason"] == "invalid_artifact_response"
+
+
+@pytest.mark.asyncio
+async def test_xz_artifact_uses_controller_cursor_for_decompressed_content(
+    review_mcp, monkeypatch
+):
+    path = "run/tool-data/profiler/bpf/rx-dim-stdout.txt.xz"
+    original = review_mcp.call_tool
+
+    async def call(name, arguments):
+        if name != "get_run_artifact":
+            return await original(name, arguments)
+        assert arguments == {
+            "mcp_job_id": "job-1",
+            "artifact_path": path,
+            "offset": 100,
+            "limit": 50_000,
+        }
+        return json.dumps(
+            {
+                "artifact_path": path,
+                "compression": "xz",
+                "stored_size": 96,
+                "size": 60000,
+                "offset": 100,
+                "next_offset": 50100,
+                "complete": False,
+                "text": "[REDACTED]",
+            }
+        )
+
+    monkeypatch.setattr(review_mcp, "call_tool", call)
+    page = json.loads(
+        await review.read_run_results("H1", "job-1", path, max_bytes=99999, offset=100)
+    )
+    assert page["status"] == "ok"
+    assert page["content"] == "[REDACTED]"
+    assert page["offset_unit"] == "decompressed_bytes"
+    assert page["next_offset"] == 50100
+    assert page["truncated"] is True
+    assert page["file_size"] == 60000
+    assert page["stored_size"] == 96
+    assert page["compression"] == "xz"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,reason,status",
+    [
+        ("artifact_not_text", "compressed_artifact_not_supported", "unsupported"),
+        ("artifact_not_retrievable", "artifact_not_retrievable", "unsupported"),
+        ("result_too_large", "result_too_large", "unsupported"),
+        ("artifact_not_found", "artifact_not_found", "error"),
+        ("invalid_artifact", "invalid_artifact", "error"),
+    ],
+)
+async def test_xz_artifact_preserves_mcp_rejection(
+    review_mcp, monkeypatch, code, reason, status
+):
+    original = review_mcp.call_tool
+
+    async def call(name, arguments):
+        if name == "get_run_artifact":
+            raise MCPToolCallError(
+                json.dumps({"code": code, "message": "Rejected by controller"}),
+                "request_rejected",
+            )
+        return await original(name, arguments)
+
+    monkeypatch.setattr(review_mcp, "call_tool", call)
+    result = json.loads(
+        await review.read_run_results("H1", "historical-1", "run/tool-data/a.txt.xz")
+    )
+    assert result["status"] == status
+    assert result["reason"] == reason
+    assert result["mcp_error"]["code"] == code
+    assert result["retry_classification"] == "request_rejected"
+    assert "content" not in result
 
 
 @pytest.mark.asyncio

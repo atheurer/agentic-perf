@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 import agents.review.server as review_server
-from agents.review.server import (
+from agents.crucible_evidence import (
     _aggregate_across_samples,
     _discovered_period_ids,
     _weighted_point_mean,

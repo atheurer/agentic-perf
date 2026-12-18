@@ -10,6 +10,7 @@ import pytest
 
 from agents.analyze.agent import AnalyzeAgent
 from agents.base import AgentBase
+from agents.mcp_client import AgentMCPClient
 from agents.review.agent import ReviewAgent
 from agents.server_utils import extract_ticket_references
 from providers.llm.base import LLMProvider
@@ -42,7 +43,7 @@ async def test_structured_references_reach_run_context(
         side_effect=[ticket, {"custom_fields": artifact_fields}],
     )
     monkeypatch.setattr(artifact_agent, "_get_ticket", get_ticket)
-    mcp = AsyncMock()
+    mcp = MagicMock(spec=AgentMCPClient)
     mcp.list_tools.return_value = []
     monkeypatch.setattr(
         f"{type(artifact_agent).__module__}.AgentMCPClient", lambda: mcp
@@ -61,6 +62,10 @@ async def test_structured_references_reach_run_context(
 
     await artifact_agent.run(ticket["id"])
 
+    if isinstance(artifact_agent, AnalyzeAgent):
+        mcp.set_harness_context.assert_called_once_with(
+            artifact_agent._selected_harness(ticket)
+        )
     assert get_ticket.await_args_list == [call("PERF-00000000"), call("PERF-11111111")]
     content = messages[0]["content"]
     assert "## Referenced Ticket Artifacts" in content

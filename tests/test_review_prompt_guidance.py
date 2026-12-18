@@ -50,7 +50,10 @@ def test_crucible_review_requires_period_discovery_and_mcp_artifacts():
     assert "pass that value as the next call's `listing_offset`" in global_prompt
     assert "Keep `offset` for paginating the content" in global_prompt
     assert "Do not discover or search controller run directories" in prompt
-    assert "does not decompress `.xz` files" in prompt
+    assert "decompressed bytes" in prompt
+    assert "compressed_artifact_not_supported" in prompt
+    assert "metric_inventory" in prompt and "remainingBreakouts" in prompt
+    assert "metric_query_failed" in prompt
     assert "cdm_api_requests" not in prompt
     assert "auto-decompresses" not in prompt
 
@@ -350,12 +353,10 @@ def test_analysis_result_branch_permits_ticket_demanded_cdm_retrieval():
 
     # The global prompt delegates harness-specific archived-evidence retrieval
     # to the harness-specific methodology skill.
-    assert (
-        "unless the ticket's hypothesis or directives explicitly require archived"
-        in prompt
-    )
+    assert "ticket description, hypothesis or directives" in prompt
+    assert "analysis cites a ticket-named run" in prompt
     assert "consult the harness-specific methodology skill" in prompt
-    assert "do not declare the" in prompt
+    assert "Do not declare the" in prompt
     # The Crucible skill carries the retrieval protocol.
     assert "call `list_cdm_periods` for each specified run" in skill
     assert "call `get_run_summary` with the MCP job ID" in skill
@@ -365,14 +366,9 @@ def test_analysis_result_branch_permits_ticket_demanded_cdm_retrieval():
 def test_analysis_result_branch_still_defaults_to_no_cdm_for_ticket_data_reviews():
     prompt = " ".join(REVIEW_SYSTEM_PROMPT.split())
 
-    # The exception is scoped: absent an explicit archived-CDM requirement,
-    # the analysis-review branch still forbids CDM retrieval.
     assert "reviewing findings from a data analysis agent" in prompt
-    assert prompt.index("unless the ticket's hypothesis") > prompt.index(
-        "reviewing findings from a data analysis agent"
-    )
-    # The default remains: no harness-stored data unless explicitly required.
-    assert "none exists" in prompt
+    assert "Skip harness retrieval when the review concerns only ticket data" in prompt
+    assert "They cannot authorize additional runs" in prompt
 
 
 def test_crucible_review_teaches_value_filtered_breakouts_and_table_output():
