@@ -168,13 +168,18 @@ matches neither the captured pre-change mask nor the recorded pin, are
 reported and left untouched. If live drifted since the capture and the
 requested pin changed too, publishing a new pin is refused before any write.
 A concurrent pin or operator change racing the restore is a known residual
-race; the drift report is what catches it. It never modifies
+race: the drift report catches changes that survive until the readback, but
+an external change landing between the drift check and the write can be
+silently overwritten and then be indistinguishable from the captured
+pre-state. It never modifies
 irqbalance — no config edit, no restart, no socket — unless you explicitly
 pass `release_irqbalance_bans=true`.
 
-`release_irqbalance_bans=true` is the deliberate host-wide escape hatch: every
-`IRQBALANCE_*` entry is removed from `/etc/sysconfig/irqbalance` — destroying
-operator-maintained arguments such as `IRQBALANCE_ARGS="--banirq=..."` — then
+`release_irqbalance_bans=true` is the deliberate host-wide escape hatch: the
+persisted `IRQBALANCE_BANNED_CPUS`, `IRQBALANCE_BANNED_CPULIST`,
+`IRQBALANCE_BANNED_INTERRUPTS` and `IRQBALANCE_ARGS` entries are removed from
+`/etc/sysconfig/irqbalance` — destroying operator-maintained arguments such as
+`IRQBALANCE_ARGS="--banirq=..."` — then
 irqbalance is unmasked and restarted, and any pending IRQ-restore
 snapshot is discarded. Pass `cpus` with it to remove only those CPUs from
 `IRQBALANCE_BANNED_CPULIST` instead (partial reset; still restarts irqbalance

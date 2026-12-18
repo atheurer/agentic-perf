@@ -4644,7 +4644,7 @@ def _validate_capture_entry(key: object, entry: object) -> dict:
     expects ``parse_cpu_range`` (and the ``_parse_cpu_range`` alias) to be
     defined in the generated script.
     """
-    if not isinstance(key, str) or not key.isdigit():
+    if not isinstance(key, str) or re.fullmatch(r"[0-9]+", key) is None:
         raise ValueError(f"invalid IRQ key {key!r}")
     if not isinstance(entry, dict):
         raise ValueError(f"capture entry for IRQ {key} is not an object")
@@ -4687,6 +4687,7 @@ def _validate_capture_data(data: object) -> dict:
     """
     if (
         not isinstance(data, dict)
+        or type(data.get("version")) is not int
         or data.get("version") != 1
         or not isinstance(data.get("entries"), dict)
     ):
@@ -5661,10 +5662,11 @@ async def _restore_irq_bans(
             "action": "not_reverted",
             "message": (
                 f"pre-change IRQ ban set was empty, so IRQs {our} remain "
-                "banned: runtime IRQ bans cannot be removed through the "
-                "socket without replacing this host's ban policy. Remove "
-                "them manually ('settings ban irqs' replaces the whole "
-                "set) or unban every IRQ this pin added"
+                "banned. irqbalance runtime bans are cleared when the "
+                "daemon restarts; otherwise the operator must re-apply a "
+                "known-good ban set with 'settings ban irqs ...' (an empty "
+                "replacement set is untested on irqbalance 1.9.x and is "
+                "deliberately never sent by this tool)"
             ),
         }
     restore = await _ssh.run(
@@ -6444,7 +6446,15 @@ async def _reset_irq_pinning_one(
     restore = await _restore_irq_capture(host, irq_numbers)
     if restore.get("capture_warning"):
         warnings.append(restore["capture_warning"])
-    errors.extend(restore["errors"])
+    for entry in restore["errors"]:
+        # Remote script reports per-vector dicts; transport failures come
+        # through as plain strings. Keep top-level errors uniformly strings.
+        if isinstance(entry, dict):
+            errors.append(
+                f"IRQ {entry.get('irq')}: {entry.get('error', 'unknown error')}"
+            )
+        else:
+            errors.append(str(entry))
     for entry in restore["restored"]:
         effective_text = entry.get("effective_affinity_list") or "unknown"
         applied.append(
@@ -6566,8 +6576,10 @@ async def reset_irq_pinning(
     release_irqbalance_bans=true.
 
     release_irqbalance_bans=true additionally performs the legacy host-wide
-    release: every IRQBALANCE_* entry is removed from /etc/sysconfig/irqbalance
-    (destroying operator-maintained arguments such as IRQBALANCE_ARGS),
+    release: the persisted IRQBALANCE_BANNED_CPUS, IRQBALANCE_BANNED_CPULIST,
+    IRQBALANCE_BANNED_INTERRUPTS and IRQBALANCE_ARGS entries are removed from
+    /etc/sysconfig/irqbalance (destroying operator-maintained arguments such
+    as IRQBALANCE_ARGS),
     irqbalance is unmasked and restarted, and any pending IRQ-restore
     snapshot is discarded. Pass cpus with it to remove only those CPUs from
     IRQBALANCE_BANNED_CPULIST instead (partial reset; still restarts

@@ -8486,3 +8486,81 @@ def test_restore_reports_post_write_effective(local_irq_capture):
     # Post-write values, not the pre-change snapshot's stored ones.
     assert restored["smp_affinity_list"] == "0-63"
     assert restored["effective_affinity_list"] == "0-63"
+
+
+def test_capture_rejects_bool_version(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    capture_path.parent.mkdir(mode=0o700, exist_ok=True)
+    capture_path.write_text(json.dumps({"version": True, "entries": {}}))
+    entries = _pre_entries([101], "0-63")
+    result = run(_irq_capture_command({"phase": "pre", "entries": entries}))
+    assert result.returncode != 0
+    assert "corrupt IRQ capture" in result.stderr
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode != 0
+    assert "corrupt IRQ capture" in result.stderr
+
+
+def test_capture_rejects_non_ascii_digit_keys(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    capture_path.parent.mkdir(mode=0o700, exist_ok=True)
+    arabic_one_zero_one = "١٠١"  # Arabic-Indic digits for "101"
+    assert arabic_one_zero_one.isdigit()
+    capture_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": {
+                    arabic_one_zero_one: {
+                        "irq": 101,
+                        "name": None,
+                        "pre_smp_affinity_list": "0-63",
+                        "pre_effective_affinity_list": "0-63",
+                        "pinned_cpus": None,
+                        "captured_at": 1,
+                    }
+                },
+            }
+        )
+    )
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode != 0
+    assert "corrupt IRQ capture" in result.stderr
+    entries = _pre_entries([101], "0-63")
+    entries["١٠١"] = entries.pop("101")
+    entries["١٠١"]["irq"] = 101
+    capture_path.unlink()
+    result = run(_irq_capture_command({"phase": "pre", "entries": entries}))
+    assert result.returncode != 0
+    assert "invalid capture entry" in result.stderr
+
+
+class TestResetIrqPinningErrors:
+    @pytest.mark.asyncio
+    async def test_reset_normalizes_remote_error_dicts(self):
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="42\n"),
+                IRQ_CAPTURE_FILE: SSHResult(
+                    stdout=json.dumps(
+                        {
+                            "capture": True,
+                            "restored": [],
+                            "already_restored": [],
+                            "drifted": [],
+                            "skipped_no_capture": [],
+                            "errors": [
+                                {"irq": 42, "error": "restore failed: boom"},
+                                "transport blew up",
+                            ],
+                        }
+                    )
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](host="10.0.0.1", irqs=[42])
+        assert result["status"] == "error"
+        assert "IRQ 42: restore failed: boom" in result["errors"]
+        assert "transport blew up" in result["errors"]
+        assert all(isinstance(e, str) for e in result["errors"])

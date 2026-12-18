@@ -115,7 +115,10 @@ whole publish before anything is written (run reset or clear the capture
 deliberately). A concurrent `pin_irq` or operator change between the capture
 snapshot and an affinity write, or between a reset's drift check and its
 write, is a known residual race: neither the capture file nor the kernel
-rejects it, so the drift report is the detection mechanism. It never writes
+rejects it. The drift report catches changes that survive until the
+readback; an external change landing between the drift check and the write
+can be silently overwritten, after which the readback equals the captured
+pre-state and nothing reports the intervening change. It never writes
 default masks and never touches irqbalance — no config edit, no restart, no
 socket — unless the caller explicitly passes
 `release_irqbalance_bans=true`. Vectors whose live mask matches neither the
@@ -127,8 +130,10 @@ device discovery fails, supply known current IRQ numbers, e.g.
 rejected, and `cpus` is rejected unless `release_irqbalance_bans=true`.
 
 To deliberately release host-wide IRQ and CPU bans, call `reset_irq_pinning`
-with `release_irqbalance_bans=true`. This clears the persisted CPU list, legacy
-mask, IRQ bans and arguments even after a CPU topology change, and
+with `release_irqbalance_bans=true`. This clears the persisted CPU list, the
+legacy mask, the IRQ ban list and operator arguments (exactly the
+IRQBALANCE_BANNED_CPUS, IRQBALANCE_BANNED_CPULIST, IRQBALANCE_BANNED_INTERRUPTS
+and IRQBALANCE_ARGS keys) even after a CPU topology change, and
 unmasks and restarts irqbalance, intentionally discarding the saved IRQ set.
 It releases the configured overrides; it is not part of a scoped undo and
 destroys operator-maintained irqbalance arguments. Restart clears runtime
