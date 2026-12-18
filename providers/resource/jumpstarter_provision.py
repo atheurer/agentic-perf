@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from contextlib import ExitStack
@@ -50,6 +51,119 @@ _INFRASTRUCTURE_ERROR_PATTERNS = (
     "lease expired",
     "exporter disconnected",
 )
+# A tunnel that never became usable, or died mid-operation. These are
+# recoverable by reconnecting: the lease survives, only the local gRPC
+# channel and its unix socket are gone. Retrying on the same client can
+# never succeed, because the client holds the dead channel.
+# Empirically collected from observed gRPC/tunnel failures on the
+# Jumpstarter controller (Dec 2026 incidents: SETTINGS-frame timeouts,
+# UNAVAILABLE transports). Note the concatenated "exporterunreachable"
+# form appears in wrapped AioRpcError details. Known limitation: board
+# logs echoed as tool *data* can contain "transport is closing" and
+# match; classification only affects retry/infra-flag decisions, and
+# mixed groups are never reduced to a single leaf.
+_TUNNEL_DEAD_PATTERNS = (
+    "connection attempt timed out before receiving settings frame",
+    "recvmsg:connection reset by peer",
+    "transport is closing",
+    "exporterunreachable",
+    "failed to connect to all addresses",
+)
+
+
+class TunnelDeadError(Exception):
+    """The Jumpstarter tunnel must be re-established before continuing."""
+
+
+class LeaseReleasedError(Exception):
+    """The lease no longer exists, so no reconnect can succeed.
+
+    The controller reports the lease as ended while a flash is running. The
+    lease object is gone from the controller, so reattaching with a fresh
+    channel cannot work; report it rather than spending a second attempt.
+    """
+
+
+def _iter_exception_leaves(exc: BaseException):
+    """Yield every leaf exception, flattening nested exception groups."""
+    if isinstance(exc, BaseExceptionGroup):
+        for sub in exc.exceptions:
+            yield from _iter_exception_leaves(sub)
+    else:
+        yield exc
+
+
+def _is_control_flow(exc: BaseException) -> bool:
+    """True for exceptions that must never be retried or converted.
+
+    CancelledError, KeyboardInterrupt and SystemExit travel through task
+    groups alongside the error that triggered teardown; classifying such a
+    group by its other leaf would retry an interrupt.
+    """
+    return isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit))
+
+
+def _contains_control_flow(exc: BaseException) -> bool:
+    """True when any leaf of *exc* is a control-flow exception."""
+    return any(_is_control_flow(leaf) for leaf in _iter_exception_leaves(exc))
+
+
+def _all_leaves(exc: BaseException, predicate) -> bool:  # noqa: ANN001
+    """True when *exc* has leaves and every leaf satisfies *predicate*.
+
+    A group must classify uniformly before it is reduced to one of its
+    leaves: a tunnel error bundled with an image failure (or any unrelated
+    error) is not "a tunnel error", and retrying it as one would silently
+    discard the other failure. Mixed groups propagate untouched; the full
+    group is already in the diagnostics.
+    """
+    leaves = list(_iter_exception_leaves(exc))
+    return bool(leaves) and all(predicate(leaf) for leaf in leaves)
+
+
+def _exception_texts(exc: BaseException) -> list[str]:
+    """Repr of *exc* and of every leaf below it, flattened."""
+    texts = [repr(exc)]
+    if isinstance(exc, BaseExceptionGroup):
+        for sub in exc.exceptions:
+            texts.extend(_exception_texts(sub))
+    return texts
+
+
+def is_tunnel_dead(exc: BaseException) -> bool:
+    """Return True when *exc* means the tunnel needs reconnecting."""
+    messages = (text.lower() for text in _exception_texts(exc))
+    return any(
+        pattern in message for message in messages for pattern in _TUNNEL_DEAD_PATTERNS
+    )
+
+
+# Anchored to the controller's observed error phrasings rather than a
+# loose word-proximity window: an 80-char span containing both words
+# matched unrelated quoted payloads and log pastes, downgrading real
+# failures to infrastructure. Observed shapes:
+#   "lease perf-9c1e9de5 released"            (SDK LeaseError)
+#   'lease "ns/.../perf-x" has already been released'  (FAILED_PRECONDITION)
+#   "no such lease" / "lease not found"
+_LEASE_RELEASED_PATTERNS = (
+    re.compile(r"\blease\s+\S{1,200}\s+released\b"),
+    re.compile(r"\blease\s+(?:\S{1,200}\s+)?has already been released\b"),
+    re.compile(r"\blease\s+\S{1,200}\s+expired\b"),
+    re.compile(r"\bno such lease\b"),
+    re.compile(r"\blease not found\b"),
+)
+
+
+def is_lease_released(exc: BaseException) -> bool:
+    """Return True when *exc* means the lease itself no longer exists."""
+    messages = (text.lower() for text in _exception_texts(exc))
+    return any(
+        pattern.search(message)
+        for message in messages
+        for pattern in _LEASE_RELEASED_PATTERNS
+    )
+
+
 _INFRASTRUCTURE_ERROR_DIAGNOSTIC = (
     "INFRASTRUCTURE_ERROR: This failure is caused by the "
     "test environment (not the OS image). Retrying with "
@@ -67,6 +181,16 @@ def is_infrastructure_error(exc: BaseException) -> bool:
     """
     # ExceptionGroup / TaskGroup wrappers are always infrastructure.
     if isinstance(exc, (ExceptionGroup, BaseExceptionGroup)):
+        return True
+    # A released lease is gone from the controller: no image variant can
+    # fix it. The SDK raises this as a plain LeaseError whose text is
+    # "lease <id> released", which the substring patterns below miss.
+    if is_lease_released(exc):
+        return True
+    # A dead tunnel is recoverable by reconnecting, but never by a
+    # different image variant; the tunnel patterns (exporter unreachable,
+    # transport closing) are absent from the substring list below.
+    if is_tunnel_dead(exc):
         return True
 
     msg = repr(exc).lower()
@@ -118,6 +242,29 @@ class ProvisionResult:
                     + ", ".join(artifact_files)
                 )
         return response
+
+
+def lease_release_on_exit(lease_name: str) -> bool:
+    """Whether the SDK will delete the lease when its context exits.
+
+    Mirrors ``ClientConfigV1Alpha1.lease_async``: the SDK sets
+    ``release_lease = lease_name == ""`` (with ``JMP_LEASE`` as a fallback
+    source for the name) and issues DeleteLease on exit when that is true.
+
+    Logged at acquisition so a client-side record can prove whether this
+    process was even able to release the lease, instead of inferring it from
+    the absence of other log lines.
+    """
+    env_lease = os.environ.get("JMP_LEASE", "")
+    if env_lease:
+        # A stale inherited JMP_LEASE silently flips the audit
+        # classification; make its presence visible at debug level.
+        logger.debug(
+            "[lease-audit] JMP_LEASE=%r is set in the environment and "
+            "affects the release-on-exit classification",
+            env_lease,
+        )
+    return not (lease_name or os.environ.get("JMP_LEASE", ""))
 
 
 _DEFAULT_PROVISION_LEASE_DURATION_SECONDS = 14_400
@@ -491,6 +638,73 @@ def _parse_exporter_address(addr: Any) -> str:
     return addr_str
 
 
+def _record_tunnel_lost(
+    result: ProvisionResult,
+    diag: list[str],
+    *,
+    board_name: str,
+    ticket_id: str,
+    attempt: int,
+    attempts: int,
+    exc: BaseException,
+    artifact_dir: str,
+) -> ProvisionResult | None:
+    """Record a tunnel loss.
+
+    Returns a terminal result when no attempts remain, or None when the
+    caller should reconnect with a fresh tunnel on its next attempt.
+    """
+    safe_exc = _redact_flash_detail(ticket_id, _format_exception_chain(exc))
+    logger.warning(
+        "[platform] Jumpstarter tunnel lost for %s (%s) on attempt %d/%d: %s",
+        board_name,
+        ticket_id,
+        attempt,
+        attempts,
+        safe_exc,
+    )
+    if attempt == attempts:
+        diag.append(f"Tunnel lost on all {attempts} attempts: {safe_exc}")
+        # A dead tunnel is infrastructure by definition: the
+        # test environment's gRPC channel failed, not the image.
+        result.infrastructure_error = True
+        diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+        _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+        result.diagnostics = diag
+        return result
+    diag.append(f"Tunnel lost (attempt {attempt}); reconnecting with a fresh channel")
+    return None
+
+
+def _finish_lease_ended(
+    result: ProvisionResult,
+    diag: list[str],
+    *,
+    board_name: str,
+    ticket_id: str,
+    attempt: int,
+    attempts: int,
+    exc: BaseException,
+    artifact_dir: str,
+) -> ProvisionResult:
+    """Record a lease-ended failure and stop: no reconnect can succeed."""
+    safe_exc = _redact_flash_detail(ticket_id, _format_exception_chain(exc))
+    logger.error(
+        "[platform] Lease ended during provisioning for %s (%s) on attempt %d/%d: %s",
+        board_name,
+        ticket_id,
+        attempt,
+        attempts,
+        safe_exc,
+    )
+    diag.append(f"Lease ended during provisioning: {safe_exc}")
+    result.infrastructure_error = True
+    diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+    _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+    result.diagnostics = diag
+    return result
+
+
 async def _provision_async(
     lease_name: str,
     flash_url: str | dict[str, str],
@@ -509,6 +723,11 @@ async def _provision_async(
 
     diag: list[str] = []
     result = ProvisionResult(board_name=board_name)
+    # Per-attempt success/ip must not leak through teardown: the inner
+    # _run_provision_steps can set success=True before its async contexts
+    # exit, and a failure during exit could otherwise return the already-
+    # published success. Track the boundary and restore on failure.
+    _attempt_saved: dict[str, object] | None = None
 
     # Load client config
     if not client_config_path:
@@ -519,42 +738,240 @@ async def _provision_async(
             return result
         client_config_path = str(configs[0])
 
-    config = ClientConfigV1Alpha1.from_file(client_config_path)
-
-    async with BlockingPortal() as portal:
-        # When lease_name is set, the resource agent already
-        # created the lease. Don't pass selector — it causes
-        # a mismatch if the key order differs and the SDK
-        # creates a new lease instead of reusing the existing.
-        async with config.lease_async(
-            selector=None if lease_name else (selector or None),
-            exporter_name=None,
-            lease_name=lease_name,
-            duration=timedelta(seconds=lease_duration_seconds),
-            portal=portal,
-        ) as lease:
-            result.board_name = getattr(lease, "exporter_name", "") or board_name
-            diag.append(f"Lease acquired: {lease.name} (exporter={result.board_name})")
-
-            async with lease.serve_unix_async() as path:
-                with ExitStack() as stack:
-                    async with client_from_path(
-                        path,
-                        portal,
-                        stack,
-                        allow=config.drivers.allow,
-                        unsafe=config.drivers.unsafe,
-                    ) as client:
-                        return await _run_provision_steps(
-                            client,
-                            flash_url,
-                            ssh_public_key,
-                            result,
-                            diag,
-                            board_name=board_name,
-                            ticket_id=ticket_id,
-                            artifact_dir=artifact_dir,
+    # Two tunnel attempts. A dead tunnel is recoverable: the lease is a
+    # cluster resource that outlives this process's gRPC channel, so
+    # re-entering lease_async reattaches and serve_unix_async opens a
+    # fresh local socket. Retrying on the same client cannot work, since
+    # it still holds the dead channel. The config and portal are rebuilt
+    # per attempt so the retry cannot inherit a dead channel through
+    # either object; the diag list is intentionally cumulative across
+    # attempts so the artifact shows the full history of the run.
+    attempts = 2
+    for attempt in range(1, attempts + 1):
+        config = ClientConfigV1Alpha1.from_file(client_config_path)
+        async with BlockingPortal() as portal:
+            try:
+                # When lease_name is set, the resource agent already
+                # created the lease. Don't pass selector — it causes
+                # a mismatch if the key order differs and the SDK
+                # creates a new lease instead of reusing the existing.
+                async with config.lease_async(
+                    selector=None if lease_name else (selector or None),
+                    exporter_name=None,
+                    lease_name=lease_name,
+                    duration=timedelta(seconds=lease_duration_seconds),
+                    portal=portal,
+                ) as lease:
+                    result.board_name = (
+                        getattr(lease, "exporter_name", "") or board_name
+                    )
+                    diag.append(
+                        f"Lease acquired: {lease.name} "
+                        f"(exporter={result.board_name}, attempt {attempt})"
+                    )
+                    release_on_exit = lease_release_on_exit(lease_name)
+                    # Warning level: the package root logger sits at WARNING,
+                    # so an INFO line here is never emitted. One line per
+                    # lease attachment is cheap and it is the record that
+                    # proves whether this process could have released it.
+                    logger.warning(
+                        "[lease-audit] acquire lease=%s attempt=%d/%d "
+                        "exporter=%s release_on_exit=%s pid=%d",
+                        lease.name,
+                        attempt,
+                        attempts,
+                        result.board_name,
+                        release_on_exit,
+                        os.getpid(),
+                    )
+                    if release_on_exit:
+                        # The SDK deletes the lease when this context exits.
+                        # Provisioning must reattach by name so a running
+                        # flash cannot be cancelled by our own teardown.
+                        logger.warning(
+                            "[lease-audit] release_on_exit is true for %s; "
+                            "the SDK will delete this lease when the context "
+                            "exits",
+                            lease.name,
                         )
+
+                    async with lease.serve_unix_async() as path:
+                        with ExitStack() as stack:
+                            async with client_from_path(
+                                path,
+                                portal,
+                                stack,
+                                allow=config.drivers.allow,
+                                unsafe=config.drivers.unsafe,
+                            ) as client:
+                                return await _run_provision_steps(
+                                    client,
+                                    flash_url,
+                                    ssh_public_key,
+                                    result,
+                                    diag,
+                                    board_name=board_name,
+                                    ticket_id=ticket_id,
+                                    artifact_dir=artifact_dir,
+                                )
+            except LeaseReleasedError as exc:
+                # The lease ended during provisioning. Reconnecting cannot
+                # succeed because the lease object is gone from the
+                # controller, so record the cause and stop.
+                return _finish_lease_ended(
+                    result,
+                    diag,
+                    board_name=board_name,
+                    ticket_id=ticket_id,
+                    attempt=attempt,
+                    attempts=attempts,
+                    exc=exc,
+                    artifact_dir=artifact_dir,
+                )
+            except (TunnelDeadError, BaseExceptionGroup) as caught:
+                # Cancellation bundled into a group must propagate, not be
+                # retried: retrying would delay teardown by up to a full
+                # flash.
+                if _contains_control_flow(caught):
+                    raise
+                # The SDK's DriverClient runs nested task groups
+                # internally; a terminal error can arrive directly, wrapped
+                # one level deep, or nested several levels deep. Classify
+                # from the leaves so depth does not matter — but only when
+                # the group classifies uniformly: a tunnel error bundled
+                # with an unrelated failure is not "a tunnel error", and a
+                # mixed group propagates untouched rather than being
+                # retried as its most recognizable leaf.
+                leaves = list(_iter_exception_leaves(caught))
+                released = next(
+                    (
+                        leaf
+                        for leaf in leaves
+                        if isinstance(leaf, LeaseReleasedError)
+                        or is_lease_released(leaf)
+                    ),
+                    None,
+                )
+                if released is not None and _all_leaves(
+                    caught,
+                    lambda leaf: (
+                        isinstance(leaf, LeaseReleasedError) or is_lease_released(leaf)
+                    ),
+                ):
+                    return _finish_lease_ended(
+                        result,
+                        diag,
+                        board_name=board_name,
+                        ticket_id=ticket_id,
+                        attempt=attempt,
+                        attempts=attempts,
+                        exc=released,
+                        artifact_dir=artifact_dir,
+                    )
+                tunnel_dead = next(
+                    (
+                        leaf
+                        for leaf in leaves
+                        if isinstance(leaf, TunnelDeadError) or is_tunnel_dead(leaf)
+                    ),
+                    None,
+                )
+                if tunnel_dead is not None and _all_leaves(
+                    caught,
+                    lambda leaf: (
+                        isinstance(leaf, TunnelDeadError) or is_tunnel_dead(leaf)
+                    ),
+                ):
+                    outcome = _record_tunnel_lost(
+                        result,
+                        diag,
+                        board_name=board_name,
+                        ticket_id=ticket_id,
+                        attempt=attempt,
+                        attempts=attempts,
+                        exc=tunnel_dead,
+                        artifact_dir=artifact_dir,
+                    )
+                    if outcome is not None:
+                        return outcome
+                    # Outcome None: reconnect with a fresh tunnel on the
+                    # next attempt (the for-loop continues).
+                else:
+                    # Mixed or unrecognized group: propagate untouched.
+                    raise
+            except Exception as exc:
+                # A raw SDK LeaseError("lease X released") or an unwrapped
+                # tunnel-death error raised while entering lease_async() or
+                # serve_unix_async() is a plain exception: it reaches
+                # neither the marker handlers nor the group handler.
+                # Normalize both here so the ticket gets the precise
+                # outcome — lease-ended or reconnect — instead of a generic
+                # failure that looks image-related.
+                if is_lease_released(exc):
+                    return _finish_lease_ended(
+                        result,
+                        diag,
+                        board_name=board_name,
+                        ticket_id=ticket_id,
+                        attempt=attempt,
+                        attempts=attempts,
+                        exc=exc,
+                        artifact_dir=artifact_dir,
+                    )
+                if is_tunnel_dead(exc):
+                    outcome = _record_tunnel_lost(
+                        result,
+                        diag,
+                        board_name=board_name,
+                        ticket_id=ticket_id,
+                        attempt=attempt,
+                        attempts=attempts,
+                        exc=exc,
+                        artifact_dir=artifact_dir,
+                    )
+                    if outcome is not None:
+                        return outcome
+                    # Fall through: the for-loop reconnects with a fresh
+                    # tunnel on the next attempt.
+                    continue
+                raise
+
+    # Unreachable: the loop either returns a result or raises.
+    result.diagnostics = diag
+    return result
+
+
+async def _run_driver_call(fn: Any, *args: Any) -> Any:
+    """Run one driver call, converting terminal failures to markers.
+
+    The post-flash stages (power, IP discovery, SSH) funnel through this
+    so classification is uniform: a dead tunnel unwinds to the reconnect
+    loop instead of being retried against the client that holds the dead
+    channel, and an ended lease is reported rather than retried. The flash
+    step keeps its own inline classification because it has stage-specific
+    retry and diagnostics around it.
+    """
+    from anyio import to_thread
+
+    try:
+        return await to_thread.run_sync(lambda: fn(*args))
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        if isinstance(exc, (TunnelDeadError, LeaseReleasedError)):
+            raise
+        # Control flow (cancellation, interrupts) bundled with an error
+        # must not be converted into a retryable marker.
+        if _contains_control_flow(exc):
+            raise
+        # Convert only when the exception classifies uniformly: a group
+        # mixing a tunnel error with an unrelated failure propagates
+        # untouched rather than being retried as its recognizable leaf.
+        if _all_leaves(exc, is_lease_released):
+            raise LeaseReleasedError(str(exc)) from exc
+        if _all_leaves(exc, is_tunnel_dead):
+            raise TunnelDeadError(str(exc)) from exc
+        raise
 
 
 async def _run_provision_steps(
@@ -597,6 +1014,26 @@ async def _run_provision_steps(
         diag.append(f"Flash succeeded in {result.flash_duration_s:.0f}s")
     except Exception as exc:
         result.flash_duration_s = time.monotonic() - t0
+        # An ended lease cannot be recovered by reconnecting: the lease
+        # object is gone from the controller. Report it as its own failure so
+        # the ticket says what happened instead of retrying a vanished lease.
+        if _all_leaves(exc, is_lease_released):
+            diag.append(
+                "Flash aborted: the lease ended during provisioning "
+                f"({_format_exception_chain(exc)[:200]})"
+            )
+            result.diagnostics = diag
+            raise LeaseReleasedError(str(exc)) from exc
+        # A dead tunnel cannot be retried on this client: it holds the dead
+        # channel. Reconnect by unwinding to the caller, which owns the
+        # lease/socket/client context and can retry with a fresh tunnel.
+        if _all_leaves(exc, is_tunnel_dead):
+            diag.append(
+                "Flash aborted: Jumpstarter tunnel lost after "
+                f"{result.flash_duration_s:.0f}s; reconnecting"
+            )
+            result.diagnostics = diag
+            raise TunnelDeadError(str(exc)) from exc
         # Use repr() for ExceptionGroup/TaskGroup so sub-exception
         # messages are visible in diagnostics, not just the group label.
         safe_exc = _redact_flash_detail(ticket_id, _format_exception_chain(exc))
@@ -627,6 +1064,29 @@ async def _run_provision_steps(
                 retry_duration,
                 safe_exc2,
             )
+            if _all_leaves(exc2, is_lease_released):
+                # The lease ended during the retry. No probe or further
+                # step can succeed against a vanished lease, and no image
+                # variant can fix it.
+                diag.append(
+                    "Flash retry aborted: the lease ended during "
+                    f"provisioning ({safe_exc2[:200]})"
+                )
+                result.infrastructure_error = True
+                diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
+                _write_flash_diagnostics(artifact_dir, ticket_id, diag)
+                result.diagnostics = diag
+                return result
+            if _all_leaves(exc2, is_tunnel_dead):
+                # The tunnel died on the retry. The client holds the dead
+                # channel, so unwinding to the reconnect loop (a fresh
+                # tunnel and a full re-flash) is the only recovery.
+                diag.append(
+                    "Flash retry aborted: Jumpstarter tunnel lost; "
+                    "reconnecting with a fresh channel"
+                )
+                result.diagnostics = diag
+                raise TunnelDeadError(str(exc2)) from exc2
             if is_infrastructure_error(exc) or is_infrastructure_error(exc2):
                 result.infrastructure_error = True
                 diag.append(_INFRASTRUCTURE_ERROR_DIAGNOSTIC)
@@ -642,8 +1102,13 @@ async def _run_provision_steps(
 
     # ── Step 2: Power on ─────────────────────────────
     try:
-        await to_thread.run_sync(client.power.on)
+        await _run_driver_call(client.power.on)
         diag.append("Power on OK")
+    except (TunnelDeadError, LeaseReleasedError):
+        # A dead tunnel or ended lease is terminal for this attempt:
+        # unwind to the reconnect loop instead of continuing on a client
+        # that can no longer reach the board.
+        raise
     except Exception as exc:
         diag.append(f"Power on failed: {exc}")
         # Not fatal — flash may include power cycle
@@ -659,9 +1124,14 @@ async def _run_provision_steps(
     ip = ""
     address_errors: list[BaseException] = []
     try:
-        addr = await to_thread.run_sync(client.tcp.address)
+        addr = await _run_driver_call(client.tcp.address)
         ip = _parse_exporter_address(addr)
         diag.append(f"IP discovered: {ip}")
+    except (TunnelDeadError, LeaseReleasedError):
+        # The tunnel died or the lease ended: retrying against this client
+        # cannot work, and the 30/45/60s recovery sleeps below would only
+        # delay the reconnect. Unwind immediately.
+        raise
     except Exception as exc:
         address_errors.append(exc)
         diag.append(f"TCP address failed: {exc}")
@@ -677,15 +1147,21 @@ async def _run_provision_steps(
                 f"waiting {wait}s for exporter recovery..."
             )
             try:
-                await to_thread.run_sync(lambda: client.power.cycle())
+                await _run_driver_call(lambda: client.power.cycle())
+            except (TunnelDeadError, LeaseReleasedError):
+                # The power cycle already shows the tunnel is dead: stop
+                # before sleeping another 30-60s against a dead client.
+                raise
             except Exception:
                 pass
             await asyncio.sleep(wait)
             try:
-                addr = await to_thread.run_sync(client.tcp.address)
+                addr = await _run_driver_call(client.tcp.address)
                 ip = _parse_exporter_address(addr)
                 diag.append(f"IP discovered on retry {attempt + 1}: {ip}")
                 break
+            except (TunnelDeadError, LeaseReleasedError):
+                raise
             except Exception as exc2:
                 address_errors.append(exc2)
                 diag.append(f"Retry {attempt + 1} failed: {exc2}")
@@ -754,7 +1230,7 @@ async def _run_provision_steps(
                 " >> /root/.ssh/authorized_keys"
                 " && chmod 600 /root/.ssh/authorized_keys"
             )
-            ssh_result = await to_thread.run_sync(
+            ssh_result = await _run_driver_call(
                 lambda: client.ssh.run(
                     SSHCommandRunOptions(capture_output=True),
                     [inject_cmd],
@@ -772,7 +1248,7 @@ async def _run_provision_steps(
             diag.append("SSH key injected")
 
             # Verify SSH works
-            verify = await to_thread.run_sync(
+            verify = await _run_driver_call(
                 lambda: client.ssh.run(
                     SSHCommandRunOptions(capture_output=True),
                     ["echo", "SSH_OK"],
@@ -785,6 +1261,10 @@ async def _run_provision_steps(
                 result.diagnostics = diag
                 return result
             diag.append("SSH verified")
+        except (TunnelDeadError, LeaseReleasedError):
+            # A dead tunnel or ended lease during key injection is terminal
+            # for this attempt: unwind to the reconnect loop.
+            raise
         except Exception as exc:
             diag.append(f"SSH key injection error: {exc}")
             result.diagnostics = diag
