@@ -273,8 +273,8 @@ INVENTORIED_SIDE_EFFECTS = (
     ("agents/provisioning/server.py", "_nm_set_mtu_one", "ssh"),
     ("agents/provisioning/server.py", "_capture_irq_prechange", "ssh"),
     ("agents/provisioning/server.py", "_pin_irq_one", "ssh"),
-    ("agents/provisioning/server.py", "_record_irq_pins", "ssh"),
     ("agents/provisioning/server.py", "_restore_irq_capture", "ssh"),
+    ("agents/provisioning/server.py", "_restore_irq_bans", "ssh"),
     ("agents/provisioning/server.py", "_set_irqbalance_service", "ssh"),
     ("agents/provisioning/server.py", "_reset_flow_steering_one", "ssh"),
     ("agents/provisioning/server.py", "_reset_irq_pinning_one", "ssh"),
@@ -2298,16 +2298,16 @@ INVENTORY_DISPOSITIONS = {
         "agents/provisioning/server.py:_pin_irq_one",
         "2027-12-31",
     ),
-    ("agents/provisioning/server.py", "_record_irq_pins", "ssh"): (
-        "audited",
-        "observability-maintainers",
-        "agents/provisioning/server.py:_record_irq_pins",
-        "2027-12-31",
-    ),
     ("agents/provisioning/server.py", "_restore_irq_capture", "ssh"): (
         "audited",
         "observability-maintainers",
         "agents/provisioning/server.py:_restore_irq_capture",
+        "2027-12-31",
+    ),
+    ("agents/provisioning/server.py", "_restore_irq_bans", "ssh"): (
+        "audited",
+        "observability-maintainers",
+        "agents/provisioning/server.py:_restore_irq_bans",
         "2027-12-31",
     ),
     ("agents/provisioning/server.py", "_set_irqbalance_service", "ssh"): (

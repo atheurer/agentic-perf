@@ -4385,7 +4385,7 @@ async def _discover_irqs(
     reboots; IRQ numbers are not.
     """
     if irqs:
-        return sorted(int(i) for i in irqs), pci
+        return sorted({int(i) for i in irqs}), pci
 
     if name_pattern:
         resolved_pci, vectors = await _irq_name_table(
@@ -4626,6 +4626,74 @@ def _irqbalance_command(script: str, *, lock: bool) -> str:
         'check for a running host-tuning operation and retry" >&2; fi; exit "$rc"; fi; '
         f'echo {shlex.quote(_FLOCK_WARNING)} >&2; exec "$@"'
     )
+
+
+def _read_effective_affinity_list(eff_path):
+    """Read effective_affinity_list; spliced into the remote restore script."""
+    try:
+        text = eff_path.read_text().strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def _validate_capture_entry(key: object, entry: object) -> dict:
+    """Validate one IRQ affinity capture entry; raise ValueError on any problem.
+
+    Spliced into the remote capture/restore scripts via inspect.getsource;
+    expects ``parse_cpu_range`` (and the ``_parse_cpu_range`` alias) to be
+    defined in the generated script.
+    """
+    if not isinstance(key, str) or not key.isdigit():
+        raise ValueError(f"invalid IRQ key {key!r}")
+    if not isinstance(entry, dict):
+        raise ValueError(f"capture entry for IRQ {key} is not an object")
+    irq = entry.get("irq")
+    if not isinstance(irq, int) or isinstance(irq, bool) or irq != int(key):
+        raise ValueError(f"capture entry for IRQ {key} has mismatched irq {irq!r}")
+    for field in ("pre_smp_affinity_list", "pre_effective_affinity_list"):
+        value = entry.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                f"capture entry for IRQ {key}: {field} is missing or empty"
+            )
+        set(_parse_cpu_range(value))  # raises ValueError on an unreadable mask
+    pinned = entry.get("pinned_cpus")
+    if pinned is not None:
+        if not isinstance(pinned, list) or any(
+            not isinstance(cpu, int) or isinstance(cpu, bool) or cpu < 0
+            for cpu in pinned
+        ):
+            raise ValueError(
+                f"capture entry for IRQ {key}: pinned_cpus must be a list of CPU numbers"
+            )
+    name = entry.get("name")
+    if name is not None and not isinstance(name, str):
+        raise ValueError(f"capture entry for IRQ {key}: name is not a string")
+    captured_at = entry.get("captured_at")
+    if captured_at is not None and (
+        not isinstance(captured_at, int) or isinstance(captured_at, bool)
+    ):
+        raise ValueError(f"capture entry for IRQ {key}: captured_at is not an integer")
+    return entry
+
+
+def _validate_capture_data(data: object) -> dict:
+    """Validate a whole capture file; return its entries dict or raise ValueError.
+
+    Spliced into the remote capture/restore scripts via inspect.getsource.
+    """
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or not isinstance(data.get("entries"), dict)
+    ):
+        raise ValueError("expected {'version': 1, 'entries': {irq: {...}}}")
+    for key, entry in data["entries"].items():
+        _validate_capture_entry(key, entry)
+    return data["entries"]
 
 
 _IRQBALANCE_COMMAND_LIMIT = 500
@@ -5057,73 +5125,142 @@ def _irq_capture_command(payload: dict) -> str:
     The capture records each vector's pre-change affinity (mode 0600,
     atomically published, serialized by a host-local flock) so a later
     reset_irq_pinning can restore exactly the selected vectors instead of
-    writing default masks. Phase ``pre`` keeps the oldest captured entry per
-    IRQ; phase ``pin`` records the CPUs this pin attempted per IRQ. Prints
-    JSON ``{"phase", "total", "entries"}`` where ``entries`` echoes the merged
+    writing default masks. Phase ``pre`` publishes the pre-change snapshot and
+    the (deterministic) pin this call intends, in one atomic step — the pin
+    map is folded in here so a crash between the affinity writes can never
+    leave a capture without the pin. The merge keeps the oldest pre-change
+    entry per IRQ, with these deliberate exceptions: the newest pinned_cpus
+    always replaces the recorded one (latest pin wins); a live mask that
+    differs from the captured pre-change mask is kept untouched when it equals
+    the recorded pin (this call's own earlier writes) or when nothing pinned
+    is recorded on either side; when the requested pin is unchanged but live
+    drifted for another reason (operator change) the observed live mask is
+    captured fresh — a later reset must restore what was actually live, never
+    a stale mask; anything else — live drifted and the requested pin changed
+    too — is refused outright, because an operator change or another pin
+    intervened and the pending capture must not silently clobber it. Prints
+    JSON
+    ``{"phase", "total", "entries"}`` where ``entries`` echoes the merged
     entries for the payload's IRQs.
     """
     encoded = base64.b64encode(json.dumps(payload).encode()).decode()
-    script = textwrap.dedent(f"""\
-        import base64, fcntl, json, os, tempfile
+    script = (
+        textwrap.dedent("""\
+        import base64, fcntl, json, os, re, tempfile
         from pathlib import Path
+    """)
+        + inspect.getsource(_parse_cpu_range)
+        + textwrap.dedent("""
+        _parse_cpu_range = parse_cpu_range
+    """)
+        + inspect.getsource(_validate_capture_entry)
+        + "\n"
+        + inspect.getsource(_validate_capture_data)
+        + textwrap.dedent(f"""\
         path = Path({_IRQ_CAPTURE_PATH!r})
         if path.is_symlink():
             raise SystemExit(f"{{path}} is a symlink; refusing to touch it")
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        with open({_IRQ_CAPTURE_LOCK!r}, "w") as lock:
+        parent = path.parent
+        if parent.is_symlink():
+            raise SystemExit(f"{{parent}} is a symlink; refusing to touch it")
+        parent.mkdir(mode=0o700, exist_ok=True)
+        try:
+            lock_fd = os.open(
+                {_IRQ_CAPTURE_LOCK!r}, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+            )
+        except OSError as exc:
+            raise SystemExit(f"cannot open IRQ capture lock {_IRQ_CAPTURE_LOCK!r}: {{exc}}")
+        with os.fdopen(lock_fd, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                raw = path.read_text()
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             except FileNotFoundError:
                 raw = None
             except OSError as exc:
                 raise SystemExit(f"cannot read IRQ capture {{path}}: {{exc}}")
-            try:
-                data = (
-                    json.loads(raw)
-                    if raw is not None
-                    else {{"version": 1, "entries": {{}}}}
-                )
-            except ValueError:
-                raise SystemExit(
-                    f"corrupt IRQ capture file {{path}}; refusing to overwrite it"
-                )
-            if (
-                not isinstance(data, dict)
-                or data.get("version") != 1
-                or not isinstance(data.get("entries"), dict)
-            ):
-                raise SystemExit(
-                    f"corrupt IRQ capture file {{path}}; refusing to overwrite it"
-                )
-            entries = data["entries"]
-            payload = json.loads(base64.b64decode({encoded!r}).decode())
-            phase = payload["phase"]
-            if phase == "pre":
-                for key, item in payload["entries"].items():
-                    entries.setdefault(key, item)
-            elif phase == "pin":
-                for key, item in payload["entries"].items():
-                    current = entries.get(key)
-                    if current is None:
-                        current = {{"irq": item["irq"], "name": item.get("name"),
-                                     "pre_smp_affinity_list": None,
-                                     "pre_effective_affinity_list": None,
-                                     "pinned_cpus": None, "captured_at": None}}
-                        entries[key] = current
-                    current["pinned_cpus"] = sorted({{int(cpu) for cpu in item["pinned_cpus"]}})
-                    if item.get("name"):
-                        current["name"] = item["name"]
             else:
+                with os.fdopen(fd, "r") as handle:
+                    raw = handle.read()
+            if raw is None:
+                data = {{"version": 1, "entries": {{}}}}
+            else:
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    raise SystemExit(
+                        f"corrupt IRQ capture file {{path}}; refusing to overwrite it"
+                    )
+            try:
+                entries = _validate_capture_data(data)
+            except ValueError as exc:
+                raise SystemExit(
+                    f"corrupt IRQ capture file {{path}}: {{exc}}; refusing to overwrite it"
+                )
+            payload = json.loads(base64.b64decode({encoded!r}).decode())
+            phase = payload.get("phase")
+            if phase != "pre":
                 raise SystemExit("unknown capture phase")
+            payload_entries = payload.get("entries")
+            if not isinstance(payload_entries, dict):
+                raise SystemExit("capture payload has no entries object")
+            for key, item in payload_entries.items():
+                try:
+                    _validate_capture_entry(key, item)
+                except ValueError as exc:
+                    raise SystemExit(f"invalid capture entry for IRQ {{key}}: {{exc}}")
+            for key, item in payload_entries.items():
+                existing = entries.get(key)
+                if existing is None:
+                    entries[key] = dict(item)
+                    continue
+                cur_raw = item.get("pre_smp_affinity_list")
+                pre_raw = existing.get("pre_smp_affinity_list")
+                cur = set(_parse_cpu_range(cur_raw)) if cur_raw else set()
+                pre = set(_parse_cpu_range(pre_raw)) if pre_raw else set()
+                pin = set(existing.get("pinned_cpus") or [])
+                newpin = set(item.get("pinned_cpus") or [])
+                if cur == pre:
+                    pass  # live matches the captured pre-change mask
+                elif pin and cur == pin:
+                    # Live is exactly what our previous pin wrote; retrying is
+                    # safe and the first captured pre-change mask is kept.
+                    pass
+                elif newpin and newpin == pin:
+                    # Same requested pin but live drifted for another reason
+                    # (operator change): capture the observed live state fresh
+                    # so a later reset restores what was actually live, never
+                    # a stale mask.
+                    existing["pre_smp_affinity_list"] = cur_raw
+                    existing["pre_effective_affinity_list"] = item.get(
+                        "pre_effective_affinity_list"
+                    )
+                elif newpin == pin:
+                    # No pin information on either side: keep the oldest
+                    # capture; never fabricate a new pre from a live mask
+                    # this capture did not pin.
+                    pass
+                else:
+                    raise SystemExit(
+                        f"pending IRQ capture for IRQ {{key}} differs from the live "
+                        f"state (captured pre '{{pre_raw}}' vs live '{{cur_raw}}', "
+                        f"pinned {{sorted(pin) or None}} vs requested "
+                        f"{{sorted(newpin) or None}}); an operator change or "
+                        f"another pin intervened. Run reset_irq_pinning (or clear "
+                        f"{{path}}) deliberately, then retry."
+                    )
+                if item.get("pinned_cpus") is not None:
+                    existing["pinned_cpus"] = sorted(newpin)
+                if item.get("name"):
+                    existing["name"] = item["name"]
             fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")
             with os.fdopen(fd, "w") as handle:
                 json.dump(data, handle)
             os.chmod(tmp, 0o600)
             os.replace(tmp, path)
-            echoed = {{key: entries[key] for key in payload["entries"] if key in entries}}
+            echoed = {{key: entries[key] for key in payload_entries if key in entries}}
             print(json.dumps({{"phase": phase, "total": len(entries), "entries": echoed}}))
     """)
+    )
     return "python3 -c " + shlex.quote(script)
 
 
@@ -5139,6 +5276,13 @@ def _irq_capture_restore_command(irqs: list[int]) -> str:
     Vectors without a capture entry are reported and left untouched. Consumed
     entries are removed from the capture (atomically); nothing else is written.
     This never touches irqbalance — no config, no daemon, no socket.
+
+    The restore report records what is live AFTER the write: the post-write
+    smp_affinity_list readback and a fresh effective_affinity_list read (the
+    effective mask is read after the write, never before). If consumed entries
+    cannot be removed from the capture file the restore still reports its
+    result and adds ``capture_warning``; callers must surface it as a warning,
+    never drop it silently.
     """
     selection = ", ".join(str(int(i)) for i in irqs)
     # getsource emits column-0 text, so splice it in after dedenting the
@@ -5146,7 +5290,13 @@ def _irq_capture_restore_command(irqs: list[int]) -> str:
     script = (
         "import fcntl, json, os, re, tempfile\n"
         "from pathlib import Path\n"
+        + inspect.getsource(_read_effective_affinity_list)
+        + "\n"
         + inspect.getsource(_parse_cpu_range)
+        + "\n_parse_cpu_range = parse_cpu_range\n"
+        + inspect.getsource(_validate_capture_entry)
+        + "\n"
+        + inspect.getsource(_validate_capture_data)
         + textwrap.dedent(f"""\
         path = Path({_IRQ_CAPTURE_PATH!r})
         if path.is_symlink():
@@ -5154,30 +5304,42 @@ def _irq_capture_restore_command(irqs: list[int]) -> str:
         if not path.exists():
             print(json.dumps({{"capture": None}}))
             raise SystemExit(0)
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        with open({_IRQ_CAPTURE_LOCK!r}, "w") as lock:
+        parent = path.parent
+        if parent.is_symlink():
+            raise SystemExit(f"{{parent}} is a symlink; refusing to touch it")
+        parent.mkdir(mode=0o700, exist_ok=True)
+        try:
+            lock_fd = os.open(
+                {_IRQ_CAPTURE_LOCK!r}, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+            )
+        except OSError as exc:
+            raise SystemExit(f"cannot open IRQ capture lock {_IRQ_CAPTURE_LOCK!r}: {{exc}}")
+        with os.fdopen(lock_fd, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                raw = path.read_text()
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             except OSError as exc:
+                if isinstance(exc, FileNotFoundError):
+                    print(json.dumps({{"capture": None}}))
+                    raise SystemExit(0)
                 raise SystemExit(f"cannot read IRQ capture {{path}}: {{exc}}")
+            with os.fdopen(fd, "r") as handle:
+                raw = handle.read()
             try:
                 data = json.loads(raw)
             except ValueError:
                 raise SystemExit(f"corrupt IRQ capture file {{path}}; refusing to use it")
-            if (
-                not isinstance(data, dict)
-                or data.get("version") != 1
-                or not isinstance(data.get("entries"), dict)
-            ):
-                raise SystemExit(f"corrupt IRQ capture file {{path}}; refusing to use it")
-            entries = data["entries"]
+            try:
+                entries = _validate_capture_data(data)
+            except ValueError as exc:
+                raise SystemExit(f"corrupt IRQ capture file {{path}}: {{exc}}; refusing to use it")
             report = {{"capture": True, "restored": [], "already_restored": [],
                        "drifted": [], "skipped_no_capture": [], "errors": []}}
             consumed = []
             for irq in ({selection},):
                 key = str(irq)
                 smp_path = Path({_IRQ_PROC_BASE!r} + f"/irq/{{irq}}/smp_affinity_list")
+                eff_path = Path({_IRQ_PROC_BASE!r} + f"/irq/{{irq}}/effective_affinity_list")
                 try:
                     cur_raw = smp_path.read_text().strip()
                     cur = set(parse_cpu_range(cur_raw))
@@ -5186,18 +5348,13 @@ def _irq_capture_restore_command(irqs: list[int]) -> str:
                         {{"irq": irq, "error": f"cannot read current affinity: {{exc}}"}}
                     )
                     continue
-                eff_raw = ""
-                try:
-                    eff_raw = Path({_IRQ_PROC_BASE!r} + f"/irq/{{irq}}/effective_affinity_list").read_text().strip()
-                except OSError:
-                    pass
                 entry = entries.get(key)
                 name = (entry or {{}}).get("name")
                 pinned = (entry or {{}}).get("pinned_cpus")
                 if not entry or entry.get("pre_smp_affinity_list") is None:
                     report["skipped_no_capture"].append(
                         {{"irq": irq, "name": name, "current": cur_raw,
-                          "effective_affinity_list": eff_raw or None}}
+                          "effective_affinity_list": _read_effective_affinity_list(eff_path)}}
                     )
                     continue
                 pre_raw = entry["pre_smp_affinity_list"]
@@ -5213,7 +5370,7 @@ def _irq_capture_restore_command(irqs: list[int]) -> str:
                     report["already_restored"].append(
                         {{"irq": irq, "name": name,
                           "smp_affinity_list": cur_raw,
-                          "effective_affinity_list": eff_raw or None}}
+                          "effective_affinity_list": _read_effective_affinity_list(eff_path)}}
                     )
                     consumed.append(key)
                     continue
@@ -5222,7 +5379,7 @@ def _irq_capture_restore_command(irqs: list[int]) -> str:
                         {{"irq": irq, "name": name, "current": cur_raw,
                           "captured_pre": pre_raw,
                           "pinned_cpus": sorted(pinned_set) or None,
-                          "effective_affinity_list": eff_raw or None}}
+                          "effective_affinity_list": _read_effective_affinity_list(eff_path)}}
                     )
                     continue
                 try:
@@ -5230,28 +5387,38 @@ def _irq_capture_restore_command(irqs: list[int]) -> str:
                     check = smp_path.read_text().strip()
                     if set(parse_cpu_range(check)) != pre:
                         raise ValueError(f"readback '{{check}}'")
+                    eff_after = _read_effective_affinity_list(eff_path)
                 except (OSError, ValueError) as exc:
                     report["errors"].append({{"irq": irq, "error": f"restore failed: {{exc}}"}})
                     continue
                 report["restored"].append(
                     {{"irq": irq, "name": name,
-                      "smp_affinity_list": pre_raw,
-                      "effective_affinity_list": eff_raw or None}}
+                      "smp_affinity_list": check,
+                      "effective_affinity_list": eff_after}}
                 )
                 consumed.append(key)
             if consumed:
                 for key in consumed:
                     entries.pop(key, None)
-                if entries:
-                    fd, tmp = tempfile.mkstemp(
-                        dir=str(path.parent), prefix=path.name + "."
+                try:
+                    if entries:
+                        fd, tmp = tempfile.mkstemp(
+                            dir=str(path.parent), prefix=path.name + "."
+                        )
+                        with os.fdopen(fd, "w") as handle:
+                            json.dump(data, handle)
+                        os.chmod(tmp, 0o600)
+                        os.replace(tmp, path)
+                    else:
+                        path.unlink()
+                except OSError as exc:
+                    # The vectors are already restored and verified; only the
+                    # bookkeeping failed. Say so instead of losing the report.
+                    report["capture_warning"] = (
+                        f"restored entries could not be removed from {{path}}: {{exc}}. "
+                        "The live affinities are restored, but the stale entries "
+                        "remain; re-run reset_irq_pinning to consume them."
                     )
-                    with os.fdopen(fd, "w") as handle:
-                        json.dump(data, handle)
-                    os.chmod(tmp, 0o600)
-                    os.replace(tmp, path)
-                else:
-                    path.unlink()
             print(json.dumps(report))
     """)
     )
@@ -5287,13 +5454,18 @@ def _parse_capture_readout(stdout: str) -> dict[int, dict[str, str]]:
 
 
 async def _capture_irq_prechange(
-    host: str, irq_numbers: list[int], irq_names: dict[int, str]
+    host: str,
+    irq_numbers: list[int],
+    irq_names: dict[int, str],
+    cpu_list: list[int],
 ) -> tuple[dict[int, dict], list[str]]:
     """Snapshot the pre-change affinity of every targeted IRQ before mutating.
 
     Reads live ``smp_affinity_list``/``effective_affinity_list`` on the host
-    and publishes them to the capture file (oldest entry per IRQ wins). On
-    any error the caller must abort before the first write; a pin without a
+    and publishes them to the capture file together with the pin this call
+    intends (``pinned_cpus`` is the deterministic round-robin assignment, so
+    the full pre-change capture is durable before the first write). On any
+    error the caller must abort before the first write; a pin without a
     complete capture cannot be rolled back.
     """
     if not irq_numbers:
@@ -5316,6 +5488,27 @@ async def _capture_irq_prechange(
             f"cannot read current affinity for IRQ(s) {missing}; "
             "refusing to pin without a complete pre-change capture"
         ]
+    invalid = []
+    for irq in irq_numbers:
+        smp_raw = decoded[irq]["smp"]
+        try:
+            set(_parse_cpu_range(smp_raw))
+        except ValueError as exc:
+            invalid.append(f"IRQ {irq} smp_affinity_list '{smp_raw}' ({exc})")
+        effective_raw = decoded[irq]["effective"]
+        if effective_raw:
+            try:
+                set(_parse_cpu_range(effective_raw))
+            except ValueError as exc:
+                invalid.append(
+                    f"IRQ {irq} effective_affinity_list '{effective_raw}' ({exc})"
+                )
+    if invalid:
+        return {}, [
+            "unparseable affinity list(s) read from host: "
+            + "; ".join(invalid)
+            + "; refusing to pin"
+        ]
     now = int(time.time())
     entries = {
         str(irq): {
@@ -5323,10 +5516,10 @@ async def _capture_irq_prechange(
             "name": irq_names.get(irq) or None,
             "pre_smp_affinity_list": decoded[irq]["smp"],
             "pre_effective_affinity_list": decoded[irq]["effective"] or None,
-            "pinned_cpus": None,
+            "pinned_cpus": [cpu_list[i % len(cpu_list)]],
             "captured_at": now,
         }
-        for irq in irq_numbers
+        for i, irq in enumerate(irq_numbers)
     }
     result = await _ssh.run(
         host,
@@ -5345,34 +5538,6 @@ async def _capture_irq_prechange(
     except (TypeError, ValueError, KeyError):
         pre = {irq: entries[str(irq)] for irq in irq_numbers}
     return pre, []
-
-
-async def _record_irq_pins(host: str, attempted: list[dict[str, Any]]) -> list[str]:
-    """Record the CPUs this pin attempted, so a later reset can detect drift."""
-    if not attempted:
-        return []
-    now = int(time.time())
-    entries = {
-        str(item["irq"]): {
-            "irq": item["irq"],
-            "name": item.get("name"),
-            "pinned_cpus": [item["cpu"]],
-            "captured_at": now,
-        }
-        for item in attempted
-    }
-    result = await _ssh.run(
-        host,
-        _irq_capture_command({"phase": "pin", "entries": entries}),
-        timeout=120,
-    )
-    if result.exit_code:
-        detail = _irqbalance_diagnostic(result.stderr or result.stdout)
-        return [
-            f"could not record pinned CPUs in {_IRQ_CAPTURE_PATH}: {detail} "
-            "(restore may report drift instead of restoring)"
-        ]
-    return []
 
 
 async def _restore_irq_capture(host: str, irqs: list[int]) -> dict[str, Any]:
@@ -5409,7 +5574,133 @@ async def _restore_irq_capture(host: str, irqs: list[int]) -> dict[str, Any]:
     ):
         if not isinstance(report.get(key), list):
             report[key] = []
+    warning = report.get("capture_warning")
+    if warning is not None and not isinstance(warning, str):
+        del report["capture_warning"]
     return report
+
+
+async def _restore_irq_bans(
+    host: str, pre_bans: list[int] | None, our_irqs: list[int]
+) -> dict[str, Any]:
+    """Best-effort restore of the pre-change runtime IRQ ban set after a failed pin.
+
+    irqbalance has no compare-and-swap for the ban list, so this performs a
+    three-way check around the replace: re-read the live set first, replace
+    only when it equals exactly ``pre ∪ ours``, then re-read to verify. The
+    residual race — an external change between the check and the replace —
+    cannot be detected through the 1.9.x socket and is accepted; anything
+    unexpected is refused, never clobbered.
+    """
+    our = sorted({int(i) for i in our_irqs})
+    if pre_bans is None:
+        return {
+            "action": "unknown_pre_state",
+            "message": (
+                "could not determine the pre-change IRQ ban set before "
+                f"this pin (daemon busy, inactive, or unreadable), so "
+                f"IRQs {our} may remain banned; inspect the daemon's "
+                "ban list and restore it manually"
+            ),
+        }
+    pre = sorted({int(i) for i in pre_bans})
+    check = await _ssh.run(host, _irqbalance_socket_command(setup=True), timeout=420)
+    text = check.stdout.strip() if check.exit_code == 0 else ""
+    if check.exit_code != 0 or not text:
+        return {
+            "action": "unverified",
+            "message": (
+                f"could not re-read the irqbalance setup before restoring "
+                f"the pre-change IRQ ban set {pre}; IRQs {our} may remain "
+                "banned; inspect the daemon and restore it manually"
+            ),
+        }
+    if text == "IRQBALANCE_INACTIVE":
+        return {
+            "action": "daemon_inactive",
+            "message": (
+                "irqbalance is not running; runtime IRQ bans are not in "
+                "effect, so there is nothing to restore"
+            ),
+        }
+    try:
+        _, live_irqs, _ = _parse_irqbalance_setup(text)
+        live = sorted(int(i) for i in live_irqs)
+    except ValueError:
+        return {
+            "action": "unverified",
+            "message": (
+                "unparseable irqbalance setup while restoring the "
+                f"pre-change IRQ ban set {pre}; IRQs {our} may remain "
+                "banned; inspect the daemon and restore it manually"
+            ),
+        }
+    if live == pre:
+        return {
+            "action": "never_landed",
+            "message": (
+                f"the IRQ bans this pin requested ({our}) never landed "
+                f"(the live ban set matches the pre-change set {pre}); "
+                "nothing to restore"
+            ),
+        }
+    if live != sorted(set(pre) | set(our)):
+        return {
+            "action": "refused",
+            "live": live,
+            "message": (
+                f"refusing to replace the live IRQ ban set {live} with the "
+                f"pre-change set {pre}: the live set contains entries beyond "
+                f"this pin ({our}), e.g. an operator change. Leaving it "
+                f"untouched; remove IRQs {our} manually ('settings ban "
+                "irqs' replaces the whole set)"
+            ),
+        }
+    if not pre:
+        return {
+            "action": "not_reverted",
+            "message": (
+                f"pre-change IRQ ban set was empty, so IRQs {our} remain "
+                "banned: runtime IRQ bans cannot be removed through the "
+                "socket without replacing this host's ban policy. Remove "
+                "them manually ('settings ban irqs' replaces the whole "
+                "set) or unban every IRQ this pin added"
+            ),
+        }
+    restore = await _ssh.run(
+        host,
+        _irqbalance_socket_command(pre, replace=True),
+        timeout=420,
+    )
+    if restore.exit_code:
+        return {
+            "action": "replace_failed",
+            "message": (
+                f"could not restore the pre-change IRQ ban set {pre}: "
+                f"{_irqbalance_diagnostic(restore.stderr or restore.stdout)}"
+            ),
+        }
+    verify = await _ssh.run(host, _irqbalance_socket_command(setup=True), timeout=420)
+    verify_text = verify.stdout.strip() if verify.exit_code == 0 else ""
+    try:
+        _, verify_irqs, _ = _parse_irqbalance_setup(verify_text)
+        live_after = sorted(int(i) for i in verify_irqs)
+    except ValueError:
+        live_after = []
+    if live_after == pre:
+        return {
+            "action": "restored",
+            "message": f"IRQ bans restored to pre-change set {pre}",
+        }
+    return {
+        "action": "replace_unverified",
+        "live": live_after,
+        "message": (
+            f"post-replace verification failed: the live IRQ ban set is "
+            f"{live_after}, expected {pre}; inspect the daemon and "
+            "restore it manually"
+        ),
+    }
 
 
 async def _read_irq_cpu_set(host: str, kind: str) -> set[int]:
@@ -5532,7 +5823,9 @@ async def _pin_irq_one(
     # Snapshot the pre-change affinity of every targeted vector BEFORE any
     # mutation. A pin without a complete capture cannot be rolled back, so a
     # capture failure aborts before the first write.
-    _, capture_errors = await _capture_irq_prechange(host, irq_numbers, irq_names)
+    _, capture_errors = await _capture_irq_prechange(
+        host, irq_numbers, irq_names, cpu_list
+    )
     if capture_errors:
         return {
             "host": host,
@@ -5596,6 +5889,7 @@ async def _pin_irq_one(
             (tokens[1] if len(tokens) > 1 else None),
         )
 
+    irqbalance_attempted = False
     # Apply irqbalance ban/disable BEFORE writing affinities. On a busy host
     # irqbalance fires every 10 seconds; writing 64 IRQs one-by-one takes
     # ~25 seconds of sequential SSH ops, so irqbalance races against the writes
@@ -5603,10 +5897,12 @@ async def _pin_irq_one(
     # first ensures the writes are never overridden during the loop.
     ib_result = {"mode": irqbalance_mode}
     if irqbalance_mode == "disable":
+        irqbalance_attempted = True
         ib_result = await _set_irqbalance_service(host, irqbalance_mode)
         errors.extend(ib_result.get("errors", []))
 
     elif irqbalance_mode == "ban_irq":
+        irqbalance_attempted = True
         # Use the irqbalance socket API to ban IRQs at runtime without
         # restarting the daemon. irqbalance 1.9.x no longer reads
         # IRQBALANCE_BANNED_INTERRUPTS from the environment; the socket
@@ -5629,6 +5925,7 @@ async def _pin_irq_one(
             ib_result["status"] = "banned"
 
     elif irqbalance_mode == "ban_cpu":
+        irqbalance_attempted = True
         response = await _ssh.run(host, _irqbalance_cpu_command(cpu_list), timeout=720)
         if _FLOCK_WARNING in response.stderr:
             warnings.append(_FLOCK_WARNING)
@@ -5713,17 +6010,29 @@ async def _pin_irq_one(
             }
         )
 
-    if attempted:
-        warnings.extend(await _record_irq_pins(host, attempted))
-
     rollback: dict[str, Any] | None = None
-    if errors and attempted:
-        # Fail closed: undo this call's affinity writes using the capture.
-        # Vectors whose live mask matches neither the captured pre-change
-        # mask nor this call's recorded pin are reported and left untouched.
-        rollback = await _restore_irq_capture(
-            host, sorted({item["irq"] for item in attempted})
-        )
+    if errors and (attempted or irqbalance_attempted):
+        # Fail closed: undo what this call actually changed. Affinity writes
+        # are undone from the capture; the live mask is re-checked first, so
+        # vectors whose mask matches neither the captured pre-change mask nor
+        # this call's recorded pin are reported and left untouched. An
+        # irqbalance mutation that happened before the affinity loop is
+        # reconciled too (or reported, for modes the tool will not rewrite).
+        if attempted:
+            rollback = await _restore_irq_capture(
+                host, sorted({item["irq"] for item in attempted})
+            )
+        else:
+            rollback = {
+                "capture": None,
+                "restored": [],
+                "already_restored": [],
+                "drifted": [],
+                "skipped_no_capture": [],
+                "errors": [],
+            }
+        if rollback.get("capture_warning"):
+            warnings.append(rollback["capture_warning"])
         for entry in rollback["errors"]:
             # Remote script reports per-vector dicts; transport failures come
             # through as plain strings.
@@ -5745,42 +6054,21 @@ async def _pin_irq_one(
                 "matches neither the captured pre-change mask nor this call's "
                 "pin; left untouched"
             )
-        our_irqs = sorted({item["irq"] for item in attempted})
-        if irqbalance_mode == "ban_irq" and ib_result.get("status") == "banned":
-            if pre_bans:
-                restore = await _ssh.run(
-                    host,
-                    _irqbalance_socket_command(pre_bans, replace=True),
-                    timeout=420,
-                )
-                if restore.exit_code:
-                    rollback["irq_bans"] = (
-                        "could not restore the pre-change IRQ ban set "
-                        f"{pre_bans}: {_irqbalance_diagnostic(restore.stderr or restore.stdout)}"
-                    )
-                    warnings.append(rollback["irq_bans"])
-                else:
-                    rollback["irq_bans"] = (
-                        f"IRQ bans restored to pre-change set {pre_bans}"
-                    )
-                    applied.append(rollback["irq_bans"])
-            elif pre_bans is None:
-                rollback["irq_bans"] = (
-                    f"could not determine the pre-change IRQ ban set before "
-                    f"this pin (daemon busy, inactive, or unreadable), so "
-                    f"IRQs {our_irqs} remain banned; inspect the daemon's "
-                    "ban list and restore it manually."
-                )
-                warnings.append(rollback["irq_bans"])
+        our_irqs = sorted({int(i) for i in irq_numbers})
+        if irqbalance_mode == "ban_irq" and ib_result.get("status") in (
+            "banned",
+            "error",
+        ):
+            # A ban may land even when the call fails afterwards (or before
+            # the SSH layer reports); reconcile against the live set, never
+            # against an assumption.
+            ban = await _restore_irq_bans(host, pre_bans, our_irqs)
+            rollback["irq_bans"] = ban["message"]
+            rollback["irq_bans_action"] = ban["action"]
+            if ban["action"] == "restored":
+                applied.append(ban["message"])
             else:
-                rollback["irq_bans"] = (
-                    f"pre-change IRQ ban set was empty, so IRQs {our_irqs} "
-                    "remain banned: runtime IRQ bans cannot be removed through "
-                    "the socket without replacing this host's ban policy. "
-                    "Remove them manually ('settings ban irqs' replaces the "
-                    "whole set) or unban every IRQ this pin added."
-                )
-                warnings.append(rollback["irq_bans"])
+                warnings.append(ban["message"])
         elif irqbalance_mode == "ban_cpu":
             rollback["irqbalance"] = {
                 "action": "not_reverted",
@@ -6044,13 +6332,15 @@ async def pin_irq(
     - neither: auto-detects the device's own local NUMA node and
       round-robins across its CPUs.
 
-    Before the first write this call snapshots the pre-change affinity of
-    every targeted vector into /run/agentic-perf/irq-affinity-capture.json
+    Before the first write this call publishes an atomic snapshot of every
+    targeted vector's pre-change affinity AND the pin this call intends
+    (pinned_cpus) into /run/agentic-perf/irq-affinity-capture.json
     (mode 0600), so a later reset_irq_pinning can restore exactly this pin
     instead of writing default masks. If the snapshot cannot be published the
     pin aborts before mutating anything. If this pin then fails partway, it
-    rolls back this call's affinity writes using the capture and reports what
-    it did (and what it could not) under `rollback`.
+    rolls back this call's affinity writes using the capture and reconciles
+    the irqbalance ban against the live daemon state (three-way check), and
+    reports what it did (and what it could not) under `rollback`.
 
     With an explicit `cpus` list the applied CPU set must equal the requested
     set. The writable `smp_affinity_list` mask is the enforced contract: the
@@ -6062,9 +6352,9 @@ async def pin_irq(
     it is listed in `warnings` without changing status. An inactive irqbalance
     is reported as `not_running`, not as an error.
 
-    irqbalance_mode: 'ban_irq' (default) adds the pinned IRQs to
-    IRQBALANCE_BANNED_INTERRUPTS so irqbalance keeps running for other IRQs
-    but won't touch these; 'ban_cpu' adds all CPUs used by this pin to
+    irqbalance_mode: 'ban_irq' (default) bans the pinned IRQs at runtime through the
+    irqbalance socket ('settings ban irqs ...') without touching the config file, so
+    irqbalance keeps running for other IRQs but won't touch these; 'ban_cpu' adds all CPUs used by this pin to
     IRQBALANCE_BANNED_CPULIST and the active daemon via settings cpus; 'disable' masks and stops irqbalance entirely.
     Standalone tune_hosts mode 'enable' starts irqbalance and enables it at boot.
     Use reset_irq_pinning to undo a previous pin."""
@@ -6152,6 +6442,8 @@ async def _reset_irq_pinning_one(
     # Scoped, capture-driven affinity restore. Nothing outside the selected
     # vectors is read or written, and irqbalance is never signalled here.
     restore = await _restore_irq_capture(host, irq_numbers)
+    if restore.get("capture_warning"):
+        warnings.append(restore["capture_warning"])
     errors.extend(restore["errors"])
     for entry in restore["restored"]:
         effective_text = entry.get("effective_affinity_list") or "unknown"
@@ -6276,7 +6568,7 @@ async def reset_irq_pinning(
     release_irqbalance_bans=true additionally performs the legacy host-wide
     release: every IRQBALANCE_* entry is removed from /etc/sysconfig/irqbalance
     (destroying operator-maintained arguments such as IRQBALANCE_ARGS),
-    irqbalance is unmasked, enabled and restarted, and any pending IRQ-restore
+    irqbalance is unmasked and restarted, and any pending IRQ-restore
     snapshot is discarded. Pass cpus with it to remove only those CPUs from
     IRQBALANCE_BANNED_CPULIST instead (partial reset; still restarts
     irqbalance and preserves runtime IRQ bans). This flag exists for
