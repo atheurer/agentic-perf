@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -13,6 +15,7 @@ from typing import get_type_hints
 import pytest
 
 from agents.ethtool import encode_cpu_mask, parse_ethtool_coalesce, parse_tc_qdisc
+from agents.provisioning import server
 from agents.provisioning.server import (
     _awk_regex_escape,
     _banned_cpu_mask,
@@ -21,6 +24,8 @@ from agents.provisioning.server import (
     _effective_cpu_mask,
     _format_cpu_bitmap,
     _free_mq_handle,
+    _irq_capture_command,
+    _irq_capture_restore_command,
     _irqbalance_cpu_command,
     _irqbalance_socket_command,
     _parse_cpu_bitmap,
@@ -81,6 +86,17 @@ CPU_TOPOLOGY_READS = (
 )
 
 
+PRECHANGE_CAPTURE_CMD = "agentic_perf_prechange_capture=1"
+IRQ_CAPTURE_FILE = "/run/agentic-perf/irq-affinity-capture.json"
+
+
+def _prechange_lines(irqs: list[int], smp: str = "0-255") -> str:
+    return "".join(
+        json.dumps({"capture": "irq", "irq": irq, "smp": smp, "effective": smp}) + "\n"
+        for irq in irqs
+    )
+
+
 def make_handlers(ssh: MockSSHExecutor):
     ssh._results.setdefault("tc qdisc show", SSHResult(stdout="qdisc fq 0: root"))
     for command in CPU_TOPOLOGY_READS:
@@ -89,6 +105,19 @@ def make_handlers(ssh: MockSSHExecutor):
         "/proc/sys/kernel/random/boot_id",
         SSHResult(stdout="11111111-1111-1111-1111-111111111111"),
     )
+    base_run = ssh.run
+
+    async def run(host, command, timeout=300, mutating=None):
+        if PRECHANGE_CAPTURE_CMD in command and not any(
+            PRECHANGE_CAPTURE_CMD in pattern for pattern in ssh._results
+        ):
+            match = re.search(r"for n in ([0-9 ]+)", command)
+            irqs = [int(tok) for tok in match.group(1).split()] if match else []
+            ssh.calls.append({"method": "run", "host": host, "command": command})
+            return SSHResult(stdout=_prechange_lines(irqs))
+        return await base_run(host, command, timeout=timeout, mutating=mutating)
+
+    ssh.run = run  # type: ignore[method-assign]
     return make_provisioning_handlers(ssh)
 
 
@@ -1879,7 +1908,13 @@ def _pin_handlers(tracking_run):
 
     async def run(host, command, timeout=300, mutating=None):
         if command in CPU_TOPOLOGY_READS:
-            return await read_topology(host, command, timeout, mutating=mutating)
+            return await read_topology(
+                host, command, timeout=timeout, mutating=mutating
+            )
+        if PRECHANGE_CAPTURE_CMD in command:
+            match = re.search(r"for n in ([0-9 ]+)", command)
+            irqs = [int(tok) for tok in match.group(1).split()] if match else []
+            return SSHResult(stdout=_prechange_lines(irqs))
         return await tracking_run(host, command, timeout)
 
     ssh.run = run
@@ -2065,7 +2100,9 @@ class TestPinIrq:
         )
         assert result["status"] == "ok"
         affinity_writes = [
-            c for c in commands_run if "smp_affinity_list" in c and "echo" in c
+            c
+            for c in commands_run
+            if c.startswith("echo ") and "smp_affinity_list" in c
         ]
         assert len(affinity_writes) == 1
         assert "echo 2 >" in affinity_writes[0]
@@ -2517,9 +2554,26 @@ class TestPinIrq:
 # ---------------------------------------------------------------------------
 
 
+def _capture_restore_ok(restored=None, already=None, drifted=None, skipped=None):
+    return SSHResult(
+        stdout=json.dumps(
+            {
+                "capture": True,
+                "restored": restored or [],
+                "already_restored": already or [],
+                "drifted": drifted or [],
+                "skipped_no_capture": skipped or [],
+                "errors": [],
+            }
+        )
+    )
+
+
 class TestResetIrqPinning:
     @pytest.mark.asyncio
-    async def test_reset_restores_default_affinity_and_clears_matching_ban(self):
+    async def test_reset_restores_captured_affinity_and_leaves_irqbalance_untouched(
+        self,
+    ):
         commands_run = []
 
         async def tracking_run(
@@ -2528,10 +2582,23 @@ class TestResetIrqPinning:
             commands_run.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n408\n")
-            if "default_smp_affinity" in command:
-                return SSHResult(stdout="ffffffff")
-            if JSON_RESET_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return _capture_restore_ok(
+                    restored=[
+                        {
+                            "irq": 407,
+                            "name": "mlx5_comp0@pci:0000:21:00.0",
+                            "smp_affinity_list": "0-767",
+                            "effective_affinity_list": "0-767",
+                        },
+                        {
+                            "irq": 408,
+                            "name": "mlx5_comp1@pci:0000:21:00.0",
+                            "smp_affinity_list": "0-767",
+                            "effective_affinity_list": "0-767",
+                        },
+                    ]
+                )
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
@@ -2541,14 +2608,188 @@ class TestResetIrqPinning:
             host="10.0.0.1", interface="ens1f0np0"
         )
         assert result["status"] == "ok"
-        assert any("restored to default" in a for a in result["applied"])
-        assert any("unmasked and restarted" in a for a in result["applied"])
-        assert any("All irqbalance CPU bans cleared" in a for a in result["applied"])
-        assert _irqbalance_cpu_command([], clear=True) in commands_run
+        assert any(
+            "affinity restored to captured pre-change mask" in a
+            for a in result["applied"]
+        )
+        assert any("irqbalance left untouched" in a for a in result["applied"])
+        assert result["readback"] == [
+            {
+                "irq": 407,
+                "smp_affinity_list": "0-767",
+                "effective_affinity_list": "0-767",
+            },
+            {
+                "irq": 408,
+                "smp_affinity_list": "0-767",
+                "effective_affinity_list": "0-767",
+            },
+        ]
+        assert not any(
+            "_irqbalance_cpu_command" in c
+            or "settings ban irqs" in c
+            or "settings cpus" in c
+            for c in commands_run
+        )
+        assert not any("default_smp_affinity" in c for c in commands_run)
+        assert not any("/etc/sysconfig/irqbalance" in c for c in commands_run)
+        assert not any("systemctl" in c for c in commands_run)
+        restore_cmd = next(
+            c for c in commands_run if IRQ_CAPTURE_FILE in c and "python3 -c" in c
+        )
+        assert "for irq in (407, 408,)" in restore_cmd
+
+    @pytest.mark.asyncio
+    async def test_reset_without_capture_refuses_and_touches_nothing(self):
+        commands_run = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return SSHResult(stdout=json.dumps({"capture": None}))
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0"
+        )
+        assert result["status"] == "error"
+        assert any(IRQ_CAPTURE_FILE in e for e in result["errors"])
+        assert result["readback"] == []
+        assert not any("systemctl" in c for c in commands_run)
+        assert not any("default_smp_affinity" in c for c in commands_run)
+        assert not any("smp_affinity_list" in c and "echo" in c for c in commands_run)
+
+    @pytest.mark.asyncio
+    async def test_reset_reports_drifted_vectors_and_leaves_them(self):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return _capture_restore_ok(
+                    drifted=[
+                        {
+                            "irq": 407,
+                            "name": "mlx5_comp0@pci:0000:21:00.0",
+                            "current": "200",
+                            "captured_pre": "0-255",
+                            "pinned_cpus": [192],
+                            "effective_affinity_list": "200",
+                        }
+                    ]
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0"
+        )
+        assert result["status"] == "ok"
+        assert result["readback"] == []
+        assert any("407" in w and "left untouched" in w for w in result["warnings"])
+
+    @pytest.mark.asyncio
+    async def test_reset_reports_vectors_without_capture_entries(self):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return _capture_restore_ok(
+                    skipped=[
+                        {
+                            "irq": 407,
+                            "name": None,
+                            "current": "0-767",
+                            "effective_affinity_list": "0-767",
+                        }
+                    ]
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0"
+        )
+        assert result["status"] == "ok"
+        assert any(
+            "407" in w and "no captured pre-change affinity" in w
+            for w in result["warnings"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_reset_errors_on_corrupt_capture(self):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return SSHResult(
+                    stdout="",
+                    exit_code=1,
+                    stderr="corrupt IRQ capture file /run/agentic-perf/irq-affinity-capture.json; refusing to use it",
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0"
+        )
+        assert result["status"] == "error"
+        assert any("corrupt IRQ capture" in e for e in result["errors"])
+        assert result["readback"] == []
+
+    @pytest.mark.asyncio
+    async def test_reset_already_restored_vectors_are_reported(self):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return _capture_restore_ok(
+                    already=[
+                        {
+                            "irq": 407,
+                            "name": "mlx5_comp0@pci:0000:21:00.0",
+                            "smp_affinity_list": "0-255",
+                            "effective_affinity_list": "0-255",
+                        }
+                    ]
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0"
+        )
+        assert result["status"] == "ok"
+        assert any("already at captured" in a for a in result["applied"])
+        assert result["readback"][0]["smp_affinity_list"] == "0-255"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mechanism", ["runtime_override", "config_restart"])
-    async def test_reset_clears_banned_cpus_when_given(self, mechanism: str) -> None:
+    async def test_reset_with_release_clears_banned_cpus_and_restores_affinities(
+        self, mechanism: str
+    ) -> None:
         async def tracking_run(
             host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
         ) -> SSHResult:
@@ -2558,8 +2799,44 @@ class TestResetIrqPinning:
                 return SSHResult(
                     stdout=json.dumps({"mechanism": mechanism, "status": "banned"})
                 )
-            if JSON_RESET_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return _capture_restore_ok(
+                    restored=[
+                        {
+                            "irq": 407,
+                            "name": "mlx5_comp0@pci:0000:21:00.0",
+                            "smp_affinity_list": "0-255",
+                            "effective_affinity_list": "0-255",
+                        }
+                    ]
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1",
+            interface="ens1f0np0",
+            cpus=[2, 3],
+            release_irqbalance_bans=True,
+        )
+        assert result["status"] == "ok"
+        assert result["irqbalance"]["mechanism"] == mechanism
+        assert any("IRQBALANCE_BANNED_CPULIST cleared" in a for a in result["applied"])
+        assert any(
+            "affinity restored to captured pre-change mask" in a
+            for a in result["applied"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_reset_cpus_without_release_is_rejected_before_any_mutation(self):
+        commands_run = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
@@ -2568,9 +2845,32 @@ class TestResetIrqPinning:
         result = await handlers["reset_irq_pinning"](
             host="10.0.0.1", interface="ens1f0np0", cpus=[2, 3]
         )
+        assert result["status"] == "error"
+        assert any("release_irqbalance_bans" in e for e in result["errors"])
+        assert commands_run == []
+
+    @pytest.mark.asyncio
+    async def test_release_without_capture_still_releases_bans(self):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if command == _irqbalance_cpu_command([], clear=True):
+                return SSHResult(stdout="", exit_code=0)
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return SSHResult(stdout=json.dumps({"capture": None}))
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0", release_irqbalance_bans=True
+        )
         assert result["status"] == "ok"
-        assert result["irqbalance"]["mechanism"] == mechanism
-        assert any("IRQBALANCE_BANNED_CPULIST cleared" in a for a in result["applied"])
+        assert any("unmasked and restarted" in a for a in result["applied"])
+        assert any("All irqbalance CPU bans cleared" in a for a in result["applied"])
 
     @pytest.mark.asyncio
     async def test_reset_requires_device_identifier(self):
@@ -2581,150 +2881,99 @@ class TestResetIrqPinning:
         assert result["readback"] == []
 
     @pytest.mark.asyncio
+    async def test_reset_restores_exactly_the_selected_named_vectors(self):
+        """mlx5_comp[0-3] must restore comp0-3 only; comp10-39 stay untouched."""
+        commands_run = []
+        comp_lines = "".join(
+            f"{501 + i}\tIR-PCI-MSIX-0001:3f:00.0\tmlx5_comp{i}@pci:0001:3f:00.0\n"
+            for i in range(40)
+        )
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if "readlink -f" in command:
+                return SSHResult(stdout="0001:3f:00.0\n")
+            if "awk -v pat=" in command:
+                return SSHResult(stdout=comp_lines)
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return _capture_restore_ok(
+                    restored=[
+                        {
+                            "irq": irq,
+                            "name": f"mlx5_comp{irq - 501}@pci:0001:3f:00.0",
+                            "smp_affinity_list": "0-63",
+                            "effective_affinity_list": "0-63",
+                        }
+                        for irq in (501, 502, 503, 504)
+                    ]
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="eno16695np0", name_pattern="mlx5_comp[0-3]"
+        )
+        assert result["status"] == "ok"
+        assert result["irq_numbers"] == [501, 502, 503, 504]
+        restore_cmd = next(
+            c for c in commands_run if IRQ_CAPTURE_FILE in c and "python3 -c" in c
+        )
+        assert "for irq in (501, 502, 503, 504,)" in restore_cmd
+
+    @pytest.mark.asyncio
     async def test_reset_accepts_name_pattern_alone(self):
         async def tracking_run(
             host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
         ) -> SSHResult:
             if "awk" in command:
                 return SSHResult(stdout=IRQ_NAME_LINES)
-            if "default_smp_affinity" in command:
-                return SSHResult(stdout="ffffffff")
-            if JSON_RESET_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return _capture_restore_ok(
+                    restored=[
+                        {
+                            "irq": 1473,
+                            "name": "mlx5_comp0@pci:0001:3f:00.0",
+                            "smp_affinity_list": "0-255",
+                            "effective_affinity_list": "0-255",
+                        }
+                    ]
+                )
             return SSHResult(stdout="", exit_code=0)
 
         ssh = MockSSHExecutor()
         ssh.run = tracking_run  # type: ignore[method-assign]
         handlers = make_handlers(ssh)
         result = await handlers["reset_irq_pinning"](
-            host="10.0.0.1", name_pattern="mlx5_comp0@"
+            host="10.0.0.1", name_pattern="mlx5_comp0"
         )
         assert result["status"] == "ok"
         assert not any("Must provide" in e for e in result["errors"])
-        assert any("restored to default" in a for a in result["applied"])
+        assert any("affinity restored" in a for a in result["applied"])
 
     @pytest.mark.asyncio
     async def test_reset_reports_readback_masks(self):
-        commands = []
+        commands_run = []
 
         async def tracking_run(
             host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
         ) -> SSHResult:
-            commands.append(command)
+            commands_run.append(command)
             if "msi_irqs" in command:
                 return SSHResult(stdout="407\n")
-            if "default_smp_affinity" in command:
-                return SSHResult(stdout="ffffffff")
-            if JSON_RESET_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_reset_affinity_readback("ff", "0-767"))
-            return SSHResult(stdout="", exit_code=0)
-
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
-        result = await handlers["reset_irq_pinning"](
-            host="10.0.0.1", interface="ens1f0np0"
-        )
-        assert result["status"] == "ok"
-        assert result["readback"] == [
-            {
-                "irq": 407,
-                "smp_affinity": "ff",
-                "effective_affinity_list": "0-767",
-            }
-        ]
-        assert any(
-            "readback: smp_affinity='ff', effective_affinity_list='0-767'" in a
-            for a in result["applied"]
-        )
-        readback_cmd = next(
-            command for command in commands if JSON_RESET_AFFINITY_READBACK in command
-        )
-        assert "/proc/irq/407/smp_affinity" in readback_cmd
-        assert "/proc/irq/407/effective_affinity_list" in readback_cmd
-        assert JSON_RESET_AFFINITY_READBACK in readback_cmd
-
-    @pytest.mark.asyncio
-    async def test_reset_allows_missing_effective_readback(self):
-        async def tracking_run(
-            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
-        ) -> SSHResult:
-            if "msi_irqs" in command:
-                return SSHResult(stdout="407\n")
-            if "default_smp_affinity" in command:
-                return SSHResult(stdout="ffffffff")
-            if JSON_RESET_AFFINITY_READBACK in command:
-                return SSHResult(stdout=_reset_affinity_readback("ff", ""))
-            return SSHResult(stdout="", exit_code=0)
-
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
-        result = await handlers["reset_irq_pinning"](
-            host="10.0.0.1", interface="ens1f0np0"
-        )
-        assert result["status"] == "ok"
-        assert result["errors"] == []
-        assert result["readback"] == [
-            {
-                "irq": 407,
-                "smp_affinity": "ff",
-                "effective_affinity_list": None,
-            }
-        ]
-        assert any(
-            "readback: smp_affinity='ff', effective_affinity_list=unknown" in item
-            for item in result["applied"]
-        )
-
-    @pytest.mark.asyncio
-    async def test_reset_errors_on_unparseable_readback(self):
-        async def tracking_run(
-            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
-        ) -> SSHResult:
-            if "msi_irqs" in command:
-                return SSHResult(stdout="407\n")
-            if "default_smp_affinity" in command:
-                return SSHResult(stdout="ffffffff")
-            if JSON_RESET_AFFINITY_READBACK in command:
-                return SSHResult(stdout="not-json")
-            return SSHResult(stdout="", exit_code=0)
-
-        ssh = MockSSHExecutor()
-        ssh.run = tracking_run  # type: ignore[method-assign]
-        handlers = make_handlers(ssh)
-        result = await handlers["reset_irq_pinning"](
-            host="10.0.0.1", interface="ens1f0np0"
-        )
-        assert result["status"] == "error"
-        assert result["readback"] == []
-        assert any(
-            "affinity readback failed for IRQ 407" in e for e in result["errors"]
-        )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("smp_affinity", "effective_affinity_list", "error_fragment"),
-        [
-            ("not-hex", "0-767", "unparseable smp_affinity mask"),
-            ("ff", "not-a-cpulist", "unparseable effective_affinity_list"),
-        ],
-    )
-    async def test_reset_errors_on_invalid_readback_format(
-        self, smp_affinity, effective_affinity_list, error_fragment
-    ):
-        async def tracking_run(
-            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
-        ) -> SSHResult:
-            if "msi_irqs" in command:
-                return SSHResult(stdout="407\n")
-            if "default_smp_affinity" in command:
-                return SSHResult(stdout="ffffffff")
-            if JSON_RESET_AFFINITY_READBACK in command:
-                return SSHResult(
-                    stdout=_reset_affinity_readback(
-                        smp_affinity, effective_affinity_list
-                    )
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return _capture_restore_ok(
+                    restored=[
+                        {
+                            "irq": 407,
+                            "name": "mlx5_comp0@pci:0000:21:00.0",
+                            "smp_affinity_list": "0-767",
+                            "effective_affinity_list": "0-767",
+                        }
+                    ]
                 )
             return SSHResult(stdout="", exit_code=0)
 
@@ -2734,9 +2983,52 @@ class TestResetIrqPinning:
         result = await handlers["reset_irq_pinning"](
             host="10.0.0.1", interface="ens1f0np0"
         )
+        assert result["status"] == "ok"
+        assert result["readback"] == [
+            {
+                "irq": 407,
+                "smp_affinity_list": "0-767",
+                "effective_affinity_list": "0-767",
+            }
+        ]
+        restore_cmd = next(
+            c for c in commands_run if IRQ_CAPTURE_FILE in c and "python3 -c" in c
+        )
+        assert "smp_affinity_list" in restore_cmd
+
+    @pytest.mark.asyncio
+    async def test_reset_surfaces_capture_errors_as_errors(self):
+        restarted = _capture_restore_ok()
+        restarted = SSHResult(
+            stdout=json.dumps(
+                {
+                    "capture": True,
+                    "restored": [],
+                    "already_restored": [],
+                    "drifted": [],
+                    "skipped_no_capture": [],
+                    "errors": ["cannot read current affinity for IRQ 407: boom"],
+                }
+            )
+        )
+
+        async def tracking_run_with_errors(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            if "msi_irqs" in command:
+                return SSHResult(stdout="407\n")
+            if IRQ_CAPTURE_FILE in command and "python3 -c" in command:
+                return restarted
+            return SSHResult(stdout="", exit_code=0)
+
+        ssh = MockSSHExecutor()
+        ssh.run = tracking_run_with_errors  # type: ignore[method-assign]
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](
+            host="10.0.0.1", interface="ens1f0np0"
+        )
         assert result["status"] == "error"
-        assert result["readback"] == []
-        assert any(error_fragment in e for e in result["errors"])
+        assert any("boom" in e for e in result["errors"])
 
     @pytest.mark.asyncio
     async def test_reset_no_irqs_found_returns_error(self):
@@ -3330,7 +3622,7 @@ class TestGetIrqAffinity:
         result = await handlers["get_irq_affinity"](
             host="10.0.0.1",
             interface="eno16695np0",
-            name_pattern="mlx5_comp0@",
+            name_pattern="mlx5_comp0",
         )
         assert result["count"] == 1
         assert result["vectors"][0]["name"] == "mlx5_comp0@pci:0001:3f:00.0"
@@ -3378,7 +3670,7 @@ class TestGetIrqAffinity:
         result = await handlers["get_irq_affinity"](
             host="10.0.0.1",
             interface="eno16695np0",
-            name_pattern="mlx5_comp0@",
+            name_pattern="mlx5_comp0",
         )
         assert result["count"] == 1
         awk_cmd = next(c["command"] for c in ssh.calls if "awk -v pat=" in c["command"])
@@ -3396,7 +3688,7 @@ class TestGetIrqAffinity:
         )
         handlers = make_handlers(ssh)
         result = await handlers["get_irq_affinity"](
-            host="10.0.0.1", name_pattern="mlx5_comp0@"
+            host="10.0.0.1", name_pattern="mlx5_comp0"
         )
         assert result["count"] == 1
         awk_cmd = next(c["command"] for c in ssh.calls if "awk " in c["command"])
@@ -4205,7 +4497,7 @@ class TestVerifyExtended:
         result = await handlers["verify_host_tuning"](
             host="10.0.0.1",
             interface="eno16695np0",
-            expected={"irq_name_pattern": "mlx5_comp0@", "irq_cpus": [193]},
+            expected={"irq_name_pattern": "mlx5_comp0", "irq_cpus": [193]},
         )
         assert result["checks"]["irq"]["irq_numbers"] == [1473]
         assert result["checks"]["irq"]["excluded_vectors"] == [
@@ -6335,7 +6627,7 @@ async def test_numa_cpu_ban_covers_full_name_scoped_contract(
                 "host": host,
                 "interface": "eno1",
                 "irq_numa_node": 0,
-                "irq_name_pattern": "mlx5_comp0@",
+                "irq_name_pattern": "mlx5_comp0",
                 "irqbalance_mode": "ban_cpu",
             }
         ]
@@ -6422,7 +6714,7 @@ def rpc(sock, message):
 
 @pytest.mark.parametrize(
     "selector",
-    [{"pin_irq": True}, {"irq_numa_node": 0}, {"irq_name_pattern": "mlx5_comp0@"}],
+    [{"pin_irq": True}, {"irq_numa_node": 0}, {"irq_name_pattern": "mlx5_comp0"}],
 )
 async def test_auto_cpu_ban_covers_four_cpu_node_with_one_irq(
     selector: dict, tuning_ticket
@@ -6691,7 +6983,7 @@ def test_pending_snapshot_guards_preserve_bans(local_irqbalance, action: str) ->
     }[action]
     result = run(command)
     assert result.returncode and "IRQ ban restoration pending" in result.stderr
-    assert "reset_irq_pinning without cpus" in result.stderr
+    assert "release_irqbalance_bans=true" in result.stderr
     assert snapshot.read_text() == '["42"]'
     assert config.read_text() == "IRQBALANCE_BANNED_CPULIST=2\n"
     assert not (config.parent / "ctl.log").exists()
@@ -6710,7 +7002,7 @@ def test_corrupt_snapshot_names_recovery_without_mutation(
     result = run(_irqbalance_cpu_command([2]))
     assert result.returncode and str(snapshot) in result.stderr
     assert (
-        "reset_irq_pinning without cpus" in result.stderr
+        "release_irqbalance_bans=true" in result.stderr
         and "Traceback" not in result.stderr
     )
     assert snapshot.read_text() == data and not config.exists()
@@ -6954,7 +7246,9 @@ async def test_cpu_ban_preflight_failure_skips_affinity_writes() -> None:
         host="10.0.0.1", irqs=[42], cpus=[64], irqbalance_mode="ban_cpu"
     )
     assert result["status"] == "error" and result["applied_cpus"] == []
-    assert [call["command"] for call in ssh.calls] == [*CPU_TOPOLOGY_READS, command]
+    commands = [call["command"] for call in ssh.calls]
+    assert command in commands
+    assert not any(c.startswith("echo ") and "smp_affinity_list" in c for c in commands)
 
 
 @pytest.mark.parametrize("mode", ["ban_irq", "ban_cpu", "disable"])
@@ -6972,14 +7266,15 @@ async def test_pin_rejects_unavailable_cpu_before_mutation(
             CPU_TOPOLOGY_READS[1]: SSHResult(stdout="0-3,8-10"),
         }
     )
-    ssh.run = AsyncMock(wraps=ssh.run)
+    mock_run = AsyncMock(wraps=ssh.run)
+    ssh.run = mock_run
     result = await make_handlers(ssh)["pin_irq"](
         host="10.0.0.1", irqs=[42, 43], cpus=[cpu], irqbalance_mode=mode
     )
     assert result["status"] == "error" and result["applied_cpus"] == []
     assert any(reason in error for error in result["errors"])
     assert [call["command"] for call in ssh.calls] == list(CPU_TOPOLOGY_READS)
-    assert all(call.kwargs["mutating"] is False for call in ssh.run.await_args_list)
+    assert all(call.kwargs["mutating"] is False for call in mock_run.await_args_list)
 
 
 async def test_pin_rejects_offline_member_of_resolved_node() -> None:
@@ -7024,7 +7319,8 @@ async def test_bulk_xps_rejects_impossible_cpu_before_any_mutation(
     from unittest.mock import AsyncMock
 
     ssh = MockSSHExecutor(results={CPU_TOPOLOGY_READS[0]: SSHResult(stdout="0-3,8-11")})
-    ssh.run = AsyncMock(wraps=ssh.run)
+    mock_run = AsyncMock(wraps=ssh.run)
+    ssh.run = mock_run
     result = await make_handlers(ssh)["tune_hosts"](
         targets=[
             {"host": "10.0.0.1", "interface": "eno1", "channels": 2},
@@ -7032,7 +7328,7 @@ async def test_bulk_xps_rejects_impossible_cpu_before_any_mutation(
         ]
     )
     assert [call["command"] for call in ssh.calls] == [CPU_TOPOLOGY_READS[0]]
-    assert ssh.run.await_args.kwargs["mutating"] is False
+    assert mock_run.await_args.kwargs["mutating"] is False
     assert result.is_error and "CPUs [5] are not possible" in result.content[0].text
 
 
@@ -7218,7 +7514,8 @@ async def test_verification_reads_are_classified_read_only(mode: str) -> None:
             ),
         }
     )
-    ssh.run = AsyncMock(wraps=ssh.run)
+    mock_run = AsyncMock(wraps=ssh.run)
+    ssh.run = mock_run
     handlers = make_handlers(ssh)
     await handlers["verify_host_tuning"](
         host="10.0.0.1",
@@ -7235,13 +7532,15 @@ async def test_verification_reads_are_classified_read_only(mode: str) -> None:
             "flow_steering_rules": [],
         },
     )
-    assert all(call.kwargs.get("mutating") is False for call in ssh.run.await_args_list)
-    ssh.run.reset_mock()
+    assert all(
+        call.kwargs.get("mutating") is False for call in mock_run.await_args_list
+    )
+    mock_run.reset_mock()
     await handlers["pin_irq"](
         host="10.0.0.1", irqs=[42], cpus=[2], irqbalance_mode=mode
     )
     assert any(
-        call.kwargs.get("mutating") is not False for call in ssh.run.await_args_list
+        call.kwargs.get("mutating") is not False for call in mock_run.await_args_list
     )
 
 
@@ -7274,3 +7573,994 @@ async def test_malformed_irqbalance_config_has_bounded_tool_diagnostic(
     error = next(e for e in result["errors"] if "irqbalance ban_cpu failed" in e)
     assert len(error) <= 530 and "IRQBALANCE_BANNED_CPULIST" in error
     assert "Traceback" not in error and "YWFh" not in error
+
+
+# ---------------------------------------------------------------------------
+# issue #1624 — exact vector-name matching and the pre-change capture
+# ---------------------------------------------------------------------------
+
+IRQ_COMP0_TO_39 = "".join(
+    f"{501 + i}\tIR-PCI-MSIX-0001:3f:00.0\tmlx5_comp{i}@pci:0001:3f:00.0\n"
+    for i in range(40)
+)
+
+
+class TestNamePatternExactMatch:
+    """mlx5_comp[0-3] selected comp10-39 before issue #1624 was fixed."""
+
+    @pytest.mark.parametrize(
+        ("pattern", "expected"),
+        [
+            ("mlx5_comp0", {0}),
+            ("mlx5_comp[0-3]", {0, 1, 2, 3}),
+            ("mlx5_comp[0-9]+", set(range(40))),
+            ("mlx5_comp1[0-9]", set(range(10, 20))),
+            ("mlx5_comp", set()),
+            ("mlx5_comp0@pci:0001:3f:00.0", {0}),
+        ],
+    )
+    def test_exact_vector_name_semantics(self, pattern, expected):
+        matcher = re.compile(pattern)
+        names = [f"mlx5_comp{i}@pci:0001:3f:00.0" for i in range(40)]
+        selected = {
+            int(re.sub(r"\D", "", name.split("@", 1)[0].replace("mlx5_comp", "")) or 0)
+            for name in names
+            if server._name_pattern_matches(matcher, name)
+        }
+        assert selected == expected
+
+    @pytest.mark.asyncio
+    async def test_pin_irq_name_pattern_selects_exactly_comp0_to_3(self):
+        commands_run = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if "readlink -f" in command:
+                return SSHResult(stdout="0001:3f:00.0\n")
+            if "awk -v pat=" in command:
+                return SSHResult(stdout=IRQ_COMP0_TO_39)
+            if JSON_IRQ_AFFINITY_READBACK in command:
+                return SSHResult(stdout=_affinity_readback("192"))
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1",
+            interface="eno16695np0",
+            name_pattern="mlx5_comp[0-3]",
+            cpus=[192],
+        )
+        assert result["status"] == "ok"
+        assert result["irq_numbers"] == [501, 502, 503, 504]
+        assert set(result["irq_names"]) == {"501", "502", "503", "504"}
+        writes = [
+            c
+            for c in commands_run
+            if c.startswith("echo ") and "smp_affinity_list" in c
+        ]
+        assert writes == [
+            f"echo 192 > /proc/irq/{irq}/smp_affinity_list 2>&1"
+            for irq in (501, 502, 503, 504)
+        ]
+        # Comp4+ and comp10+ IRQs are never touched.
+        assert not any("/proc/irq/505/" in c or "/proc/irq/510/" in c for c in writes)
+
+
+class TestPinIrqPrechangeCapture:
+    @pytest.mark.asyncio
+    async def test_capture_is_published_before_any_mutation(self):
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="42\n"),
+                "smp_affinity_list": SSHResult(stdout=_affinity_readback("192")),
+                "base64": SSHResult(stdout="42"),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "ok"
+        commands_run = [call["command"] for call in ssh.calls]
+        prechange_idx = next(
+            i for i, c in enumerate(commands_run) if PRECHANGE_CAPTURE_CMD in c
+        )
+        publish_idx = next(
+            i for i, c in enumerate(commands_run) if IRQ_CAPTURE_FILE in c
+        )
+        first_echo = next(
+            i
+            for i, c in enumerate(commands_run)
+            if c.startswith("echo ") and "smp_affinity_list" in c
+        )
+        assert prechange_idx < publish_idx < first_echo
+        assert result["capture"]["published"] is True
+
+    @pytest.mark.asyncio
+    async def test_capture_failure_aborts_before_any_mutation(self):
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="42\n"),
+                PRECHANGE_CAPTURE_CMD: SSHResult(stdout=_prechange_lines([42])),
+                IRQ_CAPTURE_FILE: SSHResult(
+                    stdout="",
+                    exit_code=1,
+                    stderr="cannot read IRQ capture /run/agentic-perf/irq-affinity-capture.json: boom",
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert any("cannot publish IRQ affinity capture" in e for e in result["errors"])
+        commands = [call["command"] for call in ssh.calls]
+        assert not any(c.startswith("echo ") for c in commands)
+        assert not any("settings ban irqs" in c for c in commands)
+        assert not any("systemctl" in c for c in commands)
+
+    @pytest.mark.asyncio
+    async def test_pre_read_failure_aborts_before_any_mutation(self):
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="42\n"),
+                PRECHANGE_CAPTURE_CMD: SSHResult(stdout="ok"),  # unparseable
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert any("cannot read current affinity" in e for e in result["errors"])
+        commands = [call["command"] for call in ssh.calls]
+        assert not any(c.startswith("echo ") for c in commands)
+        assert not any("settings ban irqs" in c for c in commands)
+
+    @pytest.mark.asyncio
+    async def test_failed_pin_rolls_back_this_calls_affinity_writes(self):
+        commands_run = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n43\n")
+            if (
+                command.startswith("echo ")
+                and "/proc/irq/43/smp_affinity_list" in command
+            ):
+                return SSHResult(stdout="permission denied", exit_code=1)
+            if JSON_IRQ_AFFINITY_READBACK in command:
+                return SSHResult(stdout=_affinity_readback("192"))
+            if IRQ_CAPTURE_FILE in command and "for irq in (42, 43,)" in command:
+                return _capture_restore_ok(
+                    restored=[
+                        {
+                            "irq": 42,
+                            "name": None,
+                            "smp_affinity_list": "0-255",
+                            "effective_affinity_list": "0-255",
+                        },
+                    ],
+                    skipped=[
+                        {
+                            "irq": 43,
+                            "name": None,
+                            "current": "200",
+                            "effective_affinity_list": "200",
+                        },
+                    ],
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42, 43], cpus=[192])
+        assert result["status"] == "error"
+        rollback = result["rollback"]
+        assert [entry["irq"] for entry in rollback["restored"]] == [42]
+        assert [entry["irq"] for entry in rollback["skipped_no_capture"]] == [43]
+        assert any(
+            "rollback: restored pre-change affinity for IRQ(s) [42]" in a
+            for a in result["applied"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_failed_pin_restores_pre_change_ban_irqs(self):
+        commands_run = []
+
+        setup_calls = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if command == _irqbalance_socket_command(setup=True):
+                setup_calls.append(command)
+                if len(setup_calls) == 1:
+                    # pre-change read: only IRQ 461 is banned
+                    return SSHResult(stdout="SLEEP 10 IRQ 461 BANNED 0")
+                if len(setup_calls) == 2:
+                    # rollback live check: our ban landed on top of the pre-set
+                    return SSHResult(stdout="SLEEP 10 IRQ 461 IRQ 42 BANNED 0")
+                # post-replace verification: pre-change set restored
+                return SSHResult(stdout="SLEEP 10 IRQ 461 BANNED 0")
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n")
+            if command == _irqbalance_socket_command([42]):
+                return SSHResult(stdout="461 42")
+            if JSON_IRQ_AFFINITY_READBACK in command:
+                return SSHResult(stdout="not-json")
+            if IRQ_CAPTURE_FILE in command and "for irq in (42,)" in command:
+                return _capture_restore_ok(
+                    restored=[
+                        {
+                            "irq": 42,
+                            "name": None,
+                            "smp_affinity_list": "0-255",
+                            "effective_affinity_list": "0-255",
+                        },
+                    ]
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert (
+            result["rollback"]["irq_bans"]
+            == "IRQ bans restored to pre-change set [461]"
+        )
+        assert _irqbalance_socket_command([461], replace=True) in commands_run
+        assert len(setup_calls) == 3  # pre-read, live check, post-replace verify
+
+    @pytest.mark.asyncio
+    async def test_failed_pin_with_empty_pre_ban_set_reports_bans_kept(self):
+        commands_run = []
+        setup_calls = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if command == _irqbalance_socket_command(setup=True):
+                setup_calls.append(command)
+                if len(setup_calls) == 1:
+                    # pre-change read: daemon live, no IRQs banned
+                    return SSHResult(stdout="SLEEP 10 BANNED 0")
+                # rollback live check: our ban landed
+                return SSHResult(stdout="SLEEP 10 IRQ 42 BANNED 0")
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n")
+            if command == _irqbalance_socket_command([42]):
+                return SSHResult(stdout="42")
+            if JSON_IRQ_AFFINITY_READBACK in command:
+                return SSHResult(stdout="not-json")
+            if IRQ_CAPTURE_FILE in command and "for irq in (42,)" in command:
+                return _capture_restore_ok(
+                    restored=[
+                        {
+                            "irq": 42,
+                            "name": None,
+                            "smp_affinity_list": "0-255",
+                            "effective_affinity_list": "0-255",
+                        },
+                    ]
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert "pre-change IRQ ban set was empty" in result["rollback"]["irq_bans"]
+        # the empty pre-change set cannot be restored through the socket:
+        # pre-read plus live check only, no replace, no post-replace verify
+        assert len(setup_calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_ban_irq_failure_restores_landed_ban(self):
+        """ban_irq reports failure, but the ban landed before the error: the
+        rollback must detect the live set and restore the pre-change set."""
+        commands_run = []
+        setup_calls = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if command == _irqbalance_socket_command(setup=True):
+                setup_calls.append(command)
+                if len(setup_calls) == 1:
+                    return SSHResult(stdout="SLEEP 10 IRQ 461 BANNED 0")
+                if len(setup_calls) == 2:
+                    # live check: our ban landed despite the error
+                    return SSHResult(stdout="SLEEP 10 IRQ 461 IRQ 42 BANNED 0")
+                # post-replace verification
+                return SSHResult(stdout="SLEEP 10 IRQ 461 BANNED 0")
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n")
+            if command == _irqbalance_socket_command([42]):
+                # the socket command ran, then SSH blew up before reporting
+                return SSHResult(stdout="", exit_code=1, stderr="connection lost")
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert result["rollback"]["irq_bans_action"] == "restored"
+        assert _irqbalance_socket_command([461], replace=True) in commands_run
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_ban_irq_failure_never_landed(self):
+        commands_run = []
+        setup_calls = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if command == _irqbalance_socket_command(setup=True):
+                setup_calls.append(command)
+                return SSHResult(stdout="SLEEP 10 IRQ 461 BANNED 0")
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n")
+            if command == _irqbalance_socket_command([42]):
+                return SSHResult(stdout="", exit_code=1, stderr="connection lost")
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert result["rollback"]["irq_bans_action"] == "never_landed"
+        assert _irqbalance_socket_command([461], replace=True) not in commands_run
+        assert len(setup_calls) == 2  # pre-read plus live check only
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_ban_irq_failure_refuses_external_change(self):
+        commands_run = []
+        setup_calls = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if command == _irqbalance_socket_command(setup=True):
+                setup_calls.append(command)
+                if len(setup_calls) == 1:
+                    return SSHResult(stdout="SLEEP 10 IRQ 461 BANNED 0")
+                return SSHResult(stdout="SLEEP 10 IRQ 461 IRQ 42 IRQ 999 BANNED 0")
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n")
+            if command == _irqbalance_socket_command([42]):
+                return SSHResult(stdout="", exit_code=1, stderr="connection lost")
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert result["rollback"]["irq_bans_action"] == "refused"
+        assert (
+            "refusing to replace the live IRQ ban set" in result["rollback"]["irq_bans"]
+        )
+        assert _irqbalance_socket_command([461], replace=True) not in commands_run
+
+    @pytest.mark.asyncio
+    async def test_ban_cpu_failure_reports_not_reverted_without_affinity_writes(self):
+        """A ban_cpu mutation that fails before the affinity loop still produces
+        a rollback report; the affinity capture is not consumed."""
+        commands_run = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n")
+            if command == "cat /etc/sysconfig/irqbalance 2>/dev/null":
+                return SSHResult(stdout='IRQBALANCE_BANNED_CPULIST="2,3"\n')
+            if command == _irqbalance_cpu_command([192]):
+                # config rewritten, then the daemon restart failed
+                return SSHResult(stdout="", exit_code=1, stderr="restart failed")
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1", irqs=[42], cpus=[192], irqbalance_mode="ban_cpu"
+        )
+        assert result["status"] == "error"
+        rollback = result["rollback"]
+        assert rollback["irqbalance"]["action"] == "not_reverted"
+        assert rollback["irqbalance"]["pre_configured_cpus"] == [2, 3]
+        assert rollback["restored"] == []
+        assert not any(c.startswith("echo ") for c in commands_run)
+
+    @pytest.mark.asyncio
+    async def test_disable_failure_reports_not_reverted_without_affinity_writes(self):
+        commands_run = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n")
+            if (
+                command
+                == "systemctl is-enabled irqbalance; systemctl is-active irqbalance"
+            ):
+                return SSHResult(stdout="enabled\nactive\n")
+            if command == "systemctl mask irqbalance && systemctl stop irqbalance 2>&1":
+                return SSHResult(stdout="", exit_code=1, stderr="stop failed")
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1", irqs=[42], cpus=[192], irqbalance_mode="disable"
+        )
+        assert result["status"] == "error"
+        rollback = result["rollback"]
+        assert rollback["irqbalance"]["action"] == "not_reverted"
+        assert rollback["irqbalance"]["pre_is_enabled"] == "enabled"
+        assert rollback["irqbalance"]["pre_is_active"] == "active"
+        assert rollback["restored"] == []
+        assert not any(c.startswith("echo ") for c in commands_run)
+
+    @pytest.mark.asyncio
+    async def test_prechange_capture_folds_pinned_cpus_in_pre_phase(self):
+        commands_run = []
+
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            commands_run.append(command)
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n43\n")
+            if command.startswith("echo "):
+                return SSHResult(stdout="")
+            if '"effective"' in command and "/proc/irq/42/" in command:
+                return SSHResult(stdout=_affinity_readback("192"))
+            if '"effective"' in command and "/proc/irq/43/" in command:
+                return SSHResult(stdout=_affinity_readback("193"))
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](
+            host="10.0.0.1", irqs=[42, 43], cpus=[192, 193]
+        )
+        assert result["status"] == "ok"
+        publish = next(c for c in commands_run if IRQ_CAPTURE_FILE in c)
+        script = shlex.split(publish)[2]
+        match = re.search(r"b64decode\('([A-Za-z0-9+/=]+)'\)", script)
+        assert match
+        payload = json.loads(base64.b64decode(match.group(1)))
+        assert payload["phase"] == "pre"
+        assert payload["entries"]["42"]["pinned_cpus"] == [192]
+        assert payload["entries"]["43"]["pinned_cpus"] == [193]
+        assert payload["entries"]["42"]["pre_smp_affinity_list"] == "0-255"
+
+    @pytest.mark.asyncio
+    async def test_unparseable_affinity_mask_aborts_pin(self):
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="42\n"),
+                PRECHANGE_CAPTURE_CMD: SSHResult(
+                    stdout='{"capture":"irq","irq":42,"smp":"not-a-mask","effective":""}\n'
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert any("unparseable affinity list" in e for e in result["errors"])
+        commands = [call["command"] for call in ssh.calls]
+        assert not any(c.startswith("echo ") for c in commands)
+        assert not any(IRQ_CAPTURE_FILE in c for c in commands)
+        assert not any("settings ban irqs" in c for c in commands)
+
+    @pytest.mark.asyncio
+    async def test_pin_rollback_surfaces_capture_warning(self):
+        async def tracking_run(
+            host: str, command: str, timeout: int = 300, *, mutating: bool | None = None
+        ) -> SSHResult:
+            if command == _irqbalance_socket_command(setup=True):
+                return SSHResult(stdout="IRQBALANCE_INACTIVE")
+            if "msi_irqs" in command:
+                return SSHResult(stdout="42\n")
+            if command == _irqbalance_socket_command([42]):
+                return SSHResult(stdout="IRQBALANCE_INACTIVE")
+            if JSON_IRQ_AFFINITY_READBACK in command:
+                return SSHResult(stdout="not-json")
+            if IRQ_CAPTURE_FILE in command and "for irq in (42,)" in command:
+                return SSHResult(
+                    stdout=json.dumps(
+                        {
+                            "capture": True,
+                            "restored": [
+                                {
+                                    "irq": 42,
+                                    "name": None,
+                                    "smp_affinity_list": "0-255",
+                                    "effective_affinity_list": "0-255",
+                                }
+                            ],
+                            "already_restored": [],
+                            "drifted": [],
+                            "skipped_no_capture": [],
+                            "errors": [],
+                            "capture_warning": (
+                                "restored entries could not be removed from "
+                                "capture.json; re-run reset_irq_pinning"
+                            ),
+                        }
+                    )
+                )
+            return SSHResult(stdout="", exit_code=0)
+
+        handlers = _pin_handlers(tracking_run)
+        result = await handlers["pin_irq"](host="10.0.0.1", irqs=[42], cpus=[192])
+        assert result["status"] == "error"
+        assert result["rollback"]["capture_warning"].startswith(
+            "restored entries could not be removed"
+        )
+        assert any(
+            "restored entries could not be removed" in w for w in result["warnings"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_reset_surfaces_capture_warning(self):
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="42\n"),
+                IRQ_CAPTURE_FILE: SSHResult(
+                    stdout=json.dumps(
+                        {
+                            "capture": True,
+                            "restored": [],
+                            "already_restored": [],
+                            "drifted": [],
+                            "skipped_no_capture": [],
+                            "errors": [],
+                            "capture_warning": (
+                                "restored entries could not be removed from "
+                                "capture.json; re-run reset_irq_pinning"
+                            ),
+                        }
+                    )
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](host="10.0.0.1", irqs=[42])
+        assert any(
+            "restored entries could not be removed" in w for w in result["warnings"]
+        )
+
+
+@pytest.fixture
+def local_irq_capture(tmp_path, monkeypatch):
+    """Run the actual capture/restore remote scripts against a fake sysfs."""
+    import subprocess
+
+    from agents.provisioning import server
+
+    capture_dir = tmp_path / "agentic-perf"
+    capture_path = capture_dir / "capture.json"
+    lock_path = tmp_path / "capture.lock"
+    proc_base = tmp_path / "proc"
+    irq_root = proc_base / "irq"
+    for number in range(101, 141):  # comp0..comp39-ish: 40 vectors
+        target = irq_root / str(number)
+        target.mkdir(parents=True)
+        (target / "smp_affinity_list").write_text("0-63")
+        (target / "effective_affinity_list").write_text("0-63")
+
+    monkeypatch.setattr(server, "_IRQ_CAPTURE_PATH", str(capture_path))
+    monkeypatch.setattr(server, "_IRQ_CAPTURE_LOCK", str(lock_path))
+    monkeypatch.setattr(server, "_IRQ_PROC_BASE", str(proc_base))
+
+    def run(command: str):
+        return subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+    return irq_root, run, capture_path
+
+
+def _pre_entries(numbers, pre="0-63"):
+    return {
+        str(n): {
+            "irq": n,
+            "name": f"mlx5_comp{n - 101}@pci:0001:3f:00.0",
+            "pre_smp_affinity_list": pre,
+            "pre_effective_affinity_list": pre,
+            "pinned_cpus": None,
+            "captured_at": 1,
+        }
+        for n in numbers
+    }
+
+
+def test_capture_publish_is_mode_0600_and_first_wins(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    first = run(
+        _irq_capture_command({"phase": "pre", "entries": _pre_entries([101], "0-63")})
+    )
+    assert first.returncode == 0, first.stderr
+    second = run(
+        _irq_capture_command({"phase": "pre", "entries": _pre_entries([101], "192")})
+    )
+    assert second.returncode == 0, second.stderr
+    data = json.loads(capture_path.read_text())
+    assert data["entries"]["101"]["pre_smp_affinity_list"] == "0-63"
+    assert capture_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_capture_pre_phase_folds_pinned_cpus(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    entries = _pre_entries([101], "0-63")
+    for item in entries.values():
+        item["pinned_cpus"] = [192]
+    assert (
+        run(_irq_capture_command({"phase": "pre", "entries": entries})).returncode == 0
+    )
+    data = json.loads(capture_path.read_text())
+    assert data["entries"]["101"]["pinned_cpus"] == [192]
+    assert data["entries"]["101"]["pre_smp_affinity_list"] == "0-63"
+
+
+def test_capture_pre_phase_pinned_cpus_latest_wins(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    first = _pre_entries([101], "0-63")
+    first["101"]["pinned_cpus"] = [192]
+    assert run(_irq_capture_command({"phase": "pre", "entries": first})).returncode == 0
+    # A re-pin to the same CPUs against the same live state is fine: the
+    # captured pre-change mask stays, the recorded pin is refreshed.
+    live = (irq_root / "101" / "smp_affinity_list").read_text()
+    second = _pre_entries([101], live.strip())
+    second["101"]["pinned_cpus"] = [193]
+    result = run(_irq_capture_command({"phase": "pre", "entries": second}))
+    # Pinned changed (193 != 192) but the live mask still equals the captured
+    # pre, so the capture is coherent and must publish.
+    assert result.returncode == 0, result.stderr
+    data = json.loads(capture_path.read_text())
+    assert data["entries"]["101"]["pinned_cpus"] == [193]
+    data = json.loads(capture_path.read_text())
+    assert data["entries"]["101"]["pre_smp_affinity_list"] == "0-63"
+
+
+def test_capture_pre_phase_refuses_changed_pin_and_drifted_live(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    first = _pre_entries([101], "0-63")
+    first["101"]["pinned_cpus"] = [192]
+    assert run(_irq_capture_command({"phase": "pre", "entries": first})).returncode == 0
+    # Live drifted for a reason other than our pin and the requested pin
+    # changed too: the pending capture must not silently clobber this.
+    (irq_root / "101" / "smp_affinity_list").write_text("193")
+    second = _pre_entries([101], "193")
+    second["101"]["pinned_cpus"] = [194]
+    result = run(_irq_capture_command({"phase": "pre", "entries": second}))
+    assert result.returncode != 0
+    assert "differs from the live state" in result.stderr
+    data = json.loads(capture_path.read_text())
+    assert data["entries"]["101"]["pre_smp_affinity_list"] == "0-63"
+    assert data["entries"]["101"]["pinned_cpus"] == [192]
+
+
+def test_capture_pre_phase_refreshes_pre_on_external_drift(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    first = _pre_entries([101], "0-63")
+    first["101"]["pinned_cpus"] = [192]
+    assert run(_irq_capture_command({"phase": "pre", "entries": first})).returncode == 0
+    # Same requested pin as the pending capture, but live drifted for another
+    # reason: capture the observed live state fresh, never the stale mask.
+    (irq_root / "101" / "smp_affinity_list").write_text("7,9")
+    second = _pre_entries([101], "7,9")
+    second["101"]["pinned_cpus"] = [192]
+    second["101"]["pre_effective_affinity_list"] = "7,9"
+    result = run(_irq_capture_command({"phase": "pre", "entries": second}))
+    assert result.returncode == 0, result.stderr
+    data = json.loads(capture_path.read_text())
+    assert data["entries"]["101"]["pre_smp_affinity_list"] == "7,9"
+
+
+def test_capture_pre_phase_validates_entries(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    entries = _pre_entries([101], "not-a-mask")
+    entries["101"]["pinned_cpus"] = [192]
+    result = run(_irq_capture_command({"phase": "pre", "entries": entries}))
+    assert result.returncode != 0
+    assert "invalid capture entry" in result.stderr
+    assert not capture_path.exists()
+
+
+def test_capture_refuses_corrupt_entry_in_file(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    capture_path.parent.mkdir(mode=0o700, exist_ok=True)
+    capture_path.write_text(json.dumps({"version": 1, "entries": {"101": []}}))
+    entries = _pre_entries([101], "0-63")
+    result = run(_irq_capture_command({"phase": "pre", "entries": entries}))
+    assert result.returncode != 0
+    assert "corrupt IRQ capture" in result.stderr
+
+
+def test_capture_refuses_symlink_lock(local_irq_capture, tmp_path):
+    irq_root, run, capture_path = local_irq_capture
+    lock_path = tmp_path / "capture.lock"
+    target = tmp_path / "lock-target"
+    target.write_text("")
+    lock_path.symlink_to(target)
+    entries = _pre_entries([101], "0-63")
+    entries["101"]["pinned_cpus"] = [192]
+    result = run(_irq_capture_command({"phase": "pre", "entries": entries}))
+    assert result.returncode != 0
+    assert "lock" in result.stderr
+    assert not capture_path.exists()
+
+
+def test_capture_refuses_symlink_parent_dir(local_irq_capture, tmp_path, monkeypatch):
+    from agents.provisioning import server
+
+    irq_root, run, capture_path = local_irq_capture
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link = tmp_path / "linkdir"
+    link.symlink_to(elsewhere, target_is_directory=True)
+    monkeypatch.setattr(server, "_IRQ_CAPTURE_PATH", str(link / "capture.json"))
+    monkeypatch.setattr(server, "_IRQ_CAPTURE_LOCK", str(tmp_path / "lock2"))
+    entries = _pre_entries([101], "0-63")
+    result = run(_irq_capture_command({"phase": "pre", "entries": entries}))
+    assert result.returncode != 0
+    assert "symlink" in result.stderr
+    assert not (elsewhere / "capture.json").exists()
+
+
+def test_restore_writes_back_captured_mask_and_consumes_entry(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    assert (
+        run(
+            _irq_capture_command(
+                {"phase": "pre", "entries": _pre_entries([101, 102], "0-63")}
+            )
+        ).returncode
+        == 0
+    )
+    pinned = _pre_entries([101], "0-63")
+    pinned["101"]["pinned_cpus"] = [192]
+    assert (
+        run(_irq_capture_command({"phase": "pre", "entries": pinned})).returncode == 0
+    )
+    (irq_root / "101" / "smp_affinity_list").write_text("192")
+    (irq_root / "102" / "smp_affinity_list").write_text("193")  # never pinned by us
+    result = run(_irq_capture_restore_command([101, 102]))
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert [entry["irq"] for entry in report["restored"]] == [101]
+    assert [entry["irq"] for entry in report["drifted"]] == [102]
+    assert (irq_root / "101" / "smp_affinity_list").read_text() == "0-63"
+    assert (irq_root / "102" / "smp_affinity_list").read_text() == "193"
+    remaining = json.loads(capture_path.read_text())["entries"]
+    assert "101" not in remaining and "102" in remaining
+
+
+def test_restore_already_restored_and_consumes_entry(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    assert (
+        run(
+            _irq_capture_command(
+                {"phase": "pre", "entries": _pre_entries([101], "0-63")}
+            )
+        ).returncode
+        == 0
+    )
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert [entry["irq"] for entry in report["already_restored"]] == [101]
+    assert not capture_path.exists()  # last entry consumed -> file removed
+
+
+def test_restore_skips_vectors_without_capture_entries(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    assert (
+        run(
+            _irq_capture_command(
+                {"phase": "pre", "entries": _pre_entries([101], "0-63")}
+            )
+        ).returncode
+        == 0
+    )
+    result = run(_irq_capture_restore_command([101, 140]))
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert [entry["irq"] for entry in report["skipped_no_capture"]] == [140]
+
+
+def test_restore_refuses_corrupt_capture(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    capture_path.parent.mkdir(mode=0o700, exist_ok=True)
+    capture_path.write_text("broken")
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode != 0
+    assert "corrupt IRQ capture" in result.stderr
+    assert (irq_root / "101" / "smp_affinity_list").read_text() == "0-63"
+
+
+def test_restore_refuses_symlink_capture(local_irq_capture, tmp_path):
+    irq_root, run, capture_path = local_irq_capture
+    capture_path.parent.mkdir(mode=0o700, exist_ok=True)
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text(json.dumps({"version": 1, "entries": {}}))
+    capture_path.symlink_to(elsewhere)
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode != 0
+    assert "symlink" in result.stderr
+
+
+def test_restore_never_touches_unselected_vectors(local_irq_capture):
+    """Host fixture: comp0-39 + unrelated bans and pins, restore only 0-3."""
+    irq_root, run, capture_path = local_irq_capture
+    # Capture comp0-3 (101-104) with 0-63; simulate an outside pin on 140.
+    assert (
+        run(
+            _irq_capture_command(
+                {"phase": "pre", "entries": _pre_entries([101, 102, 103, 104], "0-63")}
+            )
+        ).returncode
+        == 0
+    )
+    pinned = _pre_entries([101, 102, 103, 104], "0-63")
+    for item in pinned.values():
+        item["pinned_cpus"] = [192]
+    assert (
+        run(_irq_capture_command({"phase": "pre", "entries": pinned})).returncode == 0
+    )
+    for n in (101, 102, 103, 104):
+        (irq_root / str(n) / "smp_affinity_list").write_text("192")
+    (irq_root / "140" / "smp_affinity_list").write_text("193")
+    before = {
+        p: (irq_root / p / "smp_affinity_list").read_text()
+        for p in (str(n) for n in range(105, 141))
+    }
+    result = run(_irq_capture_restore_command([101, 102, 103, 104]))
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert sorted(entry["irq"] for entry in report["restored"]) == [101, 102, 103, 104]
+    after = {
+        p: (irq_root / p / "smp_affinity_list").read_text()
+        for p in (str(n) for n in range(105, 141))
+    }
+    assert before == after
+
+
+def test_capture_republish_after_restore_consumes(local_irq_capture):
+    """After a reset consumes the entries and removes the capture, a new pin
+    publishes a fresh capture instead of reusing stale state."""
+    irq_root, run, capture_path = local_irq_capture
+    entries = _pre_entries([101], "0-63")
+    entries["101"]["pinned_cpus"] = [192]
+    assert (
+        run(_irq_capture_command({"phase": "pre", "entries": entries})).returncode == 0
+    )
+    (irq_root / "101" / "smp_affinity_list").write_text("192")
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode == 0, result.stderr
+    assert not capture_path.exists()
+    # The next pin starts from the restored live state.
+    fresh = _pre_entries([101], "0-63")
+    fresh["101"]["pinned_cpus"] = [193]
+    fresh["101"]["captured_at"] = 2
+    result = run(_irq_capture_command({"phase": "pre", "entries": fresh}))
+    assert result.returncode == 0, result.stderr
+    data = json.loads(capture_path.read_text())
+    assert data["entries"]["101"]["pinned_cpus"] == [193]
+    assert data["entries"]["101"]["captured_at"] == 2
+
+
+def test_restore_script_reads_effective_after_write():
+    """The restore report must not describe the pre-write state: both the
+    post-write smp readback and the effective mask read happen after the
+    write lands."""
+    command = _irq_capture_restore_command([101])
+    script = shlex.split(command)[2]
+    write_idx = script.index("smp_path.write_text(pre_raw)")
+    eff_idx = script.index("_read_effective_affinity_list(eff_path)", write_idx)
+    restored_idx = script.index('"smp_affinity_list": check,', write_idx)
+    assert write_idx < eff_idx < restored_idx
+
+
+def test_restore_reports_post_write_effective(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    entries = _pre_entries([101], "0-63")
+    entries["101"]["pinned_cpus"] = [192]
+    assert (
+        run(_irq_capture_command({"phase": "pre", "entries": entries})).returncode == 0
+    )
+    (irq_root / "101" / "smp_affinity_list").write_text("192")
+    (irq_root / "101" / "effective_affinity_list").write_text("0-63")
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    restored = report["restored"][0]
+    # Post-write values, not the pre-change snapshot's stored ones.
+    assert restored["smp_affinity_list"] == "0-63"
+    assert restored["effective_affinity_list"] == "0-63"
+
+
+def test_capture_rejects_bool_version(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    capture_path.parent.mkdir(mode=0o700, exist_ok=True)
+    capture_path.write_text(json.dumps({"version": True, "entries": {}}))
+    entries = _pre_entries([101], "0-63")
+    result = run(_irq_capture_command({"phase": "pre", "entries": entries}))
+    assert result.returncode != 0
+    assert "corrupt IRQ capture" in result.stderr
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode != 0
+    assert "corrupt IRQ capture" in result.stderr
+
+
+def test_capture_rejects_non_ascii_digit_keys(local_irq_capture):
+    irq_root, run, capture_path = local_irq_capture
+    capture_path.parent.mkdir(mode=0o700, exist_ok=True)
+    arabic_one_zero_one = "١٠١"  # Arabic-Indic digits for "101"
+    assert arabic_one_zero_one.isdigit()
+    capture_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entries": {
+                    arabic_one_zero_one: {
+                        "irq": 101,
+                        "name": None,
+                        "pre_smp_affinity_list": "0-63",
+                        "pre_effective_affinity_list": "0-63",
+                        "pinned_cpus": None,
+                        "captured_at": 1,
+                    }
+                },
+            }
+        )
+    )
+    result = run(_irq_capture_restore_command([101]))
+    assert result.returncode != 0
+    assert "corrupt IRQ capture" in result.stderr
+    entries = _pre_entries([101], "0-63")
+    entries["١٠١"] = entries.pop("101")
+    entries["١٠١"]["irq"] = 101
+    capture_path.unlink()
+    result = run(_irq_capture_command({"phase": "pre", "entries": entries}))
+    assert result.returncode != 0
+    assert "invalid capture entry" in result.stderr
+
+
+class TestResetIrqPinningErrors:
+    @pytest.mark.asyncio
+    async def test_reset_normalizes_remote_error_dicts(self):
+        ssh = MockSSHExecutor(
+            results={
+                "msi_irqs": SSHResult(stdout="42\n"),
+                IRQ_CAPTURE_FILE: SSHResult(
+                    stdout=json.dumps(
+                        {
+                            "capture": True,
+                            "restored": [],
+                            "already_restored": [],
+                            "drifted": [],
+                            "skipped_no_capture": [],
+                            "errors": [
+                                {"irq": 42, "error": "restore failed: boom"},
+                                "transport blew up",
+                            ],
+                        }
+                    )
+                ),
+            }
+        )
+        handlers = make_handlers(ssh)
+        result = await handlers["reset_irq_pinning"](host="10.0.0.1", irqs=[42])
+        assert result["status"] == "error"
+        assert "IRQ 42: restore failed: boom" in result["errors"]
+        assert "transport blew up" in result["errors"]
+        assert all(isinstance(e, str) for e in result["errors"])

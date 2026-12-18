@@ -99,15 +99,48 @@ snapshot pending. It blocks new `ban_irq` pins, socket ban readback, verificatio
 of either ban mode, and partial resets with explicit CPUs. Retry the CPU-ban apply to
 restart the daemon and restore the snapshot. Success reports
 `recovered_irq_snapshot=true` and removes the snapshot. This recovery state
-lasts until reboot. To deliberately release host-wide IRQ and CPU bans, call
-`reset_irq_pinning` for the device with `cpus` omitted. This full reset clears
-the persisted CPU list, legacy mask, IRQ bans and arguments even after a CPU
-topology change. Full reset releases the configured overrides and intentionally discards the saved IRQ set.
-Restart clears runtime overrides, so a ready replacement socket is sufficient to release the snapshot.
-The daemon can choose its own default CPU exclusions, so full reset does not require an empty effective `BANNED` mask.
-A corrupt snapshot is preserved until full reset. When device discovery fails,
-supply known current IRQ numbers, e.g. `reset_irq_pinning(host=host, irqs=[42])`.
-An explicit empty CPU list is rejected.
+lasts until reboot.
+
+`reset_irq_pinning` restores ONLY the selected vectors (exact `name_pattern`,
+explicit `irqs`, `interface`/`pci` discovery) to the affinity masks `pin_irq`
+captured before its first write (`/run/agentic-perf/irq-affinity-capture.json`,
+mode 0600, atomic publish under a host-local lock). The capture records each
+vector's pre-change mask together with the pin this call intends, in one
+atomic snapshot published before the first write, so a crash mid-pin cannot
+leave an unrestorable capture. Existing entries keep their first captured
+pre-change mask unless the live mask drifted while the requested pin stayed
+identical — then the observed live mask is captured fresh; a live mask that
+differs from the capture while the requested pin also changed refuses the
+whole publish before anything is written (run reset or clear the capture
+deliberately). A concurrent `pin_irq` or operator change between the capture
+snapshot and an affinity write, or between a reset's drift check and its
+write, is a known residual race: neither the capture file nor the kernel
+rejects it. The drift report catches changes that survive until the
+readback; an external change landing between the drift check and the write
+can be silently overwritten, after which the readback equals the captured
+pre-state and nothing reports the intervening change. It never writes
+default masks and never touches irqbalance — no config edit, no restart, no
+socket — unless the caller explicitly passes
+`release_irqbalance_bans=true`. Vectors whose live mask matches neither the
+captured pre-change mask nor the recorded pin are reported as drifted and left
+untouched; vectors without a capture entry are reported and left untouched.
+Restored and already-restored entries are consumed from the capture. When
+device discovery fails, supply known current IRQ numbers, e.g.
+`reset_irq_pinning(host=host, irqs=[42])`. An explicit empty CPU list is
+rejected, and `cpus` is rejected unless `release_irqbalance_bans=true`.
+
+To deliberately release host-wide IRQ and CPU bans, call `reset_irq_pinning`
+with `release_irqbalance_bans=true`. This clears the persisted CPU list, the
+legacy mask, the IRQ ban list and operator arguments (exactly the
+IRQBALANCE_BANNED_CPUS, IRQBALANCE_BANNED_CPULIST, IRQBALANCE_BANNED_INTERRUPTS
+and IRQBALANCE_ARGS keys) even after a CPU topology change, and
+unmasks and restarts irqbalance, intentionally discarding the saved IRQ set.
+It releases the configured overrides; it is not part of a scoped undo and
+destroys operator-maintained irqbalance arguments. Restart clears runtime
+overrides, so a ready replacement socket is sufficient to release the snapshot.
+The daemon can choose its own default CPU exclusions, so this does not require
+an empty effective `BANNED` mask. A corrupt snapshot is preserved until a
+release reset.
 
 Before applying any target, `tune_hosts` checks every declared XPS CPU against its host's possible CPU list.
 Verification records the host's possible CPU list on the target boot. The gate

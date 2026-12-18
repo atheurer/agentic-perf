@@ -152,19 +152,45 @@ same `mlx5_comp0` vector was 1473 on one boot and 1177 on the next). Use
 `pin_irq(..., name_pattern="mlx5_comp0")` to pin a single named vector. This
 works for any driver's naming scheme: mlx5 names vectors
 `mlx5_compN@pci:<bdf>`, other drivers use `<iface>-TxRx-N`.
+`name_pattern` matches the **whole** vector name or the whole base name before
+any `@` suffix — exact, never implicit prefix. `mlx5_comp[0-3]` selects
+comp0–comp3 only, never comp10–39; use `mlx5_comp[0-9]+` to select every comp
+vector. Show and verify the resolved IRQ set before declaring the pin done.
 
 
-**Undoing a pin:** use `reset_irq_pinning` (same device-selection params) to
-restore default `smp_affinity` and unmask and restart irqbalance. For a `ban_cpu` pin, pass the original
-resolved CPU list as `cpus` to remove those CPUs from
-`IRQBALANCE_BANNED_CPULIST` while preserving runtime IRQ bans. Omitting `cpus` releases all host-wide IRQ and CPU bans, clears the persisted
-list and legacy mask, and discards pending IRQ restoration after restart succeeds. Hosts are
-often reused across ticket iterations without teardown — if a previous
-ticket pinned IRQs differently (different NUMA node, different CPU count),
-call `reset_irq_pinning` before re-tuning rather than layering a new pin on
-top of stale bans. Each `readback` entry uses `smp_affinity` for the hex mask
-and `effective_affinity_list` for the decimal CPU list; the latter is `null`
-when the kernel does not expose it.
+**Undoing a pin:** use `reset_irq_pinning` (same device-selection params,
+exact matching). It restores ONLY the selected vectors to the affinity masks
+`pin_irq` captured in `/run/agentic-perf/irq-affinity-capture.json` (mode 0600)
+before its first write, and it never writes default masks. The capture folds
+the pin this call intends into the same atomic pre-write snapshot, so a crash
+mid-pin cannot orphan it. Vectors without a capture entry, or whose live mask
+matches neither the captured pre-change mask nor the recorded pin, are
+reported and left untouched. If live drifted since the capture and the
+requested pin changed too, publishing a new pin is refused before any write.
+A concurrent pin or operator change racing the restore is a known residual
+race: the drift report catches changes that survive until the readback, but
+an external change landing between the drift check and the write can be
+silently overwritten and then be indistinguishable from the captured
+pre-state. It never modifies
+irqbalance — no config edit, no restart, no socket — unless you explicitly
+pass `release_irqbalance_bans=true`.
+
+`release_irqbalance_bans=true` is the deliberate host-wide escape hatch: the
+persisted `IRQBALANCE_BANNED_CPUS`, `IRQBALANCE_BANNED_CPULIST`,
+`IRQBALANCE_BANNED_INTERRUPTS` and `IRQBALANCE_ARGS` entries are removed from
+`/etc/sysconfig/irqbalance` — destroying operator-maintained arguments such as
+`IRQBALANCE_ARGS="--banirq=..."` — then
+irqbalance is unmasked and restarted, and any pending IRQ-restore
+snapshot is discarded. Pass `cpus` with it to remove only those CPUs from
+`IRQBALANCE_BANNED_CPULIST` instead (partial reset; still restarts irqbalance
+and preserves runtime IRQ bans). `cpus` without the flag is rejected.
+
+Hosts are often reused across ticket iterations without teardown — if a
+previous ticket pinned IRQs differently (different NUMA node, different CPU
+count), call `reset_irq_pinning` before re-tuning rather than layering a new
+pin on top of stale bans. Each `readback` entry uses `smp_affinity_list` for
+the decimal CPU list and `effective_affinity_list` for the decimal CPU list; the
+latter is `null` when the kernel does not expose it.
 
 ## Recording the Baseline
 
@@ -225,9 +251,9 @@ for the next daemon start.
 An apply restart or partial CPU reset saves runtime IRQ bans under the host lock and restores them
 through the replacement daemon’s UI socket. A pending snapshot blocks new
 `ban_irq` pins, socket ban readback, verification of both ban modes, and partial
-resets with `cpus`. To release all bans, call `reset_irq_pinning` for the
-device with `cpus` omitted. If discovery fails, pass known current IRQs
-explicitly, e.g. `reset_irq_pinning(host=host, irqs=[42])`. This also clears a corrupt snapshot. To preserve
+resets with `cpus`. To release all bans, call `reset_irq_pinning` with
+`release_irqbalance_bans=true`. If discovery fails, pass known current IRQs
+explicitly, e.g. `reset_irq_pinning(host=host, irqs=[42], release_irqbalance_bans=true)`. This also clears a corrupt snapshot. To preserve
 the saved IRQ bans, retry the
 `ban_cpu` apply, including when irqbalance is stopped. A successful retry
 reports `recovered_irq_snapshot=true`. The entire `settings ban irqs` command
@@ -280,7 +306,7 @@ Example (AMD R7725, ConnectX-7 NIC on NUMA node 1):
        # Declared contract, not the tool's own output. When the ticket scopes
        # IRQ verification to named vectors, include the matching pattern;
        # discovery of every device IRQ is used only to report excluded vectors.
-       "irq_name_pattern": <optional named-vector regex>,
+       "irq_name_pattern": <optional named-vector regex; whole-name match>,
        "irq_cpus": <from_ticket>,  # e.g. "192-207" or [192, ..., 207]
        # Each assignment includes the irq/cpu pair plus smp/effective masks:
        # [{"irq": 42, "cpu": 194, "smp": "194", "effective": "194", ...}]
