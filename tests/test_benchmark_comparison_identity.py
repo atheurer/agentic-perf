@@ -16,7 +16,10 @@ import agents.benchmark.arcaflow_plugin_server as plugin_server
 import agents.benchmark.server as benchmark_server
 import agents.server_utils as server_utils
 import orchestrator.main as orchestrator
-from providers.benchmark_identity import benchmark_intent_identity
+from providers.benchmark_identity import (
+    benchmark_intent_identity,
+    legacy_comparison_fingerprint,
+)
 from state_store.api.router import api_router
 from state_store.auth import make_auth_dependency
 from state_store.models import AcquireOrchestratorLeaseRequest, CreateTicketRequest
@@ -1111,3 +1114,176 @@ async def test_corrupt_approval_pauses_before_legacy_receipt_lookup(
     pause = client.posts[0][1]["json"]
     assert pause["status"] == "awaiting_customer_guidance"
     assert "malformed_approval" in pause["comment"]
+
+
+def test_comparison_fingerprint_ignores_controller_representation():
+    """PERF-C0FFF5B9 regression: the baseline step of a kernel-comparison
+    ticket validated with the controller recorded as a bare IP, the candidate
+    step as its FQDN (the deployment resolves FQDNs to IPs for run-file
+    endpoints, and the ticket-assigned controller representation can be
+    corrected mid-flight). When the ticket's host registry lists both
+    spellings on one binding, the raw representation must not break
+    workload-group identity."""
+    bindings = {
+        "h1": {
+            "roles": ["controller"],
+            "host": "controller-a.example.test",
+            "ssh_host": "controller-a.example.test",
+            "identity_aliases": ["192.0.2.10"],
+        },
+        "h2": {
+            "roles": ["endpoint"],
+            "host": "endpoint-b.example.test",
+            "identity_aliases": ["192.0.2.11"],
+        },
+    }
+    ticket = {"custom_fields": {"host_bindings": bindings}}
+    base = {
+        "runfile_fingerprint": "a" * 64,
+        "harness": "crucible",
+        "run_command": "crucible run",
+    }
+    by_ip = {**base, "controller": "192.0.2.10"}
+    by_fqdn = {
+        **base,
+        "controller": "controller-a.example.test",
+    }
+    assert orchestrator.comparison_fingerprint(
+        by_ip, ticket
+    ) == orchestrator.comparison_fingerprint(by_fqdn, ticket)
+    # A different controller host must still break group identity.
+    other_host = {**base, "controller": "192.0.2.11"}
+    assert orchestrator.comparison_fingerprint(
+        by_ip, ticket
+    ) != orchestrator.comparison_fingerprint(other_host, ticket)
+    # Workload identity is still enforced: a different run file, harness, or
+    # run command must change the fingerprint.
+    for changed in (
+        {**base, "runfile_fingerprint": "b" * 64},
+        {**base, "harness": "generic"},
+        {**base, "run_command": "crucible run --other"},
+    ):
+        assert orchestrator.comparison_fingerprint(
+            changed, ticket
+        ) != orchestrator.comparison_fingerprint(by_ip, ticket)
+
+
+def test_drift_check_accepts_a_legacy_recorded_fingerprint():
+    """Upgrade bridge: a baseline step that recorded the pre-binding-identity
+    digest must not falsely reject an otherwise identical candidate step."""
+    run_file = {"schema": {"version": "2023.09.27"}, "benchmarks": [], "tags": {}}
+    record = {
+        "runfile_fingerprint": benchmark_server._runfile_fingerprint(run_file),
+        "harness": "crucible",
+        "controller": "controller",
+        "run_command": "crucible run",
+    }
+    legacy = legacy_comparison_fingerprint(record)
+    ticket = {
+        "custom_fields": {
+            "execution_plan": {
+                "current_step": 1,
+                "steps": [
+                    {
+                        "id": 0,
+                        "params": {"workload_group": "kernel-ab"},
+                        "results": {"runfile_fingerprint": legacy},
+                    },
+                    {"id": 1, "params": {"workload_group": "kernel-ab"}},
+                ],
+            }
+        }
+    }
+    assert (
+        benchmark_server._check_workload_group_drift(
+            ticket, orchestrator.comparison_fingerprint(record), record=record
+        )
+        == ""
+    )
+    # Without the executing record the legacy digest cannot be bridged and
+    # the mismatch stays a rejection.
+    assert benchmark_server._check_workload_group_drift(
+        ticket, orchestrator.comparison_fingerprint(record)
+    )
+
+
+def test_drift_check_recomputes_prior_steps_through_the_current_registry():
+    """A baseline validated with the controller as a bare IP and a candidate
+    validated with its FQDN must compare equal when the current registry
+    lists both spellings on one binding, and a binding re-bound to a
+    different host must compare unequal."""
+    run_file = {"schema": {"version": "2023.09.27"}, "benchmarks": [], "tags": {}}
+    fingerprint = benchmark_server._runfile_fingerprint(run_file)
+    baseline_record = {
+        "validation_id": "val-baseline",
+        "runfile_fingerprint": fingerprint,
+        "harness": "crucible",
+        "controller": "192.0.2.10",
+        "run_command": "crucible run",
+    }
+    candidate_record = {
+        "validation_id": "val-candidate",
+        "runfile_fingerprint": fingerprint,
+        "harness": "crucible",
+        "controller": "controller-a.example.test",
+        "run_command": "crucible run",
+    }
+    bindings = {
+        "h1": {
+            "roles": ["controller"],
+            "host": "controller-a.example.test",
+            "ssh_host": "controller-a.example.test",
+            "identity_aliases": ["192.0.2.10"],
+        },
+    }
+    plan_steps = [
+        {
+            "id": 0,
+            "params": {"workload_group": "kernel-ab"},
+            "results": {
+                "runfile_fingerprint": orchestrator.comparison_fingerprint(
+                    baseline_record, {"custom_fields": {"host_bindings": bindings}}
+                ),
+                "validation_id": "val-baseline",
+            },
+        },
+        {"id": 1, "params": {"workload_group": "kernel-ab"}},
+    ]
+    ticket = {
+        "custom_fields": {
+            "host_bindings": bindings,
+            "benchmark_validations": {"records": {"val-baseline": baseline_record}},
+            "execution_plan": {"current_step": 1, "steps": plan_steps},
+        }
+    }
+    # Same binding, different representation: no drift.
+    assert (
+        benchmark_server._check_workload_group_drift(
+            ticket,
+            orchestrator.comparison_fingerprint(candidate_record, ticket),
+            record=candidate_record,
+        )
+        == ""
+    )
+    # Re-bind h1 to a different host: the baseline's recorded address no
+    # longer maps to the binding, so the recomputed prior fingerprint no
+    # longer matches and the execution is rejected.
+    rebound = {
+        "h1": {
+            "roles": ["controller"],
+            "host": "controller-c.example.test",
+            "identity_aliases": ["192.0.2.30"],
+        },
+    }
+    rebound_ticket = {
+        "custom_fields": {
+            "host_bindings": rebound,
+            "benchmark_validations": {"records": {"val-baseline": baseline_record}},
+            "execution_plan": {"current_step": 1, "steps": copy.deepcopy(plan_steps)},
+        }
+    }
+    assert "workload group" in benchmark_server._check_workload_group_drift(
+        rebound_ticket,
+        orchestrator.comparison_fingerprint(candidate_record, rebound_ticket),
+        record=candidate_record,
+    )

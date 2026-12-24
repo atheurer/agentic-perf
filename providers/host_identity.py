@@ -357,6 +357,42 @@ def host_bindings_fingerprint(bindings: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def host_binding_ref(value: object, bindings: object) -> str | None:
+    """Return the host_ref of the single binding *value* identifies with.
+
+    A binding's identity set is its ``host``, ``ssh_host``, and
+    ``identity_aliases`` entries. When *value* (an address — FQDN or IP)
+    matches exactly one binding, that binding's ref is returned: a stable
+    identity that survives representation corrections of the same host
+    (FQDN rewritten to IP) and distinguishes different hosts. ``None`` is
+    returned for no match, an ambiguous match, or a missing registry, so
+    callers can fall back to comparing the address itself.
+    """
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or not isinstance(bindings, dict)
+    ):
+        return None
+    normalized = _host_key(value)
+    matches = set()
+    for ref, record in bindings.items():
+        if not is_host_ref(ref) or not isinstance(record, dict):
+            continue
+        identities = [record.get("host"), record.get("ssh_host")]
+        aliases = record.get("identity_aliases", [])
+        if isinstance(aliases, list):
+            identities.extend(aliases)
+        if any(
+            isinstance(item, str) and item.strip() and _host_key(item) == normalized
+            for item in identities
+        ):
+            matches.add(ref.strip().casefold())
+    if len(matches) == 1:
+        return matches.pop()
+    return None
+
+
 def controller_assignment_fingerprint(ticket: object) -> str:
     """Hash every ticket field that can select the Crucible controller.
 

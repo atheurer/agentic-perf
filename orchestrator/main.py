@@ -795,7 +795,9 @@ def _comparison_receipt(
             if validation.get("execution_intent_id")
             else {}
         ),
-        "runfile_fingerprint": comparison_fingerprint(validation),
+        "runfile_fingerprint": comparison_fingerprint(
+            validation, {"custom_fields": cf}
+        ),
         "runfile": validation["run_file"],
         "validation_id": validation["validation_id"],
     }
@@ -828,6 +830,10 @@ def _capture_step_results(
                 if comparison_receipt and comparison_receipt.get("execution_intent_id")
                 else {}
             ),
+            # The validation ID lets later workload-group steps recompute
+            # this step's comparison fingerprint through the current host
+            # registry instead of trusting a historically recorded digest.
+            "validation_id": validation_id or "",
             "run_id": cf.get("run_id", ""),
             "benchmark_status": cf.get("benchmark_status", ""),
             "benchmark_duration": cf.get("benchmark_duration"),
