@@ -2635,3 +2635,79 @@ async def test_unmounted_container_passes_verification_without_restart(
     ]
     # No exec probe was issued against the unmounted container.
     assert not any("podman exec" in command for command in commands)
+
+
+@pytest.mark.asyncio
+async def test_install_harness_git_clone_passes_install_flags(mock_ssh, monkeypatch):
+    """git_clone installs pass the contract's install_flags to the installer.
+
+    The crucible private config installs via git_clone and its installer
+    requires --engine-registry/--engine-auth-file; dropping the flags made
+    every install fail at the installer's auth-file check (exit 6) even
+    though the install contract had already deployed the auth file.
+    """
+    from agents.provisioning import server
+
+    monkeypatch.setattr(server, "_ssh", mock_ssh)
+    # No install contract: _validate_and_deploy_contract is trivially ok.
+    provisioning = {
+        "install_method": "git_clone",
+        "git_url": "https://example.invalid/crucible.git",
+        "install_script": "crucible-install.sh",
+        "install_target_path": "/opt/crucible",
+        "install_flags": {
+            "engine-registry": "quay.io/crucible/client-server",
+            "engine-auth-file": "/root/crucible-engine-auth.json",
+        },
+    }
+    private_config = {"provisioning": provisioning, "platform_contract": {}}
+    monkeypatch.setattr(
+        server,
+        "validate_platform_contract",
+        AsyncMock(return_value={"status": "ok"}),
+    )
+
+    result = await server._install_harness_one(
+        "ctrl-host", "crucible", private_config, provisioning, {}
+    )
+
+    assert result["status"] == "success", result
+    install_calls = [
+        call["command"]
+        for call in mock_ssh.calls
+        if call.get("method") == "run"
+        and "crucible-install.sh" in call.get("command", "")
+    ]
+    assert install_calls, json.dumps(mock_ssh.calls, indent=1)
+    cmd = install_calls[-1]
+    assert "--engine-registry quay.io/crucible/client-server" in cmd
+    assert "--engine-auth-file /root/crucible-engine-auth.json" in cmd
+
+
+def test_render_install_flags_accepts_every_contract_shape():
+    """install_flags may be a dict, list, or shell-style string."""
+    from agents.provisioning.server import _render_install_flags
+
+    assert (
+        _render_install_flags({"engine-registry": "quay.io/x", "verbose": None})
+        == "--engine-registry quay.io/x --verbose"
+    )
+    assert _render_install_flags(["--verbose", "--x", "y"]) == "--verbose --x y"
+    assert _render_install_flags("--proxy 'http://a b/'") == "--proxy 'http://a b/'"
+    # Shell metacharacters in values are neutralized, not executed.
+    rendered = _render_install_flags({"url": "http://x/?a=1&rm -rf /"})
+    assert "rm -rf" in rendered and "&" not in rendered.split("--url")[1][:2]
+    assert rendered.count("'") == 2
+    assert _render_install_flags({}) == ""
+    assert _render_install_flags(None) == ""
+
+
+def test_render_install_flags_rejects_unsafe_names_and_values():
+    from agents.provisioning.server import _render_install_flags
+
+    with pytest.raises(ValueError, match="flag names"):
+        _render_install_flags({"x; touch /tmp/pwned": "1"})
+    with pytest.raises(ValueError, match="flag"):
+        _render_install_flags({"ok": 5})
+    with pytest.raises(ValueError, match="dict, list, or string"):
+        _render_install_flags(5)
