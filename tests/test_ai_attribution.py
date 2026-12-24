@@ -31,6 +31,12 @@ def _env(home: Path, **extra: str) -> dict[str, str]:
         "GIT_CONFIG_GLOBAL": "/dev/null",
         "GIT_CONFIG_NOSYSTEM": "1",
     }
+    # macOS: /usr/bin/git is a shim that asks the developer directory for the
+    # real binary. DEVELOPER_DIR is not a harness or git setting; dropping it
+    # makes the shim consult the system default developer dir, which on some
+    # machines is a broken Xcode.app whose xcodebuild aborts.
+    if "DEVELOPER_DIR" in os.environ:
+        env["DEVELOPER_DIR"] = os.environ["DEVELOPER_DIR"]
     env.update(extra)
     return env
 
@@ -118,6 +124,56 @@ def _parse(stdout: str) -> dict[str, list[str]]:
 
 def test_human_commit_gets_no_trailer(scratch: Scratch) -> None:
     scratch.commit("human change")
+    assert scratch.trailers() == []
+
+
+def test_unmarked_agent_commit_is_attributed_for_one_commit(
+    scratch: Scratch, tmp_path: Path
+) -> None:
+    """A resolver that reports a model is proof of a harness session.
+
+    An agent that forgot `mark` must still be attributed (#1564); the
+    borrowed models apply to exactly one commit and are never persisted.
+    """
+    session = tmp_path / "session.jsonl"
+    _commit_at(scratch, int(time.time()) - 600)
+    _write_session(session, [("assistant", "unmarked-model", int(time.time()) - 60)])
+    scratch.commit("forgot to mark", PI_SESSION_FILE=str(session))
+    assert scratch.trailers() == ["unmarked-model"]
+    assert not scratch.marker().exists()
+    # The borrowed models must not persist: the next commit made outside
+    # the harness session is untouched, because no marker was written.
+    scratch.commit("next change")
+    assert scratch.trailers() == []
+
+
+def test_recorded_state_does_not_auto_attribute_a_human_commit(
+    scratch: Scratch,
+) -> None:
+    """Durable recorded state has no session lifecycle: it feeds an explicit
+    `mark` but must never stamp a markerless commit hours after a session
+    ended (review of #1564)."""
+    recorded = scratch.root / ".git" / "ai-current-model"
+    # Write through the real recording path so the format cannot drift.
+    payload = json.dumps({"to_model": "recorded-model"})
+    scratch.script("record-model", stdin=payload)
+    assert recorded.exists()
+    scratch.commit("human change after the session")
+    assert scratch.trailers() == []
+    # An explicit mark still accepts the recorded model.
+    assert scratch.script("mark").returncode == 0
+    scratch.commit("explicitly marked")
+    assert scratch.trailers() == ["recorded-model"]
+
+
+def test_human_commit_stays_unattributed_without_a_session(
+    scratch: Scratch,
+) -> None:
+    """No adapter fires when the harness session file is absent, so a human
+    committing outside any harness is untouched by the auto-attribution."""
+    unresolved = scratch.script("show")
+    assert unresolved.returncode != 0
+    scratch.commit("human change 2")
     assert scratch.trailers() == []
 
 

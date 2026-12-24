@@ -10,6 +10,12 @@ set -euo pipefail
 
 recorded="$(git rev-parse --path-format=absolute --git-path ai-current-model 2>/dev/null)" || exit 3
 [[ -r "${recorded}" ]] || exit 3
+# Recorded state is NOT proof that this commit is being made inside a harness
+# session: the hook that wrote it has no lifecycle, and a human may commit
+# hours later. When the caller asks for auto-attribution evidence only
+# (commit hook without an explicit marker), fall through instead of stamping
+# a human commit with a stale model.
+[[ -z "${AGENTIC_PERF_AI_AUTO_ONLY:-}" ]] || exit 3
 stamp="$(sed -n 's/^recorded=//p' "${recorded}" | head -n1)"
 [[ "${stamp}" =~ ^[0-9]+$ ]] || exit 3
 ttl="${AGENTIC_PERF_AI_RECORDED_TTL:-43200}"
