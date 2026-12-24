@@ -615,6 +615,10 @@ def parse_ethtool_flow_rules(output: str) -> list[dict[str, Any]]:
 
 _CHANNEL_KEYS = ("rx", "tx", "other", "combined")
 
+# Driver output is untrusted remote text: bound how much a single ethtool -c
+# readback can contribute to a tool result (#1536).
+_COALESCE_MAX_FIELDS = 128
+
 
 def parse_ethtool_channels(output: str) -> dict[str, dict[str, int | None]]:
     """Parse ``ethtool -l`` text into per-type current and maximum values."""
@@ -662,7 +666,9 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
         if line.startswith("Adaptive"):
             for match in re.finditer(r"Adaptive (RX|TX):\s*(\S+)", line):
                 key = "adaptive_rx" if match.group(1) == "RX" else "adaptive_tx"
-                values[key] = match.group(2).lower()
+                # Remote text is untrusted in every branch, recognized or
+                # fallback -- clamp uniformly (#1536).
+                values[key] = match.group(2)[:64].lower()
             continue
         if line.lower().startswith("cqe mode"):
             for match in re.finditer(
@@ -670,22 +676,33 @@ def parse_ethtool_coalesce(output: str) -> dict[str, Any]:
             ):
                 direction = match.group(1).upper()
                 key = "cqe_mode_rx" if direction == "RX" else "cqe_mode_tx"
-                values[key] = match.group(2).lower()
+                values[key] = match.group(2)[:64].lower()
             continue
         if ":" not in line:
             continue
         key, val = line.split(":", 1)
         key = re.sub(r"-", "_", key.strip().lower())
+        # Driver output is untrusted remote text: clamp both halves so a
+        # hostile or buggy driver cannot push unbounded strings into tool
+        # results (#1536). The field cap bounds total result size too.
+        if len(values) >= _COALESCE_MAX_FIELDS:
+            continue
+        key = key[:64]
         text = val.strip()
         if text.lower() == "n/a":
             values[key] = "n/a"
         elif text.lower() in ("on", "off"):
             values[key] = text.lower()
         else:
-            try:
-                values[key] = int(text)
-            except ValueError:
-                values[key] = text
+            # Cap the numeric branch too: a huge all-digit string would
+            # otherwise survive as a gigantic int (#1536 review).
+            if len(text) <= 20:
+                try:
+                    values[key] = int(text)
+                except ValueError:
+                    values[key] = text[:64]
+            else:
+                values[key] = text[:64]
     return {
         "values": values,
         "not_applicable": sorted(k for k, v in values.items() if v == "n/a"),
