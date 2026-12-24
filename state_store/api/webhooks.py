@@ -145,18 +145,7 @@ def _find_dedup(
     """Check open tickets for a matching dedup key.  Returns ticket ID or None."""
     if dedup_key_value is None:
         return None
-    for ticket in store.list_tickets():
-        if ticket.status in {TicketStatus.CLOSED}:
-            continue
-        cf = ticket.custom_fields
-        if cf.get("trigger_source") != trigger_source:
-            continue
-        # Fall back to the pre-rename ``dedup_key`` field so tickets
-        # created before this field was renamed still dedup correctly.
-        stored_key = cf.get("webhook_dedup_key") or cf.get("dedup_key")
-        if stored_key == dedup_key_value:
-            return ticket.id
-    return None
+    return store.find_open_webhook_dedup(trigger_source, dedup_key_value)
 
 
 def _dedup_or_create_ticket(

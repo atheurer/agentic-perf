@@ -108,10 +108,14 @@ def stop_all(body: StopRequest, request: Request):
         require_admin(principal)
 
     store = request.app.state.store
-    tickets = store.list_tickets()
+    skipped: list[dict[str, str]] = []
+    tickets = store.list_tickets(
+        exclude_status=TERMINAL_STATUSES, skip_misbound=True, skipped=skipped
+    )
     affected = []
     for ticket in tickets:
         if ticket.status in NON_DISPATCHABLE_STATUSES:
+            skipped.append({"id": ticket.id, "reason": "non_dispatchable_status"})
             continue
         updated = store.update_fields(
             ticket.id,
@@ -123,7 +127,7 @@ def stop_all(body: StopRequest, request: Request):
             },
         )
         affected.append(updated)
-    return {"affected": affected, "count": len(affected)}
+    return {"affected": affected, "count": len(affected), "skipped": skipped}
 
 
 @router.post("/tickets/{ticket_id}/force-close")

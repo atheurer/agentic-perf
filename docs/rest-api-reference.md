@@ -55,7 +55,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
 | GET | `/events/stream` | optional filters | SSE event stream |
 | POST | `/tickets/{id}/stop` | `{ "mode": "graceful"\|"hard" }` | request agent stop |
 | POST | `/tickets/{id}/abort` | `{ "reason": "..." }` | abort into cleanup |
-| POST | `/stop-all` | stop body | stop all active agents |
+| POST | `/stop-all` | stop body | Request a stop for all dispatchable nonterminal tickets. Returns the affected count and skipped tickets with reasons and, when present, `approval_request_id`. |
 | POST | `/tickets/{id}/force-close` | — | admin emergency closure |
 | POST | `/tickets/{id}/interject` | interjection body | inject user guidance |
 

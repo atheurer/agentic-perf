@@ -13,6 +13,10 @@ from agents.mcp_client import _MCP_TIMEOUT_CANCELLATION, AgentMCPClient
 from agents.prompt_context import bounded_prompt_value
 from agents.skill_context import skill_context_prompt
 from agents.tool_ownership import selected_harness_from_ticket
+from providers.benchmark_identity import (
+    normalize_comparison_steps,
+    plan_mv_params_fingerprint,
+)
 from providers.events import EventBus
 from providers.kill_reason import format_kill_reason
 from providers.llm.base import LLMProvider, LLMResponse, ToolDefinition
@@ -1312,22 +1316,7 @@ class BenchmarkAgent(AgentBase):
             }
         )
 
-    @staticmethod
-    def _compute_params_fingerprint(cf: dict[str, Any]) -> str:
-        """SHA-256 fingerprint of the current execution plan step's mv_params."""
-        plan = cf.get("execution_plan")
-        if not plan:
-            return "no-plan"
-        steps = plan.get("steps", [])
-        idx = plan.get("current_step", 0)
-        if idx >= len(steps):
-            return "no-plan"
-        mv_params = steps[idx].get("params", {}).get("mv_params")
-        if not mv_params:
-            return "no-mv-params"
-        return hashlib.sha256(
-            json.dumps(mv_params, sort_keys=True).encode()
-        ).hexdigest()
+    _compute_params_fingerprint = staticmethod(plan_mv_params_fingerprint)
 
     def _build_messages(self, ticket: dict[str, Any]) -> list[dict[str, Any]]:
         cf = ticket.get("custom_fields", {})
@@ -1451,26 +1440,24 @@ class BenchmarkAgent(AgentBase):
                     content += f"- `{doc['path']}`\n"
 
         plan = cf.get("execution_plan")
-        if plan:
-            current_idx = plan.get("current_step", 0)
-            steps = plan.get("steps", [])
-            if current_idx < len(steps):
-                step = steps[current_idx]
-                step_params = step.get("params", {})
+        view = normalize_comparison_steps(plan)
+        if view.current_step is not None:
+            current_idx = view.current_index
+            step_params = view.current_step.get("params") or {}
+            content += (
+                f"\n## Execution Plan — Step {current_idx}\n"
+                f"**Label:** {step_params.get('label', 'unnamed')}\n"
+            )
+            if step_params.get("mv_params"):
                 content += (
-                    f"\n## Execution Plan — Step {current_idx}\n"
-                    f"**Label:** {step_params.get('label', 'unnamed')}\n"
+                    f"**Parameter overrides for this run:**\n"
+                    f"```json\n{json.dumps(step_params['mv_params'], indent=2)}\n```\n"
+                    f"Apply these values in the run-file's mv-params.\n"
                 )
-                if step_params.get("mv_params"):
-                    content += (
-                        f"**Parameter overrides for this run:**\n"
-                        f"```json\n{json.dumps(step_params['mv_params'], indent=2)}\n```\n"
-                        f"Apply these values in the run-file's mv-params.\n"
-                    )
-                content += (
-                    f"\nThis is step {current_idx + 1} of {len(steps)} "
-                    f"in a multi-step plan.\n"
-                )
+            content += (
+                f"\nThis is step {current_idx + 1} of {len(view.steps)} "
+                f"in a multi-step plan.\n"
+            )
             if plan.get("run_ids"):
                 content += (
                     f"\n**Previous run IDs from earlier steps:** "
@@ -1481,7 +1468,7 @@ class BenchmarkAgent(AgentBase):
         if validated:
             current_fp = self._compute_params_fingerprint(cf)
             stored_fp = validated.get("params_fingerprint", "")
-            if current_fp == stored_fp:
+            if not view.error and current_fp == stored_fp:
                 content += (
                     "\n## Previously Validated Run-File\n"
                     "A prior agent run validated this run-file for the "

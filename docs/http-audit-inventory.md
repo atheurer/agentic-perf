@@ -44,7 +44,7 @@ A no-argument reconnect that selects an unused migrated approval replays the
 completed legacy operation. An explicit approval ID on a legacy terminal replay
 must match the ID in the operation's external IDs. Unbound terminal records
 reject explicit IDs. Each persisted approval must have a nonblank string
-`approval_request_id` matching its key in `approval_requests`. An invalid ID
+`approval_request_id` matching its key in `approval_requests`. A missing, blank or mistyped ID
 or incomplete or incorrectly typed attempt fields return `malformed_approval`
 before operation lookup.
 
@@ -96,14 +96,79 @@ and records the blocker on the ticket.
 The ticket commit records a pending approval audit. The store clears the
 marker after emission. If an event write fails, the next ticket lookup
 (including a mint retry or approval list) repairs missing evidence under the
-ticket lock before returning the approval. Repair validates the ticket and approval
-IDs on both envelopes before writing either. An identity mismatch leaves the
-marker in place and reports which envelope needs repair.
+ticket lock before returning the approval. Repair validates the ticket and
+approval IDs on both envelopes before writing either. An identity mismatch
+(a valid, present ticket or approval ID differing from the ticket) leaves the
+marker in place. Ticket reads and mutations that resolve the ticket (including
+approval and comment routes) return HTTP 409. Callers can branch on the status
+and the static `detail.reason` value `approval_envelope_binding_mismatch`.
+The server logs identify the ticket and approval.
 
-A ticket with a malformed pending audit envelope remains readable with the
-marker intact. Resolving, consuming, expiring, or cancelling the approval
-preserves any pending marker until repair succeeds. Execution and comparison
-validate the stored envelopes and approval entries before looking up any
-operation. A malformed envelope or
+Both `GET /tickets` and `GET /tickets/since/{seq}` validate pending markers
+read-only and return 409 if any ticket in the selected set has a mismatch.
+A single misbound ticket, including a historical closed ticket, blocks the
+full dashboard list until its marker is repaired.
+
+Status filters apply before validation and deferred loading. Dispatch uses
+`GET /tickets/active`, which skips misbound non-closed tickets. SSE follow-all
+uses the same selection. Stop-all reports every skipped nonterminal ticket
+alongside its affected count.
+Paused tickets carry `non_dispatchable_status`. An invalid approval takes
+precedence and includes the affected `approval_request_id` in the skip record.
+A malformed pending marker or invalid approval body excludes the ticket from
+stop-all before any stop request is written. A present but empty `audit_pending`
+object makes the approval malformed. Ticket reads, ticket and approval listings,
+and approval resolution return HTTP 409 and preserve the stored ticket.
+Approval listing and resolution
+return HTTP 409 with `detail.reason` set to `malformed_approval` for an invalid body.
+Usage summary excludes misbound tickets and reads closed usage snapshots from the listing.
+A bounded in-memory cache holds read-only legacy ticket projections between
+summary refreshes. These reads never replay pending approvals. Skip warnings
+identify the ticket, approval, envelope and field once per observed conflict.
+Webhook deduplication checks source and key on every open ticket, including
+misbound owners, so redelivery stays a duplicate.
+
+The outer approval must carry a nonblank string `ticket_id` matching the
+containing ticket. Both that binding and the approval's map key are checked
+even after the pending audit marker clears. A cleared entry with a missing
+or blank outer ID fails ticket resolution with `malformed_approval` before
+any approval replay or mutation.
+Lease takeover and expiry inspection skip tickets with unreadable approvals or
+unverifiable iteration writes, including deferred closed tickets. Ticket routes
+retain their existing conflict reasons. Takeover audits the displaced epoch,
+persists cancellations for readable tickets, and then writes the new lease.
+Inspection unlinks the expired lease, expires readable due approvals, and audits
+the displaced epoch. The orchestrator retries an acquire conflict only when the
+state store identifies it as `lease_held`.
+
+Execution-plan guidance records the precise validation error in the transition
+comment and audit event. The cursor selects a matching step ID first. Legacy
+numeric cursors without a matching ID select a zero-based list position.
+
+A ticket with a structurally malformed pending audit envelope (non-object
+`legacy_audit` or `data`, or a missing, mistyped, empty, or whitespace-only
+`approval_request_id`) remains readable with the marker intact; structural
+defects classify as `malformed_approval` rather than an identity mismatch.
+Resolving, consuming,
+expiring, or cancelling the approval preserves any pending marker until
+repair succeeds. Execution and comparison validate the stored envelopes and
+approval entries before looking up any operation. A malformed envelope or
 non-object approval entry rejects execution with `malformed_approval` and
 pauses comparison for customer guidance.
+A misbound envelope rejects execution and pauses comparison with
+`approval_envelope_binding_mismatch` before operation lookup.
+
+### Manual approval repair
+
+1. Use the state-store warning to identify the ticket and approval key. Pause
+   dispatch and stop the state store before changing persisted ticket data.
+2. Back up the ticket JSON in the instance's tickets directory and its audit
+   and trace evidence. Compare the approval key, outer IDs and both pending
+   envelopes with a known-good backup and the original approval request.
+3. Restore the verified approval entry for this ticket, preserving its recorded
+   consumption state and the original event identities. If provenance cannot be
+   established, keep the ticket quarantined and seek a new authorization.
+   Editing IDs or deleting a marker can misattribute evidence or permit replay.
+4. Restart the state store. Read the individual ticket to replay verified
+   pending evidence, check its audit and trace records, and confirm the ticket
+   collection succeeds before resuming dispatch.

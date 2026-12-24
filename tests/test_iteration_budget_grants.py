@@ -922,8 +922,15 @@ def test_bulk_mutations_cannot_overwrite_an_unresolved_committed_grant(
         with pytest.raises(OSError, match="after grant replacement"):
             _grant(store, ticket_id, 30, "committed-before-error")
         patch.setattr(store, "_persist_ticket", persist)
-        with pytest.raises(OSError, match="temporarily unreadable"):
+        if operation == "usage":
+            with pytest.raises(OSError, match="temporarily unreadable"):
+                mutate()
+        else:
+            # Lease maintenance skips this ticket until its committed grant can be verified.
+            before = ticket_path.read_bytes()
             mutate()
+            assert ticket_path.read_bytes() == before
+            assert ticket_id in store._pending_iteration_writes
 
     # Restored readability must recover the committed candidate, including its
     # receipt, before maintenance can write that ticket again.
@@ -941,8 +948,7 @@ def test_bulk_mutations_cannot_overwrite_an_unresolved_committed_grant(
     )
     assert "_usage_summary" in recovered.custom_fields
     mutate()
-    # Bulk cancellation changes the cached approval records; a subsequent
-    # ordinary ticket write must retain the recovered allowance as well.
+    # A subsequent ordinary ticket write must retain the recovered allowance.
     store.update_fields(ticket_id, {"maintenance_complete": True})
     reloaded = TicketStore(persist_dir=tmp_path).get_ticket(ticket_id)
     assert reloaded.custom_fields["global_max_iterations_override"] == 130
