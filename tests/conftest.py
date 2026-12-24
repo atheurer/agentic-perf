@@ -205,6 +205,12 @@ class MockSSHExecutor:
         self._results = results or {}
         self._default = SSHResult(exit_code=0, stdout="ok")
         self.calls: list[dict[str, Any]] = []
+        # Packages a mocked "dnf install -y" has reported installed on a
+        # host: subsequent "rpm -q -- <pkg>" reads then report them present,
+        # mirroring how a real host observes a successful transaction. This
+        # is what mutation-reporting tests depend on (installed vs merely
+        # requested, issue #1583).
+        self._installed: dict[str, set[str]] = {}
 
     async def run(
         self,
@@ -215,10 +221,24 @@ class MockSSHExecutor:
         **_kwargs: object,
     ) -> SSHResult:
         self.calls.append({"method": "run", "host": host, "command": command})
+        if command.startswith("rpm -q -- "):
+            pkg = command[len("rpm -q -- ") :].split()[0]
+            if pkg in self._installed.get(host, set()):
+                return SSHResult(stdout=f"{pkg}-1.0-1.test.x86_64\n")
         for pattern, result in self._results.items():
             if pattern in command:
+                # Substring, not prefix: the install path now runs dnf via
+                # `env LC_ALL=C dnf install -y -- ...` for stable output.
+                if "dnf install -y" in command and result.exit_code == 0:
+                    self._mark_installed(host, command)
                 return result
+        if "dnf install -y" in command and self._default.exit_code == 0:
+            self._mark_installed(host, command)
         return self._default
+
+    def _mark_installed(self, host: str, command: str) -> None:
+        packages = command.split("--", 1)[-1].split()
+        self._installed.setdefault(host, set()).update(packages)
 
     async def copy_from(
         self, host: str, remote_path: str, local_path: str, timeout: int = 120

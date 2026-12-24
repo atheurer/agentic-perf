@@ -920,16 +920,21 @@ async def test_ensure_prerequisites_controller_gets_harness_prereqs(monkeypatch)
         _ensure_prerequisites_one,
     )
 
-    call_log = []
+    call_log: list[tuple[str, str]] = []
+    installed = {"jq", "curl", "nmap-ncat"}
 
     async def mock_run(host, cmd, **kwargs):
         call_log.append((host, cmd))
-        if "which podman" in cmd or "which git" in cmd:
+        for pkg in ("podman", "git", "jq", "curl", "nmap-ncat"):
+            if f"rpm -q -- {pkg}" in cmd:
+                if pkg in installed:
+                    return SSHResult(stdout=f"{pkg}-1.0-1.el10.x86_64\n")
+                return SSHResult(exit_code=1, stdout="")
+        if "command -v" in cmd:
             return SSHResult(exit_code=1, stdout="", stderr="")
-        if "which jq" in cmd or "which curl" in cmd:
-            return SSHResult(stdout="/usr/bin/jq\njq-1.7")
         if "dnf install" in cmd:
-            return SSHResult(stdout="Complete!")
+            installed.update({"podman", "git"})
+            return SSHResult(stdout="Complete!", exit_code=0)
         return SSHResult(stdout="ok")
 
     import agents.provisioning.server as prov
@@ -957,6 +962,179 @@ async def test_ensure_prerequisites_controller_gets_harness_prereqs(monkeypatch)
     assert "podman" in result["newly_installed"] or "podman" in result["failed"]
     assert "git" in result["newly_installed"] or "git" in result["failed"]
     assert result["status"] == "success"
+    # Detection runs through rpm, not a shell lookup (#1583).
+    assert not any("which " in c for _, c in call_log)
+
+
+@pytest.mark.asyncio
+async def test_ensure_prerequisites_fully_installed_read_only_host_unstalled(
+    monkeypatch,
+):
+    """Issue #1583: a present package misread as missing stalled read_only
+    tickets for half an hour. With rpm-based detection a fully provisioned
+    controller reports already satisfied and never raises a policy
+    question."""
+    from agents.provisioning.server import (
+        _ensure_prerequisites_one,
+    )
+
+    async def mock_run(host, cmd, **kwargs):
+        if "rpm -q --" in cmd:
+            return SSHResult(stdout="pkg-1.0-1.el10.x86_64\n")
+        return SSHResult(stdout="ok")
+
+    import agents.provisioning.server as prov
+
+    monkeypatch.setattr(
+        prov,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"controller": "10.0.0.1"},
+                "directives": {
+                    "package_mutation": {"controller": "read_only"},
+                },
+            }
+        },
+    )
+    with patch.object(prov, "_ssh", type("SSH", (), {"run": staticmethod(mock_run)})()):
+        result = await _ensure_prerequisites_one(
+            "10.0.0.1",
+            is_controller=True,
+            extra_packages=[],
+            endpoint_type="remotehosts",
+        )
+
+    assert result["status"] == "success"
+    assert result["newly_installed"] == []
+    assert result["failed"] == []
+    assert result["already_satisfied"] is True
+    assert "podman" in result["already_present"]
+
+
+@pytest.mark.asyncio
+async def test_ensure_prerequisites_nothing_to_do_is_not_a_mutation(monkeypatch):
+    """Issue #1583 case 2: dnf reporting "Nothing to do" means the packages
+    were present all along -- reporting them as newly installed turned a
+    no-op into an apparent policy violation. Observed state wins."""
+    from agents.provisioning.server import (
+        _ensure_prerequisites_one,
+    )
+
+    dnf_ran = False
+
+    async def mock_run(host, cmd, **kwargs):
+        if "dnf install" in cmd:
+            # Model the scenario faithfully: pkg-1 was present all along,
+            # so the pre-read was wrong and dnf creates no transaction.
+            nonlocal dnf_ran
+            dnf_ran = True
+            return SSHResult(
+                stdout="Package pkg-1 already installed.\nNothing to do.\n",
+                exit_code=0,
+            )
+        if "rpm -q" in cmd:
+            if dnf_ran:
+                return SSHResult(stdout="pkg-1-2.0-1.el10.x86_64\n")
+            return SSHResult(exit_code=1, stdout="")
+        return SSHResult(stdout="ok")
+
+    import agents.provisioning.server as prov
+
+    monkeypatch.setattr(
+        prov,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"targets": ["10.0.0.2"]},
+                # The default target role is read_only, which would skip
+                # before reaching the install path under test.
+                "directives": {"package_mutation": {"target": "allow"}},
+            }
+        },
+    )
+    with patch.object(prov, "_ssh", type("SSH", (), {"run": staticmethod(mock_run)})()):
+        result = await _ensure_prerequisites_one(
+            "10.0.0.2",
+            is_controller=False,
+            extra_packages=["pkg-1"],
+            endpoint_type="remotehosts",
+        )
+
+    assert result["status"] == "success"
+    assert result["newly_installed"] == []
+    assert result["failed"] == []
+    assert "pkg-1" in result["already_present"]
+    assert result["already_satisfied"] is True
+
+
+@pytest.mark.asyncio
+async def test_newly_installed_requires_observed_presence(monkeypatch):
+    """dnf exiting 0 is not proof: only packages observed missing before and
+    present after count as newly installed, and a silent no-op failure (dnf 0
+    but package still absent) is reported as failed, not installed."""
+    from agents.provisioning.server import (
+        _ensure_prerequisites_one,
+    )
+
+    async def mock_run(host, cmd, **kwargs):
+        if "rpm -q" in cmd:
+            return SSHResult(exit_code=1, stdout="")
+        if "dnf install" in cmd:
+            return SSHResult(stdout="Complete!", exit_code=0)
+        return SSHResult(stdout="ok")
+
+    import agents.provisioning.server as prov
+
+    monkeypatch.setattr(
+        prov,
+        "_ticket",
+        {
+            "custom_fields": {
+                "assigned_hardware_ips": {"targets": ["10.0.0.2"]},
+                # The default target role is read_only, which would skip
+                # before reaching the install path under test.
+                "directives": {"package_mutation": {"target": "allow"}},
+            }
+        },
+    )
+    with patch.object(prov, "_ssh", type("SSH", (), {"run": staticmethod(mock_run)})()):
+        result = await _ensure_prerequisites_one(
+            "10.0.0.2",
+            is_controller=False,
+            extra_packages=["ghost"],
+            endpoint_type="remotehosts",
+        )
+
+    assert result["newly_installed"] == []
+    # ghost is the extra under test; nmap-ncat is the base package sharing
+    # the same failing mock.
+    assert result["failed"] == ["nmap-ncat", "ghost"]
+    assert result["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_path_binary_outside_rpm_counts_as_present(monkeypatch):
+    """An executable on PATH outside the rpm database (distroless image,
+    static binary, container mount) still satisfies the requirement."""
+
+    async def mock_run(host, cmd, **kwargs):
+        if cmd.startswith("rpm -q --"):
+            return SSHResult(exit_code=1, stdout="")
+        if "command -v" in cmd:
+            return SSHResult(stdout="/usr/local/bin/stub\nStub version 1.2\n")
+        return SSHResult(stdout="ok")
+
+    import agents.provisioning.server as prov
+
+    with patch.object(prov, "_ssh", type("SSH", (), {"run": staticmethod(mock_run)})()):
+        result = await prov._check_host_prerequisites_one("10.0.0.1")
+
+    assert result["all_met"] is True
+    entry = result["prerequisites"]["podman"]
+    assert entry["installed"] is True
+    assert entry["detection"]["command"] == "rpm -q -- podman"
+    assert "fallback_output" in entry["detection"]
 
 
 @pytest.mark.asyncio
@@ -998,6 +1176,11 @@ async def test_ensure_prerequisites_target_reports_missing_base_packages(monkeyp
     assert result["status"] == "skipped"
     assert "podman" not in result.get("newly_installed", [])
     assert "podman" not in result.get("already_present", [])
+    # The guidance payload carries the exact read that reported the
+    # package missing, so the operator can contest it (#1583).
+    evidence = result["detection_evidence"]
+    assert evidence and evidence[0]["package"] == "nmap-ncat"
+    assert evidence[0]["command"] == "rpm -q -- nmap-ncat 2>/dev/null"
 
 
 @pytest.mark.asyncio
@@ -1500,14 +1683,19 @@ async def test_ensure_prerequisites_injects_controller_end_to_end(monkeypatch):
     from tests.conftest import make_provisioning_handlers
 
     harness_calls: dict[str, list[str]] = {}
+    installed: set[tuple[str, str]] = set()
 
     async def run(host, cmd, timeout=300, **kwargs):
-        if "which podman" in cmd or "which git" in cmd:
+        for pkg in ("podman", "git", "jq", "curl", "nmap-ncat"):
+            if f"rpm -q -- {pkg}" in cmd:
+                if (host, pkg) in installed or pkg != "podman":
+                    return SSHResult(stdout=f"{pkg}-1.0-1.el10.x86_64")
+                return SSHResult(exit_code=1, stdout="")
+        if "command -v" in cmd:
             return SSHResult(exit_code=1, stdout="", stderr="")
-        if "rpm -q -- nmap-ncat" in cmd:
-            return SSHResult(stdout="nmap-ncat-2")
         if "dnf install" in cmd:
             harness_calls.setdefault(host, []).append(cmd)
+            installed.add((host, "podman"))
             return SSHResult(stdout="Complete!")
         return SSHResult(stdout="ok")
 
