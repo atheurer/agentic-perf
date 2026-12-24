@@ -1856,6 +1856,57 @@ function isTerminalStatus(s) { return TERMINAL_STATUSES.has(s); }
 var ticketTerminalStatuses = new Set(['closed']);
 function isTicketTerminal(s) { return ticketTerminalStatuses.has(s); }
 
+// Far-right default divider position (left-panel basis) applied to
+// clean closed tickets when the user has no saved divider preference.
+// Never written to localStorage — only an explicit divider drag is
+// persisted as the user's panelDividerPct preference.
+const RESULTS_FOCUS_LEFT_PCT = 75;
+
+// A completed ticket whose agents finished without errors gets a
+// results-first default view: the Results & Analysis section starts
+// expanded and the panel divider defaults far to the right so the
+// results take the most real estate. Tickets that ran into errors
+// keep the normal collapsed/default layout so the failure
+// diagnostics keep their usual real estate. Telemetry is checked
+// exactly as the ticket carries it; missing telemetry is not
+// evidence of errors.
+function ticketCompletedWithoutErrors(ticket) {
+  if (!ticket || !isTerminalStatus(ticket.status)) return false;
+  var cf = ticket.custom_fields || {};
+  // Aborted runs stopped before the pipeline completed.
+  if (cf.abort_requested) return false;
+  // Introspection final summary — deterministic verdict computed over
+  // the transcript when introspection runs.
+  var summary = cf.introspection_summary;
+  if (summary) {
+    if (String(summary.verdict || '').toLowerCase() === 'needs_attention') return false;
+    var summaryStats = summary.stats || {};
+    if (Number(summaryStats.total_tool_errors || 0) > 0) return false;
+  }
+  // Introspection anomalies — deterministic transcript scan.
+  var intro = cf.introspection;
+  if (intro && Array.isArray(intro.anomalies)) {
+    for (var i = 0; i < intro.anomalies.length; i++) {
+      var sev = String((intro.anomalies[i] || {}).severity || '').toLowerCase();
+      if (sev === 'high') return false;
+    }
+  }
+  // Retrospective — LLM-classified findings over deterministic
+  // transcript signals (tool errors, max iterations, escalations).
+  var retro = cf.retrospective;
+  if (retro) {
+    var retroStats = retro.stats || {};
+    var toolErrors = Number(retroStats.total_tool_errors);
+    if (isFinite(toolErrors) && toolErrors > 0) return false;
+    var findings = Array.isArray(retro.findings) ? retro.findings : [];
+    for (var j = 0; j < findings.length; j++) {
+      var fsev = String((findings[j] || {}).severity || '').toLowerCase();
+      if (fsev === 'high') return false;
+    }
+  }
+  return true;
+}
+
 async function stopTicket(ticketId, mode) {
   try {
     var r = await fetch(API + '/tickets/' + ticketId + '/stop', {
@@ -2603,7 +2654,7 @@ async function renderDetail(ticketId) {
       document.querySelectorAll('#event-stream details.agent-section').forEach(function(d) { d.open = true; });
     });
     bindActionButtons(ticketId);
-    initPanelDivider();
+    initPanelDivider(ticket);
     rebuildTrail();
 
     // Initial load: fetch snapshot for efficient single-call loading.
@@ -2786,6 +2837,7 @@ function renderHypothesisCard(ticket) {
   var detail = fields.detailed_analysis;
   var chartData = fields.chart_data;
   var resultsUrl = fields.results_url;
+  var resultsFocus = ticketCompletedWithoutErrors(ticket);
   // Investigation pipeline results
   var evalResult = fields.evaluation_result;
   var synthResult = fields.synthesis_result;
@@ -2807,7 +2859,8 @@ function renderHypothesisCard(ticket) {
       escHtml(String(verdict)) + '</div>';
     var hasDetails = summary || chartData || resultsUrl || detail;
     if (hasDetails) {
-      html += '<details style="margin-top:8px; border:none;">' +
+      html += '<details' + (resultsFocus ? ' open' : '') +
+        ' style="margin-top:8px; border:none;">' +
         '<summary style="font-size:12px; color:var(--text-muted); background:none; padding:4px 0;">' +
           'Results &amp; Analysis</summary>' +
         '<div class="content">';
@@ -4632,7 +4685,7 @@ function toggleAutoScroll() {
   }
 }
 
-function initPanelDivider() {
+function initPanelDivider(ticket) {
   var divider = document.getElementById('panel-divider');
   var panels = document.getElementById('detail-panels');
   var left = document.getElementById('detail-left-panel');
@@ -4641,13 +4694,19 @@ function initPanelDivider() {
 
   var MIN_WIDTH = 250;
 
+  // The saved panelDividerPct is the user's explicit preference and
+  // always wins, and is never rewritten here. A clean closed ticket
+  // with no saved preference defaults the divider far to the right so
+  // results & analysis take the most real estate — a view-time default
+  // only, again never persisted.
   var savedPct = localStorage.getItem('panelDividerPct');
-  if (savedPct) {
-    var pct = parseFloat(savedPct);
-    if (pct > 0 && pct < 100) {
-      left.style.flex = '0 0 ' + pct + '%';
-      right.style.flex = '0 0 ' + (100 - pct) + '%';
-    }
+  var saved = parseFloat(savedPct);
+  var effectivePct = (savedPct !== null && isFinite(saved) && saved > 0 && saved < 100)
+    ? saved
+    : (ticketCompletedWithoutErrors(ticket) ? RESULTS_FOCUS_LEFT_PCT : null);
+  if (effectivePct !== null) {
+    left.style.flex = '0 0 ' + effectivePct + '%';
+    right.style.flex = '0 0 ' + (100 - effectivePct) + '%';
   }
 
   divider.addEventListener('mousedown', function(e) {
